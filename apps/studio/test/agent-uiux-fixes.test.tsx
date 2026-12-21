@@ -9,7 +9,7 @@ import { writeUploadBatch } from "../src/client/agent/draft-uploads.js";
 import { agentStorageKey, loadDraftText, saveComposerDraft } from "../src/client/agent/workspace-state.js";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { FrameEmptyPreview, FrameWelcome } from "../src/client/agent/FramePresentation.js";
-import { TaskProgress } from "../src/client/agent/TaskProgress.js";
+import { ExecutionRecord, TaskProgress } from "../src/client/agent/TaskProgress.js";
 
 it("作品区键盘和拖入只交给原输入框，切换中不接收素材", async () => {
   const attach = vi.fn();
@@ -39,6 +39,57 @@ it("等待模型与失去同步分开显示，待确认时提供查看选段入�
   rerender(<TaskProgress {...common} activeRequestId={null} progress={null} editStatus="选段等待确认" />);
   fireEvent.click(screen.getByRole("button",{name:"查看选段"}));
   expect(common.onOpenEdit).toHaveBeenCalledTimes(1);
+});
+
+it("S23-C：进度条直接显示服务端状态且避免“正在正在/正在已”重复前缀，纯对话完结不拼接进行中文案", () => {
+  const now = new Date().toISOString();
+  const common = { runs: [], messages: [], onOpenWork: vi.fn(), onOpenRun: vi.fn(), onStop: vi.fn(), onOpenEdit: vi.fn() };
+  // 1) 服务端进度本身已带“正在”或“已”时不重复拼“正在”
+  const { rerender } = render(
+    <TaskProgress {...common} activeRequestId="req-auto-1" progress={{ requestId: "req-auto-1", sequence: 2, phase: "thinking", label: "正在生成回复", updatedAt: now }} />,
+  );
+  expect(screen.getByText("正在生成回复")).toBeInTheDocument();
+  expect(screen.queryByText(/正在正在/)).toBeNull();
+
+  rerender(
+    <TaskProgress {...common} activeRequestId="req-auto-1" progress={{ requestId: "req-auto-1", sequence: 3, phase: "thinking", label: "已切换至 Beta Flash", updatedAt: now }} />,
+  );
+  expect(screen.getByText("已切换至 Beta Flash")).toBeInTheDocument();
+  expect(screen.queryByText(/正在已切换/)).toBeNull();
+
+  // 2) 纯对话完结保持简洁“已完成”，不把最后一条“正在生成回复”拼到完结状态
+  const pureChatDone = {
+    id: "u-done-1",
+    requestId: "req-auto-1",
+    role: "user" as const,
+    text: "帮我写个开场",
+    state: "completed" as const,
+    revision: 1,
+    target: null,
+    createdAt: now,
+    createdSequence: 1,
+    references: { artifacts: [], proposalIds: [], runIds: [], materialBatchIds: [] },
+    kind: "chat" as const,
+    feedback: null,
+    librarySelections: [],
+    execution: {
+      startedAt: now,
+      endedAt: now,
+      completionReason: "finished" as const,
+      progress: {
+        requestId: "req-auto-1",
+        sequence: 4,
+        phase: "thinking" as const,
+        label: "正在生成回复",
+        updatedAt: now,
+        steps: [],
+      },
+    },
+  };
+  const doneView = render(<ExecutionRecord message={pureChatDone} works={[]} />);
+  expect(doneView.container.textContent).toBe("已完成");
+  expect(doneView.container.textContent).not.toContain("正在生成回复");
+  doneView.unmount();
 });
 import { WorkLibrary } from "../src/client/agent/WorkLibrary.js";
 import type { Bootstrap, Conversation, LibraryVideo, Snapshot } from "../src/shared/agent/generated/contracts.js";

@@ -108,11 +108,57 @@ export function findGoogleGeminiModel(modelId: string, baseUrl: string): Model<"
   };
 }
 
+const ARK_OFFICIAL_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3";
+
+// 精确官方火山方舟已核型号：仅认精确官方地址与已核型号 ID，不猜其他型号或网关、不编造价格、不进账号目录自动扩权。
+const VOLCENGINE_ARK_VERIFIED_MODELS: ReadonlyMap<string, Model<"openai-completions">> = new Map([
+  [
+    "doubao-seed-2-1-pro-260915",
+    {
+      id: "doubao-seed-2-1-pro-260915",
+      name: "doubao-seed-2-1-pro-260915",
+      api: "openai-completions",
+      provider: "ark",
+      baseUrl: ARK_OFFICIAL_BASE_URL,
+      reasoning: true,
+      input: ["text", "image"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 256_000,
+      maxTokens: 128_000,
+      compat: {
+        maxTokensField: "max_tokens",
+        supportsStore: false,
+        supportsDeveloperRole: false,
+        supportsReasoningEffort: true,
+        supportsLongCacheRetention: false,
+        thinkingFormat: "deepseek",
+      },
+    },
+  ],
+]);
+
+/** 识别精确官方火山方舟北京 v3 端点，不放宽自定义网关、其他路径或非 HTTPS。 */
+export function volcengineArkOfficialBaseUrl(baseUrl: string): string | null {
+  let url: URL;
+  try { url = new URL(baseUrl); } catch { return null; }
+  if (url.protocol !== "https:" || url.hostname.toLowerCase() !== "ark.cn-beijing.volces.com" || url.port !== "") return null;
+  if (url.search || url.hash) return null;
+  return url.pathname.replace(/\/$/, "") === "/api/v3" ? ARK_OFFICIAL_BASE_URL : null;
+}
+
+/** 精确官方火山方舟已核文本视觉型号查询；未知型号与非官方地址一律返回 null。 */
+export function findVolcengineArkModel(modelId: string, baseUrl: string): Model<"openai-completions"> | null {
+  if (!volcengineArkOfficialBaseUrl(baseUrl)) return null;
+  return VOLCENGINE_ARK_VERIFIED_MODELS.get(modelId) ?? null;
+}
+
 export function findNativeTextModel(api: NativeTextApi | null, modelId: string, baseUrl: string): Model<ResolvedTextApi> | null {
   if (api === "openai-responses") return findOpenAIChatModel(modelId, baseUrl);
   if (api === "openai-completions") {
     const google = findGoogleGeminiModel(modelId, baseUrl);
     if (google) return google;
+    const ark = findVolcengineArkModel(modelId, baseUrl);
+    if (ark) return ark;
   }
   return nativeCatalog.get(JSON.stringify([api, baseUrl.replace(/\/$/, ""), modelId])) ?? null;
 }

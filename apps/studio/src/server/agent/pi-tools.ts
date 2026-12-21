@@ -12,11 +12,13 @@ import { planRangeRepresentativeFrames } from "./director/frame-sampling.js";
 import { runLocalMediaReview, type ReviewMediaInput, type ReviewMediaResult } from "./director/media-review.js";
 import {
   auditMixedCutSelection,
+  checkUploadVisualAccess,
   hashVisualEvidenceKey,
   inspectShotCandidates as runInspectShotCandidates,
   isExplicitVisualReinspectText,
   presentLowResContinuationMedia,
   recordVisualReadReceipt,
+  resolveAttachedUploadScope,
   resolveContinuationVisualAuth,
   validateShotDecisions,
   verifyShotSelectionBeforeRender,
@@ -112,6 +114,14 @@ import {
   type LocalLibraryReuseOptions,
   type LocalLibraryReuseResult,
 } from "./library-reuse.js";
+import {
+  buildToolDeliveryFromPlan,
+  DELIVER_TEXT_DRAFT_PARAMETERS,
+  DELIVER_TEXT_DRAFT_TOOL_NAME,
+  extractDeliveryRefsFromPlan,
+  normalizeTextDraftDeliveryPlan,
+  type ToolDeliverTextDraft,
+} from "./text-creation-domain.js";
 import { operationsFor, specFor, toRun, runSegments, type RunRow } from "./production-store.js";
 import { getMessageRow, getRequestRow, lookupCommandReceipt, nextSeq, saveAssistantMessage, storeCommandReceipt, type MessageRow, type RequestRow } from "./conversation-store.js";
 import {
@@ -431,16 +441,16 @@ export class BusinessTools implements PiBusinessTools {
       const candidateAuth = !activeContinuation && content.format === "media"
         ? this.resolveTurnCandidateReviewAuth(context, input.artifactId, input.revisionId)
         : { isApprovedCandidate: false, visualAllowed: false, transcriptAllowed: false };
-      if (!activeContinuation && (content.format === "subtitles" || content.format === "media")) {
-        this.assertMediaTargetScope(context, {
-          artifactId: input.artifactId,
-          revisionId: input.revisionId,
-          artifactWorkId: artifact.work_id,
-          artifactRunId: revision.run_id,
-          subtitleSourceArtifactId: content.format === "subtitles" ? content.source.artifactId : null,
-          allowApprovedCandidate: content.format === "media" && candidateAuth.visualAllowed,
-        });
-      }
+      const targetScope = !activeContinuation && (content.format === "subtitles" || content.format === "media")
+        ? this.assertMediaTargetScope(context, {
+            artifactId: input.artifactId,
+            revisionId: input.revisionId,
+            artifactWorkId: artifact.work_id,
+            artifactRunId: revision.run_id,
+            subtitleSourceArtifactId: content.format === "subtitles" ? content.source.artifactId : null,
+            allowApprovedCandidate: content.format === "media" && candidateAuth.visualAllowed,
+          })
+        : { boundWorkId: null, boundTargetArtifactId: null };
       if (activeContinuation && content.format === "media" && content.mimeType.startsWith("video/")) {
         // 交付前 QC 阶段的媒体读取由 qc/frame-inspection.ts 单一入口严格收口（仅当前确切成片修订/允许清单内参考图），绝不借普通续剪放宽。
         if (isDeliveryQcContinuation(activeContinuation)) {
@@ -501,14 +511,29 @@ export class BusinessTools implements PiBusinessTools {
           if (message?.conversation_id !== context.conversationId || message.role !== "user" || gate.restricted || (!gate.requested && !selected)) {
             throw new AgentError("INVALID_INPUT", "本轮未明确要求读取该视频画面或字幕，请留在本地剪辑。按目标精选需在建议卡确认范围。");
           }
+          const hasPointConstraint = gate.allowedTimesMs.length > 0;
+          const hasRangeConstraint = gate.allowedRangesMs.length > 0;
+          if (content.format === "media") {
+            const uploadScope = resolveAttachedUploadScope(this.db, context, targetScope.boundWorkId, text);
+            const uploadCheck = checkUploadVisualAccess({
+              uploadScope,
+              revisionId: input.revisionId,
+              isLibraryImport: this.isLibraryImportRevision(revision.id),
+              selectedViaPicker: selected,
+              isBoundMainTarget: Boolean(targetScope.boundTargetArtifactId && targetScope.boundTargetArtifactId === input.artifactId),
+              hasBoundOtherTarget: Boolean(targetScope.boundTargetArtifactId && targetScope.boundTargetArtifactId !== input.artifactId),
+              hasTimeConstraint: hasPointConstraint || hasRangeConstraint,
+            });
+            if (!uploadCheck.allowed) {
+              throw new AgentError("INVALID_INPUT", uploadCheck.message);
+            }
+          }
           if (gate.mentionedVersions.length > 0 && !gate.mentionedVersions.includes(revision.revision_number)) {
             throw new AgentError("INVALID_INPUT", `本轮用户明确指定版本 v${gate.mentionedVersions.join("/v")}，当前读取目标为 v${revision.revision_number}，请先核对准确版本。`);
           }
           if (gate.ambiguousTime) {
             throw new AgentError("INVALID_INPUT", "请求超出本轮明确指定的画面时间，请按秒指定单帧或明确时间区间。");
           }
-          const hasPointConstraint = gate.allowedTimesMs.length > 0;
-          const hasRangeConstraint = gate.allowedRangesMs.length > 0;
           if (content.format === "subtitles") {
             if (hasPointConstraint || hasRangeConstraint) {
               throw new AgentError("INVALID_INPUT", "指定时刻或区间读取字幕请改用 review_media 按范围核对，暂不直接整份外发字幕。");
@@ -534,24 +559,40 @@ export class BusinessTools implements PiBusinessTools {
         if (gate.restricted) {
           throw new AgentError("INVALID_INPUT", "本轮用户明确要求留在本地或禁止外发画面，不能通过 read_artifact 向模型发送图片。");
         }
-        // 经 import_library_asset 本地复用的图片（非本条消息经 UI 选材显式附上）不因导入而获得外发看图授权。
-        if (this.isLibraryImportRevision(revision.id)) {
-          let attachedViaPicker = false;
-          if (message?.library_selections_json && message.references_json) {
-            let parsed: unknown;
-            try { parsed = JSON.parse(message.references_json); } catch {
-              throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前消息的引用记录损坏，无法核实选材访问范围，已拒绝读取。");
-            }
-            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-              throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前消息的引用记录格式无效，无法核实选材访问范围，已拒绝读取。");
-            }
-            const artifacts = (parsed as { artifacts?: unknown }).artifacts;
-            if (artifacts !== undefined && !Array.isArray(artifacts)) {
-              throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前消息的引用记录格式无效，无法核实选材访问范围，已拒绝读取。");
-            }
-            attachedViaPicker = ((artifacts ?? []) as Array<{ artifactId?: string; revisionId?: string }>).some(ref =>
-              ref.artifactId === input.artifactId && ref.revisionId === input.revisionId);
+        let attachedViaPicker = false;
+        if (message?.library_selections_json && message.references_json) {
+          let parsed: unknown;
+          try { parsed = JSON.parse(message.references_json); } catch {
+            throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前消息的引用记录损坏，无法核实选材访问范围，已拒绝读取。");
           }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前消息的引用记录格式无效，无法核实选材访问范围，已拒绝读取。");
+          }
+          const artifacts = (parsed as { artifacts?: unknown }).artifacts;
+          if (artifacts !== undefined && !Array.isArray(artifacts)) {
+            throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前消息的引用记录格式无效，无法核实选材访问范围，已拒绝读取。");
+          }
+          attachedViaPicker = ((artifacts ?? []) as Array<{ artifactId?: string; revisionId?: string }>).some(ref =>
+            ref.artifactId === input.artifactId && ref.revisionId === input.revisionId);
+        }
+        const isLibraryImportImage = this.isLibraryImportRevision(revision.id);
+        const uploadScope = resolveAttachedUploadScope(this.db, context, targetScope.boundWorkId, text);
+        if (uploadScope.restrictVisualToUploads) {
+          const uploadCheck = checkUploadVisualAccess({
+            uploadScope,
+            revisionId: input.revisionId,
+            isLibraryImport: isLibraryImportImage,
+            selectedViaPicker: attachedViaPicker,
+            isBoundMainTarget: Boolean(targetScope.boundTargetArtifactId && targetScope.boundTargetArtifactId === input.artifactId),
+            hasBoundOtherTarget: Boolean(targetScope.boundTargetArtifactId && targetScope.boundTargetArtifactId !== input.artifactId),
+            hasTimeConstraint: false,
+          });
+          if (!uploadCheck.allowed) {
+            throw new AgentError("INVALID_INPUT", uploadCheck.message);
+          }
+        }
+        // 经 import_library_asset 本地复用的图片（非本条消息经 UI 选材显式附上）不因导入而获得外发看图授权。
+        if (isLibraryImportImage) {
           const allowedImportedImage = candidateAuth.isApprovedCandidate
             ? (candidateAuth.visualAllowed || attachedViaPicker)
             : (gate.requested || attachedViaPicker);
@@ -1275,6 +1316,93 @@ export class BusinessTools implements PiBusinessTools {
     });
     const receipt = apply();
     // 业务事实已提交、Pi 会话历史尚未写入工具结果——F7 崩溃窗口。
+    this.crashPoint("after-deliver-commit");
+    return receipt;
+  }
+
+  /**
+   * 窄 Pi 纯文字草稿正式交付适配：在同一 SQLite 事务内可选内联建作品并复用 applyDelivery 绑定审阅组与修订；
+   * 绝不修改公开 ToolDelivery 契约，杜绝空建作品与同请求双交付。
+   */
+  async deliverTextDraft(context: RequestContext, input: ToolDeliverTextDraft): Promise<DeliveryReceipt> {
+    const reqBefore = this.requireRequest(context);
+    const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
+    // 同 toolCallId 已提交过：直接回放原回执，不建第二件作品也不二次交付（F7 幂等窗口先于停手校验）。
+    const existingInvocation = getInvocation(this.db, context.actorId, context.requestId, context.toolCallId);
+    if (existingInvocation?.state === "committed") {
+      return { ...JSON.parse(existingInvocation.result_json!) as DeliveryReceipt, replayed: true };
+    }
+    if (!activeContinuation) {
+      this.assertTurnNotExplicitlyStopped(reqBefore, context, "正式交付产物");
+    }
+    const plan = normalizeTextDraftDeliveryPlan(input);
+    const deliveryRefs = extractDeliveryRefsFromPlan(plan);
+    this.assertBoundContinueSourceActive(reqBefore, context, deliveryRefs);
+
+    this.db.transaction(() =>
+      registerInvocation(this.db, this.clock(), {
+        ownerId: context.actorId,
+        requestId: context.requestId,
+        toolCallId: context.toolCallId,
+        toolName: DELIVER_TEXT_DRAFT_TOOL_NAME,
+        args: input,
+      }),
+    )();
+
+    const prior = getInvocation(this.db, context.actorId, context.requestId, context.toolCallId);
+    if (prior?.state === "committed") {
+      return { ...JSON.parse(prior.result_json!) as DeliveryReceipt, replayed: true };
+    }
+
+    const apply = this.db.transaction((): DeliveryReceipt => {
+      const request = this.requireRequest(context);
+      const delivered = this.db.prepare("SELECT batch_digest, receipt_json FROM request_deliveries WHERE request_id = ?")
+        .get(request.id) as { batch_digest: string; receipt_json: string } | undefined;
+      if (delivered) {
+        // 已完成交付的请求绝不新建作品；内联建作品走不同 toolCallId 时直接拒绝，既有目标按完整批次摘要核对重放。
+        if (plan.newWorkTitle !== null) {
+          throw new AgentError("DELIVERY_CLOSED", "本请求已完成正式交付，修改请发起新的明确修改请求。");
+        }
+        const existingDelivery = buildToolDeliveryFromPlan(plan, null);
+        if (delivered.batch_digest !== deliveryDigest(existingDelivery)) {
+          throw new AgentError("DELIVERY_CLOSED", "本请求已交付其他内容，请发起新请求。");
+        }
+        const receipt = { ...JSON.parse(delivered.receipt_json) as DeliveryReceipt, replayed: true };
+        commitInvocationResult(this.db, this.clock(), {
+          ownerId: context.actorId,
+          requestId: context.requestId,
+          toolCallId: context.toolCallId,
+        }, receipt);
+        return receipt;
+      }
+      const running = this.requireRunningRequest(context);
+      this.assertBoundContinueSourceActive(running, context, deliveryRefs);
+      const runningCont = assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
+      if (!runningCont) {
+        this.assertTurnNotExplicitlyStopped(running, context, "正式交付产物");
+      }
+      const scope = { ownerId: context.actorId, conversationId: context.conversationId };
+      if (plan.newWorkTitle !== null && context.actionSourceMessageId === running.message_id) {
+        const initial = getMessageRow(this.db, context.actorId, running.message_id);
+        if (verifyMessageContinueBindings(this.db, scope, initial).length > 0) {
+          throw new AgentToolError("INVALID_INPUT", "本轮是按既有作品的已认可稿继续，请绑定原作品 workId，不能另建新作品。");
+        }
+      }
+      const now = this.clock();
+      const createdWorkId = plan.newWorkTitle !== null
+        ? createWork(this.db, now, scope, plan.newWorkTitle).id
+        : null;
+      const toolDelivery = buildToolDeliveryFromPlan(plan, createdWorkId);
+      const { receipt } = applyDelivery(this.db, now, { request: running, epoch: context.executionEpoch }, toolDelivery);
+      commitInvocationResult(this.db, now, {
+        ownerId: context.actorId,
+        requestId: context.requestId,
+        toolCallId: context.toolCallId,
+      }, receipt);
+      saveAssistantMessage(this.db, now, running, "", "running");
+      return receipt;
+    });
+    const receipt = apply();
     this.crashPoint("after-deliver-commit");
     return receipt;
   }
@@ -4719,6 +4847,36 @@ export function buildAgentTools(
     ...(subtitleFromUpload ? [subtitleFromUpload] : []),
     ...(composeSubtitledAudio ? [composeSubtitledAudio] : []),
     ...(readSkillFile ? [readSkillFile] : [])];
+}
+
+/**
+ * 独立内部纯文字交付工具定义：不进入 buildAgentTools 普通白名单，仅在 Pi 会话注册处追加，
+ * 默认非活跃（defaultActive: false），仅在受控纯文字受限域激活并复用正式交付事务。
+ */
+export function buildTextDraftDeliveryTool(
+  holder: { current: ActiveRequestContext | null },
+  db: AgentDatabase,
+  clock: AgentClock,
+  crashPoint?: CrashPointHook,
+): ToolDefinition {
+  const deliveryTools = new BusinessTools(db, clock, () => ({}), crashPoint);
+  return {
+    name: DELIVER_TEXT_DRAFT_TOOL_NAME,
+    label: "交付文字草稿",
+    description: "纯文字正式交付（1-8 项 script/prompt/analysis，不等于认可，完成后停等）：新建作品审稿时传 newWorkTitle 并用 reviewGroups 绑定审阅组与事项（同事务原子建作品，禁空建）；既有作品续作/改稿传 workId，按已认可稿继续须附 inputSources 与精确 reviewInputs.confirmationId；口播/旁白稿用 narrationText 完整保留逐字原旁白，分段稿用 sections/sourceSectionIds，改已有稿先 read_artifact 再 mode=\"revise\"。",
+    defaultActive: false,
+    parameters: DELIVER_TEXT_DRAFT_PARAMETERS,
+    async execute(toolCallId, args) {
+      const context = requireContext(holder, toolCallId);
+      const receipt = await deliveryTools.deliverTextDraft(context, args as ToolDeliverTextDraft);
+      const boundWorkId = receipt.reviewTargets[0]?.workId;
+      if (holder.current && boundWorkId) holder.current.activatedWorkId = boundWorkId;
+      return {
+        content: [{ type: "text" as const, text: `交付完成：${JSON.stringify(receipt)}` }],
+        details: receipt,
+      };
+    },
+  };
 }
 
 function requireContext(holder: { current: ActiveRequestContext | null }, toolCallId: string): RequestContext {

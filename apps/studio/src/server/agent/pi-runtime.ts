@@ -16,6 +16,11 @@ import {
   isContinuationActiveToolName,
 } from "./director/continuation.js";
 import { COMPOSE_SUBTITLED_AUDIO_TOOL_NAME, SUBTITLE_FROM_UPLOAD_TOOL_NAME } from "./subtitle-shortcut.js";
+import {
+  DELIVER_TEXT_DRAFT_TOOL_NAME,
+  TEXT_CREATION_TOOLS,
+  type TextCreationDomain,
+} from "./text-creation-domain.js";
 import { HistoryImageCache } from "./image-projection.js";
 import {
   createAgentSession, DefaultResourceLoader, formatDimensionNote, formatSkillsForPrompt, ModelRuntime, SessionManager, SettingsManager,
@@ -58,12 +63,15 @@ export type PiExecutionDomain =
   | "normal"
   | "shortcut_upload"
   | "shortcut_continue"
+  | TextCreationDomain
   | "continuation"
   | "delivery_qc";
 
 const RESTRICTED_DOMAIN_GUIDANCE: Readonly<Record<Exclude<PiExecutionDomain, "normal">, string>> = {
   shortcut_upload: `- 当前为上传媒体直出字幕草稿受控通道（仅开放 subtitle_from_upload）：按 frame-turn-guidance 直接调用一次 subtitle_from_upload 为服务端绑定媒体生成带时间码字幕草稿，不猜测正文、不重复调用。`,
   shortcut_continue: `- 当前为已认可字幕配音快捷合成受控通道（仅开放 search_materials、compose_subtitled_audio）：按 frame-turn-guidance 次序，先用 search_materials（kind="video"）检索可 1x 匀速覆盖原声的本轮免费视频候选，再用 compose_subtitled_audio 仅传 candidateIds 完成导入与本地混剪；不回读字幕正文、不改已认可字幕与原音频，渲染状态以 frame-current-state.currentRequestLocalRuns 为准。`,
+  text_draft: `- 当前为纯文字创作受控通道（仅开放 deliver_text_draft）：忠实保留用户要求与文字创作质量，严守仅文字边界，不承诺或触发画面、配音、音乐、字幕或视频生成。\n- 一次调用 deliver_text_draft 完成本轮正式文字草稿交付（1-8 项）：需放进新作品审稿时传 newWorkTitle 并通过 reviewGroups 绑定正式审阅组与事项（同事务建作品，禁止空建作品）；独立文稿可省略 newWorkTitle 与 reviewGroups。口播/旁白稿须在 narrationText 完整保留逐字原旁白，分段稿用 sections；交付草稿不等于用户认可或制作授权，完成后立即停手等待用户审稿。`,
+  text_continue: `- 当前为纯文字续作与修订受控通道（仅开放 deliver_text_draft、read_artifact、read_work）：忠实保留用户要求、既有稿件与文字创作质量，严守仅文字边界，不触发非文字制作。\n- 按已认可稿继续时直接复用 frame-current-state.works 中的既有 workId、已认可稿件来源（inputSources）及精确 confirmationId（reviewInputs），在同作品下用 deliver_text_draft 一次交付新审阅组草稿（不得另建新作品，不得篡改已认可原文）；若改已有稿或已认可文稿经用户手动修改，先调 read_artifact 核对最新正文，改已有稿用 mode="revise" 传 artifactId 与 baseRevisionId，必要时用 read_work 核对审阅组与意见。口播/旁白保留 narrationText，引用段落用 sourceSectionIds；交付后立即停手等待用户审阅。`,
   continuation: `- 当前为宿主激活的受控自动续剪阶段（frame-current-state.activeContinuation，仅开放 read_run、read_proposal、read_work、read_artifact、edit_video、render_project）：按本轮宿主接续指令次序，先用 read_run（按需配合 read_proposal、read_work 或允许清单内 read_artifact）核对真实产出、时长、质量提醒与缺口，仅用本次产出与 allowedAssets 免费本地 render_project 或 edit_video(action="direct") 交付，禁以 edit_video(patch/suggest) 改原片，不丢弃需用户确认的配音/字幕与审阅要求。`,
   delivery_qc: `- 当前为宿主激活的交付前 QC 受控复查阶段（frame-current-state.activeContinuation.deliveryQc，仅开放 read_run、read_proposal、read_work、read_artifact、edit_video、render_project、review_media）：严格跟随本轮宿主接续指令次序，不强加互斥前置步骤；同版补帧或仅复核真帧时直接按宿主目标修订与 frameTimesMs 调 read_artifact（不强迫重走 read_run，不重复采样已核对帧，不越窗、不无故重渲染）；需查时间线或定位缺陷时按宿主指令调 read_run、review_media 或允许清单内 read_artifact；仅在确凿证据且严守原声、锁点与已认可字幕边界时对问题段调一次 edit_video(action="patch")（绑定当前 runId 与 baseRevisionId，保留原版、不重复失败参数）。`,
 };
@@ -75,6 +83,8 @@ export function resolvePiExecutionDomain(turnHooks?: PiTurnDiagnosticHooks): PiE
   const shortcut = turnHooks?.activeShortcutKind?.() ?? null;
   if (shortcut === "upload") return "shortcut_upload";
   if (shortcut === "continue") return "shortcut_continue";
+  const textDomain = turnHooks?.activeTextCreationDomain?.() ?? null;
+  if (textDomain) return textDomain;
   return "normal";
 }
 
@@ -123,6 +133,8 @@ export interface PiTurnDiagnosticHooks {
   isDeliveryQcTurn?: () => boolean;
   /** 宿主基于已验证捷径决定返回当前收窄通道类型，供托管工具跳过与 beforeToolCall 纵深防御复用。 */
   activeShortcutKind?: () => "upload" | "continue" | null;
+  /** 宿主基于冻结授权事实与数据库核验返回当前纯文字创作受限域，供系统提示裁剪与 beforeToolCall 纵深防御复用。 */
+  activeTextCreationDomain?: () => TextCreationDomain | null;
   /** 仅对 CreativeRunner 注入的原生工具（read/write/edit/bash）调用一次，复用宿主同一守卫且不重复包装业务工具。 */
   wrapTool?: (tool: ToolDefinition) => ToolDefinition;
 }
@@ -669,7 +681,12 @@ export class PiRuntimeHost {
     });
     await session.bindExtensions({});
     // Frame 业务合同保留严格原类型；Pi 原生工具使用 SDK 自己的 Schema 与归一化。
-    const businessToolNames = new Set(effectiveToolNames.filter(name => !(CREATIVE_TOOL_NAMES as readonly string[]).includes(name)));
+    const internalTextToolNames = customToolList
+      .filter(tool => tool.name === DELIVER_TEXT_DRAFT_TOOL_NAME)
+      .map(tool => tool.name);
+    const businessToolNames = new Set(
+      [...effectiveToolNames, ...internalTextToolNames].filter(name => !(CREATIVE_TOOL_NAMES as readonly string[]).includes(name)),
+    );
     const beforeToolCall = session.agent.beforeToolCall;
     session.agent.beforeToolCall = async (context, signal) => {
       if (turnHooks?.isContinuationTurn?.()) {
@@ -694,6 +711,13 @@ export class PiRuntimeHost {
       }
       if (context.toolCall.name === COMPOSE_SUBTITLED_AUDIO_TOOL_NAME && shortcutKind !== "continue") {
         return { block: true, reason: "当前回合未开启已认可字幕快捷合成通道，请使用常规工具。" };
+      }
+      const textDomain = turnHooks?.activeTextCreationDomain?.() ?? null;
+      if (context.toolCall.name === DELIVER_TEXT_DRAFT_TOOL_NAME && !textDomain) {
+        return { block: true, reason: "当前回合未开启纯文字创作交付通道，请使用常规工具。" };
+      }
+      if (textDomain && !(TEXT_CREATION_TOOLS[textDomain] as readonly string[]).includes(context.toolCall.name)) {
+        return { block: true, reason: "当前纯文字创作通道仅允许使用本回合开放的文字工具，禁止调用该工具。" };
       }
       if (businessToolNames.has(context.toolCall.name) && !isDeepStrictEqual(context.toolCall.arguments, context.args)) {
         return { block: true, reason: "工具参数不符合严格类型合同，不能隐式转换或删除字段。请按声明重新提供。" };

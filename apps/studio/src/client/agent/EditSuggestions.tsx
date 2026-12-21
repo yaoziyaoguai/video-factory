@@ -880,6 +880,7 @@ function EditReviewBody({
       setSplit(undefined);
       setTransfer("");
       setApproved("");
+      if (receipt.state !== "ready") setVerifyOpen(false);
     }
     return receipt;
   };
@@ -2360,11 +2361,11 @@ function EditReviewBody({
       {errors}
 
       {/* E2 核对与确认抽屉：点「核对并剪辑」才展开；满足全部要求后才显示「确认剪辑 · XX 秒」 */}
-      {verifyOpen && (
+      {verifyOpen && !old && job.state === "ready" && (
         <div className="edit-finish edit-verify-drawer" role="region" aria-label="核对并确认剪辑" tabIndex={-1} ref={confirmArea}>
           <header className="edit-panel-head">
             <strong>核对并确认剪辑</strong>
-            <button type="button" className="edit-link-btn" onClick={() => setVerifyOpen(false)}>收起核对区</button>
+            <button type="button" className="edit-link-btn" disabled={commandBusy} onClick={() => setVerifyOpen(false)}>收起核对区</button>
           </header>
           <p className="edit-verify-summary">
             预计成片 {formatDurationText(timeline.totalDurationMs)} · {timeline.groups.length} 个连续镜头
@@ -2373,7 +2374,7 @@ function EditReviewBody({
           {tracks.length > 0 && (
             <div className="edit-summary-actions">
               {tracks.map(track => (
-                <button type="button" key={track.artifactId} onClick={() => openArtifact(track.artifactId, track.revisionId)}>
+                <button type="button" key={track.artifactId} disabled={commandBusy} onClick={() => openArtifact(track.artifactId, track.revisionId)}>
                   校对字幕 · {job.sources[track.slot]?.name ?? `来源 ${track.slot + 1}`}
                   {track.number && ` v${track.number}`}
                   {!slots.has(track.slot) && "（未入选）"}
@@ -2381,18 +2382,18 @@ function EditReviewBody({
               ))}
             </div>
           )}
-          {writable && (
+          {!reading && (
             <>
               {captions.length > 0 && (
                 <div className="edit-caption-mode">
-                  <select aria-label="呈现字幕" value={subtitleMode} onChange={e => setSubtitleMode(e.target.value as typeof subtitleMode)}>
+                  <select aria-label="呈现字幕" disabled={commandBusy} value={subtitleMode} onChange={e => setSubtitleMode(e.target.value as typeof subtitleMode)}>
                     <option value="soft">软字幕</option>
                     <option value="burn_in">烧录字幕</option>
                   </select>
                   <label>
                     <input
                       type="checkbox"
-                      disabled={pendingTracks}
+                      disabled={commandBusy || pendingTracks}
                       checked={approved === consent}
                       onChange={e => setApproved(e.target.checked ? consent : "")}
                     />
@@ -2402,20 +2403,21 @@ function EditReviewBody({
               )}
               {needsCheck && (
                 <label>
-                  <input type="checkbox" checked={checked === consent} onChange={e => setChecked(e.target.checked ? consent : "")} />
+                  <input type="checkbox" disabled={commandBusy} checked={checked === consent} onChange={e => setChecked(e.target.checked ? consent : "")} />
                   我已回听并核对本版所列事实和原声
                 </label>
               )}
               {issue && <p role="alert">{issue}</p>}
-              {!issue && !canConfirm && (
+              {!issue && !canConfirm && !commandBusy && (
                 <p className="edit-next">请先勾选上方核对项，满足全部要求后即可确认剪辑。</p>
               )}
               <footer>
-                <button type="button" onClick={() => void submit({ action: "cancel" })}>取消建议</button>
-                {canConfirm && (
+                <button type="button" disabled={commandBusy} onClick={() => void submit({ action: "cancel" })}>取消建议</button>
+                {(canConfirm || commandBusy) && issue === null && (!needsCheck || checked === consent) && (captions.length === 0 || approved === consent) && (
                   <button
                     type="button"
                     className="edit-confirm"
+                    disabled={commandBusy}
                     onClick={() => void submit({
                       action: "confirm",
                       plan: plan.plan,
@@ -2424,7 +2426,7 @@ function EditReviewBody({
                       ...(checked === consent ? { reviewed: true as const } : {}),
                     })}
                   >
-                    确认剪辑 · {formatDurationText(timeline.totalDurationMs)}
+                    {commandBusy ? "正在提交剪辑…" : `确认剪辑 · ${formatDurationText(timeline.totalDurationMs)}`}
                   </button>
                 )}
               </footer>

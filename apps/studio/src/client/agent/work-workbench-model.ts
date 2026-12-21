@@ -1309,7 +1309,9 @@ export function summarizeWorkStageStatus(params: {
     } else {
       stepTone = "active";
       stepLabel = requestProgress?.label
-        ? (requestProgress.phase === "tool_failed" ? `${requestProgress.label}未完成，正在处理` : `正在${requestProgress.label}`)
+        ? (requestProgress.phase === "tool_failed"
+            ? `${requestProgress.label}未完成，正在处理`
+            : (/^(?:正在|已)/u.test(requestProgress.label.trim()) ? requestProgress.label : `正在${requestProgress.label}`))
         : "正在处理请求";
     }
   } else if (activeEdit) {

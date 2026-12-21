@@ -57,6 +57,8 @@ export interface UpstreamCallDiagnostic extends Partial<TextWindow> {
   ordinal: number;
   purpose: "assistant" | "compaction";
   attempt: number;
+  /** 本次上游调用实际使用的模型信息（自动切换时逐次记录真实线路，与顶层最终 model 区分）。 */
+  model?: TurnModelDiagnostic | null;
   startedAt: string;
   startOffsetMs: number;
   responseStatus: number | null;
@@ -82,6 +84,23 @@ export interface ToolCallDiagnostic {
   durationMs: number;
   sdkDurationMs: number | null;
   failed: boolean;
+}
+
+export type RouteSwitchReason =
+  | "rate_limited"
+  | "quota_exceeded"
+  | "balance_exhausted"
+  | "upstream_unavailable";
+
+export interface RouteSwitchDiagnostic {
+  ordinal: number;
+  kind: "cooldown_avoidance" | "provider_failover";
+  reason: RouteSwitchReason;
+  fromModel: TurnModelDiagnostic | null;
+  toModel: TurnModelDiagnostic;
+  responseStatus: number | null;
+  offsetMs: number;
+  switchDurationMs: number;
 }
 
 export interface RetryBackoffDiagnostic {
@@ -145,6 +164,7 @@ export interface TurnDiagnostic {
   upstreamCalls: UpstreamCallDiagnostic[];
   tools: ToolCallDiagnostic[];
   retries: RetryBackoffDiagnostic[];
+  routeSwitches?: RouteSwitchDiagnostic[];
   summary: TurnDiagnosticSummary;
   client: ClientFirstDisplayTiming | null;
   native: NativeTiming[];
@@ -156,6 +176,7 @@ interface OpenUpstreamCall {
   ordinal: number;
   purpose: "assistant" | "compaction";
   attempt: number;
+  model: TurnModelDiagnostic | null;
   startedAt: string;
   startPerfMs: number;
   startOffsetMs: number;
@@ -199,6 +220,7 @@ export class NativeTurnTiming {
   readonly upstreamCalls: UpstreamCallDiagnostic[] = [];
   readonly toolCalls: ToolCallDiagnostic[] = [];
   readonly retries: RetryBackoffDiagnostic[] = [];
+  readonly routeSwitches: RouteSwitchDiagnostic[] = [];
 
   private textWindow = emptyWindow();
   private textObserved = false;
@@ -231,6 +253,29 @@ export class NativeTurnTiming {
 
   setModel(info: TurnModelDiagnostic): void {
     this.model = info;
+  }
+
+  recordRouteSwitch(input: {
+    kind: "cooldown_avoidance" | "provider_failover";
+    reason: RouteSwitchReason;
+    fromModel: TurnModelDiagnostic | null;
+    toModel: TurnModelDiagnostic;
+    responseStatus: number | null;
+    switchDurationMs: number;
+  }): void {
+    const now = performance.now();
+    // 切换线路后立即清空上一线路残留的 HTTP 状态码，防止下一线路无 onResponse 回调时延用旧状态。
+    this.lastAssistantResponseStatus = null;
+    this.routeSwitches.push({
+      ordinal: this.routeSwitches.length + 1,
+      kind: input.kind,
+      reason: input.reason,
+      fromModel: input.fromModel ? { ...input.fromModel } : null,
+      toModel: { ...input.toModel },
+      responseStatus: input.responseStatus,
+      offsetMs: this.offsetAt(now),
+      switchDurationMs: Math.max(0, Math.round(input.switchDurationMs)),
+    });
   }
 
   markAborted(): void {
@@ -268,6 +313,7 @@ export class NativeTurnTiming {
       ordinal: ++this.nextUpstream,
       purpose,
       attempt,
+      model: this.model ? { ...this.model } : null,
       startedAt: this.clock(),
       startPerfMs: now,
       startOffsetMs: this.offsetAt(now),
@@ -400,6 +446,7 @@ export class NativeTurnTiming {
             ordinal: ++this.nextUpstream,
             purpose: "compaction",
             attempt: 1,
+            model: this.model ? { ...this.model } : null,
             startedAt: fallbackStart.startedAt,
             startOffsetMs: fallbackStart.startOffsetMs,
             responseStatus: null,
@@ -434,6 +481,7 @@ export class NativeTurnTiming {
               ordinal: ++this.nextUpstream,
               purpose: "assistant",
               attempt: this.currentStepAttempt,
+              model: this.model ? { ...this.model } : null,
               startedAt: this.clock(),
               startPerfMs: startPerf,
               startOffsetMs: this.offsetAt(startPerf),
@@ -499,6 +547,7 @@ export class NativeTurnTiming {
               ordinal: ++this.nextUpstream,
               purpose: "assistant",
               attempt: this.currentStepAttempt,
+              model: this.model ? { ...this.model } : null,
               startedAt: this.clock(),
               startPerfMs: startPerf,
               startOffsetMs: this.offsetAt(startPerf),
@@ -662,6 +711,7 @@ export class NativeTurnTiming {
       upstreamCalls: [...this.upstreamCalls],
       tools: [...this.toolCalls],
       retries: [...this.retries],
+      routeSwitches: [...this.routeSwitches],
       summary,
       client: null,
       native: [...this.native],
@@ -719,6 +769,7 @@ export class NativeTurnTiming {
       ordinal: open.ordinal,
       purpose: open.purpose,
       attempt: open.attempt,
+      model: open.model,
       startedAt: open.startedAt,
       startOffsetMs: open.startOffsetMs,
       responseStatus: open.responseStatus,
@@ -817,14 +868,16 @@ function mergeRow(row: TurnDiagnosticRow): TurnDiagnostic | null {
   const upstreamCalls = Array.isArray(server.upstreamCalls)
     ? server.upstreamCalls.map(call => ({
         ...call,
+        model: call.model ?? null,
         responseOffsetMs: call.responseOffsetMs ?? null,
         responseLatencyMs: call.responseLatencyMs ?? null,
         firstContentOffsetMs: call.firstContentOffsetMs ?? null,
         firstContentKind: call.firstContentKind ?? null,
       }))
     : [];
+  const routeSwitches = Array.isArray(server.routeSwitches) ? server.routeSwitches : [];
   const client = row.client_json ? (JSON.parse(row.client_json) as ClientFirstDisplayTiming) : null;
-  return { ...server, upstreamCalls, client };
+  return { ...server, upstreamCalls, routeSwitches, client };
 }
 
 export function saveServerTurnDiagnostic(
@@ -903,6 +956,7 @@ export function formatTurnDiagnostic(diag: TurnDiagnostic): string {
     + `(${client.attachmentWaitMs === undefined ? "" : `attachment_wait=${ms(client.attachmentWaitMs)},`}`
     + `submit_to_ack=${ms(client.submitToAckMs)},ack_to_first=${ms(client.ackToFirstDeltaMs)},`
     + `stream_open_to_first=${ms(client.streamOpenToFirstDeltaMs)},first_to_raf=${ms(client.deltaToPaintMs)},src=${client.source})`;
+  const routeSwitches = Array.isArray(diag.routeSwitches) ? diag.routeSwitches : [];
   const upstreamItems = diag.upstreamCalls.map(call => {
     const resp = call.responseOffsetMs != null && call.responseLatencyMs != null
       ? ` resp=+${call.responseOffsetMs}ms(${call.responseLatencyMs}ms)`
@@ -914,7 +968,16 @@ export function formatTurnDiagnostic(diag: TurnDiagnostic): string {
     const status = call.responseStatus !== null ? String(call.responseStatus) : "na";
     const err = call.failureCategory ? ` err=${call.failureCategory}` : "";
     const tok = call.tokens ? ` in=${call.tokens.input} out=${call.tokens.output}` : "";
-    return `[#${call.ordinal} ${call.purpose}#${call.attempt} @+${call.startOffsetMs}ms..${call.endOffsetMs}ms dur=${call.durationMs}ms${resp}${firstContent}${firstText} status=${status} stop=${cleanToken(call.stopReason)}${err}${tok}]`;
+    const callModel = call.model && (routeSwitches.length > 0 || call.model.modelId !== diag.model?.modelId)
+      ? ` model=${cleanToken(call.model.connectionId)}/${cleanToken(call.model.modelId)}`
+      : "";
+    return `[#${call.ordinal} ${call.purpose}#${call.attempt}${callModel} @+${call.startOffsetMs}ms..${call.endOffsetMs}ms dur=${call.durationMs}ms${resp}${firstContent}${firstText} status=${status} stop=${cleanToken(call.stopReason)}${err}${tok}]`;
+  }).join(",");
+  const switchItems = routeSwitches.map(sw => {
+    const fromPart = sw.fromModel ? `${cleanToken(sw.fromModel.connectionId)}/${cleanToken(sw.fromModel.modelId)}` : "none";
+    const toPart = `${cleanToken(sw.toModel.connectionId)}/${cleanToken(sw.toModel.modelId)}`;
+    const statusPart = sw.responseStatus !== null ? ` status=${sw.responseStatus}` : "";
+    return `[#${sw.ordinal} ${sw.kind} reason=${sw.reason} ${fromPart}->${toPart}${statusPart} @+${sw.offsetMs}ms dur=${sw.switchDurationMs}ms]`;
   }).join(",");
   const toolItems = diag.tools.map(tool =>
     `[#${tool.ordinal} ${cleanToken(tool.label)} @+${tool.startOffsetMs}ms..${tool.endOffsetMs}ms dur=${tool.durationMs}ms ${tool.failed ? "fail" : "ok"}]`,
@@ -942,6 +1005,7 @@ export function formatTurnDiagnostic(diag: TurnDiagnostic): string {
     `upstream=${diag.summary.upstreamCallCount}(total=${diag.summary.upstreamTotalMs}ms:${upstreamItems})`,
     `tools=${diag.summary.toolCallCount}(total=${diag.summary.toolTotalMs}ms:${toolItems})`,
     `retries=${diag.summary.retryCount}(backoff=${diag.summary.retryBackoffTotalMs}ms:${retryItems})`,
+    ...(routeSwitches.length > 0 ? [`route_switches=${routeSwitches.length}(${switchItems})`] : []),
     `output={deltas:${diag.summary.deltaCount},chars:${diag.summary.outputChars}}`,
   ];
   return parts.join(" ");

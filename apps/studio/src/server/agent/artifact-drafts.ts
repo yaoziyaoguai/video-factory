@@ -1,7 +1,10 @@
 import { parseStreamingJson } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ArtifactDraft, ArtifactDraftItem } from "../../shared/agent/generated/contracts.js";
+import { DELIVER_TEXT_DRAFT_TOOL_NAME } from "./text-creation-domain.js";
 import { newAgentId } from "./util.js";
+
+const DRAFT_DELIVERY_TOOL_NAMES = new Set<string>(["deliver_artifacts", DELIVER_TEXT_DRAFT_TOOL_NAME]);
 
 interface DraftStream {
   id: string;
@@ -26,17 +29,33 @@ export class ArtifactDraftStream {
     if (this.closed) return;
     if (event.type === "message_start" && event.message.role === "assistant") {
       // 上一次尝试若在 tool_execution_end 前异常结束并进入重试，先清空遗留草稿与定时器，防止脏预览混入新回复。
-      for (const stream of [...this.open]) this.clear(stream);
-      this.blocks.clear();
+      this.clearAll();
+      return;
     }
-    if (event.type === "tool_execution_end" && event.toolName === "deliver_artifacts") {
-      for (const stream of this.open) if (stream.toolCallId === event.toolCallId) this.clear(stream);
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      // 中止、报错、截断或未转入工具调用而结束时，tool_execution_end 不会触发，立即清理暂态草稿与定时器。
+      if (event.message.stopReason !== "toolUse") this.clearAll();
+      return;
+    }
+    if (event.type === "turn_end") {
+      if (this.open.size > 0) this.clearAll();
+      return;
+    }
+    if (event.type === "tool_execution_end" && DRAFT_DELIVERY_TOOL_NAMES.has(event.toolName)) {
+      for (const stream of [...this.open]) {
+        if (stream.toolCallId === event.toolCallId) this.clear(stream);
+      }
+      return;
     }
     if (event.type !== "message_update") return;
     const update = event.assistantMessageEvent;
+    if (update.type === "error") {
+      this.clearAll();
+      return;
+    }
     if (update.type !== "toolcall_start" && update.type !== "toolcall_delta" && update.type !== "toolcall_end") return;
     const block = update.partial.content[update.contentIndex];
-    if (block?.type !== "toolCall" || block.name !== "deliver_artifacts") return;
+    if (block?.type !== "toolCall" || !DRAFT_DELIVERY_TOOL_NAMES.has(block.name)) return;
     let stream = this.blocks.get(update.contentIndex);
     if (!stream) {
       stream = { id: newAgentId("drf"), toolCallId: block.id, raw: "", items: [], partial: {} };
@@ -64,13 +83,21 @@ export class ArtifactDraftStream {
 
   close(): void {
     this.closed = true;
-    for (const stream of this.open) this.clear(stream);
+    this.clearAll();
+  }
+
+  private clearAll(): void {
+    for (const stream of [...this.open]) this.clear(stream);
     this.blocks.clear();
   }
 
   private clear(stream: DraftStream): void {
     clearTimeout(stream.timer);
+    delete stream.timer;
     this.open.delete(stream);
+    for (const [index, entry] of this.blocks.entries()) {
+      if (entry === stream) this.blocks.delete(index);
+    }
     this.snapshot(stream, "cleared");
   }
 
@@ -94,7 +121,9 @@ function draftFullText(content: Record<string, unknown>): string {
       parts.push(`## ${section.title}\n\n${section.text}`);
     }
   }
-  if (typeof content.narrationText === "string") parts.push(`## 旁白原文\n\n${content.narrationText}`);
+  if (typeof content.narrationText === "string" && content.narrationText.trim()) {
+    parts.push(`## 旁白原文\n\n${content.narrationText}`);
+  }
   return parts.join("\n\n").slice(0, 128_000);
 }
 
@@ -102,7 +131,10 @@ export function projectDraftItems(args: unknown): ArtifactDraftItem[] {
   if (!args || typeof args !== "object" || !("items" in args) || !Array.isArray(args.items)) return [];
   return args.items.slice(0, 8).map((entry: unknown, itemIndex): ArtifactDraftItem => {
     const item = entry && typeof entry === "object" ? entry as Record<string, unknown> : {};
-    const content = item.content && typeof item.content === "object" ? item.content as Record<string, unknown> : {};
+    // 兼容 deliver_artifacts（嵌套 item.content）与 deliver_text_draft（扁平 item.text / sections / narrationText）。
+    const content = item.content && typeof item.content === "object" && !Array.isArray(item.content)
+      ? item.content as Record<string, unknown>
+      : item;
     return { itemIndex, title: typeof item.title === "string" ? item.title.slice(0, 120) : null,
       kind: item.kind === "prompt" || item.kind === "script" || item.kind === "analysis" ? item.kind : null,
       text: draftFullText(content) };

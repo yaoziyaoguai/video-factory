@@ -280,11 +280,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setAutoSendDrafts(current => current[id]?.timing ? { ...current, [id]: { ...current[id], timing: null } } : current);
   }, []);
   // 流式文本下沉（审计第三阶段）：父级只跟踪回合身份（每回合至多两次状态变更），
-  // 增量文本经 sink 进子组件，避免每个 delta 重渲染整个工作台。
-  const [streamingRequestId, setStreamingRequestId] = useState<string | null>(null);
+  // 增量文本经 sink 进子组件，避免每个 delta 重渲染整个工作台；首帧一并带初始正文，避免空挂载二次渲染。
+  const [streamingSeed, setStreamingSeed] = useState<{ requestId: string; text: string } | null>(null);
+  const streamingRequestId = streamingSeed?.requestId ?? null;
   const streamingId = useRef<string | null>(null);
   const streamingSink = useRef<StreamingSink | null>(null);
   const streamingText = useRef("");
+  const [switchPrefillNotice, setSwitchPrefillNotice] = useState<{ draftId: string; text: string } | null>(null);
   const [timingTracker] = useState(() => new TurnClientTimingTracker());
   const bindSubmittedTurnTiming = (
     commandId: string,
@@ -306,7 +308,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   }, []);
   const setStreamingRequest = (requestId: string | null) => {
     streamingId.current = requestId;
-    setStreamingRequestId(current => current === requestId ? current : requestId);
+    setStreamingSeed(current => requestId === null ? null : current?.requestId === requestId ? current : { requestId, text: streamingText.current });
     if (requestId === null) {
       streamingText.current = "";
       streamingSink.current?.clear();
@@ -402,10 +404,15 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       timingTracker.endPage();
       forgetAutoSendTiming(activeId.current ?? "new");
     };
+    const onVisibilityChange = () => {
+      timingTracker.handleVisibilityChange();
+    };
     window.addEventListener("pagehide", endPage);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       mounted.current = false;
       window.removeEventListener("pagehide", endPage);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       timingTracker.endPage();
       if (chatFocusFrame.current !== null) { cancelAnimationFrame(chatFocusFrame.current); chatFocusFrame.current = null; }
     };
@@ -963,6 +970,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     let disposed = false;
     let disconnected = false;
     let deltaTimer: number | undefined;
+    let deltaTimerImmediate = false;
     let deltaText = "";
     let awaitingSentence = true;
     let lastDelta = -1;
@@ -1038,6 +1046,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         if (delta.requestId !== deltaRequest) {
           window.clearTimeout(deltaTimer);
           deltaTimer = undefined;
+          deltaTimerImmediate = false;
           deltaRequest = delta.requestId; lastDelta = -1; deltaText = ""; awaitingSentence = true;
         }
         // 服务端在慢连接上会收流而非丢帧，但重连后可能从流中段继续收到暂态增量；
@@ -1065,19 +1074,26 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         const firstSentence = /\S(?:[。！？!?]|\.(?=\s|$)|\n)/u.test(opening) && hasReadableMarkdownText(opening);
         if (firstSentence || deltaText.length >= 256) awaitingSentence = false;
         const immediate = firstText || firstSentence;
-        if (immediate) {
+        if (immediate && deltaTimer !== undefined && !deltaTimerImmediate) {
           window.clearTimeout(deltaTimer);
           deltaTimer = undefined;
         }
-        if (deltaTimer === undefined) deltaTimer = window.setTimeout(() => {
-          deltaTimer = undefined;
-          if (!disposed && !disconnected && live(deltaRequest)) {
-            if (timingTracker.hasPendingPaint(deltaRequest) && !hasReadableMarkdownText(deltaText)) timingTracker.forgetUnpaintedDelta(deltaRequest);
-            if (streamingId.current !== deltaRequest) { streamingId.current = deltaRequest; setStreamingRequestId(deltaRequest); }
-            streamingText.current = deltaText;
-            streamingSink.current?.push(deltaRequest, deltaText);
-          }
-        }, immediate ? 0 : 80);
+        if (deltaTimer === undefined) {
+          deltaTimerImmediate = immediate;
+          deltaTimer = window.setTimeout(() => {
+            deltaTimer = undefined;
+            deltaTimerImmediate = false;
+            if (!disposed && !disconnected && live(deltaRequest)) {
+              if (timingTracker.hasPendingPaint(deltaRequest) && !hasReadableMarkdownText(deltaText)) timingTracker.forgetUnpaintedDelta(deltaRequest);
+              streamingText.current = deltaText;
+              if (streamingId.current !== deltaRequest) {
+                streamingId.current = deltaRequest;
+                setStreamingSeed({ requestId: deltaRequest, text: deltaText });
+              }
+              streamingSink.current?.push(deltaRequest, deltaText);
+            }
+          }, immediate ? 0 : 80);
+        }
       },
       onDraft: draft => {
         if (disposed || disconnected || activeId.current !== id || !live(draft.requestId)) return;
@@ -1102,6 +1118,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         window.clearTimeout(stableTimer);
         window.clearTimeout(deltaTimer);
         deltaTimer = undefined;
+        deltaTimerImmediate = false;
         timingTracker.handleStreamReset(id);
         forgetAutoSendTiming(id);
         setStreamingRequest(null); setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setConnectionState("连接已中断，正在重新同步…");
@@ -2459,6 +2476,15 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     preloadFrameSettings();
     setPageRef.current("models");
   }, []);
+  const prefillSwitchTextModelWithNotice = useCallback((modelId: string) => {
+    const cleanId = modelId.trim();
+    if (!cleanId) return;
+    draftCtrl.prefillSwitchTextModel(cleanId);
+    setSwitchPrefillNotice({ draftId, text: "已填入，发送后才切换。" });
+  }, [draftCtrl.prefillSwitchTextModel, draftId]);
+  useEffect(() => {
+    setSwitchPrefillNotice(current => (current && current.draftId !== draftId ? null : current));
+  }, [draftId]);
   const messageCallbacks = useRef({
     openArtifact,
     openRun,
@@ -2472,7 +2498,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     retryReferences,
     retryFailedTurn: turnRetryCtrl.retryFailedTurn,
     reconcilePendingTurnRetry: turnRetryCtrl.reconcilePendingTurnRetry,
-    prefillSwitchTextModel: draftCtrl.prefillSwitchTextModel,
+    prefillSwitchTextModel: prefillSwitchTextModelWithNotice,
   });
   messageCallbacks.current = {
     openArtifact,
@@ -2487,7 +2513,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     retryReferences,
     retryFailedTurn: turnRetryCtrl.retryFailedTurn,
     reconcilePendingTurnRetry: turnRetryCtrl.reconcilePendingTurnRetry,
-    prefillSwitchTextModel: draftCtrl.prefillSwitchTextModel,
+    prefillSwitchTextModel: prefillSwitchTextModelWithNotice,
   };
   const messageActions = useMemo(() => ({
     onOpenArtifact: (id: string, rev?: string) => messageCallbacks.current.openArtifact(id, rev),
@@ -2543,18 +2569,48 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const chatHidden = compactWork ? !chatDrawer : focusPreview;
   const chatVisible = page === "chat" && !chatHidden;
   chatHiddenRef.current = chatHidden;
-  // 回合可在流式节流前落库。正文到达计时独立于可见性，抽屉重开后等实际渲染机会。
+  // 回合可在流式节流前落库。正文到达计时独立于可见性，抽屉重开后等实际渲染机会；
+  // 同一批待绘制回合已预约 rAF 时，不因后续消息数组刷新反复取消重排。
+  const persistedPaintFrameRef = useRef<number | null>(null);
+  const persistedPaintIdsRef = useRef(new Set<string>());
   useEffect(() => {
-    if (!chatVisible) return;
-    const pending = view.messages.filter(hasPersistedReply)
-      .filter(item => timingTracker.hasPendingPaint(item.requestId) && hasReadableMarkdownText(item.text));
-    if (!pending.length) return;
-    const frame = requestAnimationFrame(() => {
-      if (chatScroll.current?.closest("[inert], [hidden]") !== null) return;
-      for (const item of pending) timingTracker.markFirstPainted(item.requestId);
-    });
-    return () => cancelAnimationFrame(frame);
+    const cancelPersistedPaint = () => {
+      if (persistedPaintFrameRef.current !== null) {
+        cancelAnimationFrame(persistedPaintFrameRef.current);
+        persistedPaintFrameRef.current = null;
+      }
+      persistedPaintIdsRef.current.clear();
+    };
+    if (!chatVisible) {
+      cancelPersistedPaint();
+      return;
+    }
+    const pendingIds = view.messages
+      .filter(hasPersistedReply)
+      .filter(item => timingTracker.hasPendingPaint(item.requestId) && hasReadableMarkdownText(item.text))
+      .map(item => item.requestId);
+    if (!pendingIds.length) {
+      cancelPersistedPaint();
+      return;
+    }
+    for (const id of pendingIds) persistedPaintIdsRef.current.add(id);
+    if (persistedPaintFrameRef.current === null) {
+      persistedPaintFrameRef.current = requestAnimationFrame(() => {
+        persistedPaintFrameRef.current = null;
+        const ids = [...persistedPaintIdsRef.current];
+        persistedPaintIdsRef.current.clear();
+        if (chatScroll.current?.closest("[inert], [hidden]") !== null) return;
+        for (const id of ids) timingTracker.markFirstPainted(id);
+      });
+    }
   }, [view.messages, chatVisible, timingTracker]);
+  useEffect(() => () => {
+    if (persistedPaintFrameRef.current !== null) {
+      cancelAnimationFrame(persistedPaintFrameRef.current);
+      persistedPaintFrameRef.current = null;
+    }
+    persistedPaintIdsRef.current.clear();
+  }, []);
   const cancelPendingChatFocus = () => {
     if (chatFocusFrame.current !== null) {
       cancelAnimationFrame(chatFocusFrame.current);
@@ -2843,7 +2899,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                   </div>)}
                 </div>
               </div>)}
-              {streamingRequestId ? <StreamingMessage bind={bindStreamingSink} onGrow={keepChatPinned} visible={chatVisible} timingTracker={timingTracker} /> : null}
+              {streamingSeed ? <StreamingMessage seed={streamingSeed} bind={bindStreamingSink} onGrow={keepChatPinned} visible={chatVisible} timingTracker={timingTracker} /> : null}
             </div>
             {/* 锚点紧贴消息滚动区底边：无论下方进展条、附件条或输入框多高，按钮只向上悬浮，不侵入输入区。 */}
             {unseenMessages && !view.windowAnchor ? <div className="agent-new-messages-anchor"><button className="agent-new-messages" type="button" onClick={() => { pinnedBottom.current = true; setUnseenMessages(false); if (chatScroll.current) chatScroll.current.scrollTop = chatScroll.current.scrollHeight; }}>回到最新消息 ↓</button></div> : null}
@@ -2864,6 +2920,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 <button type="button" onClick={() => void createConversation(recovery)}>恢复新对话草稿</button>
                 <button type="button" onClick={() => { setRecovery(null); forgetTransfer(); }}>放弃暂存</button></p>}
               {skillNotice ? <p className="agent-config-note" role="status">{skillNotice}</p> : null}
+              {switchPrefillNotice && switchPrefillNotice.draftId === draftId && currentDraft.text.trim().startsWith("切换到 ") ? <p className="agent-config-note" role="status">{switchPrefillNotice.text}</p> : null}
               {skillMutation && canManage ? <p className="agent-config-note" role="status">Skill 目录正在更新，聊天草稿已保留。<button type="button" className="agent-text-link" onClick={() => setPage("skills")}>查看进度</button></p> : null}
               {!transition && <>
               {currentDraft.proposalId ? <div className="agent-target-chip" data-has-actions={Boolean(proposalCtrl.replyProposal && proposalCtrl.replyProposalBlock.needsReview) || undefined}><span>回复《{proposalCtrl.replyProposal?.spec.title ?? "已选提案"}》 · {proposalCtrl.replyProposalBlock.notice ?? "制作请发送「确认制作」，也可继续讨论"}</span><button type="button" onClick={draftCtrl.clearProposalRef} aria-label="清除提案引用"><X /></button>{proposalCtrl.replyProposal && proposalCtrl.replyProposalBlock.needsReview ? <div className="agent-target-chip-actions"><button type="button" className="agent-text-link" onClick={() => proposalCtrl.locateProposal(proposalCtrl.replyProposal!.id)}>核对当前提案</button>{proposalCtrl.replyProposalBlock.digestChanged ? <button type="button" className="agent-text-link" onClick={() => draftCtrl.adoptCurrentReplyProposal(proposalCtrl.replyProposal!, isExactProposalConfirmationText(currentDraft.text))}>改为回复当前版</button> : null}</div> : null}</div> : null}
@@ -3267,30 +3324,37 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
           ) : null}
         </div> : null}
       </> : isTurnFailureNotice && isProviderBalanceExhausted ? <>
-        {!recommendedModel && !canManage ? <p className="agent-config-note">请在对话开头指定其他供应商的文本模型，或联系管理员配置。</p> : null}
+        {!recommendedModel && !canManage ? <p className="agent-config-note">请在对话开头手动指定其他供应商的文本模型并发送，或联系管理员配置。</p> : null}
         {(recommendedModel || onOpenModelsSettings) ? <div className="agent-notice-actions">
           {recommendedModel ? (
             <button
               type="button"
-              title={`预填「切换到 ${recommendedModel.binding.modelId}」`}
+              title={`仅在输入框预填「切换到 ${recommendedModel.binding.modelId}」，发送后才会切换`}
               onClick={() => onPrefillSwitchModel?.(recommendedModel.binding.modelId)}
             >
-              切到 {recommendedModel.name}
+              填入「切换到 {recommendedModel.name}」
             </button>
-          ) : onOpenModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>切换文本模型</button> : null}
+          ) : onOpenModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>前往模型配置</button> : null}
         </div> : null}
-      </> : isTurnFailureNotice && (onRetryTurn || recommendedModel || onOpenModelsSettings) ? <div className="agent-notice-actions">
-        {onRetryTurn && message.requestId ? <button type="button" disabled={!canRetryTurn} onClick={() => onRetryTurn(message.requestId)}>重试本轮</button> : null}
-        {recommendedModel ? (
-          <button
-            type="button"
-            title={`预填「切换到 ${recommendedModel.binding.modelId}」`}
-            onClick={() => onPrefillSwitchModel?.(recommendedModel.binding.modelId)}
-          >
-            切到 {recommendedModel.name}
-          </button>
-        ) : onOpenModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>切换文本模型</button> : null}
-      </div> : null}
+      </> : isTurnFailureNotice && (() => {
+        const showModelsSettings = Boolean(
+          !recommendedModel
+          && onOpenModelsSettings
+          && (Boolean(providerRecoveryHint) || message.text.includes("模型配置") || message.text.includes("切换")),
+        );
+        return Boolean((onRetryTurn && message.requestId) || recommendedModel || showModelsSettings) ? <div className="agent-notice-actions">
+          {onRetryTurn && message.requestId ? <button type="button" disabled={!canRetryTurn} onClick={() => onRetryTurn(message.requestId)}>重试本轮</button> : null}
+          {recommendedModel ? (
+            <button
+              type="button"
+              title={`仅在输入框预填「切换到 ${recommendedModel.binding.modelId}」，发送后才会切换`}
+              onClick={() => onPrefillSwitchModel?.(recommendedModel.binding.modelId)}
+            >
+              填入「切换到 {recommendedModel.name}」
+            </button>
+          ) : showModelsSettings ? <button type="button" onClick={onOpenModelsSettings}>前往模型配置</button> : null}
+        </div> : null;
+      })()}
       {message.uploads?.length ? <Suspense fallback={null}><UploadChips attachments={message.uploads} onOpen={onOpenArtifact} /></Suspense> : null}
       {message.librarySelections.length ? <div className="agent-library-chips">
         {message.librarySelections.map((selection, index) => <span className="agent-library-chip" key={index}>作品库 · {"kind" in selection ? "素材" : selection.source.kind === "project_file" ? selection.source.relativePath : selection.source.kind === "finalized_video" ? "定稿成片" : "素材"}</span>)}
@@ -3340,30 +3404,39 @@ interface StreamingSink {
   clear: () => void;
 }
 function StreamingMessage({
+  seed,
   bind,
   onGrow,
   visible,
   timingTracker,
 }: {
+  seed: { requestId: string; text: string };
   bind: (sink: StreamingSink) => () => void;
   onGrow: () => void;
   visible: boolean;
   timingTracker: TurnClientTimingTracker;
 }) {
   const row = useRef<HTMLDivElement>(null);
-  const [state, setState] = useState<{ requestId: string; text: string } | null>(null);
+  const [state, setState] = useState<{ requestId: string; text: string } | null>(() => seed);
+  useEffect(() => {
+    setState(current => current?.requestId === seed.requestId ? current : seed);
+  }, [seed]);
   useEffect(() => bind({
     push: (requestId, text) => setState(current => current?.requestId === requestId && current.text === text ? current : { requestId, text }),
     clear: () => setState(null),
   }), [bind]);
   useEffect(() => { if (state) onGrow(); }, [state, onGrow]);
+  // 仅按当前待绘制 requestId 预约首字 rAF，避免后续流式 delta 触发 cleanup 反复 cancelAnimationFrame 拖延首字计时。
+  const pendingPaintRequestId = visible && state && timingTracker.hasPendingPaint(state.requestId) && hasReadableMarkdownText(state.text)
+    ? state.requestId
+    : null;
   useEffect(() => {
-    if (!visible || !state || !timingTracker.hasPendingPaint(state.requestId) || !hasReadableMarkdownText(state.text)) return;
+    if (!pendingPaintRequestId) return;
     const frame = requestAnimationFrame(() => {
-      if (row.current?.closest("[inert], [hidden]") === null) timingTracker.markFirstPainted(state.requestId);
+      if (row.current?.closest("[inert], [hidden]") === null) timingTracker.markFirstPainted(pendingPaintRequestId);
     });
     return () => cancelAnimationFrame(frame);
-  }, [state, visible, timingTracker]);
+  }, [pendingPaintRequestId, timingTracker]);
   if (!state) return null;
   return <div ref={row} className="agent-message assistant streaming" data-testid="streaming-message"><span className="agent-assistant-avatar">F</span><div className="agent-message-content"><span className="agent-author">Frame</span><MarkdownText text={state.text || "正在想…"} /></div></div>;
 }

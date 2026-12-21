@@ -1068,4 +1068,334 @@ describe("E1 端到端工作台回归：单一入口、双作品、成片直放�
     const readyJob = makeEditJob({ id: "edit-cancelled", workId: work.id, state: "ready" });
     expect(matchPendingEditPlan(work, planItem, [readyJob])?.id).toBe("edit-cancelled");
   });
+
+  it("S23-C 真实工作台端到端按钮状态恢复：上传视频 → 审看方案 → 确认剪辑（含失败恢复与成功提交） → 成片可看可下载", async () => {
+    mockMatchMedia(false);
+    const cid = "conv-s23c-e2e";
+    const conv: Conversation = { id: cid, title: "本地剪辑闭环", revision: 1, updatedAt: NOW };
+    const planArt = makePlanArtifact("art-plan-e2e", "rev-plan-e2e", 1, "保留开场 10 秒实拍镜头，直接硬切交付无声 MP4。");
+    const videoArt = makeVideoArtifact("art-video-e2e", "rev-video-e2e", 1, 10000);
+    const readyWork = makeWork({
+      id: "work-e2e",
+      title: "本地硬切样片",
+      revision: 1,
+      editJobId: "edit-e2e",
+      reviewGroups: [
+        {
+          id: "grp-e2e",
+          title: "实拍选段",
+          revision: 1,
+          nextIntent: null,
+          items: [
+            {
+              id: "item-plan-e2e",
+              label: "选段方案",
+              role: "plan",
+              required: true,
+              draft: { kind: "artifact_revision", artifactId: planArt.head.id, revisionId: planArt.head.revisionId, digest: DIGEST },
+              approved: null,
+              confirmationId: null,
+              approvedAt: null,
+              finalizedSource: null,
+            },
+          ],
+        },
+      ],
+    });
+    const completedWork: Work = {
+      ...readyWork,
+      revision: 2,
+      reviewGroups: [
+        ...readyWork.reviewGroups,
+        {
+          id: "grp-video-e2e",
+          title: "成片",
+          revision: 1,
+          nextIntent: null,
+          items: [
+            {
+              id: "item-video-e2e",
+              label: "成片视频",
+              role: "video",
+              required: true,
+              draft: { kind: "artifact_revision", artifactId: videoArt.head.id, revisionId: videoArt.head.revisionId, digest: DIGEST },
+              approved: null,
+              confirmationId: null,
+              approvedAt: null,
+              finalizedSource: null,
+            },
+          ],
+        },
+      ],
+    };
+    const readyJob = makeEditJob({
+      id: "edit-e2e",
+      workId: readyWork.id,
+      revision: 1,
+      state: "ready",
+      stage: "等待确认选段",
+      decision: {
+        ...makeEditJob().decision!,
+        revision: 1,
+        plan: { artifactId: planArt.head.id, revisionId: planArt.head.revisionId },
+        durationMs: 10000,
+      },
+    });
+    const submittedJob: EditJob = {
+      ...readyJob,
+      revision: 2,
+      state: "submitted",
+      stage: "已确认，正在剪辑",
+      runId: "run-e2e-1",
+    };
+    const runningRun = makeRun({
+      id: "run-e2e-1",
+      conversationId: cid,
+      workId: readyWork.id,
+      state: "running",
+      revision: 1,
+      outputRevisions: [],
+      operations: [{ operationId: "edit", kind: "render", state: "running", media: null }],
+    });
+    const succeededRun = makeRun({
+      id: "run-e2e-1",
+      conversationId: cid,
+      workId: readyWork.id,
+      state: "succeeded",
+      revision: 2,
+      outputRevisions: [{ artifactId: videoArt.head.id, revisionId: videoArt.head.revisionId }],
+      operations: [{ operationId: "edit", kind: "render", state: "succeeded", media: null }],
+    });
+
+    let currentJobs: EditJob[] = [];
+    const currentSnapshot: Snapshot = {
+      conversation: conv,
+      eventCursor: "cur-e2e-1",
+      messages: { items: [], nextCursor: null, watermark: "wm-1" },
+      artifacts: { items: [], nextCursor: null, watermark: "wm-1" },
+      runs: { items: [], nextCursor: null, watermark: "wm-1" },
+      proposals: { items: [], nextCursor: null, watermark: "wm-1" },
+      works: [],
+      worksNextCursor: null,
+      materialBatches: [],
+      activeRequestId: null,
+    };
+    const revisionMap: Record<string, ArtifactRevision> = {
+      [`${planArt.head.id}:${planArt.head.revisionId}`]: planArt.rev,
+      [`${videoArt.head.id}:${videoArt.head.revisionId}`]: videoArt.rev,
+    };
+
+    vi.spyOn(agentApi, "bootstrap").mockResolvedValue(BOOTSTRAP);
+    vi.spyOn(agentApi, "listConversations").mockResolvedValue({ items: [conv], nextCursor: null, watermark: "wm-1" });
+    vi.spyOn(agentApi, "readConversation").mockResolvedValue(conv);
+    vi.spyOn(agentApi, "snapshot").mockImplementation(async () => structuredClone(currentSnapshot));
+    vi.spyOn(agentApi, "listEdits").mockImplementation(async () => ({ items: currentJobs }));
+    vi.spyOn(agentApi, "readArtifactHead").mockImplementation(async id => {
+      if (id === planArt.head.id) return planArt.head;
+      if (id === videoArt.head.id) return videoArt.head;
+      throw new Error(`unexpected artifact ${id}`);
+    });
+    vi.spyOn(agentApi, "readRevision").mockImplementation(async (id, revId) => {
+      const found = revisionMap[`${id}:${revId}`];
+      if (!found) throw new Error(`unexpected rev ${id}:${revId}`);
+      return found;
+    });
+    vi.spyOn(agentApi, "readRun").mockImplementation(async id => {
+      if (id !== "run-e2e-1") throw new Error(`unexpected run ${id}`);
+      return currentSnapshot.runs.items.find(r => r.id === id) ?? runningRun;
+    });
+    vi.spyOn(agentApi, "readMessage").mockImplementation(async id => {
+      const found = currentSnapshot.messages.items.find(m => m.id === id);
+      if (!found) throw new Error(`unexpected msg ${id}`);
+      return found;
+    });
+    vi.spyOn(agentApi, "readWork").mockImplementation(async id => {
+      const found = currentSnapshot.works.find(w => w.id === id);
+      if (!found) throw new Error(`unexpected work ${id}`);
+      return found;
+    });
+    vi.spyOn(agentApi, "remixTimeline").mockResolvedValue({ available: false });
+
+    // 1. 模拟上传视频（受控 resolve 以验证上传中按钮状态，以及完成后发送按钮恢复）
+    let resolveUpload: ((v: Awaited<ReturnType<typeof agentApi.uploadFile>>) => void) | undefined;
+    vi.spyOn(agentApi, "uploadFile").mockImplementation(() => new Promise(resolve => { resolveUpload = resolve; }));
+
+    // 2. 模拟发消息触发剪辑方案产出
+    vi.spyOn(agentApi, "sendMessages").mockImplementation(async (_id, body) => {
+      const userMsg = {
+        id: "msg-u-e2e-1",
+        requestId: "req-e2e-1",
+        role: "user" as const,
+        text: body.text,
+        state: "completed" as const,
+        revision: 1,
+        target: null,
+        createdAt: NOW,
+        createdSequence: 1,
+        references: { artifacts: [], proposalIds: [], runIds: [], materialBatchIds: [] },
+        kind: "chat" as const,
+        feedback: null,
+        librarySelections: [],
+      };
+      currentSnapshot.messages.items = [userMsg];
+      currentSnapshot.works = [readyWork];
+      currentSnapshot.artifacts.items = [planArt.head];
+      currentJobs = [readyJob];
+      return { receiptId: "rcp-e2e-1", requestId: "req-e2e-1", messageId: userMsg.id, state: "completed", replayed: false, runId: null };
+    });
+
+    // 3. 模拟确认剪辑：第一次挂起验证禁用态后失败恢复，第二次成功进入 submitted
+    let confirmAttempt = 0;
+    let rejectFirstConfirm!: (err: Error) => void;
+    const changeEditSpy = vi.spyOn(agentApi, "changeEdit").mockImplementation(async (_cid, _jobId, cmd) => {
+      expect(cmd.action).toBe("confirm");
+      confirmAttempt += 1;
+      if (confirmAttempt === 1) {
+        return new Promise((_resolve, reject) => { rejectFirstConfirm = reject; });
+      }
+      currentJobs = [submittedJob];
+      currentSnapshot.runs.items = [runningRun];
+      return submittedJob;
+    });
+
+    // 捕获取阅事件源以便真实推进本地剪辑完成事件
+    const sseInstances: Array<{ emit: (type: string, data: unknown) => void }> = [];
+    class ControlledEventSource {
+      listeners = new Map<string, Array<(e: MessageEvent) => void>>();
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        sseInstances.push({
+          emit: (type, data) => {
+            if (type === "open") { this.onopen?.(); return; }
+            const event = new MessageEvent(type, { data: JSON.stringify(data) });
+            for (const fn of this.listeners.get(type) ?? []) fn(event);
+          },
+        });
+      }
+      addEventListener(type: string, fn: (e: MessageEvent) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      removeEventListener() {}
+      close() {}
+    }
+    vi.stubGlobal("EventSource", ControlledEventSource);
+
+    render(
+      <MemoryRouter initialEntries={[`/agent/${cid}`]}>
+        <Routes>
+          <Route path="/agent/:conversationId" element={<AgentWorkbench />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const composer = await screen.findByRole("textbox", { name: "消息输入" });
+    const fileInput = document.querySelector<HTMLInputElement>('input[type="file"][aria-label="选择本地素材"]')!;
+    const videoFile = new File([new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112])], "clip-a.mp4", { type: "video/mp4" });
+    await userEvent.upload(fileInput, videoFile);
+
+    // 未确认权利上传前，发送按钮禁用
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
+
+    // 等待进入实际上传并校验上传中发送按钮仍禁用，上传完成后附件就绪且发送按钮恢复可用
+    await waitFor(() => expect(resolveUpload).toBeTypeOf("function"));
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    await act(async () => {
+      resolveUpload!({
+        conversation: { ...conv, revision: 2 },
+        attachment: {
+          source: { artifactId: "art-up-vid-1", revisionId: "rev-up-vid-1" },
+          blobId: "blob-up-vid-1",
+          mimeType: "video/mp4",
+          durationMs: 10000,
+          facts: { fileName: "clip-a.mp4", sizeBytes: 8, rights: "owned_or_licensed", width: 720, height: 1280 },
+        },
+      });
+    });
+    expect(await screen.findByText("clip-a.mp4")).toBeVisible();
+    await userEvent.type(composer, "先给我看剪辑方案，等我确认再剪");
+    const sendBtn = screen.getByRole("button", { name: "发送" });
+    expect(sendBtn).toBeEnabled();
+
+    // 发消息 -> 后端推送方案与待确认剪辑任务（通过 SSE work.changed 同步到工作台）
+    await userEvent.click(sendBtn);
+    await waitFor(() => expect(screen.getByText("先给我看剪辑方案，等我确认再剪")).toBeVisible());
+    act(() => {
+      sseInstances.at(-1)?.emit("business", {
+        eventId: "ev-work-ready",
+        kind: "work.changed",
+        entityId: readyWork.id,
+        entityVersion: 1,
+      });
+    });
+
+    // 审看方案：对话摘要卡出现「预览这版 · 10 秒」，点击进入审片并点击「核对并剪辑」展开核对抽屉
+    const reviewPlanEntry = await screen.findByRole("button", { name: "预览这版 · 10 秒" });
+    await userEvent.click(reviewPlanEntry);
+    const reviewStage = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('.frame-edits-stage[data-edit-job="edit-e2e"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const openVerifyBtn = within(reviewStage).getByRole("button", { name: "核对并剪辑" });
+    await userEvent.click(openVerifyBtn);
+    const verifyDrawer = await within(reviewStage).findByRole("region", { name: "核对并确认剪辑" });
+    const confirmEditBtn = within(verifyDrawer).getByRole("button", { name: "确认剪辑 · 10 秒" });
+    expect(confirmEditBtn).toBeEnabled();
+
+    // 首次点击「确认剪辑」：提交中按钮显式禁用且显示「正在提交剪辑…」，失败后审片操作区与摘要卡均正确报错且抽屉确认按钮完整恢复可重提
+    await userEvent.click(confirmEditBtn);
+    const busyConfirmBtn = await within(verifyDrawer).findByRole("button", { name: "正在提交剪辑…" });
+    expect(busyConfirmBtn).toBeDisabled();
+    await act(async () => { rejectFirstConfirm(new Error("临时网络抖动，请重试")); });
+    const recoveredBtn = await within(verifyDrawer).findByRole("button", { name: "确认剪辑 · 10 秒" });
+    expect(recoveredBtn).toBeEnabled();
+    expect(within(reviewStage).getByRole("alert")).toHaveTextContent("临时网络抖动，请重试");
+    const summaryCard = document.querySelector<HTMLElement>('.frame-edit-summary[data-edit-job="edit-e2e"]')!;
+    expect(summaryCard).not.toBeNull();
+    expect(within(summaryCard).getByRole("alert")).toHaveTextContent("临时网络抖动，请重试");
+
+    // 第二次点击「确认剪辑」成功：核对抽屉自动收起，审片操作区显示制作进度，随后剪辑运行完成
+    await userEvent.click(recoveredBtn);
+    await waitFor(() => expect(within(reviewStage).queryByRole("region", { name: "核对并确认剪辑" })).toBeNull());
+    expect(changeEditSpy).toHaveBeenCalledTimes(2);
+    expect(await within(reviewStage).findByRole("button", { name: "查看制作进度" })).toBeVisible();
+
+    // 推送本地剪辑成片完成：run.changed + artifact.delivered + work.changed
+    currentSnapshot.runs.items = [succeededRun];
+    currentSnapshot.artifacts.items = [planArt.head, videoArt.head];
+    currentSnapshot.works = [completedWork];
+    act(() => {
+      const sse = sseInstances.at(-1);
+      sse?.emit("business", { eventId: "ev-run-ok", kind: "run.changed", entityId: succeededRun.id, entityVersion: 2 });
+      sse?.emit("business", { eventId: "ev-art-ok", kind: "artifact.delivered", entityId: videoArt.head.id, entityVersion: 1, notification: "new_output" });
+      sse?.emit("business", { eventId: "ev-work-ok", kind: "work.changed", entityId: completedWork.id, entityVersion: 2 });
+    });
+
+    // 审片区成片横幅与摘要卡立即可播放与下载，点击审片区「播放成片 · v1 · 10 秒」进入成片审阅播放器，且播放器区可看可下载
+    const finishedBanner = await within(reviewStage).findByRole("region", { name: "继续修改当前成片" });
+    const stagePlayBtn = within(finishedBanner).getByRole("button", { name: "播放成片 · v1 · 10 秒" });
+    expect(stagePlayBtn).toBeEnabled();
+    const stageDownload = within(finishedBanner).getByRole("link", { name: "下载" });
+    expect(stageDownload).toHaveAttribute("href", "/api/agent/v1/blobs/blob-rev-video-e2e/content?download=1");
+    expect(within(summaryCard).getByRole("button", { name: "播放成片 · v1 · 10 秒" })).toBeEnabled();
+    expect(within(summaryCard).getByRole("link", { name: "下载" })).toHaveAttribute("href", "/api/agent/v1/blobs/blob-rev-video-e2e/content?download=1");
+
+    await userEvent.click(stagePlayBtn);
+    const videoPlayer = await screen.findByLabelText("视频预览");
+    expect(videoPlayer).toHaveAttribute("src", "/api/agent/v1/blobs/blob-rev-video-e2e/content");
+    const reviewViewer = videoPlayer.closest<HTMLElement>(".agent-review-item");
+    expect(reviewViewer).not.toBeNull();
+    const deliveryBar = within(reviewViewer!).getByLabelText("当前交付信息与快捷调整");
+    const viewerDownload = within(deliveryBar).getByRole("link", { name: /下载/ });
+    expect(viewerDownload).toHaveAttribute("href", "/api/agent/v1/blobs/blob-rev-video-e2e/content?download=1");
+
+    // 全流程结束后，对话工作台上传按钮与发送按钮均正常恢复可操作
+    expect(screen.getByRole("button", { name: "上传素材" })).toBeEnabled();
+    await userEvent.type(screen.getByRole("textbox", { name: "消息输入" }), "不错，帮我微调片尾");
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+  });
 });

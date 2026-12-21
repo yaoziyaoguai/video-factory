@@ -1891,6 +1891,300 @@ function analyzePickerAttachmentScope(
   return result;
 }
 
+export interface UploadAttachmentScope {
+  active: boolean;
+  restrictVisualToUploads: boolean;
+  subsetRestricted: boolean;
+  hasExplicitNonUploadTarget: boolean;
+  revisionIds: Set<string>;
+  videoRevisionIds: Set<string>;
+  rawUploadCount: number;
+  rawVideoUploadCount: number;
+  verificationIncomplete: boolean;
+}
+
+const UPLOAD_EXPLICIT_NOUN_RE =
+  /(?:(?<![不别勿未没禁否])上传(?!到)|\b(?:just\s+|newly\s+)?uploaded\b)/iu;
+const UPLOAD_ANAPHORA_RE =
+  /(?:(?:这|那)(?:[两三四几2-9][条段个份支]|些)|它们|两者|每段|每条|各自|\bthese\s+(?:two|three|four|\d+|clips?|videos?|files?|assets?|media)\b|\bthem\b)/iu;
+const NON_UPLOAD_OTHER_TARGET_RE =
+  /(?:主片|主视频|主目标|成片|当前(?:视频|成片)|旧片|原有(?:素材|视频|片段|镜头|原片)|全部(?:素材|视频|片段|镜头|原片|候选)|所有(?:素材|视频|片段|镜头|原片|候选)|其他(?:素材|视频|片段|镜头|原片)|其它(?:素材|视频|片段|镜头|原片)|别的(?:素材|视频|片段|镜头|原片)|作品库|备选|候选|第三[段条镜]|第3[段条镜]|\b(?:main\s+(?:video|clip|cut)|all\s+(?:clips?|candidates?|shots?|footage)|other\s+(?:clips?|assets?|shots?)|library\s+(?:clips?|assets?|videos?)|candidates?|alternatives?)\b)/iu;
+const NEGATED_NON_UPLOAD_SPAN_RE =
+  /(?:(?:不(?:用|要|加|含|看|读|取|选|需要|再(?:用|看|读))|别(?:用|看|读|加)|无(?:需|须)|勿(?:用|看)|排除|禁(?:用|止))[^，,。！？!?\n；;]{0,14}|\b(?:do\s+not|don'?t|never|without|no|exclude|skip)\s+(?:use|using|include|including|inspect|view|watch|read|other|library|candidate)[^,.!?\n;]{0,20})/giu;
+const UPLOAD_SUBSET_TARGET_RE =
+  /(?:第[一二三四五六七八九十\d]+[段条个份支镜]|(?:首|尾|前|后|上一|下一|最后一?)[一1]?[段条个份支镜]|其中(?:[一二三四\d]+)?[段条个份支镜]?|某(?:[一1])?[段条个份支镜]|单(?:独|一)[段条个份支镜]?|(?:这|那)[一1]?[段条个份支镜](?![两三四几2-9])|仅[一1][段条个份支镜]|只(?:看|读|查|审|核|发|给|准|允许|让)[^，,。！？!?\n；;]{0,16}(?:(?:这|那)?[一1][段条个份支镜])|\b[\w.-]+\.(?:mp4|mov|webm|mkv|avi|m4v)\b|\b(?:(?:the\s+)?(?:first|second|third|fourth|last|1st|2nd|3rd|4th)\s+(?:uploaded\s+)?(?:clip|video|file|asset|shot|one)|one\s+of\s+(?:the|these|those)\s+(?:uploaded\s+)?(?:clips?|videos?|files?|assets?)|only\s+(?:one|the\s+(?:first|second|third|last|1st|2nd|3rd)))\b)/iu;
+
+function analyzeUploadVisualIntent(
+  text: string,
+  hasRawUploadEntries: boolean,
+): {
+  hasUploadVisualGrant: boolean;
+  hasNonUploadVisualGrant: boolean;
+  hasExplicitNonUploadTarget: boolean;
+  subsetRestricted: boolean;
+} {
+  let seenUploadMention = false;
+  let hasUploadVisualGrant = false;
+  let hasNonUploadVisualGrant = false;
+  let hasExplicitNonUploadTarget = false;
+  let subsetRestricted = false;
+  for (const sentence of splitPreservingQuotes(text, /[。！？!?\n；;]+/u)) {
+    const strippedSentence = sentence.replace(PICKER_QUOTED_SPAN_RE, " ");
+    if (UPLOAD_EXPLICIT_NOUN_RE.test(strippedSentence)) seenUploadMention = true;
+
+    const sentVideo = assessMediaReadIntent(sentence, "video");
+    if (sentVideo.restricted || sentVideo.ambiguousTime || !sentVideo.requested) continue;
+
+    // 仅在真正表达视觉授权的分句上判定目标与子集归属，防止“不用其他素材”“第一段放前面”等剪辑约束误解绑或误判。
+    const rawClauses = splitPreservingQuotes(sentence, /[，,]+/u);
+    const matchedClauses = rawClauses.filter(clause => {
+      const g = assessMediaReadIntent(clause, "video");
+      return !g.restricted && !g.ambiguousTime && g.requested;
+    });
+    const grantClauses = matchedClauses.length > 0 ? matchedClauses : [sentence];
+    const positiveSentence = strippedSentence.replace(NEGATED_NON_UPLOAD_SPAN_RE, " ");
+    for (const clause of grantClauses) {
+      const strippedClause = clause.replace(PICKER_QUOTED_SPAN_RE, " ");
+      const positiveClause = strippedClause.replace(NEGATED_NON_UPLOAD_SPAN_RE, " ");
+      const mentionsUpload = UPLOAD_EXPLICIT_NOUN_RE.test(positiveClause);
+      const mentionsAnaphora = (seenUploadMention || hasRawUploadEntries) && UPLOAD_ANAPHORA_RE.test(positiveClause);
+      const mentionsOtherTarget = NON_UPLOAD_OTHER_TARGET_RE.test(positiveClause);
+      if (mentionsOtherTarget) hasExplicitNonUploadTarget = true;
+      // 前文已明确指明上传且当前视觉授权分句未指向非上传目标时，即使无 uploads_json 且省略代词，也归属上传视觉授权，确保缺记录时 fail-closed。
+      if ((mentionsUpload || mentionsAnaphora || seenUploadMention) && !mentionsOtherTarget) {
+        hasUploadVisualGrant = true;
+        if (
+          UPLOAD_SUBSET_TARGET_RE.test(positiveClause)
+          || (!UPLOAD_ANAPHORA_RE.test(positiveClause) && UPLOAD_SUBSET_TARGET_RE.test(positiveSentence))
+        ) {
+          subsetRestricted = true;
+        }
+      } else {
+        hasNonUploadVisualGrant = true;
+      }
+    }
+  }
+  return { hasUploadVisualGrant, hasNonUploadVisualGrant, hasExplicitNonUploadTarget, subsetRestricted };
+}
+
+/**
+ * 仅在非续剪回合识别“仅授权看本轮上传片段关键帧”的局部范围：
+ * - 严格按 uploads_json 经库内核验通过的精确 revisionId 放行，绝不允许同 artifactId 的其它修订搭车；
+ * - 凡仅看上传但来源记录缺失、损坏或核验不完整，一律 fail-closed 拦截，绝不 return empty 回退为全开；
+ * - 绝不横向放开同作品无关第三段，也不放宽跨库 library_import 备选保护；
+ * - 供 inspect_shot_candidates 与 BusinessTools.readArtifact 共享，确保两入口授权口径严格同源。
+ */
+export function resolveAttachedUploadScope(
+  db: AgentDatabase,
+  context: RequestContext,
+  workId: string | null,
+  userText: string,
+): UploadAttachmentScope {
+  const empty: UploadAttachmentScope = {
+    active: false,
+    restrictVisualToUploads: false,
+    subsetRestricted: false,
+    hasExplicitNonUploadTarget: false,
+    revisionIds: new Set<string>(),
+    videoRevisionIds: new Set<string>(),
+    rawUploadCount: 0,
+    rawVideoUploadCount: 0,
+    verificationIncomplete: false,
+  };
+  const failClosed = (
+    rawUploadCount = 0,
+    rawVideoUploadCount = 0,
+    subsetRestricted = false,
+    hasExplicitNonUploadTarget = false,
+  ): UploadAttachmentScope => ({
+    active: true,
+    restrictVisualToUploads: true,
+    subsetRestricted,
+    hasExplicitNonUploadTarget,
+    revisionIds: new Set<string>(),
+    videoRevisionIds: new Set<string>(),
+    rawUploadCount,
+    rawVideoUploadCount,
+    verificationIncomplete: true,
+  });
+  const msg = getMessageRow(db, context.actorId, context.actionSourceMessageId);
+  const validUserMsg = Boolean(msg && msg.conversation_id === context.conversationId && msg.role === "user");
+
+  let parsed: unknown[] | null = null;
+  if (validUserMsg && msg!.uploads_json) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(msg!.uploads_json);
+    } catch {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前消息的上传记录损坏，无法核实上传访问范围，已拒绝核验。");
+    }
+    if (!Array.isArray(raw)) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前消息的上传记录格式无效，无法核实上传访问范围，已拒绝核验。");
+    }
+    parsed = raw;
+  }
+
+  const rawUploadCount = parsed?.length ?? 0;
+  const hasRawUploadEntries = rawUploadCount > 0;
+  const sourceText = validUserMsg ? msg!.text : userText;
+  const sourceIntent = analyzeUploadVisualIntent(sourceText, hasRawUploadEntries);
+  const turnIntent = userText !== sourceText
+    ? analyzeUploadVisualIntent(userText, hasRawUploadEntries)
+    : sourceIntent;
+  const uploadOnlyVisualIntent =
+    (sourceIntent.hasUploadVisualGrant || turnIntent.hasUploadVisualGrant)
+    && !sourceIntent.hasNonUploadVisualGrant
+    && !turnIntent.hasNonUploadVisualGrant;
+  const subsetRestricted = sourceIntent.subsetRestricted || turnIntent.subsetRestricted;
+  const hasExplicitNonUploadTarget = sourceIntent.hasExplicitNonUploadTarget || turnIntent.hasExplicitNonUploadTarget;
+
+  if (!validUserMsg || !hasRawUploadEntries) {
+    return uploadOnlyVisualIntent
+      ? failClosed(rawUploadCount, 0, subsetRestricted, hasExplicitNonUploadTarget)
+      : { ...empty, hasExplicitNonUploadTarget };
+  }
+
+  const revisionIds = new Set<string>();
+  const videoRevisionIds = new Set<string>();
+  let rawVideoUploadCount = 0;
+  let verificationIncomplete = false;
+  for (const item of parsed as Array<{ source?: { artifactId?: unknown; revisionId?: unknown }; mimeType?: unknown }>) {
+    const artifactId = item?.source?.artifactId;
+    const revisionId = item?.source?.revisionId;
+    const declaredMime = typeof item?.mimeType === "string" ? item.mimeType : "";
+    const declaredNonVideo = declaredMime.startsWith("image/") || declaredMime.startsWith("audio/");
+    if (typeof artifactId !== "string" || !artifactId || typeof revisionId !== "string" || !revisionId) {
+      verificationIncomplete = true;
+      if (!declaredNonVideo) rawVideoUploadCount += 1;
+      continue;
+    }
+    const verified = (workId !== null
+      ? stmt(db, `
+          SELECT a.kind AS artifact_kind
+          FROM artifact_revisions r
+          JOIN artifacts a ON a.id = r.artifact_id
+          WHERE r.id = ? AND r.artifact_id = ? AND r.origin_kind = 'user_upload'
+            AND a.owner_id = ? AND a.conversation_id = ?
+            AND (a.work_id IS NULL OR a.work_id = ?)
+          LIMIT 1
+        `).get(revisionId, artifactId, context.actorId, context.conversationId, workId)
+      : stmt(db, `
+          SELECT a.kind AS artifact_kind
+          FROM artifact_revisions r
+          JOIN artifacts a ON a.id = r.artifact_id
+          WHERE r.id = ? AND r.artifact_id = ? AND r.origin_kind = 'user_upload'
+            AND a.owner_id = ? AND a.conversation_id = ?
+          LIMIT 1
+        `).get(revisionId, artifactId, context.actorId, context.conversationId)) as { artifact_kind: string } | undefined;
+    if (verified) {
+      revisionIds.add(revisionId);
+      if (verified.artifact_kind === "video") {
+        videoRevisionIds.add(revisionId);
+        rawVideoUploadCount += 1;
+      }
+    } else {
+      verificationIncomplete = true;
+      if (!declaredNonVideo) rawVideoUploadCount += 1;
+    }
+  }
+
+  if (verificationIncomplete || revisionIds.size === 0) {
+    return uploadOnlyVisualIntent
+      ? failClosed(rawUploadCount, rawVideoUploadCount, subsetRestricted, hasExplicitNonUploadTarget)
+      : {
+          active: false,
+          restrictVisualToUploads: false,
+          subsetRestricted,
+          hasExplicitNonUploadTarget,
+          revisionIds: new Set<string>(),
+          videoRevisionIds: new Set<string>(),
+          rawUploadCount,
+          rawVideoUploadCount,
+          verificationIncomplete: true,
+        };
+  }
+
+  return {
+    active: true,
+    restrictVisualToUploads: uploadOnlyVisualIntent,
+    subsetRestricted,
+    hasExplicitNonUploadTarget,
+    revisionIds,
+    videoRevisionIds,
+    rawUploadCount,
+    rawVideoUploadCount,
+    verificationIncomplete: false,
+  };
+}
+
+/** 供 read_artifact 与选镜共用的上传视觉准入判定，防止直接读取绕过精确修订、核验不全、多源子集与时间歧义护栏。 */
+export function checkUploadVisualAccess(params: {
+  uploadScope: UploadAttachmentScope;
+  revisionId: string;
+  isLibraryImport: boolean;
+  selectedViaPicker: boolean;
+  isBoundMainTarget: boolean;
+  hasBoundOtherTarget: boolean;
+  hasTimeConstraint: boolean;
+}): { allowed: true } | { allowed: false; message: string } {
+  const {
+    uploadScope,
+    revisionId,
+    isLibraryImport,
+    selectedViaPicker,
+    isBoundMainTarget,
+    hasBoundOtherTarget,
+    hasTimeConstraint,
+  } = params;
+  const attachedViaUpload = !isLibraryImport
+    && uploadScope.active
+    && !uploadScope.verificationIncomplete
+    && uploadScope.revisionIds.has(revisionId);
+
+  if (uploadScope.restrictVisualToUploads) {
+    if (uploadScope.verificationIncomplete) {
+      return {
+        allowed: false,
+        message: "本轮仅授权查看上传片段关键帧，但上传来源核验失败或不完整，已保守拒绝外发画面。",
+      };
+    }
+    if (!attachedViaUpload && !selectedViaPicker) {
+      return {
+        allowed: false,
+        message: "本轮仅授权查看本次上传精确版本的视频关键帧，未授权外发其他历史视频、图片、同产物其他版本或跨库素材。",
+      };
+    }
+    if (uploadScope.subsetRestricted && !isBoundMainTarget && (uploadScope.revisionIds.size > 1 || uploadScope.rawUploadCount > 1)) {
+      return {
+        allowed: false,
+        message: "本轮仅授权查看上传素材中的特定子集，但缺少可信目标绑定，已保守拒绝外发视频关键帧。",
+      };
+    }
+    if (uploadScope.subsetRestricted && hasBoundOtherTarget) {
+      return {
+        allowed: false,
+        message: "本轮已绑定其他目标，不能越权读取该上传视频关键帧。",
+      };
+    }
+  }
+
+  if (hasTimeConstraint) {
+    const hasMultiUploadAmbiguity = !isBoundMainTarget
+      && (uploadScope.restrictVisualToUploads
+        ? (uploadScope.revisionIds.size > 1 || uploadScope.rawUploadCount > 1)
+        : (!uploadScope.hasExplicitNonUploadTarget
+          && (uploadScope.videoRevisionIds.size > 1 || uploadScope.rawVideoUploadCount > 1)));
+    if (hasMultiUploadAmbiguity || (uploadScope.restrictVisualToUploads && hasBoundOtherTarget)) {
+      return {
+        allowed: false,
+        message: "本轮存在明确时刻或时间区间限制，但上传来源或目标不唯一，未默认放行该视频读取。",
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
 /**
  * 导演自主选镜核心工具实现（inspect_shot_candidates）：
  * - 按本作品已授权参考图、现行脚本/旧稿、候选原片（兼容上传/作品库/免费素材/Flow/视频模型及混合），
@@ -1939,6 +2233,19 @@ export async function inspectShotCandidates(
   const subtitleGate = assessMediaReadIntent(options.userText, "subtitles");
   const transcriptAuth = isTranscriptInspectionAuthorized(options.userText);
   const candidateIntent = assessCandidateReviewIntent(options.userText);
+  const uploadScope: UploadAttachmentScope = !options.activeContinuation
+    ? resolveAttachedUploadScope(db, context, input.workId, options.userText)
+    : {
+        active: false,
+        restrictVisualToUploads: false,
+        subsetRestricted: false,
+        hasExplicitNonUploadTarget: false,
+        revisionIds: new Set<string>(),
+        videoRevisionIds: new Set<string>(),
+        rawUploadCount: 0,
+        rawVideoUploadCount: 0,
+        verificationIncomplete: false,
+      };
   const pickerScope: PickerAttachmentScope = !options.activeContinuation && options.attachedPickerRevisionIds?.size
     ? analyzePickerAttachmentScope(
         options.attachedPickerMessageText ?? options.userText,
@@ -2141,8 +2448,16 @@ export async function inspectShotCandidates(
       && options.attachedPickerRevisionIds?.has(ref.revisionId)
       && !pickerScope.restricted,
     );
+    const refAttachedViaUpload = Boolean(
+      uploadScope.active
+      && !uploadScope.verificationIncomplete
+      && ref.revisionId
+      && uploadScope.revisionIds.has(ref.revisionId),
+    );
     const allowRefVisual = !ref.isLibraryImport
-      ? (wantVisual && (!hasTimeConstraint || videoGate.requested || refAttachedViaPicker))
+      ? (wantVisual
+        && (!hasTimeConstraint || videoGate.requested || refAttachedViaPicker)
+        && (!uploadScope.restrictVisualToUploads || refAttachedViaUpload))
       : ((wantPickerVisual && refAttachedViaPicker)
         || (wantVisual && refCandidateAuth.isApprovedCandidate && refCandidateAuth.visualAllowed));
     let visualSent = false;
@@ -2273,11 +2588,41 @@ export async function inspectShotCandidates(
       ? options.candidateAuth(cand.artifactId, cand.revisionId)
       : { isApprovedCandidate: false, visualAllowed: false, transcriptAllowed: false };
     const attachedViaPicker = Boolean(cand.revisionId && options.attachedPickerRevisionIds?.has(cand.revisionId));
+    const attachedViaUpload = Boolean(
+      !cand.isLibraryImport
+      && uploadScope.active
+      && !uploadScope.verificationIncomplete
+      && cand.revisionId
+      && uploadScope.revisionIds.has(cand.revisionId),
+    );
     const isApprovedVisualCandidate = candAuth.isApprovedCandidate && candAuth.visualAllowed;
     const isApprovedTranscriptCandidate = candAuth.isApprovedCandidate && candAuth.transcriptAllowed;
 
+    // 整条消息若附带多个上传资产且未显式绑定主目标，即使本次工具调用仅挑出 1 条候选子集，也不得自动认作唯一时间目标。
+    const hasMultiUploadAmbiguity = !options.boundTargetArtifactId
+      && !hasExplicitMainTarget
+      && (uploadScope.restrictVisualToUploads
+        ? (uploadScope.revisionIds.size > 1 || uploadScope.rawUploadCount > 1)
+        : (!uploadScope.hasExplicitNonUploadTarget
+          && (uploadScope.videoRevisionIds.size > 1 || uploadScope.rawVideoUploadCount > 1)));
+    const hasUnverifiedUploadAmbiguity = uploadScope.restrictVisualToUploads && uploadScope.verificationIncomplete;
+
+    // 单目标时间约束仅在目标唯一时放行；多源上传即使分单次调用也不得在时间受限时默认视作唯一目标，且绝不借看帧扩权文字。
+    const isSingleVerifiedUploadVisualTarget = uploadScope.restrictVisualToUploads
+      && !uploadScope.verificationIncomplete
+      && uploadScope.revisionIds.size === 1
+      && uploadScope.rawUploadCount === 1
+      && attachedViaUpload
+      && !options.boundTargetArtifactId
+      && !hasExplicitMainTarget;
     const isUnambiguousTimeTarget = cand.isMainTarget
-      || (!options.boundTargetArtifactId && !hasExplicitMainTarget && unambiguousSingleTarget);
+      || (!options.boundTargetArtifactId
+        && !hasExplicitMainTarget
+        && unambiguousSingleTarget
+        && !hasMultiUploadAmbiguity
+        && !hasUnverifiedUploadAmbiguity);
+    // 仅视觉链路统一准入与时段/时刻约束，绝不扩散到对白转写（allowCandTranscript 仍仅认 isUnambiguousTimeTarget）。
+    const isUnambiguousVisualTimeTarget = isUnambiguousTimeTarget || isSingleVerifiedUploadVisualTarget;
     const isPickerVisualAuthorized = attachedViaPicker
       && pickerScope.active
       && !pickerScope.restricted
@@ -2287,10 +2632,13 @@ export async function inspectShotCandidates(
       && pickerScope.active
       && !pickerScope.restricted
       && pickerScope.transcriptAllowed;
-    const hasVisualScopeRestriction = hasTimeConstraint || Boolean(options.boundTargetArtifactId);
+    const hasVisualScopeRestriction = hasTimeConstraint
+      || Boolean(options.boundTargetArtifactId)
+      || (uploadScope.restrictVisualToUploads && uploadScope.subsetRestricted);
     const hasTranscriptScopeRestriction = hasTimeConstraint || hasSubtitleRangeConstraint || Boolean(options.boundTargetArtifactId);
     // 严格沿用旧 read_artifact 授权语义与分句归属：
     // - library_import 绝不因 !isApprovedCandidate 自动获得看画/转写权，必须本轮明确备选授权或同条消息 UI 选材精确附带且获对应授权；
+    // - 本条消息若仅授权查看本次上传的片段关键帧，仅按精确 revisionId 放行；来源核验失败/不完整时 fail-closed；时间受限时不得默认允许多源看帧；
     // - 本条消息若仅授权核对/查看选入附件（无面向非附件原片的独立授权分句），同作品其它非 library_import 原片绝不可横向放开；
     // - 有主目标或时刻/区间限制时，非主目标的其他候选若无独立明确的备选授权，拒绝自动采样或转写。
     let allowCandVisual: boolean;
@@ -2298,6 +2646,24 @@ export async function inspectShotCandidates(
       allowCandVisual = (wantVisual && isApprovedVisualCandidate) || (wantPickerVisual && isPickerVisualAuthorized);
     } else if (!wantVisual || (pickerScope.active && !pickerScope.hasNonPickerVisualGrant)) {
       allowCandVisual = false;
+    } else if (uploadScope.restrictVisualToUploads) {
+      if (!attachedViaUpload) {
+        allowCandVisual = false;
+        unverifiableGaps.add(
+          uploadScope.verificationIncomplete
+            ? `visual_upload_scope_unverified:${candidateKey}（本轮仅授权查看上传片段关键帧，但上传来源核验失败或不完整，已保守拒绝外发）`
+            : `visual_scope_restricted:${candidateKey}（本轮仅授权查看本次上传精确版本的关键帧，未授权查看其他原片或同产物其他版本）`,
+        );
+      } else if (hasVisualScopeRestriction) {
+        if (isUnambiguousVisualTimeTarget) {
+          allowCandVisual = videoGate.requested;
+        } else {
+          allowCandVisual = false;
+          unverifiableGaps.add(`visual_scope_restricted:${candidateKey}（本轮存在时刻/区间或目标范围限制且上传多源目标不唯一，未默认允许多源抽帧）`);
+        }
+      } else {
+        allowCandVisual = videoGate.requested;
+      }
     } else if (hasVisualScopeRestriction) {
       if (isUnambiguousTimeTarget) {
         allowCandVisual = videoGate.requested;
@@ -2501,7 +2867,7 @@ export async function inspectShotCandidates(
         applyMainTimeConstraint = false;
       }
     } else {
-      applyMainTimeConstraint = hasTimeConstraint && !isApprovedVisualCandidate && isUnambiguousTimeTarget;
+      applyMainTimeConstraint = hasTimeConstraint && !isApprovedVisualCandidate && isUnambiguousVisualTimeTarget;
       if (
         applyMainTimeConstraint
         && pickerScope.active

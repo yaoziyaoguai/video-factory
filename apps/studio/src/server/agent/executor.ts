@@ -6,7 +6,7 @@ import { AgentError, AgentToolError, type AgentErrorCode } from "./errors.js";
 import type { AgentDatabase } from "./db.js";
 import { splitUtf16Safe, type EventHub } from "./event-log.js";
 import type { PiModelSelection, PiRuntimeHost, ConversationSession } from "./pi-runtime.js";
-import type { ActiveRequestContext, CrashPointHook } from "./pi-tools.js";
+import { buildTextDraftDeliveryTool, type ActiveRequestContext, type CrashPointHook } from "./pi-tools.js";
 import type {
   ContextStatus, RequestProgress, RequestProgressStep, SubtitleReceipt, Target, ModelBinding, ModelEntry, FeedbackNote, LibrarySelection, ReviewConfirmation, ReviewContext, UploadAttachment,
 } from "../../shared/agent/generated/contracts.js";
@@ -53,12 +53,35 @@ import { inspectAuthorizedQcArtifactAndRecord } from "./qc/frame-inspection.js";
 import type { OperationSpec } from "../../shared/agent/generated/contracts.js";
 import type { RequestContext } from "../../shared/agent/ports.js";
 import { digestOf, type AgentClock } from "./util.js";
-import { recommendCrossProviderTextModel, recommendRateLimitFallbackTextModel } from "./chat-model-selection.js";
+import {
+  recommendCrossProviderTextModel,
+  recommendRateLimitFallbackTextModel,
+  type RecommendationContext,
+} from "./chat-model-selection.js";
+import {
+  activeCooldownForRoute,
+  assessDbConversationOutboundRisk,
+  assessLivePiBranchOutboundRisk,
+  clearRouteCooldownOnSuccess,
+  describeCooldownReason,
+  formatCompletedFailoverNotice,
+  formatSafeModelDisclosure,
+  listActiveTextRoutes,
+  readRequestFailoverPlan,
+  recordRequestFailoverSwitch,
+  recordRouteCooldown,
+  resolveFrozenBindingDomain,
+  selectNextFailoverCandidate,
+  type ActiveTextRoute,
+  type FailoverSwitchRecord,
+  type TextRouteCooldownReason,
+} from "./text-failover.js";
 import {
   publishTurnDiagnostic,
   NativeTurnTiming,
   saveServerTurnDiagnostic,
   type ProviderFailureCategory,
+  type TurnModelDiagnostic,
 } from "./turn-diagnostics.js";
 import {
   DOWNLOAD_PROGRESS_TOOL_NAMES,
@@ -80,6 +103,15 @@ import {
   SUBTITLE_FROM_UPLOAD_TOOL_NAME,
   type SubtitleShortcutResolution,
 } from "./subtitle-shortcut.js";
+import {
+  buildCompactTextFrameContext,
+  DELIVER_TEXT_DRAFT_TOOL_NAME,
+  formatTextDeliveryReply,
+  inspectTextDeliveryStatus,
+  resolveTextCreationDomain,
+  TEXT_CREATION_TOOLS,
+  type TextCreationResolution,
+} from "./text-creation-domain.js";
 
 // 每会话一个 runner：串行领取队列（单前台写入者），持有一个 Pi 会话。
 // steer/stop 都先在事务里验证再作用到内存状态；current 在 prompt 返回后同步清空，
@@ -128,6 +160,7 @@ const SAME_CAUSE_RETRY_LIMIT = 3;
 // 同回合若已执行下列写入/制作/确认类工具，说明本轮属于复合工作流，create_subtitles 成功后不走单目标快收尾。
 const COMPOSITE_WORKFLOW_TOOLS = new Set([
   "deliver_artifacts",
+  DELIVER_TEXT_DRAFT_TOOL_NAME,
   "prepare_production",
   "edit_video",
   "render_project",
@@ -145,6 +178,7 @@ const COMPOSITE_WORKFLOW_TOOLS = new Set([
 // 后续 render_project / compose_subtitled_audio 成功后不提前程序收尾，交回模型统一说明。
 const RENDER_INCOMPATIBLE_PRIOR_TOOLS = new Set([
   "deliver_artifacts",
+  DELIVER_TEXT_DRAFT_TOOL_NAME,
   "prepare_production",
   "edit_video",
   "render_project",
@@ -458,7 +492,7 @@ const TOOL_NAMES = [
 
 const TOOL_PROGRESS_LABELS: Record<string, string> = {
   search_materials: "搜索素材", read_material_batch: "核对素材", import_material: "导入素材",
-  read_trends: "读取选题参考", read_artifact: "查看作品内容", deliver_artifacts: "交付新版本",
+  read_trends: "读取选题参考", read_artifact: "查看作品内容", deliver_artifacts: "交付新版本", [DELIVER_TEXT_DRAFT_TOOL_NAME]: "交付文字草稿",
   edit_video: "处理剪辑请求", publish_project: "保存制作工程", render_project: "提交视频渲染", prepare_production: "准备制作提案",
   read_run: "检查制作进展", list_production: "检查制作记录", list_library_assets: "查找作品库素材", import_library_asset: "本地复用作品库素材", read_proposal: "核对制作提案",
   dub_free: "生成配音", create_subtitles: "识别音轨并生成字幕", subtitle_from_upload: "识别音轨并生成字幕", compose_subtitled_audio: "导入素材并合成成片",
@@ -536,22 +570,34 @@ export class ConversationRunner {
     isContinuation: boolean,
     shortcut: SubtitleShortcutResolution | null = null,
     isDeliveryQc = false,
+    textCreation: TextCreationResolution | null = null,
   ): void {
     const baseline = (this.normalActiveToolNames ?? session.getActiveToolNames())
       .filter(name => !SHORTCUT_ONLY_TOOL_NAMES.has(name));
     this.normalActiveToolNames = baseline;
     this.activeShortcut = null;
+    this.activeTextCreation = null;
 
     let target: readonly string[] = baseline;
+    let selectedMode: "baseline" | "continuation" | "shortcut" | "text_creation" = "baseline";
     if (isContinuation) {
       // 普通续剪严格保留原 6 工具白名单；仅交付前 QC 阶段额外开放本机 review_media。
       const allowed = isDeliveryQc ? QC_CONTINUATION_ACTIVE_TOOLS : CONTINUATION_ACTIVE_TOOLS;
       target = allowed.filter(name => baseline.includes(name));
+      selectedMode = "continuation";
     } else if (shortcut) {
       const registered = new Set(session.getAllTools().map(tool => tool.name));
       const required = SUBTITLE_SHORTCUT_TOOLS[shortcut.kind];
       if (required.every(name => registered.has(name))) {
         target = required;
+        selectedMode = "shortcut";
+      }
+    } else if (textCreation) {
+      const registered = new Set(session.getAllTools().map(tool => tool.name));
+      const required = TEXT_CREATION_TOOLS[textCreation.domain];
+      if (required.every(name => registered.has(name))) {
+        target = required;
+        selectedMode = "text_creation";
       }
     }
 
@@ -559,11 +605,19 @@ export class ConversationRunner {
     if (current.length !== target.length || current.some((name, index) => name !== target[index])) {
       session.setActiveToolsByName([...target]);
     }
-    if (!isContinuation && shortcut && target !== baseline) {
+    if (selectedMode === "shortcut" && shortcut) {
       const activeAfter = session.getActiveToolNames();
       const matched = activeAfter.length === target.length && target.every((name, index) => activeAfter[index] === name);
       if (matched) {
         this.activeShortcut = shortcut;
+      } else {
+        session.setActiveToolsByName([...baseline]);
+      }
+    } else if (selectedMode === "text_creation" && textCreation) {
+      const activeAfter = session.getActiveToolNames();
+      const matched = activeAfter.length === target.length && target.every((name, index) => activeAfter[index] === name);
+      if (matched) {
+        this.activeTextCreation = textCreation;
       } else {
         session.setActiveToolsByName([...baseline]);
       }
@@ -869,6 +923,18 @@ export class ConversationRunner {
             }
           } else if (
             kind === "business"
+            && tool.name === DELIVER_TEXT_DRAFT_TOOL_NAME
+            && this.current?.requestId === current.requestId
+            && !this.current.abortReason
+          ) {
+            const candidate = this.resolveTextDeliveryFastFinishCandidate(current.requestId, current.epoch, toolCallId, result);
+            if (candidate) {
+              this.textDeliveryFastFinish = candidate;
+              // 复用 Pi 原生工具批终止语义：确有合法单一交付回执且无额外问题/插话时直接收尾，免去二次模型往返。
+              terminateResult = { ...result, terminate: true };
+            }
+          } else if (
+            kind === "business"
             && tool.name === "update_work_memory"
             && this.current?.requestId === current.requestId
             && !this.current.abortReason
@@ -901,11 +967,17 @@ export class ConversationRunner {
       await this.options.host.applySessionModel(this.sessionHandle.session, selection);
       return this.sessionHandle.session;
     }
+    const baseTools = this.options.toolFactory(this.holder);
+    // 独立内部纯文字交付工具仅在 Pi 会话注册处追加（默认非活跃，不进入 buildAgentTools 普通白名单）。
+    const internalTextTools = baseTools.some(tool => tool.name === "deliver_artifacts")
+      && !baseTools.some(tool => tool.name === DELIVER_TEXT_DRAFT_TOOL_NAME)
+      ? [buildTextDraftDeliveryTool(this.holder, this.options.db, this.options.clock, this.options.crashPoint)]
+      : [];
     const handle = await this.options.host.openConversationSession(
       this.conversationId,
       piSessionId,
-      this.options.toolFactory(this.holder).map(tool => this.wrapGuardedTool(tool, "business")),
-      [...TOOL_NAMES],
+      [...baseTools, ...internalTextTools].map(tool => this.wrapGuardedTool(tool, "business")),
+      [...TOOL_NAMES, ...internalTextTools.map(tool => tool.name)],
       selection,
       recoveryCheckpoint,
       () => this.currentContext(),
@@ -917,6 +989,7 @@ export class ConversationRunner {
         isContinuationTurn: () => Boolean(this.holder.current?.continuation),
         isDeliveryQcTurn: () => isDeliveryQcContinuation(this.holder.current?.continuation),
         activeShortcutKind: () => this.activeShortcut?.kind ?? null,
+        activeTextCreationDomain: () => this.activeTextCreation?.domain ?? null,
         wrapTool: tool => this.wrapGuardedTool(tool, "native"),
       },
     );
@@ -953,8 +1026,10 @@ export class ConversationRunner {
         const messageId = entry!.accept();
         this.subtitleFastFinish = null;
         this.renderFastFinish = null;
-        if (this.activeShortcut) {
+        this.textDeliveryFastFinish = null;
+        if (this.activeShortcut || this.activeTextCreation) {
           this.activeShortcut = null;
+          this.activeTextCreation = null;
           this.restoreNormalTools();
         }
         this.holder.current.actionSourceMessageId = messageId;
@@ -978,6 +1053,7 @@ export class ConversationRunner {
     if (event.type === "message_start" && event.message.role === "assistant") {
       this.subtitleFastFinish = null;
       this.renderFastFinish = null;
+      this.textDeliveryFastFinish = null;
       this.replaceDelta = true;
       this.stepStreamedText = false;
       this.stepToolCalls = 0;
@@ -986,6 +1062,11 @@ export class ConversationRunner {
       const delta = event.assistantMessageEvent;
       if (delta.type === "thinking_start") this.reportModelProgress("分析下一步");
       if (delta.type === "text_start") this.reportModelProgress("生成回复");
+      if (delta.type === "toolcall_start" || delta.type === "toolcall_delta" || delta.type === "toolcall_end") {
+        // 一旦流内出现工具调用片段（含 deliver_artifacts / deliver_text_draft 半截草稿参数），
+        // 即便异常 message_end 未产出完整 toolCall，也禁止跨供应商重发；不影响普通同线路既有重试策略。
+        this.streamedToolCallOrDraft = true;
+      }
       if (delta.type === "toolcall_start") this.reportModelProgress("准备工具操作");
     }
     if (event.type === "tool_execution_start" && !current.abortReason && this.holder.current && event.toolCallId) {
@@ -994,6 +1075,9 @@ export class ConversationRunner {
       }
       if (this.renderFastFinish && !this.lastAssistantToolCallIds.has(event.toolCallId)) {
         this.renderFastFinish = null;
+      }
+      if (this.textDeliveryFastFinish && event.toolCallId !== this.textDeliveryFastFinish.toolCallId) {
+        this.textDeliveryFastFinish = null;
       }
       const sourceMessageId = this.holder.current.actionSourceMessageId;
       const guard = this.getOrCreateToolRetryGuard(requestId, sourceMessageId);
@@ -1040,6 +1124,7 @@ export class ConversationRunner {
       if (event.isError === true) {
         this.subtitleFastFinish = null;
         this.renderFastFinish = null;
+        this.textDeliveryFastFinish = null;
       }
       const existingGuard = this.toolRetryGuards.get(requestId);
       const pending = existingGuard?.pendingValidationCalls.get(event.toolCallId);
@@ -1069,7 +1154,11 @@ export class ConversationRunner {
         ? event.args?.workId
           ?? (["read", "write", "edit", "bash"].includes(event.toolName) ? this.currentCreativeContext()?.workId : undefined)
           ?? (event.toolName === "compose_subtitled_audio" || event.toolName === "subtitle_from_upload" ? this.currentTurnWorkId() : undefined)
-        : prior?.workId ?? ((event.toolName === "start_work" || event.toolName === "subtitle_from_upload" || event.toolName === "compose_subtitled_audio") && !event.isError ? event.result?.details?.workId : undefined);
+        : prior?.workId ?? ((event.toolName === "start_work" || event.toolName === "subtitle_from_upload" || event.toolName === "compose_subtitled_audio") && !event.isError
+          ? event.result?.details?.workId
+          : event.toolName === DELIVER_TEXT_DRAFT_TOOL_NAME && !event.isError
+            ? event.result?.details?.reviewTargets?.[0]?.workId
+            : undefined);
       const work = typeof candidate === "string" && this.holder.current && this.options.db.open
         ? getWorkRow(this.options.db, this.holder.current.actorId, candidate) : undefined;
       const workId = work?.conversation_id === this.conversationId ? work.id : undefined;
@@ -1153,6 +1242,7 @@ export class ConversationRunner {
   }
   private compactionFailed = false;
   private streamedText = false;
+  private streamedToolCallOrDraft = false;
   private stepStreamedText = false;
   private stepToolCalls = 0;
   private lastAssistantToolCallCount = 0;
@@ -1163,8 +1253,10 @@ export class ConversationRunner {
   private readonly localRenderRunIdsInTurn: string[] = [];
   private priorWriteToolFailedInTurn = false;
   private activeShortcut: SubtitleShortcutResolution | null = null;
+  private activeTextCreation: TextCreationResolution | null = null;
   private subtitleFastFinish: { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null = null;
   private renderFastFinish: { runId: string; workId: string; toolCallId: string; toolName: "render_project" | "compose_subtitled_audio" } | null = null;
+  private textDeliveryFastFinish: { receiptId: string; toolCallId: string } | null = null;
   private readonly downloadProgressStates = new Map<string, DownloadProgressThrottleState>();
   private assistantEnd: { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null = null;
   /** 本回合最近一次原生边界事件（失败归因用；见 onSessionEvent 顶部说明）。 */
@@ -1264,7 +1356,7 @@ export class ConversationRunner {
 
   private currentCreativeContext(): CreativeToolContext | null {
     const current = this.current;
-    if (!current || current.abortReason || !this.holder.current || this.holder.current.continuation || this.activeShortcut) return null;
+    if (!current || current.abortReason || !this.holder.current || this.holder.current.continuation || this.activeShortcut || this.activeTextCreation) return null;
     const request = this.freshRequest(current.requestId);
     if (!request || request.state !== "running" || request.execution_epoch !== current.epoch || request.stop_requested) return null;
     const message = this.options.db.prepare("SELECT target_json, feedback_json, review_context_json FROM messages WHERE id=?")
@@ -1317,13 +1409,42 @@ export class ConversationRunner {
     }
     const feedback = relatedWorkFeedback(this.options.db, this.conversationId,
       { workIds: referencedWorkIds, artifactIds: [...artifactIds] });
+    const activeCont = this.holder.current.continuation;
+    const activeTextCreation = this.activeTextCreation
+      && !activeCont
+      && this.activeTextCreation.requestId === request.id
+      && this.activeTextCreation.messageId === this.holder.current.actionSourceMessageId
+      ? this.activeTextCreation
+      : null;
+    if (activeTextCreation) {
+      const compactContext = buildCompactTextFrameContext({
+        conversationId: this.conversationId,
+        requestId: request.id,
+        actionSourceMessageId: this.holder.current.actionSourceMessageId,
+        deliveryClosed: request.delivery_closed === 1,
+        turnAuthorization: envelope.turnAuthorization.guidance,
+        editingWorkId,
+        target,
+        reviewConfirmation: message.review_confirmation_json ? JSON.parse(message.review_confirmation_json) as ReviewConfirmation : null,
+        reviewContext,
+        feedback,
+        works,
+        referencedWorkIds,
+        artifacts,
+        lockedArtifactIds: envelope.locks,
+      });
+      const turnAuthGuidance = envelope.turnAuthorization.guidance;
+      const turnAuthNotice = turnAuthGuidance.reason
+        ? `\n[frame-turn-authorization] stopPoint=${turnAuthGuidance.stopPoint}：${turnAuthGuidance.reason}`
+        : "";
+      return `[frame-current-state]${JSON.stringify(compactContext)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。${turnAuthNotice}\n[frame-turn-guidance]\n${activeTextCreation.hint}`;
+    }
     const referencedProposals = referencedTurnProposals(this.options.db, request.owner_id, this.conversationId, references.proposalIds);
     const activeContinuations = envelope.activeContinuations;
     const enabledFreeKinds = [...new Set(envelope.services.flatMap(service => service.kinds))];
     const directorContext = envelope.hasDirectorData
       ? readTurnDirectorContext(this.options.db, request.owner_id, this.conversationId, editingWorkId, enabledFreeKinds, this.session?.model?.contextWindow)
       : null;
-    const activeCont = this.holder.current.continuation;
     const contRow = activeCont ? getContinuationForRequest(this.options.db, request.id) : undefined;
     const allowedAssets = contRow ? readContinuationAllowedAssets(this.options.db, contRow) : undefined;
     const qcConstraints = contRow && isDeliveryQcContinuation(contRow)
@@ -1439,10 +1560,11 @@ export class ConversationRunner {
     const conversation = getConversation(this.options.db, request.owner_id, this.conversationId)!;
     this.current = { requestId: request.id, epoch, abortReason: null };
     this.assistantEnd = null; this.contextSequence = 0; this.compactionFailed = false; this.streamedText = false;
+    this.streamedToolCallOrDraft = false;
     this.stepStreamedText = false; this.stepToolCalls = 0;
     this.lastAssistantToolCallCount = 0; this.lastAssistantToolCallNames = []; this.lastAssistantToolCallIds = new Set();
     this.priorCompositeToolInTurn = false; this.completedRenderIncompatibleCallIds.clear(); this.localRenderRunIdsInTurn.length = 0; this.priorWriteToolFailedInTurn = false;
-    this.activeShortcut = null; this.subtitleFastFinish = null; this.renderFastFinish = null;
+    this.activeShortcut = null; this.activeTextCreation = null; this.subtitleFastFinish = null; this.renderFastFinish = null; this.textDeliveryFastFinish = null;
     this.downloadProgressStates.clear();
     this.progressSequence = 0; this.progressSteps = []; this.replaceDelta = true;
     this.lastNativeBoundary = null;
@@ -1459,9 +1581,16 @@ export class ConversationRunner {
     let turnElapsedMs: number | null = null;
     let finalRawError: string | undefined;
     let finalStopReason: string | undefined;
+    let finalRouteModelId: string | null = null;
+    const routeSwitches: FailoverSwitchRecord[] = [];
+    const attemptedDomains = new Set<string>();
+    const attemptedRevisionIds = new Set<string>();
     try {
       this.reportProgress("thinking", "准备请求");
-      this.draftStream = new ArtifactDraftStream(request.id, draft => this.options.hub.emitDraft(this.conversationId, draft));
+      this.draftStream = new ArtifactDraftStream(request.id, draft => {
+        this.streamedToolCallOrDraft = true;
+        this.options.hub.emitDraft(this.conversationId, draft);
+      });
       const pendingContinuation = getContinuationForRequest(this.options.db, request.id);
       const startedContinuation = pendingContinuation
         ? this.options.db.transaction(() => startContinuationTurn(this.options.db, claimedAt, request.id))()
@@ -1630,14 +1759,21 @@ export class ConversationRunner {
       // 领取后按请求冻结绑定解析模型与推理档位；绑定缺失或版本不存在都如实失败，不猜默认、不暗换当前配置。
       const binding = request.model_binding_json ? JSON.parse(request.model_binding_json) as ModelBinding : null;
       if (!binding) throw new Error("请求缺少冻结的模型绑定，不能执行；请重新发送消息。");
-      const selection = await this.options.host.modelForBinding(binding);
-      timing.setModel({
-        providerId: binding.providerId,
-        connectionId: binding.connectionId,
-        modelId: binding.modelId,
+      const requestFailoverPlan = readRequestFailoverPlan(this.options.db, request.id);
+      let activeBinding: ModelBinding = binding;
+      let selection = await this.options.host.modelForBinding(activeBinding);
+      let activeModelDiag: TurnModelDiagnostic = {
+        providerId: activeBinding.providerId,
+        connectionId: activeBinding.connectionId,
+        modelId: activeBinding.modelId,
         api: selection.model.api,
         thinkingLevel: selection.thinkingLevel,
-      });
+      };
+      finalRouteModelId = activeBinding.modelId;
+      let activeDomain = resolveFrozenBindingDomain(this.options.db, activeBinding);
+      if (activeDomain) attemptedDomains.add(activeDomain);
+      attemptedRevisionIds.add(activeBinding.configurationRevisionId);
+      timing.setModel(activeModelDiag);
       let recovery: string | undefined;
       if (conversation.pi_needs_recovery) {
         if (!conversation.pi_checkpoint_json) throw new Error("中断会话缺少安全续接位置，请新建会话；已有产物仍可读取。");
@@ -1669,7 +1805,14 @@ export class ConversationRunner {
         && this.steering.size === 0
         ? resolveSubtitleShortcut(this.options.db, request.id, request.message_id)
         : null;
-      this.applyTurnToolPolicy(session, Boolean(startedContinuation), shortcut, isDeliveryQcContinuation(startedContinuation));
+      const textCreation = !startedContinuation
+        && !shortcut
+        && request.skill_id === null
+        && this.pendingSteerSources.length === 0
+        && this.steering.size === 0
+        ? resolveTextCreationDomain(this.options.db, request.id, request.message_id)
+        : null;
+      this.applyTurnToolPolicy(session, Boolean(startedContinuation), shortcut, isDeliveryQcContinuation(startedContinuation), textCreation);
       const before = this.freshRequest(request.id);
       if (!before || before.state !== "running" || before.execution_epoch !== epoch || before.stop_requested) {
         outcome = "stopped";
@@ -1702,170 +1845,524 @@ export class ConversationRunner {
             const promptText = skill ? `/skill:${skill.name} ${prompt}` : prompt;
             const promptOptions = images.length ? { images } : undefined;
             const retryPolicy = this.options.transientRetry ?? DEFAULT_TRANSIENT_RETRY;
-            this.options.db.prepare("UPDATE conversations SET pi_checkpoint_json=?, pi_needs_recovery=0 WHERE id=?")
-              .run(JSON.stringify({
-                leafId: leafBeforePrompt,
-                requestId: request.id, executionEpoch: epoch, conversationId: this.conversationId,
-                sessionSeq: conversation.pi_session_id, queueSeq: request.queue_seq,
-              }), this.conversationId);
-            const promptStarted = performance.now();
-            timing.startPrompt(promptStarted);
-            try {
-              let useContinuation = false;
-              let stepRetryCount = 0;
-              let lastStepToolCount = 0;
-              // 跨步恢复上限仅约束连续无实质进展期间，避免长任务在多次真实进展后提前耗尽恢复机会。
-              let stalledRecoveries = 0;
-              let lastRecoveryProgressSeq = 0;
-              const maxStalledRecoveries = retryPolicy.maxRetries + 3;
-              for (;;) {
-                thrownErrorMessage = undefined;
-                let thrownError: unknown = null;
-                this.stepStreamedText = false;
-                this.stepToolCalls = 0;
-                try {
-                  if (useContinuation) {
-                    await session.agent.continue();
-                  } else if (startedContinuation) {
-                    // 主动接续以 custom_message 触发 Pi 回合，绝不在原生会话树里伪造 user 发言。
-                    await session.sendCustomMessage(
-                      {
-                        customType: "frame_continuation",
-                        content: promptText,
-                        display: false,
-                        details: {
-                          continuationId: startedContinuation.id,
-                          workId: startedContinuation.work_id,
-                          triggerRunId: startedContinuation.run_id,
-                          proposalId: startedContinuation.proposal_id,
-                        },
-                      },
-                      { triggerTurn: true },
-                    );
-                  } else {
-                    await session.prompt(promptText, promptOptions);
-                  }
-                } catch (error) {
-                  thrownError = error;
-                  thrownErrorMessage = error instanceof Error ? error.message : undefined;
-                  const abortedNow = (this.current?.requestId === request.id && this.current.abortReason !== null)
-                    || Boolean(this.freshRequest(request.id)?.stop_requested);
-                  timing.closeOpenUpstreamOnThrow(thrownErrorMessage, abortedNow);
-                }
-                const currentToolCount = this.toolCallCounts.get(request.id) ?? 0;
-                if (currentToolCount > lastStepToolCount) {
-                  lastStepToolCount = currentToolCount;
-                  stepRetryCount = 0;
-                }
-                const currentRecoveryProgressSeq = this.toolRetryGuards.get(request.id)?.recoveryProgressSeq ?? 0;
-                if (currentRecoveryProgressSeq > lastRecoveryProgressSeq) {
-                  lastRecoveryProgressSeq = currentRecoveryProgressSeq;
-                  stalledRecoveries = 0;
-                }
-                const end = this.assistantEnd as { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null;
-                const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
-                const stopRequested = Boolean(this.freshRequest(request.id)?.stop_requested);
-                const noPendingSteer = this.pendingSteerSources.length === 0
-                  && this.steering.size === 0
-                  && this.holder.current?.actionSourceMessageId === request.message_id;
-                const hadSideEffects = currentToolCount > 0
-                  || this.streamedText
-                  || Boolean(end?.text.trim())
-                  || !noPendingSteer;
-                const stepHadNoOutput = this.stepToolCalls === 0 && !this.stepStreamedText;
-                const rawError = end?.stopReason === "error" ? end.errorMessage : thrownErrorMessage;
-                const failureCategory = !selfAborted && !stopRequested
-                  ? classifyProviderFailure(rawError, timing.lastResponseStatus)?.category
-                  : undefined;
-                const isRecoverableCategory = failureCategory === "upstream_unavailable"
-                  || failureCategory === "rate_limited"
-                  || failureCategory === "network_interrupted"
-                  || failureCategory === "malformed_tool_call";
-                const maxStepRetries = failureCategory === "malformed_tool_call"
-                  ? Math.min(2, retryPolicy.maxRetries)
-                  : retryPolicy.maxRetries;
-                const canRetryPreOutput = !hadSideEffects && isRecoverableCategory;
-                const canContinueMidTurn = hadSideEffects
-                  && noPendingSteer
-                  && stepHadNoOutput
-                  && isRecoverableCategory
-                  && (
-                    failureCategory === "malformed_tool_call"
-                    || failureCategory === "network_interrupted"
-                    || ((failureCategory === "upstream_unavailable" || failureCategory === "rate_limited")
-                      && this.freshRequest(request.id)?.delivery_closed === 0)
+            const hasSessionQueuedSteer = () =>
+              (session.pendingMessageCount ?? 0) > 0
+              || (typeof session.agent?.hasQueuedMessages === "function" && session.agent.hasQueuedMessages());
+            const isFailoverGuardClear = () =>
+              !this.currentAbortReason()
+              && !this.freshRequest(request.id)?.stop_requested
+              && this.pendingSteerSources.length === 0
+              && this.steering.size === 0
+              && !hasSessionQueuedSteer()
+              && this.holder.current?.actionSourceMessageId === request.message_id;
+            const isTurnAbortingOrStopped = () =>
+              Boolean(this.currentAbortReason()) || Boolean(this.freshRequest(request.id)?.stop_requested);
+            // session.navigateTree 内部调用 _restoreToolsFromTranscript() 会将未在 system 提及的 customTools 重新激活；
+            // 回卷后复用既有 applyTurnToolPolicy 重申当前真实策略，尊重停止状态与 steer 已恢复的普通工具集。
+            const reapplyTurnToolPolicyAfterRewind = () => {
+              if (isTurnAbortingOrStopped()) return;
+              const steerActiveOrApplied = this.pendingSteerSources.length > 0
+                || this.steering.size > 0
+                || hasSessionQueuedSteer()
+                || this.holder.current?.actionSourceMessageId !== request.message_id;
+              this.applyTurnToolPolicy(
+                session,
+                Boolean(startedContinuation),
+                steerActiveOrApplied ? null : this.activeShortcut,
+                isDeliveryQcContinuation(startedContinuation),
+                steerActiveOrApplied ? null : this.activeTextCreation,
+              );
+            };
+
+            // 共用会话模型切换与严格回滚逻辑（冷却规避与同请求故障切换同源）：
+            // - 一旦发起 applySessionModel（setModel 可能已生效后再抛错），只要最终未持久化成功，必须恢复原冻结模型；
+            // - 若恢复原冻结模型失败且本回合未停止，严禁吞异常或继续按错误模型外发，标记会话失效并显式抛错走既有失败清理路径；
+            // - 在 await modelForBinding/applySessionModel 之后、落库事务内完成最终有效性核验（防并发停用/换 Key）。
+            const restoreFrozenSessionModel = async (reasonTag: string): Promise<void> => {
+              try {
+                await this.options.host.applySessionModel(session, selection);
+              } catch (rollbackError) {
+                this.pendingSessionInvalidate = true;
+                process.emitWarning(
+                  `agent turn ${request.id} 切换回滚原冻结线路失败 [${reasonTag}]: ${rollbackError instanceof Error ? rollbackError.name : "unknown"}`,
+                );
+                if (!isTurnAbortingOrStopped()) {
+                  throw new AgentError(
+                    "TEMPORARILY_UNAVAILABLE",
+                    "文本模型自动切换未完成且未能恢复原冻结线路，已中止本回合以避免按错误模型发送；请重试。",
                   );
-                if (canRetryPreOutput || canContinueMidTurn) {
-                  const rewound = canRetryPreOutput
-                    ? (await rewindPreOutputAttempt(session, leafBeforePrompt), true)
-                    : await rewindTrailingFailedStep(session, leafBeforePrompt);
-                  if (canRetryPreOutput) {
-                    this.options.hub.clearDeltas(this.conversationId, request.id);
-                    this.deltaSequences.delete(request.id);
+                }
+              }
+            };
+
+            const trySwitchSessionRoute = async (
+              candidate: ActiveTextRoute,
+              meta: {
+                kind: "cooldown_avoidance" | "provider_failover";
+                reason: TextRouteCooldownReason;
+                responseStatus: number | null;
+              },
+            ): Promise<"switched" | "skipped" | "aborted"> => {
+              const switchStart = performance.now();
+              let nextSelection: PiModelSelection;
+              try {
+                nextSelection = await this.options.host.modelForBinding(candidate.binding);
+              } catch (error) {
+                process.emitWarning(
+                  `agent turn ${request.id} 备选模型解析失败，跳过该域: ${error instanceof Error ? error.name : "unknown"}`,
+                );
+                return "skipped";
+              }
+              if (!isFailoverGuardClear()) return "aborted";
+
+              try {
+                await this.options.host.applySessionModel(session, nextSelection);
+              } catch (error) {
+                process.emitWarning(
+                  `agent turn ${request.id} 会话模型切换失败，正在回滚原冻结线路: ${error instanceof Error ? error.name : "unknown"}`,
+                );
+                await restoreFrozenSessionModel("apply_failed");
+                return isTurnAbortingOrStopped() ? "aborted" : "skipped";
+              }
+
+              let guardClear: boolean;
+              let switchEvent: FailoverSwitchRecord | null = null;
+              let persisted = false;
+              try {
+                guardClear = isFailoverGuardClear();
+                if (guardClear) {
+                  const switchedAt = this.options.clock();
+                  switchEvent = {
+                    kind: meta.kind,
+                    fromBinding: activeBinding,
+                    toBinding: candidate.binding,
+                    fromDomain: activeDomain,
+                    toDomain: candidate.domainIdentity,
+                    reason: meta.reason,
+                    responseStatus: meta.responseStatus,
+                    at: switchedAt,
+                  };
+                  persisted = recordRequestFailoverSwitch(this.options.db, switchedAt, {
+                    requestId: request.id,
+                    epoch,
+                    ownerId: request.owner_id,
+                    candidate,
+                    nextBinding: candidate.binding,
+                    event: switchEvent,
+                  });
+                }
+              } catch (persistError) {
+                this.pendingSessionInvalidate = true;
+                await restoreFrozenSessionModel("persist_failed");
+                throw persistError;
+              }
+
+              if (!guardClear) {
+                await restoreFrozenSessionModel("guard_changed");
+                return "aborted";
+              }
+              if (!persisted || !switchEvent) {
+                await restoreFrozenSessionModel("persist_rejected");
+                return isTurnAbortingOrStopped() ? "aborted" : "skipped";
+              }
+
+              const nextModelDiag: TurnModelDiagnostic = {
+                providerId: candidate.binding.providerId,
+                connectionId: candidate.binding.connectionId,
+                modelId: candidate.binding.modelId,
+                api: nextSelection.model.api,
+                thinkingLevel: nextSelection.thinkingLevel,
+              };
+              timing.recordRouteSwitch({
+                kind: meta.kind,
+                reason: meta.reason,
+                fromModel: activeModelDiag,
+                toModel: nextModelDiag,
+                responseStatus: meta.responseStatus,
+                switchDurationMs: performance.now() - switchStart,
+              });
+              timing.setModel(nextModelDiag);
+              activeBinding = candidate.binding;
+              selection = nextSelection;
+              activeModelDiag = nextModelDiag;
+              activeDomain = candidate.domainIdentity;
+              finalRouteModelId = candidate.binding.modelId;
+              attemptedDomains.add(candidate.domainIdentity);
+              attemptedRevisionIds.add(candidate.configurationRevisionId);
+              routeSwitches.push(switchEvent);
+              const safeLabel = formatSafeModelDisclosure(candidate.modelId);
+              this.modelProgressLabel = null;
+              if (meta.kind === "cooldown_avoidance") {
+                this.reportModelProgress(`默认文本线路冷却中，已自动改用${safeLabel}`);
+                process.emitWarning(`agent turn ${request.id} 冷却规避切换 [reason=${meta.reason}] -> ${safeLabel}`);
+              } else {
+                this.reportModelProgress(`原文本线路${describeCooldownReason(meta.reason)}，已自动切换到${safeLabel}`);
+                process.emitWarning(`agent turn ${request.id} 跨供应商自动恢复 [reason=${meta.reason}] -> ${safeLabel}`);
+              }
+              return "switched";
+            };
+
+            // 执行前冷却规避：仅当默认线路处于本用户短期冷却、且复核当前 DB 范围与已装载 Pi 有效分支均无外发风险时，
+            // 才在首次调用前自动改用原授权池中健康的异域线路（风险无法判断则不切、不盲发）。
+            if (
+              requestFailoverPlan?.selectionMode === "default"
+              && requestFailoverPlan.failoverEligible
+              && !startedContinuation
+              && !shortcut
+              && ready.skill_id === null
+              && uploads.length === 0
+              && activeDomain
+              && isFailoverGuardClear()
+            ) {
+              let liveRoutes = listActiveTextRoutes(this.options.db);
+              const activeRoute = liveRoutes.find(
+                route => route.configurationRevisionId === activeBinding.configurationRevisionId
+                  && route.domainIdentity === activeDomain,
+              );
+              const activeCooldown = activeRoute
+                ? activeCooldownForRoute(this.options.db, request.owner_id, activeRoute, liveRoutes, this.options.clock())
+                : null;
+              if (activeCooldown !== null) {
+                const dbRisk = assessDbConversationOutboundRisk(this.options.db, request.owner_id, this.conversationId);
+                const piRisk = dbRisk === null ? assessLivePiBranchOutboundRisk(session) : dbRisk;
+                if (piRisk === null) {
+                  const avoidTriedDomains = new Set<string>(attemptedDomains);
+                  for (;;) {
+                    const candidate = selectNextFailoverCandidate(this.options.db, {
+                      ownerId: request.owner_id,
+                      conversationId: this.conversationId,
+                      now: this.options.clock(),
+                      authorizedRoutes: requestFailoverPlan.authorizedRoutes,
+                      attemptedDomains: avoidTriedDomains,
+                      liveRoutes,
+                    });
+                    if (!candidate) break;
+                    const switchOutcome = await trySwitchSessionRoute(candidate, {
+                      kind: "cooldown_avoidance",
+                      reason: activeCooldown.reason,
+                      responseStatus: null,
+                    });
+                    if (switchOutcome === "switched" || switchOutcome === "aborted") break;
+                    avoidTriedDomains.add(candidate.domainIdentity);
+                    liveRoutes = listActiveTextRoutes(this.options.db);
                   }
-                  if (this.currentAbortReason() === "timeout") {
-                    preOutputRetryTimedOut = true;
-                    preOutputRetryError = rawError;
+                }
+              }
+            }
+
+            if (!isFailoverGuardClear()) {
+              outcome = "stopped";
+            } else {
+              this.options.db.prepare("UPDATE conversations SET pi_checkpoint_json=?, pi_needs_recovery=0 WHERE id=?")
+                .run(JSON.stringify({
+                  leafId: leafBeforePrompt,
+                  requestId: request.id, executionEpoch: epoch, conversationId: this.conversationId,
+                  sessionSeq: conversation.pi_session_id, queueSeq: request.queue_seq,
+                }), this.conversationId);
+              const promptStarted = performance.now();
+              timing.startPrompt(promptStarted);
+              try {
+                let useContinuation = false;
+                let stepRetryCount = 0;
+                let lastStepToolCount = 0;
+                // 跨步恢复上限仅约束连续无实质进展期间，避免长任务在多次真实进展后提前耗尽恢复机会。
+                let stalledRecoveries = 0;
+                let lastRecoveryProgressSeq = 0;
+                const maxStalledRecoveries = retryPolicy.maxRetries + 3;
+                for (;;) {
+                  thrownErrorMessage = undefined;
+                  let thrownError: unknown = null;
+                  this.stepStreamedText = false;
+                  this.stepToolCalls = 0;
+                  try {
+                    if (useContinuation) {
+                      await session.agent.continue();
+                    } else if (startedContinuation) {
+                      // 主动接续以 custom_message 触发 Pi 回合，绝不在原生会话树里伪造 user 发言。
+                      await session.sendCustomMessage(
+                        {
+                          customType: "frame_continuation",
+                          content: promptText,
+                          display: false,
+                          details: {
+                            continuationId: startedContinuation.id,
+                            workId: startedContinuation.work_id,
+                            triggerRunId: startedContinuation.run_id,
+                            proposalId: startedContinuation.proposal_id,
+                          },
+                        },
+                        { triggerTurn: true },
+                      );
+                    } else {
+                      await session.prompt(promptText, promptOptions);
+                    }
+                  } catch (error) {
+                    thrownError = error;
+                    thrownErrorMessage = error instanceof Error ? error.message : undefined;
+                    const abortedNow = (this.current?.requestId === request.id && this.current.abortReason !== null)
+                      || Boolean(this.freshRequest(request.id)?.stop_requested);
+                    timing.closeOpenUpstreamOnThrow(thrownErrorMessage, abortedNow);
+                  }
+                  const currentToolCount = this.toolCallCounts.get(request.id) ?? 0;
+                  if (currentToolCount > lastStepToolCount) {
+                    lastStepToolCount = currentToolCount;
+                    stepRetryCount = 0;
+                  }
+                  const currentRecoveryProgressSeq = this.toolRetryGuards.get(request.id)?.recoveryProgressSeq ?? 0;
+                  if (currentRecoveryProgressSeq > lastRecoveryProgressSeq) {
+                    lastRecoveryProgressSeq = currentRecoveryProgressSeq;
+                    stalledRecoveries = 0;
+                  }
+                  const end = this.assistantEnd as { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null;
+                  const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
+                  const stopRequested = Boolean(this.freshRequest(request.id)?.stop_requested);
+                  const noPendingSteer = this.pendingSteerSources.length === 0
+                    && this.steering.size === 0
+                    && this.holder.current?.actionSourceMessageId === request.message_id;
+                  const hadSideEffects = currentToolCount > 0
+                    || this.streamedText
+                    || Boolean(end?.text.trim())
+                    || !noPendingSteer;
+                  const hasFailoverSideEffects = hadSideEffects
+                    || this.lastAssistantToolCallCount > 0
+                    || this.streamedToolCallOrDraft
+                    || hasSessionQueuedSteer();
+                  const stepHadNoOutput = this.stepToolCalls === 0 && !this.stepStreamedText;
+                  const rawError = end?.stopReason === "error" ? end.errorMessage : thrownErrorMessage;
+                  const responseStatus = timing.lastResponseStatus;
+                  const classifiedFailure = !selfAborted && !stopRequested
+                    ? classifyProviderFailure(rawError, responseStatus)
+                    : null;
+                  const failureCategory = classifiedFailure?.category;
+
+                  // 成功完成本步时立即解除当前用户/真实域/有效版本的冷却（恢复可用）。
+                  if (!selfAborted && !stopRequested && thrownError === null && end && end.stopReason !== "error") {
+                    if (activeDomain) {
+                      clearRouteCooldownOnSuccess(this.options.db, {
+                        ownerId: request.owner_id,
+                        domainIdentity: activeDomain,
+                        configurationRevisionId: activeBinding.configurationRevisionId,
+                      });
+                    }
                     break;
                   }
-                  if (rewound && stepRetryCount < maxStepRetries && stalledRecoveries < maxStalledRecoveries) {
-                    const baseDelayMs = retryPolicy.delaysMs[Math.min(stepRetryCount, retryPolicy.delaysMs.length - 1)] ?? 2000;
-                    const delayMs = failureCategory === "malformed_tool_call" ? Math.min(baseDelayMs, 800) : baseDelayMs;
-                    stepRetryCount += 1;
-                    stalledRecoveries += 1;
-                    const waitSec = Math.max(1, Math.round(delayMs / 1000));
-                    const reasonLabel = failureCategory === "malformed_tool_call"
-                      ? "模型工具调用格式异常"
-                      : failureCategory === "network_interrupted"
-                        ? "文本模型连接中途断开"
-                        : failureCategory === "rate_limited"
-                          ? "文本模型触发限流"
-                          : "文本模型上游繁忙";
-                    const actionLabel = canContinueMidTurn ? "自动继续" : "自动重试";
-                    this.modelProgressLabel = null;
-                    this.reportModelProgress(
-                      delayMs >= 1000
-                        ? `${reasonLabel}，${waitSec} 秒后${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`
-                        : `${reasonLabel}，正在${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`,
-                    );
-                    process.emitWarning(`agent turn ${request.id} ${canContinueMidTurn ? "步骤" : "上游"}瞬时异常 [category=${failureCategory}]，${delayMs}ms 后${actionLabel} (${stepRetryCount}/${maxStepRetries})`);
-                    const pendingRetry = timing.beginRetry({
-                      kind: canContinueMidTurn ? "mid_turn_continue" : "pre_output_retry",
-                      attempt: stepRetryCount,
-                      maxAttempts: maxStepRetries,
-                      failureCategory: failureCategory!,
-                      plannedDelayMs: delayMs,
+
+                  const cooldownReason: TextRouteCooldownReason | null = classifiedFailure?.balanceExhausted
+                    ? "balance_exhausted"
+                    : failureCategory === "quota_exceeded"
+                      ? "quota_exceeded"
+                      : failureCategory === "rate_limited"
+                        ? "rate_limited"
+                        : failureCategory === "upstream_unavailable"
+                          ? "upstream_unavailable"
+                          : null;
+
+                  let liveRoutesForFailure: ActiveTextRoute[] | undefined;
+                  // 明确 429 / 配额 / 402 余额不足立即记录短期冷却（不覆盖已换 Key 的新版本）。
+                  if (
+                    activeDomain
+                    && (cooldownReason === "balance_exhausted"
+                      || cooldownReason === "quota_exceeded"
+                      || cooldownReason === "rate_limited")
+                  ) {
+                    liveRoutesForFailure = listActiveTextRoutes(this.options.db);
+                    recordRouteCooldown(this.options.db, {
+                      ownerId: request.owner_id,
+                      now: this.options.clock(),
+                      domainIdentity: activeDomain,
+                      configurationRevisionId: activeBinding.configurationRevisionId,
+                      reason: cooldownReason,
+                      activeRoutes: liveRoutesForFailure,
                     });
-                    const waited = await this.sleepRetry(delayMs);
-                    const abortedAfterWait = !waited || Boolean(this.currentAbortReason()) || Boolean(this.freshRequest(request.id)?.stop_requested);
-                    timing.endRetry(pendingRetry, !abortedAfterWait);
-                    if (abortedAfterWait) {
-                      if (this.currentAbortReason() === "timeout") {
-                        preOutputRetryTimedOut = true;
-                        preOutputRetryError = rawError;
+                  }
+
+                  const isRecoverableCategory = failureCategory === "upstream_unavailable"
+                    || failureCategory === "rate_limited"
+                    || failureCategory === "network_interrupted"
+                    || failureCategory === "malformed_tool_call";
+                  const maxStepRetries = failureCategory === "malformed_tool_call"
+                    ? Math.min(2, retryPolicy.maxRetries)
+                    : retryPolicy.maxRetries;
+
+                  // 明确 429 / 配额 / 402 余额不足优先立即跨已启用异域恢复（不等三次）；
+                  // 5xx 在同供应商瞬态重试耗尽且仍零输出零副作用时再尝试异域备选。
+                  const isImmediateFailover = cooldownReason === "balance_exhausted"
+                    || cooldownReason === "quota_exceeded"
+                    || cooldownReason === "rate_limited";
+                  const isExhausted5xxFailover = cooldownReason === "upstream_unavailable"
+                    && stepRetryCount >= maxStepRetries;
+                  const canConsiderFailover = Boolean(
+                    (isImmediateFailover || isExhausted5xxFailover)
+                    && !selfAborted
+                    && !stopRequested
+                    && !hasFailoverSideEffects
+                    && !startedContinuation
+                    && !shortcut
+                    && ready.skill_id === null
+                    && uploads.length === 0
+                    && requestFailoverPlan?.selectionMode === "default"
+                    && requestFailoverPlan.failoverEligible
+                    && this.freshRequest(request.id)?.delivery_closed === 0,
+                  );
+
+                  if (canConsiderFailover && cooldownReason) {
+                    if (isExhausted5xxFailover && activeDomain) {
+                      liveRoutesForFailure ??= listActiveTextRoutes(this.options.db);
+                      recordRouteCooldown(this.options.db, {
+                        ownerId: request.owner_id,
+                        now: this.options.clock(),
+                        domainIdentity: activeDomain,
+                        configurationRevisionId: activeBinding.configurationRevisionId,
+                        reason: "upstream_unavailable",
+                        activeRoutes: liveRoutesForFailure,
+                      });
+                    }
+                    const dbRisk = assessDbConversationOutboundRisk(this.options.db, request.owner_id, this.conversationId);
+                    const piRisk = dbRisk === null ? assessLivePiBranchOutboundRisk(session) : dbRisk;
+                    if (piRisk === null) {
+                      liveRoutesForFailure ??= listActiveTextRoutes(this.options.db);
+                      let switched = false;
+                      let rewoundForFailover = false;
+                      for (;;) {
+                        const nextCandidate = selectNextFailoverCandidate(this.options.db, {
+                          ownerId: request.owner_id,
+                          conversationId: this.conversationId,
+                          now: this.options.clock(),
+                          authorizedRoutes: requestFailoverPlan!.authorizedRoutes,
+                          attemptedDomains,
+                          liveRoutes: liveRoutesForFailure,
+                        });
+                        if (!nextCandidate) break;
+
+                        if (!rewoundForFailover) {
+                          const rewound = await rewindPreOutputAttempt(session, leafBeforePrompt);
+                          this.options.hub.clearDeltas(this.conversationId, request.id);
+                          this.deltaSequences.delete(request.id);
+                          if (this.currentAbortReason() === "timeout") {
+                            preOutputRetryTimedOut = true;
+                            preOutputRetryError = rawError;
+                            break;
+                          }
+                          if (!rewound) break;
+                          reapplyTurnToolPolicyAfterRewind();
+                          rewoundForFailover = true;
+                        }
+                        if (!isFailoverGuardClear()) break;
+
+                        const switchOutcome = await trySwitchSessionRoute(nextCandidate, {
+                          kind: "provider_failover",
+                          reason: cooldownReason,
+                          responseStatus,
+                        });
+                        if (switchOutcome === "aborted") break;
+                        if (switchOutcome === "skipped") {
+                          attemptedDomains.add(nextCandidate.domainIdentity);
+                          liveRoutesForFailure = listActiveTextRoutes(this.options.db);
+                          continue;
+                        }
+
+                        this.assistantEnd = null;
+                        this.streamedText = false;
+                        this.streamedToolCallOrDraft = false;
+                        this.stepStreamedText = false;
+                        this.lastAssistantToolCallCount = 0;
+                        this.lastAssistantToolCallNames = [];
+                        this.lastAssistantToolCallIds = new Set();
+                        this.replaceDelta = true;
+                        stepRetryCount = 0;
+                        useContinuation = false;
+                        switched = true;
+                        break;
                       }
+                      if (preOutputRetryTimedOut) break;
+                      if (switched) continue;
+                    }
+                  }
+
+                  const canRetryPreOutput = !hadSideEffects && isRecoverableCategory;
+                  const canContinueMidTurn = hadSideEffects
+                    && noPendingSteer
+                    && stepHadNoOutput
+                    && isRecoverableCategory
+                    && (
+                      failureCategory === "malformed_tool_call"
+                      || failureCategory === "network_interrupted"
+                      || ((failureCategory === "upstream_unavailable" || failureCategory === "rate_limited")
+                        && this.freshRequest(request.id)?.delivery_closed === 0)
+                    );
+                  if (canRetryPreOutput || canContinueMidTurn) {
+                    const rewound = canRetryPreOutput
+                      ? await rewindPreOutputAttempt(session, leafBeforePrompt)
+                      : await rewindTrailingFailedStep(session, leafBeforePrompt);
+                    if (canRetryPreOutput) {
+                      this.options.hub.clearDeltas(this.conversationId, request.id);
+                      this.deltaSequences.delete(request.id);
+                    }
+                    if (this.currentAbortReason() === "timeout") {
+                      preOutputRetryTimedOut = true;
+                      preOutputRetryError = rawError;
                       break;
                     }
-                    if (canContinueMidTurn) {
-                      const priorText = end?.text ?? "";
-                      this.assistantEnd = priorText ? { text: priorText, stopReason: "toolUse" } : null;
-                      useContinuation = true;
-                    } else {
-                      this.assistantEnd = null;
-                      this.streamedText = false;
-                      useContinuation = false;
+                    if (rewound) reapplyTurnToolPolicyAfterRewind();
+                    if (rewound && stepRetryCount < maxStepRetries && stalledRecoveries < maxStalledRecoveries) {
+                      const baseDelayMs = retryPolicy.delaysMs[Math.min(stepRetryCount, retryPolicy.delaysMs.length - 1)] ?? 2000;
+                      const delayMs = failureCategory === "malformed_tool_call" ? Math.min(baseDelayMs, 800) : baseDelayMs;
+                      stepRetryCount += 1;
+                      stalledRecoveries += 1;
+                      const waitSec = Math.max(1, Math.round(delayMs / 1000));
+                      const reasonLabel = failureCategory === "malformed_tool_call"
+                        ? "模型工具调用格式异常"
+                        : failureCategory === "network_interrupted"
+                          ? "文本模型连接中途断开"
+                          : failureCategory === "rate_limited"
+                            ? "文本模型触发限流"
+                            : "文本模型上游繁忙";
+                      const actionLabel = canContinueMidTurn ? "自动继续" : "自动重试";
+                      this.modelProgressLabel = null;
+                      this.reportModelProgress(
+                        delayMs >= 1000
+                          ? `${reasonLabel}，${waitSec} 秒后${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`
+                          : `${reasonLabel}，正在${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`,
+                      );
+                      process.emitWarning(`agent turn ${request.id} ${canContinueMidTurn ? "步骤" : "上游"}瞬时异常 [category=${failureCategory}]，${delayMs}ms 后${actionLabel} (${stepRetryCount}/${maxStepRetries})`);
+                      const pendingRetry = timing.beginRetry({
+                        kind: canContinueMidTurn ? "mid_turn_continue" : "pre_output_retry",
+                        attempt: stepRetryCount,
+                        maxAttempts: maxStepRetries,
+                        failureCategory: failureCategory!,
+                        plannedDelayMs: delayMs,
+                      });
+                      const waited = await this.sleepRetry(delayMs);
+                      const abortedAfterWait = !waited || Boolean(this.currentAbortReason()) || Boolean(this.freshRequest(request.id)?.stop_requested);
+                      timing.endRetry(pendingRetry, !abortedAfterWait);
+                      if (abortedAfterWait) {
+                        if (this.currentAbortReason() === "timeout") {
+                          preOutputRetryTimedOut = true;
+                          preOutputRetryError = rawError;
+                        }
+                        break;
+                      }
+                      if (canContinueMidTurn) {
+                        const priorText = end?.text ?? "";
+                        this.assistantEnd = priorText ? { text: priorText, stopReason: "toolUse" } : null;
+                        useContinuation = true;
+                      } else {
+                        this.assistantEnd = null;
+                        this.streamedText = false;
+                        useContinuation = false;
+                      }
+                      this.replaceDelta = true;
+                      this.modelProgressLabel = null;
+                      this.reportModelProgress(`正在${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`);
+                      continue;
                     }
-                    this.replaceDelta = true;
-                    this.modelProgressLabel = null;
-                    this.reportModelProgress(`正在${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`);
-                    continue;
                   }
+                  if (thrownError !== null) throw thrownError;
+                  break;
                 }
-                if (thrownError !== null) throw thrownError;
-                break;
+              } finally {
+                turnElapsedMs = Math.round(performance.now() - promptStarted);
               }
-            } finally {
-              turnElapsedMs = Math.round(performance.now() - promptStarted);
             }
           }
           // 答案以 message_end 事件为准：压缩会重建 Pi 会话消息数组，
@@ -1875,7 +2372,8 @@ export class ConversationRunner {
           const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
           const fastFinish = this.subtitleFastFinish as { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null;
           const renderFinish = this.renderFastFinish as { runId: string; workId: string; toolCallId: string; toolName: "render_project" | "compose_subtitled_audio" } | null;
-          const liveBeforeFastFinish = (fastFinish || renderFinish) ? this.freshRequest(request.id) : undefined;
+          const textFinish = this.textDeliveryFastFinish as { receiptId: string; toolCallId: string } | null;
+          const liveBeforeFastFinish = (fastFinish || renderFinish || textFinish) ? this.freshRequest(request.id) : undefined;
           const canCommitDeterministicFinish = Boolean(
             this.options.db.open
             && !preOutputRetryTimedOut
@@ -1888,6 +2386,14 @@ export class ConversationRunner {
             && session.pendingMessageCount === 0
             && !session.agent.hasQueuedMessages(),
           );
+          const verifiedTextStatus = canCommitDeterministicFinish && textFinish
+            ? inspectTextDeliveryStatus(
+                this.options.db,
+                { ownerId: request.owner_id, conversationId: this.conversationId },
+                request.id,
+                textFinish.receiptId,
+              )
+            : null;
           if (canCommitDeterministicFinish && fastFinish) {
             // 收尾前重读数据库实时状态，捕获用户在收尾前刚保存 v2 或已认可等并发变化。
             const liveStatus = inspectSubtitleDeliveryStatus(
@@ -1910,6 +2416,10 @@ export class ConversationRunner {
             assistantText = liveRenderStatus
               ? formatRenderDeliveryReply(liveRenderStatus)
               : "已提交本地渲染任务；实时进度与成片结果请以当前作品工作台状态卡为准。";
+            this.appendDeterministicAssistantHistory(session, selection, assistantText);
+          } else if (verifiedTextStatus) {
+            // 仅在数据库实证核验单一正式文字交付回执完整落库后确定性收尾。
+            assistantText = formatTextDeliveryReply(verifiedTextStatus);
             this.appendDeterministicAssistantHistory(session, selection, assistantText);
           } else if (preOutputRetryTimedOut) {
             // 零输出瞬时上游失败后在回卷/退避窗口内触达超时：如实落 failed 并保留上游失败提示，不可误判 completed。
@@ -1936,6 +2446,9 @@ export class ConversationRunner {
             outcome = "failed";
             finalRawError = thrownErrorMessage;
             finalStopReason = "error";
+            if (error instanceof AgentError && failureNotice === null) {
+              failureNotice = error.message;
+            }
             process.emitWarning(`agent turn ${request.id} 失败: ${safeErrorText(thrownErrorMessage, timing.lastResponseStatus)}${turnFailureDetail(epoch, turnElapsedMs, this.lastNativeBoundary, undefined, error)}`);
           }
         } finally {
@@ -1964,8 +2477,10 @@ export class ConversationRunner {
       this.restoreNormalTools();
       this.pendingSteerSources.length = 0;
       this.activeShortcut = null;
+      this.activeTextCreation = null;
       this.subtitleFastFinish = null;
       this.renderFastFinish = null;
+      this.textDeliveryFastFinish = null;
       this.priorCompositeToolInTurn = false;
       this.completedRenderIncompatibleCallIds.clear();
       this.localRenderRunIdsInTurn.length = 0;
@@ -1987,7 +2502,22 @@ export class ConversationRunner {
 
       // 崩溃窗口：回合事实已产生、finalize 事务尚未执行。
       this.options.crashPoint?.("before-finalize");
-      const finalizedAt = this.finalizeTurn(request, epoch, outcome, assistantText, abortReason, failureNotice, timing.lastResponseStatus, toolLoopContext);
+      const finalizedAt = this.finalizeTurn(
+        request,
+        epoch,
+        outcome,
+        assistantText,
+        abortReason,
+        failureNotice,
+        timing.lastResponseStatus,
+        toolLoopContext,
+        {
+          routeSwitches,
+          finalModelId: finalRouteModelId,
+          attemptedDomains,
+          attemptedRevisionIds,
+        },
+      );
       if (!finalizedAt) {
         this.options.hub.clearDeltas(this.conversationId, request.id);
       } else if (this.options.db.open) {
@@ -2206,6 +2736,82 @@ export class ConversationRunner {
     };
   }
 
+  private resolveTextDeliveryFastFinishCandidate(
+    requestId: string,
+    epoch: number,
+    toolCallId: string,
+    toolResult: unknown,
+  ): { receiptId: string; toolCallId: string } | null {
+    if (!this.options.db.open) return null;
+    const active = this.holder.current;
+    const textCreation = this.activeTextCreation;
+    if (
+      !active
+      || active.continuation
+      || active.conversationId !== this.conversationId
+      || active.requestId !== requestId
+      || active.executionEpoch !== epoch
+      || !textCreation
+      || !textCreation.fastFinishEligible
+      || textCreation.requestId !== requestId
+      || textCreation.messageId !== active.actionSourceMessageId
+    ) {
+      return null;
+    }
+    if (this.priorWriteToolFailedInTurn) return null;
+    if (this.lastAssistantToolCallCount !== 1) return null;
+    if (
+      this.pendingSteerSources.length > 0
+      || (this.session?.pendingMessageCount ?? 0) > 0
+      || this.session?.agent.hasQueuedMessages()
+    ) {
+      return null;
+    }
+    const liveReq = this.freshRequest(requestId);
+    if (
+      !liveReq
+      || liveReq.owner_id !== active.actorId
+      || liveReq.conversation_id !== this.conversationId
+      || liveReq.state !== "running"
+      || liveReq.execution_epoch !== epoch
+      || liveReq.stop_requested
+      || liveReq.delivery_closed !== 1
+      || liveReq.skill_id !== null
+      || active.actionSourceMessageId !== liveReq.message_id
+    ) {
+      return null;
+    }
+    const details = (toolResult as { details?: unknown } | null)?.details as {
+      receiptId?: unknown;
+      requestId?: unknown;
+      deliveryClosed?: unknown;
+      revisions?: unknown;
+    } | undefined;
+    if (
+      !details
+      || typeof details.receiptId !== "string"
+      || !details.receiptId
+      || details.requestId !== requestId
+      || details.deliveryClosed !== true
+      || !Array.isArray(details.revisions)
+      || details.revisions.length === 0
+    ) {
+      return null;
+    }
+    // 实证核对数据库真实交付表、修订内容与审阅组绑定均完整有效，才允许提前收尾。
+    const verified = inspectTextDeliveryStatus(
+      this.options.db,
+      { ownerId: active.actorId, conversationId: this.conversationId },
+      requestId,
+      details.receiptId,
+    );
+    if (!verified) return null;
+    return {
+      receiptId: verified.receiptId,
+      toolCallId,
+    };
+  }
+
   private syncSubtitleMemoryWithVisibility(
     ownerId: string,
     workId: string,
@@ -2240,6 +2846,12 @@ export class ConversationRunner {
     failureNotice: string | null = null,
     responseStatus: number | null = null,
     toolLoopContext: ToolLoopAbortContext | null = null,
+    routingSummary?: {
+      routeSwitches: readonly FailoverSwitchRecord[];
+      finalModelId: string | null;
+      attemptedDomains: ReadonlySet<string>;
+      attemptedRevisionIds: ReadonlySet<string>;
+    },
   ): string | undefined {
     if (!this.options.db.open) return undefined;
     const now = this.options.clock();
@@ -2255,11 +2867,37 @@ export class ConversationRunner {
       finishContinuationTurn(this.options.db, now, request.id, outcome, abortReason ?? undefined);
       recheckContinuationsAfterRequestTerminal(this.options.db, now, this.conversationId, request.owner_id, request.id);
       const baseNotice = failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason, responseStatus, toolLoopContext) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
-      const notice = baseNotice === PROVIDER_BALANCE_EXHAUSTED_NOTICE
-        ? formatBalanceExhaustedNotice(this.options.db, fresh.model_binding_json)
+      const switches = routingSummary?.routeSwitches ?? [];
+      const recommendContext: RecommendationContext = {
+        ownerId: request.owner_id,
+        now,
+        ...(routingSummary && (routingSummary.attemptedDomains.size > 1 || baseNotice === PROVIDER_BALANCE_EXHAUSTED_NOTICE)
+          ? { excludedDomains: routingSummary.attemptedDomains }
+          : {}),
+        ...(routingSummary && routingSummary.attemptedRevisionIds.size > 0
+          ? { excludedRevisionIds: routingSummary.attemptedRevisionIds }
+          : {}),
+      };
+      let notice = baseNotice === PROVIDER_BALANCE_EXHAUSTED_NOTICE
+        ? formatBalanceExhaustedNotice(this.options.db, fresh.model_binding_json, recommendContext)
         : (baseNotice === RATE_LIMITED_NOTICE || baseNotice === FREE_TIER_OR_QUOTA_429_NOTICE)
-          ? formatRateLimitedRecoveryNotice(this.options.db, fresh.model_binding_json, baseNotice)
+          ? formatRateLimitedRecoveryNotice(this.options.db, fresh.model_binding_json, baseNotice, recommendContext)
           : baseNotice;
+      if (outcome === "completed" && switches.length > 0 && routingSummary?.finalModelId) {
+        const switchDisclosure = formatCompletedFailoverNotice({
+          finalModelId: routingSummary.finalModelId,
+          switches,
+        });
+        if (switchDisclosure) {
+          notice = notice ? `${switchDisclosure}${notice}` : switchDisclosure;
+        }
+      } else if (outcome === "failed" && switches.length > 0 && notice) {
+        const hadProviderFailover = switches.some(sw => sw.kind === "provider_failover");
+        const prefix = hadProviderFailover
+          ? "已自动尝试其他可用异域文本线路均未成功。"
+          : "已自动避开冷却中的默认线路，但改用的备选线路也未成功。";
+        notice = `${prefix}${notice}`;
+      }
       if (notice) {
         insertMessage(this.options.db, now, {
           id: `ntc-${request.id.slice(4)}`, conversationId: this.conversationId, ownerId: request.owner_id,
@@ -2305,9 +2943,11 @@ export class ConversationRunner {
         accepted = true;
         this.subtitleFastFinish = null;
         this.renderFastFinish = null;
-        // 捷径收窄轮一旦受理中途插话，立刻恢复普通活动工具集，确保 Pi prepareNextTurn 向模型声明完整能力。
-        if (this.activeShortcut) {
+        this.textDeliveryFastFinish = null;
+        // 捷径或纯文字受限轮一旦受理中途插话，立刻恢复普通活动工具集，确保 Pi prepareNextTurn 向模型声明完整能力。
+        if (this.activeShortcut || this.activeTextCreation) {
           this.activeShortcut = null;
+          this.activeTextCreation = null;
           this.restoreNormalTools();
         }
         return "applied";
@@ -2364,19 +3004,35 @@ export class ConversationRunner {
 }
 
 // 零输出且零工具调用的瞬时上游失败后，将本轮追加的 user -> assistant(error) 分支回卷到 prompt 前的叶节点。
-async function rewindPreOutputAttempt(session: AgentSession, leafBeforePrompt: string | null): Promise<void> {
-  if (session.isStreaming || session.isCompacting) return;
+async function rewindPreOutputAttempt(session: AgentSession, leafBeforePrompt: string | null): Promise<boolean> {
+  if (session.isStreaming || session.isCompacting) return false;
   const branch = session.sessionManager.getBranch();
   const startIdx = leafBeforePrompt === null
     ? 0
     : branch.findIndex(entry => entry.id === leafBeforePrompt) + 1;
-  if (leafBeforePrompt !== null && startIdx === 0) return;
-  const addedUser = branch.slice(startIdx).find(entry =>
+  if (leafBeforePrompt !== null && startIdx === 0) return false;
+  const delta = branch.slice(startIdx);
+  if (delta.length === 0) {
+    return session.sessionManager.getLeafId() === leafBeforePrompt;
+  }
+  const addedUser = delta.find(entry =>
     (entry.type === "message" && entry.message.role === "user")
     || (entry.type === "custom_message" && entry.customType === "frame_continuation"),
   );
-  if (!addedUser) return;
-  await session.navigateTree(addedUser.id);
+  if (!addedUser) {
+    // 前次失败尝试已完成回卷（或尚未写入本轮用户消息）：navigateTree(addedUser) 会停在 user 的父节点
+    // （首次会话含 Pi 声明的 system 节点），随后候选切换/回滚或冷却规避仅追加 model_change / thinking_level_change；
+    // 确认无任何 user/assistant/toolResult 等对话或压缩节点且内存消息与投影一致，即可安全继续尝试后续异域候选。
+    const isPreAttemptMetaOnly = delta.every(
+      entry => entry.type === "model_change"
+        || entry.type === "thinking_level_change"
+        || (entry.type === "message" && entry.message.role === "system"),
+    );
+    if (!isPreAttemptMetaOnly) return false;
+    return session.agent.state.messages.length === session.sessionManager.buildSessionProjection().messages.length;
+  }
+  const result = await session.navigateTree(addedUser.id);
+  return !result.cancelled && !result.aborted;
 }
 
 // 工具续轮中某次模型调用在零输出、零新工具调用时失败（如 MALFORMED_FUNCTION_CALL / 流中断 / 503）：
@@ -2519,11 +3175,15 @@ const NETWORK_INTERRUPTED_NOTICE =
  * 仅针对余额不足固定脱敏通知，按本次请求冻结的 model_binding_json 与当前有效文本投影安全追加独立尾句「可改用「MODEL_ID」。」；
  * 无法安全确认或查询异常时原样保留固定报错，绝不影响故障降级与请求收尾清理。
  */
-export function formatBalanceExhaustedNotice(db: AgentDatabase, modelBindingJson: string | null): string {
+export function formatBalanceExhaustedNotice(
+  db: AgentDatabase,
+  modelBindingJson: string | null,
+  context?: RecommendationContext,
+): string {
   if (!modelBindingJson) return PROVIDER_BALANCE_EXHAUSTED_NOTICE;
   try {
     const binding = JSON.parse(modelBindingJson) as ModelBinding;
-    const recommended = recommendCrossProviderTextModel(db, binding);
+    const recommended = recommendCrossProviderTextModel(db, binding, context);
     if (!recommended) return PROVIDER_BALANCE_EXHAUSTED_NOTICE;
     return `${PROVIDER_BALANCE_EXHAUSTED_NOTICE}可改用「${recommended}」。`;
   } catch {
@@ -2539,13 +3199,14 @@ export function formatRateLimitedRecoveryNotice(
   db: AgentDatabase,
   modelBindingJson: string | null,
   baseNotice: string,
+  context?: RecommendationContext,
 ): string {
   if (!modelBindingJson || (baseNotice !== RATE_LIMITED_NOTICE && baseNotice !== FREE_TIER_OR_QUOTA_429_NOTICE)) {
     return baseNotice;
   }
   try {
     const binding = JSON.parse(modelBindingJson) as ModelBinding;
-    const recommended = recommendRateLimitFallbackTextModel(db, binding);
+    const recommended = recommendRateLimitFallbackTextModel(db, binding, context);
     if (!recommended) return baseNotice;
     return `${baseNotice}备选模型「${recommended}」。`;
   } catch {

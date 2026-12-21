@@ -418,7 +418,8 @@ describe("Model Pool Settings, Progressive Disclosure ProposalCard & Composer De
     await userEvent.click(screen.getByRole("tab", { name: /配音模型/ }));
     const pool = within(await screen.findByRole("article", { name: "配音模型池" }));
     expect(screen.getByText("新制作提案默认预选，可按次更换")).toBeVisible();
-    expect(pool.getByText("2 个已选 · 2 个可用")).toBeVisible();
+    expect(pool.getByText("2 个已选 · 2 个已配置（未验证调用）")).toBeVisible();
+    expect(pool.queryByText(/个可用/)).toBeNull();
     expect(screen.getByText("Edge 免费配音")).toBeVisible();
     expect(pool.getAllByText("默认")).toHaveLength(1);
     expect(pool.getByRole("group", { name: /Speech 2.8 Turbo/ })).toHaveTextContent("默认");

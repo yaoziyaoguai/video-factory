@@ -178,7 +178,7 @@ export function ModelConnectionsPanel({
   const edge = bootstrap?.models.find(item => item.kind === "speech" && item.binding.providerId === "edge-tts" && item.availability === "configured");
   const edgeSpeechEntry = kind === "speech" ? edge : undefined;
   const edgeDefault = !current && edgeSpeechEntry?.isDefault;
-  const hasUsableDefault = current ? !reasonFor(current.connection, current.model) : edgeDefault;
+  const hasConfiguredDefault = current ? !reasonFor(current.connection, current.model) : edgeDefault;
   const pickConnection = kindConnections.find(item => item.id === pickConnectionId)
     ?? kindConnections.find(item => item.id === current?.connection.id) ?? kindConnections[0];
 
@@ -387,7 +387,7 @@ export function ModelConnectionsPanel({
   }) : [];
   const results = entries.filter(({ entry, model, reason }) => (showAll || !reason)
     && (!query || [entry.name, entry.id, model?.name].some(value => value?.toLowerCase().includes(query))));
-  const readyCount = pool.filter(({ connection, model }) => !reasonFor(connection, model)).length + (edgeSpeechEntry ? 1 : 0);
+  const configuredCount = pool.filter(({ connection, model }) => !reasonFor(connection, model)).length + (edgeSpeechEntry ? 1 : 0);
   const editConnection = (button: HTMLButtonElement, connection: ProviderConnection | null) =>
     openEditor(button, { mode: "connection", connectionId: connection?.id ?? null, modelId: null });
   const directoryButton = (connection: ProviderConnection) => {
@@ -490,7 +490,7 @@ export function ModelConnectionsPanel({
       {settings && <article className="agent-current-model" aria-labelledby="model-pool-title">
         <div className="agent-models-heading">
           <h2 id="model-pool-title">{poolName}</h2>
-          <span className="agent-model-count">{pool.length + (edgeSpeechEntry ? 1 : 0)} 个已选 · {readyCount} 个可用</span>
+          <span className="agent-model-count">{pool.length + (edgeSpeechEntry ? 1 : 0)} 个已选 · {configuredCount} 个已配置{configuredCount > 0 ? "（未验证调用）" : ""}</span>
           <button type="button" className="agent-primary-button" disabled={actionsDisabled}
             aria-expanded={directoryOpen} aria-controls={directoryOpen ? "model-directory" : undefined}
             onClick={event => pickConnection ? showDirectory(event.currentTarget, pickConnection, false) : editConnection(event.currentTarget, null)}>
@@ -525,8 +525,8 @@ export function ModelConnectionsPanel({
           </div>
         </div>}
         {pool.filter(item => item !== current).map(({ connection, model }) => savedRow(connection, model))}
-        {kind === "text" ? <p>{hasUsableDefault && "默认模型用于新的请求和方案。"}在对话中直接点名型号和任务，即可临时切换。</p>
-          : hasUsableDefault && <p>新制作提案默认预选，可按次更换</p>}
+        {kind === "text" ? <p>{hasConfiguredDefault && "默认模型用于新的请求和方案。"}在对话中直接点名型号和任务，即可临时切换。</p>
+          : hasConfiguredDefault && <p>新制作提案默认预选，可按次更换</p>}
       </article>}
 
       {directoryOpen && pickConnection && <section ref={directoryPanel} id="model-directory" className="agent-directory" aria-label={`${pickConnection.name} 型号目录`}
@@ -547,7 +547,7 @@ export function ModelConnectionsPanel({
         {searching && <>
           <div className="agent-directory-filters">
             <input type="search" aria-label="搜索型号" ref={searchField} value={modelSearch} onChange={event => setModelSearch(event.target.value)} placeholder="搜索型号名称或 ID" />
-            <label><input type="checkbox" checked={showAll} onChange={event => setShowAll(event.target.checked)} />显示全部（含不可用）</label>
+            <label><input type="checkbox" checked={showAll} onChange={event => setShowAll(event.target.checked)} />显示全部（含不可选）</label>
           </div>
           {listing && <p className="agent-config-note" role="status">
             命中 {results.length} 个 · 共 {entries.length} 个 · {new Date(listing.syncedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 读取{listing.hasMore && " · 厂商目录还有后续分页"}

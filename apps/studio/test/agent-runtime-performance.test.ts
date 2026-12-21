@@ -8,7 +8,9 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fauxAssistantMessage, fauxToolCall, parseStreamingJson, type FauxResponseStep } from "@earendil-works/pi-ai";
 import type Database from "better-sqlite3";
-import { ArtifactDraftStream } from "../src/server/agent/artifact-drafts.js";
+import { ArtifactDraftStream, projectDraftItems } from "../src/server/agent/artifact-drafts.js";
+import { DELIVER_TEXT_DRAFT_TOOL_NAME } from "../src/server/agent/text-creation-domain.js";
+import { validatorFor } from "../src/server/agent/validate.js";
 import { imagesForUploads } from "../src/server/agent/conversation-uploads.js";
 import { HistoryImageCache, isVerifiedProjectedImage, readModelImage, resizeImageForModel } from "../src/server/agent/image-projection.js";
 import type { ProductionBlobs } from "../src/server/agent/production-blobs.js";
@@ -61,6 +63,160 @@ test("ISS-14 八千字流式脚本在 200ms 窗口内合并解析，完稿和清
   stream.close(); t.mock.timers.tick(200);
   assert.equal(frames.at(-1)?.state, "cleared");
   t.diagnostic(JSON.stringify({ deltaCount: Math.ceil(raw.length / 4), parseCount: times.length, times }));
+});
+
+test("S23 ArtifactDraftStream 兼容 deliver_text_draft 扁平与 deliver_artifacts 嵌套结构，并覆盖节流、结束、中止、失败恢复与失效清除", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const validateDraft = validatorFor("ArtifactDraft");
+
+  // 1) 静态投影等价性：deliver_text_draft（items[].text/sections/narrationText）与 deliver_artifacts（items[].content.*）输出一致，半成品段落安全跳过
+  const flatProjected = projectDraftItems({
+    newWorkTitle: "咖啡手冲",
+    items: [
+      {
+        title: "分镜脚本",
+        kind: "script",
+        text: "总述说明",
+        sections: [
+          { id: "s1", title: "镜 1", text: "热水沿中心慢注。" },
+          { id: "s2", title: "镜 2" }, // 流式半成品缺 text，安全跳过不抛错
+        ],
+        narrationText: "九十度热水沿中心画圈。",
+      },
+      { title: "未知类型", kind: "video", text: "不应冒充合法类型" },
+    ],
+  });
+  const nestedProjected = projectDraftItems({
+    items: [
+      {
+        mode: "create",
+        title: "分镜脚本",
+        kind: "script",
+        content: {
+          format: "markdown",
+          text: "总述说明",
+          sections: [
+            { id: "s1", title: "镜 1", text: "热水沿中心慢注。" },
+            { id: "s2", title: "镜 2" },
+          ],
+          narrationText: "九十度热水沿中心画圈。",
+        },
+      },
+      { mode: "create", title: "未知类型", kind: "video", content: { format: "markdown", text: "不应冒充合法类型" } },
+    ],
+  });
+  assert.deepEqual(flatProjected, nestedProjected);
+  assert.equal(flatProjected[0]!.text, "总述说明\n\n## 镜 1\n\n热水沿中心慢注。\n\n## 旁白原文\n\n九十度热水沿中心画圈。");
+  assert.equal(flatProjected[1]!.kind, null);
+
+  // 2) deliver_text_draft 200ms 节流预览 + tool_execution_end 即时清除（不提前当作正式交付）
+  const times: number[] = [];
+  const frames: ArtifactDraft[] = [];
+  let now = 0;
+  const stream = new ArtifactDraftStream("req-text-draft", draft => frames.push(draft), raw => { times.push(now); return parseStreamingJson(raw); });
+  const tool = fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, {}, { id: "tc-text-1" });
+  const partial = fauxAssistantMessage(tool);
+  const fullArgs = {
+    newWorkTitle: "雨天短片",
+    items: [{
+      title: "口播脚本",
+      kind: "script",
+      text: "雨".repeat(2000),
+      sections: [{ id: "sec1", title: "开场", text: "雨滴砸在车把上。" }],
+      narrationText: "雨滴砸在车把上，整条街只剩轮胎切开积水的声音。",
+    }],
+  };
+  const raw = JSON.stringify(fullArgs);
+  for (let i = 0; i < raw.length; i += 8) {
+    stream.accept({ type: "message_update", message: partial, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, partial, delta: raw.slice(i, i + 8) } });
+    now += 2;
+    t.mock.timers.tick(2);
+  }
+  assert.ok(frames.some(frame => frame.state === "streaming"), "节流窗口内应已发出流式草稿预览");
+  assert.ok(times.length > 0 && times.every((at, idx) => idx === 0 || at - times[idx - 1]! >= 200), "节流间隔必须保持 >=200ms");
+  stream.accept({ type: "message_update", message: partial, assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, partial, toolCall: { ...tool, arguments: fullArgs } } });
+  const lastStreaming = frames.at(-1)!;
+  assert.equal(lastStreaming.state, "streaming");
+  assert.match(lastStreaming.items[0]!.text, /## 开场\n\n雨滴砸在车把上。/);
+  assert.match(lastStreaming.items[0]!.text, /## 旁白原文\n\n雨滴砸在车把上/);
+  // 工具执行结束（含成功或失败）必须清除对应草稿且不再触发迟到帧
+  stream.accept({ type: "tool_execution_end", toolCallId: "tc-text-1", toolName: DELIVER_TEXT_DRAFT_TOOL_NAME, result: { content: [], details: undefined }, isError: false });
+  assert.equal(frames.at(-1)?.state, "cleared");
+  assert.deepEqual(frames.at(-1)?.items, []);
+  const countAfterEnd = frames.length;
+  t.mock.timers.tick(400);
+  assert.equal(frames.length, countAfterEnd, "tool_execution_end 清除后不得有迟到预览帧");
+  for (const frame of frames) assert.equal(validateDraft(frame).ok, true);
+
+  // 3) 中止 / 报错 / 截断（未触发 tool_execution_end）必须在 message_end/error 立即清理并取消定时器
+  const abortFrames: ArtifactDraft[] = [];
+  const abortStream = new ArtifactDraftStream("req-text-abort", draft => abortFrames.push(draft));
+  const abortTool = fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, {}, { id: "tc-abort" });
+  const abortPartial = fauxAssistantMessage(abortTool);
+  abortStream.accept({
+    type: "message_update",
+    message: abortPartial,
+    assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, partial: abortPartial, delta: '{"items":[{"title":"半截草稿","kind":"script","text":"刚写了一半' },
+  });
+  t.mock.timers.tick(200);
+  assert.equal(abortFrames.at(-1)?.state, "streaming");
+  // 再塞一段 delta（挂起新 200ms 定时器），随后流因 aborted 结束
+  abortStream.accept({
+    type: "message_update",
+    message: abortPartial,
+    assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, partial: abortPartial, delta: '还没写完' },
+  });
+  abortStream.accept({ type: "message_end", message: { ...abortPartial, stopReason: "aborted" } });
+  assert.equal(abortFrames.at(-1)?.state, "cleared", "aborted 结束必须立刻清除草稿");
+  const afterAbortCount = abortFrames.length;
+  t.mock.timers.tick(500);
+  assert.equal(abortFrames.length, afterAbortCount, "aborted 后挂起定时器不得泄漏迟到帧");
+
+  // 4) 失败后同回合恢复（新 message_start）切换新 draftId，message_update(error) 清理未完草稿，close() 后彻底失效
+  const recFrames: ArtifactDraft[] = [];
+  const recStream = new ArtifactDraftStream("req-text-recover", draft => recFrames.push(draft));
+  const badTool = fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, { items: [{ title: "错误草稿", kind: "script", text: "初次尝试" }] }, { id: "tc-bad" });
+  const badPartial = fauxAssistantMessage(badTool);
+  recStream.accept({ type: "message_start", message: badPartial });
+  recStream.accept({ type: "message_update", message: badPartial, assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, partial: badPartial, toolCall: badTool } });
+  const firstDraftId = recFrames.at(-1)!.draftId;
+  recStream.accept({ type: "tool_execution_end", toolCallId: "tc-bad", toolName: DELIVER_TEXT_DRAFT_TOOL_NAME, result: { content: [], details: undefined }, isError: true });
+  assert.equal(recFrames.at(-1)?.state, "cleared");
+  assert.equal(recFrames.at(-1)?.draftId, firstDraftId);
+
+  // 同线路重试中若先发半截草稿后收到流式 error，必须立刻清除且无重复 cleared
+  const errTool = fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, {}, { id: "tc-err" });
+  const errPartial = fauxAssistantMessage(errTool);
+  recStream.accept({ type: "message_start", message: errPartial });
+  recStream.accept({
+    type: "message_update",
+    message: errPartial,
+    assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, partial: errPartial, delta: '{"items":[{"title":"断流稿","kind":"script","text":"半截' },
+  });
+  t.mock.timers.tick(200);
+  const errDraftId = recFrames.at(-1)!.draftId;
+  assert.notEqual(errDraftId, firstDraftId);
+  assert.equal(recFrames.at(-1)?.state, "streaming");
+  recStream.accept({ type: "message_update", message: errPartial, assistantMessageEvent: { type: "error", reason: "error", error: { ...errPartial, stopReason: "error" } } });
+  assert.equal(recFrames.at(-1)?.state, "cleared");
+  assert.equal(recFrames.at(-1)?.draftId, errDraftId);
+  const countAfterErr = recFrames.length;
+  recStream.accept({ type: "message_end", message: { ...errPartial, stopReason: "error" } });
+  assert.equal(recFrames.length, countAfterErr, "error 已清除后 message_end 不得重复发送 cleared");
+
+  const okTool = fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, { items: [{ title: "修正草稿", kind: "script", text: "二次重试" }] }, { id: "tc-ok" });
+  const okPartial = fauxAssistantMessage(okTool);
+  recStream.accept({ type: "message_start", message: okPartial });
+  recStream.accept({ type: "message_update", message: okPartial, assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: okPartial } });
+  recStream.close();
+  assert.equal(recFrames.at(-1)?.state, "cleared");
+  assert.notEqual(recFrames.at(-1)?.draftId, firstDraftId);
+  assert.notEqual(recFrames.at(-1)?.draftId, errDraftId);
+  const afterClose = recFrames.length;
+  recStream.accept({ type: "message_update", message: okPartial, assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, partial: okPartial, toolCall: okTool } });
+  t.mock.timers.tick(500);
+  assert.equal(recFrames.length, afterClose, "close() 后忽略一切迟到事件与定时器");
+  for (const frame of [...abortFrames, ...recFrames]) assert.equal(validateDraft(frame).ok, true);
 });
 
 test("OPT-02 十张不同参考图十次真实 Pi 缩放与逐步历史投影的 CPU 对照", async t => {

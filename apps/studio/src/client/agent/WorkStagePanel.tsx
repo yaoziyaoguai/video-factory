@@ -1813,7 +1813,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
     footerStatusText = workExecution.requestState === "queued"
       ? "已加入队列，等待前面的请求完成。"
       : workExecution.progressLabel
-        ? (/^(?:正在|等待)/.test(workExecution.progressLabel) ? workExecution.progressLabel : `正在${workExecution.progressLabel}`)
+        ? (/^(?:正在|等待|已)/u.test(workExecution.progressLabel.trim()) ? workExecution.progressLabel : `正在${workExecution.progressLabel}`)
         : "正在处理本作品";
   } else if (!groupComplete) {
     footerStatusText = "等待其余内容产出";

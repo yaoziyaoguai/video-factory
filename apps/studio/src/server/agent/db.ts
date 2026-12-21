@@ -1042,6 +1042,38 @@ export const MIGRATIONS: readonly {
     );
     backfillMissingInstructionFacts(db);
   } },
+  { version: 45, statements: [
+    // 默认文本对话跨供应商故障恢复内部状态：
+    // 1) 按用户/真实服务域/有效版本记录短期冷却（不存密钥或正文）；
+    // 2) 冻结单条请求的选型来源、原授权候选池快照与实际切换审计记录（同时派生会话恢复粘性）。
+    `CREATE TABLE text_route_cooldowns(
+      owner_id TEXT NOT NULL,
+      domain_identity TEXT NOT NULL,
+      scope TEXT NOT NULL CHECK(scope IN ('domain', 'version')),
+      effective_version TEXT NOT NULL,
+      connection_id TEXT NOT NULL,
+      domain_revisions_json TEXT NOT NULL,
+      reason TEXT NOT NULL CHECK(reason IN ('rate_limited', 'quota_exceeded', 'balance_exhausted', 'upstream_unavailable')),
+      recorded_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY(owner_id, domain_identity, scope, effective_version)
+    )`,
+    `CREATE INDEX idx_text_route_cooldowns_owner_expires ON text_route_cooldowns(owner_id, expires_at)`,
+    `CREATE TABLE request_text_failover(
+      request_id TEXT PRIMARY KEY REFERENCES requests(id),
+      owner_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL REFERENCES conversations(id),
+      selection_mode TEXT NOT NULL CHECK(selection_mode IN ('default', 'explicit')),
+      failover_eligible INTEGER NOT NULL CHECK(failover_eligible IN (0, 1)),
+      ineligible_reason TEXT,
+      initial_binding_json TEXT NOT NULL,
+      active_binding_json TEXT NOT NULL,
+      authorized_routes_json TEXT NOT NULL,
+      failover_events_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE INDEX idx_request_text_failover_conv_owner ON request_text_failover(conversation_id, owner_id)`,
+  ] },
 ];
 
 const INSTRUCTION_FACTS_BACKFILL_BATCH_SIZE = 200;

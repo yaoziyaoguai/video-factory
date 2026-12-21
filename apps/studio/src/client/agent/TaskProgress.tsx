@@ -5,6 +5,14 @@ import type { EditTaskEntry } from "./useEditSession.js";
 import { resolveUniqueRunningUnknownVideo } from "./work-workbench-model.js";
 import { resolveTerminalRequestIds } from "./workspace-state.js";
 
+// 仅做最小重复前缀防护：服务端进度文案本身已带“正在”或为已发生的状态句（如“已…”）时不再硬拼“正在”。
+function formatActiveProgressLabel(label: string, scope = ""): string {
+  const trimmed = label.trim();
+  if (!trimmed) return scope ? `正在处理${scope}` : "正在处理请求";
+  if (/^(?:正在|已)/u.test(trimmed)) return scope ? `${scope}${trimmed}` : trimmed;
+  return `正在${scope ? `为${scope}` : ""}${trimmed}`;
+}
+
 function elapsed(since: string, now: number): string {
   const seconds = Math.max(0, Math.floor((now - Date.parse(since)) / 1000));
   return `${Math.floor(seconds / 60).toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`;
@@ -99,7 +107,7 @@ export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, 
     : compacting ? "正在整理会话历史"
     : current ? current.phase === "tool_completed" ? `${scope}${current.label}已完成，正在处理下一步`
       : current.phase === "tool_failed" ? `${scope}${current.label}未完成，正在处理结果`
-      : `正在${scope ? `为${scope}` : ""}${current.label}`
+      : formatActiveProgressLabel(current.label, scope)
     : activeRequestId ? "正在处理请求"
     : singleUnknownVideo ? `正在核对第 ${singleUnknownVideo.index}/${singleUnknownVideo.total} 镜（结果未确认）`
     : unknownRuns.length === 1 && runs.length === 1 ? "正在核对原任务"

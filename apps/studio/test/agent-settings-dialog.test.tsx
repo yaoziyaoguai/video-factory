@@ -78,7 +78,8 @@ it("每类一个默认，页面不明文展示 Key，其他型号按连接标注
   expect(screen.getByRole("heading", { name: "型号甲" })).toBeTruthy();
   expect(screen.queryByDisplayValue("synthetic-shared-key")).toBeNull();
   expect(screen.getByRole("heading", { name: "文本模型池" })).toBeVisible();
-  expect(pool().getByText("3 个已选 · 3 个可用")).toBeVisible();
+  expect(pool().getByText("3 个已选 · 3 个已配置（未验证调用）")).toBeVisible();
+  expect(pool().queryByText(/个可用/)).toBeNull();
   expect(pool().getByText(/在对话中直接点名/)).toBeVisible();
   expect(pool().getAllByRole("group")).toHaveLength(3);
   expect(pool().getAllByText("默认")).toHaveLength(1);
@@ -222,7 +223,7 @@ it("不可执行的型号留在池中，显示原因并禁止设为默认", asyn
     ? { ...item, unavailableReason: "请填写型号的上下文窗口和最大输出" } : item);
   routes({ settings }); page();
   await screen.findByText("型号乙");
-  expect(pool().getByText("3 个已选 · 2 个可用")).toBeVisible();
+  expect(pool().getByText("3 个已选 · 2 个已配置（未验证调用）")).toBeVisible();
   expect(rowFor("型号乙 · 我的 OpenAI").getByRole("button", { name: /编辑型号/ })).toBeEnabled();
   const row = screen.getByText("型号乙").closest(".agent-model-row") as HTMLElement;
   expect(within(row).queryByRole("button", { name: /设为默认/ })).toBeNull();
@@ -759,7 +760,7 @@ it("P1-1: 未就绪或已停用的 Flow 连接在视频与音乐页签仍可见�
 
   await userEvent.click(screen.getByRole("tab", { name: /音乐模型/ }));
   expect(screen.queryByText("还没有音乐供应商连接")).toBeNull();
-  expect(pool().getByText("1 个已选 · 0 个可用")).toBeVisible();
+  expect(pool().getByText("1 个已选 · 0 个已配置")).toBeVisible();
   const music = rowFor("Flow Music (Lyria) · 北京 Flow");
   expect(music.getByText(/未就绪.*云端浏览器/)).toBeVisible();
   expect(music.queryByRole("button", { name: /设为默认/ })).toBeNull();
@@ -1097,7 +1098,7 @@ it("未保存凭据、停用和可用连接均可编辑，浏览和切换不批�
   await screen.findByRole("heading", { name: "未设置默认模型" });
   expect(connectionRow("我的 OpenAI").getByText("未配置凭据")).toBeVisible();
   expect(connectionRow("火山引擎").getByText("已停用")).toBeVisible();
-  expect(pool().getByText("3 个已选 · 0 个可用")).toBeVisible();
+  expect(pool().getByText("3 个已选 · 0 个已配置")).toBeVisible();
   expect(pool().queryByText("默认")).toBeNull();
   expect(pool().queryByRole("button", { name: /设为默认/ })).toBeNull();
   const missing = rowFor("型号甲 · 我的 OpenAI");
@@ -1114,7 +1115,7 @@ it("未保存凭据、停用和可用连接均可编辑，浏览和切换不批�
     await userEvent.keyboard("{Escape}");
   }
   await userEvent.click(screen.getByRole("tab", { name: "视频模型" }));
-  expect(pool().getByText("2 个已选 · 1 个可用")).toBeVisible();
+  expect(pool().getByText("2 个已选 · 1 个已配置（未验证调用）")).toBeVisible();
   const disabled = rowFor("视频甲 · 火山引擎");
   expect(disabled.getByText(/已停用/)).toBeVisible();
   expect(disabled.queryByRole("button", { name: /设为默认/ })).toBeNull();

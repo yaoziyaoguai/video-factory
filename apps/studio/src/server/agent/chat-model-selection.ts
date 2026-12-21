@@ -1,20 +1,40 @@
 import type { MessageInput, ModelBinding, ModelEntry, ProviderConnection } from "../../shared/agent/generated/contracts.js";
-import { providerAdapters, textBaseUrl } from "../../shared/agent/provider-capabilities.js";
+import { providerAdapters } from "../../shared/agent/provider-capabilities.js";
 import type { AgentServiceOptions } from "./agent-service.js";
 import { chatModelIntent, isMediaTaskBody, matchingModels, type ModelLabel } from "./chat-model-intent.js";
 import { stmt, type AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { chatDirectoryConnection, freezeChatBinding, reuseChatBinding } from "./provider-connections.js";
 import { readProviderDirectory } from "./provider-directory.js";
-import { directoryChatModels as catalog, findNativeTextModel, resolveThinkingLevel, thinkingCapabilityOf } from "./text-model.js";
-import { canonicalJson } from "./util.js";
+import {
+  activeCooldownForRoute,
+  buildDefaultAcceptanceRouting,
+  httpServiceIdentityOf,
+  isSafeRecommendedModelId,
+  readActiveTextPool,
+  resolveFrozenBindingDomain,
+  type SelectedTextRouting,
+} from "./text-failover.js";
+import { directoryChatModels as catalog } from "./text-model.js";
+
+export { isSafeRecommendedModelId };
 
 type AccountVersion = { revision: number; textRevision: number; sessionVersion: "local" | number | null };
 type Choice = {
   modelId: string; connectionId: string; entryId: string | null;
   verified?: { version: AccountVersion; configurationRevisionId: string };
 };
-type Selected = { binding: ModelBinding | null; reply: string | null };
+type Selected = { binding: ModelBinding | null; reply: string | null; routing?: SelectedTextRouting };
+export interface RecommendationContext {
+  ownerId?: string;
+  now?: string;
+  excludedDomains?: ReadonlySet<string>;
+  excludedRevisionIds?: ReadonlySet<string>;
+}
+
+function explicitRouting(reason: string): SelectedTextRouting {
+  return { selectionMode: "explicit", failoverEligible: false, ineligibleReason: reason, authorizedRoutes: [] };
+}
 export type AccountCheck = {
   connectionId: string;
   version: AccountVersion;
@@ -94,19 +114,6 @@ function savedConnections(db: AgentDatabase): SavedConnection[] {
       AND typeof(json_extract(c.configuration_json,'$.apiKey'))='text'
       AND length(trim(json_extract(c.configuration_json,'$.apiKey')))>0) AS enabled
     FROM provider_connections c ORDER BY c.rowid`).all() as SavedConnection[];
-}
-
-// 仅接受真实 HTTP(S) 服务域（含非默认端口）；非法 URL、非 http(s) 协议或空 host 返回 null。
-function httpServiceIdentityOf(baseUrl: string | null | undefined): string | null {
-  if (!baseUrl) return null;
-  try {
-    const parsed = new URL(baseUrl);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    const host = parsed.host.toLowerCase();
-    return host ? `host:${host}` : null;
-  } catch {
-    return null;
-  }
 }
 
 // 泛指“换供应商”时按真实 HTTP 服务域（含非默认端口）区分供应商：
@@ -350,171 +357,36 @@ function savedLabels(db: AgentDatabase): SavedLabel[] {
     LEFT JOIN text_model_entries e ON e.id=json_extract(m.value,'$.id')`).all() as SavedLabel[];
 }
 
-// 推荐给余额不足系统通知的 MODEL_ID 严格白名单：
-// 仅允许 ASCII 字母数字起始、后续字母数字与 ._-、总长 <= 80 且不以句点结尾；
-// 明确剔除疑似密钥/令牌、内部配置 ID、域名样式与敏感词，绝不外泄凭据/URL/别名。
-const SAFE_RECOMMENDED_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
-const SUSPICIOUS_RECOMMENDED_MODEL_RE = new RegExp(
-  [
-    "^(?:cfg|conn|provider|enc)[-_]",
-    "^(?:sk|pk|rk|ak|aklt|api|key|tok|token|secret|bearer|passwd|password|auth|cred|credential|ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[baprs]|hf|r8|gsk|pplx|csk)[-_]",
-    "^(?:AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|eyJ[A-Za-z0-9_-]{10,})",
-    "(?:api[_-]?key|secret|token|password|passwd|bearer|private[_-]?key|access[_-]?key)",
-    "^(?:https?|www)\\.",
-    "\\.(?:com|cn|net|org|io|gov|edu|local|internal|test)$",
-    "^[0-9a-f]{32,}$",
-  ].join("|"),
-  "i",
-);
-
-export function isSafeRecommendedModelId(modelId: unknown): modelId is string {
-  if (typeof modelId !== "string") return false;
-  if (!SAFE_RECOMMENDED_MODEL_ID_RE.test(modelId)) return false;
-  if (modelId.endsWith(".")) return false;
-  if (SUSPICIOUS_RECOMMENDED_MODEL_RE.test(modelId)) return false;
-  return true;
-}
-
-interface ProjectedTextVersionRow {
-  entryId: string;
-  entryName: string;
-  versionId: string;
-  bindingFormat: 1 | 2;
-  bindingJson: string;
-  configurationJson: string;
-  hasKey: number;
-}
-
 /**
- * 依据本次请求冻结的 model_binding_json（configurationRevisionId）与当前有效文本投影视图，
+ * 依据本次请求冻结的 model_binding_json（configurationRevisionId）与统一有效文本线路池（与冷却选路同源），
  * 在无需管理员权限、绝不读取或解密 apiKey 的前提下，推导可安全切换的备选文本型号：
  * - excludeSameProviderDomain=true（余额不足）：严格排除同一真实 HTTP 服务域下的所有型号；
- * - excludeSameProviderDomain=false（429 限流/免费层配额）：排除当前失败型号，优先其他真实 HTTP 服务域，其次同域其他可用型号。
- * 无法安全确认旧冻结归属、无满足条件的可用模型、存在同型号歧义或未通过白名单时一律返回 null。
+ * - excludeSameProviderDomain=false（429 限流/免费层配额）：排除当前失败型号，优先其他真实 HTTP 服务域，其次同域其他可用型号；
+ * - 同源过滤本回合已失败域/版本与当前处于短期冷却中的线路，防止失败建议绕回故障线路。
  */
 function recommendAlternativeTextModel(
   db: AgentDatabase,
   frozenBinding: ModelBinding | null | undefined,
-  options: { excludeSameProviderDomain: boolean },
+  options: { excludeSameProviderDomain: boolean; context?: RecommendationContext },
 ): string | null {
-  if (!frozenBinding
-    || typeof frozenBinding.configurationRevisionId !== "string" || !frozenBinding.configurationRevisionId
-    || typeof frozenBinding.providerId !== "string" || !frozenBinding.providerId
-    || typeof frozenBinding.connectionId !== "string" || !frozenBinding.connectionId
-    || typeof frozenBinding.modelId !== "string" || !frozenBinding.modelId) {
-    return null;
-  }
+  const failedIdentity = resolveFrozenBindingDomain(db, frozenBinding);
+  if (!failedIdentity || !frozenBinding) return null;
 
-  const hasConnections = Boolean(stmt(db, "SELECT 1 FROM provider_connection_settings WHERE id=1").get());
-  if (!hasConnections) return null;
-  const settings = stmt(db, "SELECT default_entry_id AS defaultEntryId FROM text_model_settings WHERE id=1").get() as
-    { defaultEntryId: string | null } | undefined;
-  if (!settings) return null;
+  const pool = readActiveTextPool(db);
+  const active = pool.routes;
+  const nonTextLabels = pool.nonTextLabels;
+  if (!active.length) return null;
 
-  // 1) 从不可变冻结版本表确认本次失败请求的真实 HTTP 服务域（绝不读 api_key，不从当前默认或历史猜测）。
-  const frozenVersion = stmt(db, `SELECT binding_json AS bindingJson, configuration_json AS configurationJson
-    FROM text_model_versions WHERE configuration_revision_id=?`)
-    .get(frozenBinding.configurationRevisionId) as { bindingJson: string; configurationJson: string } | undefined;
-  if (!frozenVersion || frozenVersion.bindingJson !== canonicalJson(frozenBinding)) return null;
-
-  let frozenBaseUrl: string | null = null;
-  try {
-    const frozenExec = JSON.parse(frozenVersion.configurationJson) as { baseUrl?: unknown; modelId?: unknown };
-    if (frozenExec.modelId !== frozenBinding.modelId || typeof frozenExec.baseUrl !== "string") return null;
-    frozenBaseUrl = frozenExec.baseUrl;
-  } catch {
-    return null;
-  }
-  const failedIdentity = httpServiceIdentityOf(frozenBaseUrl);
-  if (!failedIdentity) return null;
-
-  // 2) 结合当前已启用连接、已启用文本条目与真实有效投影版本，构建可靠的激活文本列表（保持稳定投影顺序）。
-  const connections = savedConnections(db);
-  const labels = savedLabels(db);
-  const connById = new Map(connections.map(conn => [conn.connectionId, conn]));
-  const textLabelsByEntryId = new Map<string, SavedLabel>();
-  const duplicateEntryIds = new Set<string>();
-  const nonTextLabels: ModelLabel[] = [];
-  for (const label of labels) {
-    if (label.kind !== "text") {
-      nonTextLabels.push(label);
-      continue;
+  const { context } = options;
+  const isAvailable = (cand: typeof active[number]): boolean => {
+    if (context?.excludedRevisionIds?.has(cand.configurationRevisionId)) return false;
+    if (context?.ownerId && context.now && activeCooldownForRoute(db, context.ownerId, cand, active, context.now) !== null) {
+      return false;
     }
-    if (textLabelsByEntryId.has(label.entryId)) {
-      duplicateEntryIds.add(label.entryId);
-    } else {
-      textLabelsByEntryId.set(label.entryId, label);
-    }
-  }
+    return true;
+  };
 
-  const projectedRows = stmt(db, `SELECT e.id AS entryId, e.name AS entryName,
-    e.current_configuration_revision_id AS versionId,
-    v.binding_format AS bindingFormat, v.binding_json AS bindingJson,
-    v.configuration_json AS configurationJson,
-    (typeof(v.api_key)='text' AND length(trim(v.api_key))>0) AS hasKey
-    FROM text_model_entries e
-    JOIN text_model_versions v ON v.configuration_revision_id = e.current_configuration_revision_id
-    ORDER BY e.created_at ASC, e.id ASC`).all() as ProjectedTextVersionRow[];
-
-  const active: Array<{ entryId: string; modelId: string; name: string; providerIdentity: string }> = [];
-  for (const row of projectedRows) {
-    if (row.hasKey !== 1 || duplicateEntryIds.has(row.entryId)) continue;
-    const label = textLabelsByEntryId.get(row.entryId);
-    if (!label || !label.enabled || label.version !== row.versionId) continue;
-    const conn = connById.get(label.connectionId);
-    if (!conn || !conn.enabled) continue;
-    const textApi = providerAdapters[conn.protocol]?.textApi;
-    if (!textApi) continue;
-    if (typeof label.contextWindowTokens !== "number" || label.contextWindowTokens <= 0
-      || typeof label.maxOutputTokens !== "number" || label.maxOutputTokens <= 0) continue;
-
-    let binding: ModelBinding;
-    let execution: {
-      protocol?: unknown;
-      baseUrl?: unknown;
-      modelId?: unknown;
-      contextWindowTokens?: unknown;
-      maxOutputTokens?: unknown;
-    };
-    try {
-      binding = JSON.parse(row.bindingJson) as ModelBinding;
-      execution = JSON.parse(row.configurationJson) as typeof execution;
-    } catch {
-      continue;
-    }
-    if (binding.configurationRevisionId !== row.versionId || binding.modelId !== label.modelId) continue;
-    if (execution.modelId !== label.modelId || execution.protocol !== textApi) continue;
-    if (execution.protocol !== "openai-responses"
-      && (row.bindingFormat === 1
-        || (execution.protocol !== "anthropic-messages" && execution.protocol !== "openai-completions"))) {
-      continue;
-    }
-    if (typeof execution.contextWindowTokens !== "number" || execution.contextWindowTokens <= 0
-      || typeof execution.maxOutputTokens !== "number" || execution.maxOutputTokens <= 0) {
-      continue;
-    }
-    const effectiveUrl = label.modelBaseUrl ?? conn.baseUrl;
-    if (!effectiveUrl || typeof execution.baseUrl !== "string") continue;
-    if (execution.baseUrl !== textBaseUrl(conn.protocol, effectiveUrl)) continue;
-
-    const known = findNativeTextModel(textApi, label.modelId, execution.baseUrl);
-    if (conn.protocol === "openai" && !known) continue;
-    const capability = thinkingCapabilityOf(known);
-    const level = resolveThinkingLevel(known, label.thinkingLevel as Parameters<typeof resolveThinkingLevel>[1]);
-    if (capability && !capability.levels.includes(level)) continue;
-
-    const identity = providerIdentityOf({ connectionId: conn.connectionId, baseUrl: execution.baseUrl }, conn.connectionId);
-    if (!identity.startsWith("host:")) continue;
-
-    active.push({
-      entryId: row.entryId,
-      modelId: label.modelId,
-      name: row.entryName || label.name,
-      providerIdentity: identity,
-    });
-  }
-
-  // 3) 仅保留通过白名单、且可凭 MODEL_ID 唯一选中的候选。
+  // 仅保留通过白名单、且可凭 MODEL_ID 唯一选中的候选。
   const safeUnique = (cand: { modelId: string }): boolean =>
     isSafeRecommendedModelId(cand.modelId)
     && active.filter(item => item.modelId === cand.modelId).length === 1
@@ -523,42 +395,49 @@ function recommendAlternativeTextModel(
 
   const pickPreferred = (candidates: typeof active): string | null => {
     if (!candidates.length) return null;
-    if (settings.defaultEntryId) {
-      const preferred = candidates.find(item => item.entryId === settings.defaultEntryId);
+    if (pool.defaultEntryId) {
+      const preferred = candidates.find(item => item.entryId === pool.defaultEntryId);
       if (preferred) return preferred.modelId;
     }
     return candidates[0]!.modelId;
   };
 
+  const excludedDomains = new Set<string>([failedIdentity, ...(context?.excludedDomains ?? [])]);
   // 优先其他真实 HTTP 服务域的可用型号。
-  const crossDomain = active.filter(cand => cand.providerIdentity !== failedIdentity && safeUnique(cand));
+  const crossDomain = active.filter(
+    cand => !excludedDomains.has(cand.domainIdentity) && isAvailable(cand) && safeUnique(cand),
+  );
   if (crossDomain.length > 0 || options.excludeSameProviderDomain) {
     return pickPreferred(crossDomain);
   }
 
-  // 仅限 429 场景且无其他服务域可用时，退而推荐同服务域下不同于失败型号的唯一可用型号。
+  // 多域已尝试且均失败时不回退到已失败域；单域 429 场景允许推荐同域另一可用型号。
+  if (context?.excludedDomains?.has(failedIdentity)) return null;
   const sameDomainOtherModel = active.filter(
-    cand => cand.providerIdentity === failedIdentity
+    cand => cand.domainIdentity === failedIdentity
       && cand.modelId !== frozenBinding.modelId
+      && isAvailable(cand)
       && safeUnique(cand),
   );
   return pickPreferred(sameDomainOtherModel);
 }
 
-/** 余额不足恢复推荐：严格排除同一真实 HTTP 服务域下的所有型号。 */
+/** 余额不足恢复推荐：严格排除同一真实 HTTP 服务域下的所有型号，并与冷却状态同源过滤。 */
 export function recommendCrossProviderTextModel(
   db: AgentDatabase,
   frozenBinding: ModelBinding | null | undefined,
+  context?: RecommendationContext,
 ): string | null {
-  return recommendAlternativeTextModel(db, frozenBinding, { excludeSameProviderDomain: true });
+  return recommendAlternativeTextModel(db, frozenBinding, { excludeSameProviderDomain: true, ...(context ? { context } : {}) });
 }
 
-/** HTTP 429（速率限制 / 免费层或单模型配额）恢复推荐：排除失败原型号，优先异域、其次同域其他可用型号。 */
+/** HTTP 429（速率限制 / 免费层或单模型配额）恢复推荐：排除失败原型号，优先异域、其次同域其他可用型号，并与冷却状态同源过滤。 */
 export function recommendRateLimitFallbackTextModel(
   db: AgentDatabase,
   frozenBinding: ModelBinding | null | undefined,
+  context?: RecommendationContext,
 ): string | null {
-  return recommendAlternativeTextModel(db, frozenBinding, { excludeSameProviderDomain: false });
+  return recommendAlternativeTextModel(db, frozenBinding, { excludeSameProviderDomain: false, ...(context ? { context } : {}) });
 }
 
 // 只在新请求的接收事务内调用。目录查询返回给调用方在事务外执行，返回后从头复核。
@@ -591,7 +470,7 @@ export function selectChatModel(options: AgentServiceOptions, ownerId: string, c
     version ??= accountVersion(db, ownerId);
     if (version.sessionVersion !== null && sameVersion(version, previous.verified.version)) {
       const binding = reuseChatBinding(db, previous.connectionId, previous.modelId, previous.verified.configurationRevisionId);
-      if (binding) return { binding, reply: null };
+      if (binding) return { binding, reply: null, routing: explicitRouting("explicit_conversation_choice") };
     }
   }
   const hasMaterialsOrContext = Boolean(input.reviewContext || input.proposalRef || input.skillId
@@ -691,7 +570,7 @@ export function selectChatModel(options: AgentServiceOptions, ownerId: string, c
       stmt(db, "UPDATE conversations SET text_model_choice_json=? WHERE id=? AND owner_id=?")
         .run(JSON.stringify({ modelId: item.modelId, connectionId: item.connectionId, entryId: item.entryId } satisfies Choice), conversationId, ownerId);
     }
-    if (!localSwitch) return { binding: item.binding, reply: null };
+    if (!localSwitch) return { binding: item.binding, reply: null, routing: explicitRouting("explicit_provider") };
     if (!providerIntent.persistent) {
       return { binding: null, reply: "仅本条指定模型。请把任务和型号写在同一条消息里，后续选择未改变。" };
     }
@@ -707,7 +586,20 @@ export function selectChatModel(options: AgentServiceOptions, ownerId: string, c
       stmt(db, "UPDATE conversations SET text_model_choice_json=? WHERE id=? AND owner_id=?")
         .run(choice ? JSON.stringify(choice) : null, conversationId, ownerId);
     }
-    if (!local) return { binding, reply: null };
+    if (!local) {
+      // 显式单次或持续点名（包含恰好点到与默认同名型号）均固定为 explicit，绝不静默跨供应商切换。
+      if (choice !== null) {
+        return {
+          binding,
+          reply: null,
+          routing: explicitRouting(previous ? "explicit_conversation_choice" : "explicit_model"),
+        };
+      }
+      const routing = connected
+        ? buildDefaultAcceptanceRouting(db, { ownerId, conversationId, defaultBinding: binding, currentInput: input })
+        : { selectionMode: "default" as const, failoverEligible: false, ineligibleReason: "no_pool", authorizedRoutes: [] };
+      return { binding, reply: null, routing };
+    }
     const label = choice?.modelId ?? binding?.modelId;
     const reply = !intent.persistent ? "仅本条指定模型。请把任务和型号写在同一条消息里，后续选择未改变。"
       : choice ? `本对话后续将使用文本模型 ${label}。${choice.verified ? "账号目录已列出该型号，未核验额度。" : ""}`

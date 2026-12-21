@@ -48,6 +48,11 @@ import {
 } from "./conversation-store.js";
 import { selectChatModel, type AccountCheck, type PendingAccountCheck } from "./chat-model-selection.js";
 import {
+  invalidateCooldownsForChangedConnections,
+  saveRequestFailoverPlan,
+  snapshotTextRevisionsByConnection,
+} from "./text-failover.js";
+import {
   acceptanceBlockerFor, feedbackNote, getArtifactRow, getProposalRow, getRevisionRow, insertRevision, listArtifactRows, listProposalRows,
   maxArtifactSeq, maxProposalSeq, projectProposal, rowToArtifactHead, rowToArtifactRevision, rowToProposal, productionAudioFacts,
   bindReviewedVideoImages, applyPrepareProposal, applyRebindProposal, assertRebindPreconditions, requirePaidProduction, sweepExpiredProposals, invalidateLegacyNarrationProposals, hasProductionLock, NARRATED_CATALOG_KEY, RENDER_CATALOG_KEY, TIMED_NARRATED_CATALOG_KEY,
@@ -257,7 +262,11 @@ export class AgentService {
 
   saveProviderConnection(ownerId: string, input: unknown) {
     if (!this.options.providerConnections) throw new AgentError("CAPABILITY_UNAVAILABLE", "当前入口未启用供应商连接设置。");
+    const beforeTextRevisions = snapshotTextRevisionsByConnection(this.options.db);
     const result = saveProviderConnection(this.options.db, this.options.clock, ownerId, input);
+    if (!result.receipt.replayed) {
+      invalidateCooldownsForChangedConnections(this.options.db, beforeTextRevisions);
+    }
     this.options.refreshMediaModels?.();
     for (const id of result.changedConversations) this.options.hub.notifyCommitted(id);
     return result.receipt;
@@ -944,8 +953,14 @@ export class AgentService {
         target: null, skillId: queues ? input.skillId : null, modelId: binding?.modelId ?? null,
         queueSeq: nextQueueSeq(this.options.db, conversationId), messageId,
       });
-      if (binding) stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(canonicalJson(binding), requestId);
-      else stmt(this.options.db, "UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
+      if (binding) {
+        stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(canonicalJson(binding), requestId);
+        if (selected?.routing) {
+          saveRequestFailoverPlan(this.options.db, now, {
+            requestId, ownerId, conversationId, binding, routing: selected.routing,
+          });
+        }
+      } else stmt(this.options.db, "UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
       const scope = { ownerId, conversationId }, origin = { kind: "user_message" as const, messageId };
       if ("kind" in confirmation) {
         if (confirmation.kind === "adopt_preview") adoptPreview(this.options.db, now, scope, confirmation, origin);
@@ -1071,8 +1086,14 @@ export class AgentService {
         queueSeq: nextQueueSeq(this.options.db, conversationId),
         messageId,
       });
-      if (binding) stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(canonicalJson(binding), requestId);
-      else stmt(this.options.db, "UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
+      if (binding) {
+        stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(canonicalJson(binding), requestId);
+        if (selected.routing) {
+          saveRequestFailoverPlan(this.options.db, now, {
+            requestId, ownerId, conversationId, binding, routing: selected.routing,
+          });
+        }
+      } else stmt(this.options.db, "UPDATE requests SET state='completed', delivery_closed=1 WHERE id=?").run(requestId);
       const row = getRequestRow(this.options.db, ownerId, requestId)!;
       if (reply) saveAssistantMessage(this.options.db, now, row, reply, "completed");
       const receipt = requestReceipt(row, false);

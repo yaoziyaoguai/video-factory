@@ -56,7 +56,7 @@ const GLOBAL_OUTBOUND_HARD_RE = new RegExp(
   "iu",
 );
 const GLOBAL_MEDIA_RESTRICTED_RE = new RegExp(
-  `${OUTBOUND_NEG_PREFIX}[^。！？!?\\n，,；;]{0,12}(?:外发|上传|发送|发[给到]?|传[给到]?|交[给到]?|提供给|云端|模型|出站)|(?:仅|只(?:要|在|能)?|留?在|请?在)本地|本地(?:粗剪|处理|查看|看看|剪辑|检查|审片|诊断)|不出站|禁止(?:读|看|抽帧)|\\blocal[\\s-]only\\b`,
+  `${OUTBOUND_NEG_PREFIX}[^。！？!?\\n，,；;]{0,12}(?:外发|上传|发送|发[给到]?|传[给到]?|交[给到]?|提供给|云端|模型|出站)|(?:仅|只(?:要|在|能)?|留?在|请?在)本[地机]|本[地机](?:粗剪|处理|查看|看看|剪辑|检查|审片|诊断)|不出站|禁止(?:读|看|抽帧)|\\blocal[\\s-]only\\b`,
   "iu",
 );
 // 极窄豁免：仅针对独立完整分句、明确要求“不要再给我发文字方案/计划/大纲”且不含任何外发目标或媒体词的表述。
@@ -114,6 +114,12 @@ const EXPLICIT_DURATION_LABEL = new RegExp(
 );
 const TARGET_DURATION_CLAUSE_RE = new RegExp(
   String.raw`((?:剪成|做成|剪到|裁成|裁到|合并成|合并到|拼成|拼到|合成|制作|生成|做完|完成|交付|导出|输出|渲染|继续(?:做|剪|制作|完成)|接着(?:做|剪|制作|完成)|做|拍)\s*(?:${REF_CLASSIFIER_SRC}|一?[条段个部支])?)\s*(?:约|大约|大概|左右)?\s*${DURATION_VALUE_SRC}(?:\s*(?:长|左右))?(?!\s*(?:处|时|那?一?帧|的?\s*(?:画面|帧|角色|人物|主角|口型|嘴型|穿帮|字幕|台词|对白|配音|音频|旁白|声音)|[-–—~～]|到|至|\bto\b))`,
+  "giu",
+);
+// 非查看分句中的剪辑保留时长声明（如“各保留原速完整 3 秒”“每段保留 3 秒”）：
+// 仅匹配无相对窗/序数前缀（不碰“前 3 秒”“第 3 秒”）且无时刻/区间后缀的时长，避免误判为“仅授权看第 3 秒”。
+const RETAIN_DURATION_CLAUSE_RE = new RegExp(
+  String.raw`((?:(?:各|各自|每段|每条|每镜|两段|三段|多段|全片|整片)?(?:均|都)?\s*)?(?:保留|留住|维持|保持|持续)\s*(?:(?:原速|原长|完整|全长|全部|整段|整条|各自|约|大约|大概|最多|至少|共|合计|总计)\s*){0,4})${DURATION_VALUE_SRC}(?:\s*(?:长|左右))?(?!\s*(?:处|时|那?一?帧|这?一?帧|的?\s*(?:画面|帧|角色|人物|主角|口型|嘴型|穿帮|字幕|台词|对白|配音|音频|旁白|声音)|[-–—~～]|到|至|\bto\b))`,
   "giu",
 );
 // 同一短句前后强绑定：把/将 + 明确回指/指示量词 + 时长 + 的 + 有界短作品描述（≤16字、不含画面/帧/时间禁区）+ 明确完成/交付动词。
@@ -209,11 +215,35 @@ const EXPLICIT_VERSION_V_RE = /(?<![A-Za-z0-9._-])v(\d{1,3})(?![.\dA-Za-z_])/giu
 const EXPLICIT_VERSION_ZH_RE = /第\s*(\d{1,3})\s*版本?/gu;
 const EXPLICIT_VERSION_EN_RE = /\bversion\s*(\d{1,3})\b/giu;
 
-// 明确授权将缩略图/画面或对白片段交给当前模型用于选镜/审片
+// 明确授权将缩略图/画面/关键帧交给当前模型，或主动让当前模型查看/读取片段关键帧（必须为非疑问、非否定陈述分句）。
 const MODEL_MEDIA_ALLOW_VIDEO_RE =
-  /(?<![不别勿未没禁否])(?:可以|允许|准许|授权)(?:把|将|用)?[^。！？!?\n]{0,36}(?:缩略图|画面|帧|视频|原片|镜头)[^。！？!?\n]{0,24}(?:给|发给|传给|交给|提供给)?(?:当前)?模型/u;
+  /(?<![不别勿未没禁否非])(?:(?:可以|允许|准许|授权|同意)(?:把|将|用)?[^。！？!?\n]{0,36}(?:关键帧|缩略图|画面|帧|视频|原片|短片|片段|镜头)[^。！？!?\n]{0,24}(?:给|发给|传给|交给|提供给)?(?:当前)?模型|(?:(?:(?:只|仅)?(?:可以|允许|准许|授权|同意)|(?:只|仅)准)\s*(?:让|叫|由)?|(?:请|麻烦|直接)\s*(?:让|叫|由)|(?<![不别勿未没禁否非])让)\s*(?:当前)?模型\s*(?:只|仅)?(?:来|去)?(?:查看|审看|审一下|看(?:一下|下|看)?|读取|读出|检查|核对|核查|排查|抽取?|分析)[^。！？!?\n，,；;]{0,28}(?:关键帧|缩略图|画面|帧|视频|原片|短片|片段|镜头)|\b(?:allow|let|permit|authorize)\s+(?:the\s+)?(?:current\s+)?model\s+to\s+(?:only\s+)?(?:inspect|view|watch|read|check|see|extract)\b[^.!?\n,;]{0,36}\b(?:keyframes?|frames?|thumbnails?|visuals?|videos?|clips?|shots?)\b)/iu;
 const MODEL_MEDIA_ALLOW_TRANSCRIPT_RE =
-  /(?<![不别勿未没禁否])(?:可以|允许|准许|授权)(?:把|将|用)?[^。！？!?\n]{0,40}(?:对白|台词|字幕|转写|口播|旁白)[^。！？!?\n]{0,24}(?:给|发给|传给|交给|提供给)?(?:当前)?模型/u;
+  /(?<![不别勿未没禁否非])(?:可以|允许|准许|授权)(?:把|将|用)?[^。！？!?\n]{0,40}(?:对白|台词|字幕|转写|口播|旁白)[^。！？!?\n]{0,24}(?:给|发给|传给|交给|提供给)?(?:当前)?模型/u;
+
+// 询问许可/试探性问句（整句级）与软否定（分句级，避免“仅需看画面，字幕不用发，检查画面口型”被另一分句的“不用发”误伤）；
+// 不误伤带明确祈使词的诊断问题（如“请看下 12 秒的角色是不是不一样？”）。
+const PERMISSION_QUESTION_CLAUSE_RE =
+  /(?:(?:(?:只|仅)?(?:可以|允许|准许|授权|同意|能|要|需要|适合|方便)|(?:只|仅)准)(?:把|将|让|叫|由)?[^。！？!?\n，,；;]{0,32}(?:吗|么(?=$|[\s，,。！？!?;；])|呢(?=$|[\s，,。！？!?;；])|[?？])|(?:能不能|可不可以|行不行|要不要|需不需要|用不用|是不是要|是否(?:可以|允许|需要|要)|能否|可否|可以吗|行吗|好不好|成不成)[^。！？!?\n，,；;]{0,36}(?:看|查|读|抽帧|发|传|给|模型|画面|帧|关键帧|视频|原片|短片|片段|镜头)|\b(?:can|could|may|should|would)\s+(?:i|we|you|the\s+(?:current\s+)?model)\b[^.!?\n]{0,48}\?)/iu;
+const SOFT_DENY_ALLOW_CLAUSE_RE =
+  /(?:(?:没(?:有)?|未|并未|并非|不是|不(?:要|用|必|需|须|想|许|能|可(?:以)?|准|得|允许|愿|希望)|(?:无|不)(?:需|须)|(?:请)?勿|别|拒绝|禁止|取消|撤回)[^。！？!?\n，,；;]{0,16}(?:让|叫|由|给|发|传|交|允许|准许|授权|同意|可以|看|读|抽帧|模型))/u;
+
+function extractValidRequestClauses(text: string): string[] {
+  const out: string[] = [];
+  const sentences = text.split(/(?<=[。！？!?;；\n])/u).map(s => s.trim()).filter(Boolean);
+  for (const sentence of sentences) {
+    if (PERMISSION_QUESTION_CLAUSE_RE.test(sentence)) continue;
+    for (const clause of sentence.split(/[，,；;]+/u).map(c => c.trim()).filter(Boolean)) {
+      if (SOFT_DENY_ALLOW_CLAUSE_RE.test(clause)) continue;
+      out.push(clause);
+    }
+  }
+  return out;
+}
+
+function hasExplicitModelVideoAllow(text: string): boolean {
+  return extractValidRequestClauses(text).some(clause => MODEL_MEDIA_ALLOW_VIDEO_RE.test(clause));
+}
 
 // 明确观看/审片/比较动词
 const ZH_VIEW_VERB =
@@ -351,7 +381,7 @@ const TRANSCRIPT_CLAUSE_PRESERVE_ONLY_RE =
 // 候选比对授权信号（定义在视觉/转写动词之后，复用同一批词表并通过 _CAND_ 占位避免重复正则）：
 // 将“主片时码/前后对照”与“明确同意看备选画面或对白”分离，绝不把主片时码套到备选或对未授权备选扩权。
 const CANDIDATE_EXPLICIT_NOUN_RE =
-  /(?:(?:本片|同场景|同源|历史|已有|现有|这些|那些|这[两三四几][条段个份]|那[两三四几][条段个份])?(?:备选|候选|可选|替代)(?:素材|片段|镜头|原片|视频|空镜|条目)?|(?:刚才?|刚刚)(?:找到|查到|检索到|列出|引入|导入|复用)的(?:那|这)?(?:[两三四几多一2-4])?(?:[条段个份])?(?:素材|片段|镜头|原片|视频|空镜|备选|候选)?|作品库(?:里|中)?(?:的|找到的)?(?:那|这)?(?:[两三四几多一2-4])?(?:[条段个份])?(?:素材|片段|镜头|原片|视频|空镜|备选|候选)|(?:昨天|上次|之前)(?:那|这)?(?:[两三四几一2-4])?[条段个份](?:素材|片段|镜头|原片|视频|空镜|备选|候选)?|(?:这|那)(?:[两三四几2-4])[条段个份](?=口播|原片|镜头|片段|素材|视频|空镜)|\b(?:candidates?|alternatives?|backups?|library\s+(?:clips?|assets?|videos?)|those\s+(?:two|three|four|\d+|clips?|takes?|recordings?))\b)/giu;
+  /(?:(?:本片|同场景|同源|历史|已有|现有|这些|那些|这[两三四几][条段个份]|那[两三四几][条段个份])?(?:备选|候选|可选|替代)(?:素材|片段|镜头|原片|视频|空镜|条目)?|(?:刚才?|刚刚)(?:找到|查到|检索到|列出|引入|导入|复用)的(?:那|这)?(?:[两三四几多一2-4])?(?:[条段个份])?(?:素材|片段|镜头|原片|视频|空镜|备选|候选)?|作品库(?:里|中)?(?:的|找到的)?(?:那|这)?(?:[两三四几多一2-4])?(?:[条段个份])?(?:素材|片段|镜头|原片|视频|空镜|备选|候选)|(?:昨天|上次|之前)(?:那|这)?(?:[两三四几一2-4])?[条段个份](?:素材|片段|镜头|原片|视频|空镜|备选|候选)?|(?<!(?:刚|刚刚|刚才|新|本轮|本次)?上传(?:的)?)(?:这|那)(?:[两三四几2-4])[条段个份](?=口播|原片|镜头|片段|素材|视频|空镜)|\b(?:candidates?|alternatives?|backups?|library\s+(?:clips?|assets?|videos?)|those\s+(?:two|three|four|\d+|clips?|takes?|recordings?))\b)/giu;
 const CANDIDATE_PLURAL_ANAPHORA_RE = /(?:它们|两者|这[两三四几][条段个份]|那[两三四几][条段个份]|每条|各个|各自|\bthem\b)/giu;
 const CANDIDATE_PLAIN_TARGET_SRC =
   "(?:备选(?:素材|片段|镜头|原片|视频|口播|条目)?|候选(?:素材|片段|镜头|原片|视频|口播|条目)?|其他素材|其它素材|别的素材|作品库(?:素材|原片|视频)?|这两[条段个份](?:备选|候选|口播|原片|素材)?|那两[条段个份](?:备选|候选|口播|原片|素材)?|它们)";
@@ -838,8 +868,7 @@ export function assessCandidateReviewIntent(text: string): CandidateReviewIntent
 }
 
 function hasStandaloneUnambiguousViewClause(cleaned: string, format: "video" | "subtitles"): boolean {
-  const clauses = cleaned.split(/[。！？!?\n；;，,]+/u).map(c => c.trim()).filter(Boolean);
-  return clauses.some(clause => {
+  return extractValidRequestClauses(cleaned).some(clause => {
     if (AMBIGUOUS_TIME_EXPR.test(clause)) return false;
     if (/(?:只|仅)(?:看|读|查|允许|准许)/u.test(clause)) return false;
     if (format === "subtitles") {
@@ -851,6 +880,18 @@ function hasStandaloneUnambiguousViewClause(cleaned: string, format: "video" | "
       || ZH_VIEW_VIDEO_RE.test(clause)
       || EN_VIEW_VIDEO_RE.test(clause);
   });
+}
+
+function stripNonViewRetainDurations(text: string): string {
+  return text
+    .split(/([。！？!?\n；;，,]+)/u)
+    .map(part => {
+      const trimmed = part.trim();
+      if (!trimmed || /^[。！？!?\n；;，,]+$/u.test(trimmed)) return part;
+      if (PAREN_VIEW_CLAUSE_RE.test(trimmed)) return part;
+      return part.replace(RETAIN_DURATION_CLAUSE_RE, (_match, prefix: string) => `${prefix} `);
+    })
+    .join("");
 }
 
 function stripNonViewParenDurations(text: string): string {
@@ -965,6 +1006,7 @@ export function assessMediaReadIntent(text: string, format: "video" | "subtitles
       return ` ${mediaNoun}`;
     });
   cleaned = stripNonViewParenDurations(cleaned);
+  cleaned = stripNonViewRetainDurations(cleaned);
 
   // 1) 先提取明确的时间码/数值区间，并将合法区间替换为 __RANGE__；倒序或空跨度区间记为歧义。
   const rawRanges: TimeRangeMs[] = [];
@@ -1062,8 +1104,9 @@ export function assessMediaReadIntent(text: string, format: "video" | "subtitles
   const allowedRangesMs = ambiguousTime ? [] : mergeRanges(rawRanges);
   const allowedTimesMs = ambiguousTime ? [] : [...times];
 
+  const validRequestClauses = extractValidRequestClauses(cleaned);
   const explicitTimeClause = (allowedTimesMs.length > 0 || allowedRangesMs.length > 0)
-    ? cleaned.match(ZH_VIEW_TIME_CLAUSE_RE)?.[0]
+    ? validRequestClauses.map(c => c.match(ZH_VIEW_TIME_CLAUSE_RE)?.[0]).find(Boolean)
     : undefined;
   const explicitTimeRequestsVideo = Boolean(
     explicitTimeClause && (
@@ -1072,14 +1115,15 @@ export function assessMediaReadIntent(text: string, format: "video" | "subtitles
     ),
   );
   const requested = format === "subtitles"
-    ? /(?:(?<![不别勿未没禁否])(?:可以|允许|准许|授权)(?:查看|看(?:一下|下|看)?|读取|读出)|请?查看|请看(?:一下|下|看)?|读取|读出|看一下|看下|看看|核对|核查|检查|读一下|校对|帮(?:我)?看|(?:只|仅)(?:看|读))[^。！？!?\n，,；;]{0,18}字幕/u.test(cleaned)
-      || MODEL_MEDIA_ALLOW_TRANSCRIPT_RE.test(cleaned)
-      || /\b(?:read|check|inspect|review|verify)\b[^.!?\n,;]{0,20}\b(?:subtitles?|captions?)\b/iu.test(cleaned)
+    ? validRequestClauses.some(clause =>
+        /(?:(?<![不别勿未没禁否])(?:可以|允许|准许|授权)(?:查看|看(?:一下|下|看)?|读取|读出)|请?查看|请看(?:一下|下|看)?|读取|读出|看一下|看下|看看|核对|核查|检查|读一下|校对|帮(?:我)?看|(?:只|仅)(?:看|读))[^。！？!?\n，,；;]{0,18}字幕/u.test(clause)
+        || MODEL_MEDIA_ALLOW_TRANSCRIPT_RE.test(clause)
+        || /\b(?:read|check|inspect|review|verify)\b[^.!?\n,;]{0,20}\b(?:subtitles?|captions?)\b/iu.test(clause),
+      )
     : /^(?:请查看|读这个素材)[。！]?$/u.test(active.trim())
-      || /抽(?:一下|几)?帧/u.test(active)
-      || MODEL_MEDIA_ALLOW_VIDEO_RE.test(cleaned)
-      || ZH_VIEW_VIDEO_RE.test(cleaned)
-      || EN_VIEW_VIDEO_RE.test(cleaned)
+      || extractValidRequestClauses(active).some(clause => /抽(?:一下|几)?帧/u.test(clause))
+      || hasExplicitModelVideoAllow(cleaned)
+      || validRequestClauses.some(clause => ZH_VIEW_VIDEO_RE.test(clause) || EN_VIEW_VIDEO_RE.test(clause))
       || explicitTimeRequestsVideo;
 
   const allowComparisonContext =

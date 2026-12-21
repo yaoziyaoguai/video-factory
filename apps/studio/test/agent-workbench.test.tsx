@@ -4292,7 +4292,8 @@ it("P0-1 / P2-5 / P2-6 回归：失败通知重试与切模型；侧栏当前会
   });
   renderAt("/agent/conv-dogfood");
   const retryBtn = await screen.findByRole("button", { name: "重试本轮" });
-  expect(screen.getByRole("button", { name: "切换文本模型" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "前往模型配置" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "切换文本模型" })).toBeNull();
   await userEvent.click(retryBtn);
   await waitFor(() => expect(sentBodies).toHaveLength(1));
   expect(sentBodies[0]!.text).toBe("你好，请开始创作");
@@ -5615,7 +5616,7 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
 
     await waitFor(() => expect(screen.getByTestId("router-location")).toHaveTextContent(`/agent/${created.id}`));
     expect(await screen.findByText("stay-ref.png")).toBeVisible();
-    const switchBtn = await screen.findByRole("button", { name: "切换文本模型" });
+    const switchBtn = await screen.findByRole("button", { name: "前往模型配置" });
 
     // 2) 点击失败条「切换文本模型」（修复 openModelsSettings 陈旧空路径闭包）：必须停留在 /agent/:id?page=models
     await userEvent.click(switchBtn);
@@ -5695,7 +5696,8 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
         : null,
     });
     const view1 = renderTrackedAt(`/agent/${convRec.id}`);
-    const switchBetaBtn = await screen.findByRole("button", { name: "切到 Beta Flash" });
+    const switchBetaBtn = await screen.findByRole("button", { name: "填入「切换到 Beta Flash」" });
+    expect(screen.queryByRole("button", { name: "切到 Beta Flash" })).toBeNull();
     expect(screen.queryByRole("button", { name: /Alpha Mini/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "重试本轮" })).toBeNull();
     expect(callsRec.some(c => c.url.includes("/settings/model-connections"))).toBe(false);
@@ -5704,11 +5706,14 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
     await userEvent.type(composer1, "把第3秒换成另一个镜头");
     await userEvent.click(switchBetaBtn);
     expect(composer1).toHaveValue("切换到 beta-flash，请继续处理：\n把第3秒换成另一个镜头");
+    expect(screen.getByText("已填入，发送后才切换。")).toBeVisible();
     expect(callsRec.filter(c => c.method === "POST" || c.method === "PUT" || c.method === "PATCH")).toHaveLength(0);
 
     await userEvent.clear(composer1);
+    expect(screen.queryByText("已填入手动换模文案（尚未切换），确认后发送生效。")).toBeNull();
     await userEvent.click(switchBetaBtn);
     expect(composer1).toHaveValue("切换到 beta-flash");
+    expect(screen.getByText("已填入，发送后才切换。")).toBeVisible();
     view1.unmount();
 
     // 2) 无推荐句的余额不足通知（即使全局配置了多型号、默认已变更或有切模型历史）-> 绝不自行猜测推荐任何型号，保留「切换文本模型」入口
@@ -5729,8 +5734,8 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
         : null,
     });
     const view2 = renderTrackedAt(`/agent/${convNoRec.id}`);
-    expect(await screen.findByRole("button", { name: "切换文本模型" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: /切到 / })).toBeNull();
+    expect(await screen.findByRole("button", { name: "前往模型配置" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /切到 |填入「切换到 / })).toBeNull();
     expect(screen.queryByRole("button", { name: "重试本轮" })).toBeNull();
     view2.unmount();
 
@@ -5756,8 +5761,8 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
         : null,
     });
     const view3 = renderTrackedAt(`/agent/${convStale.id}`);
-    expect(await screen.findByRole("button", { name: "切换文本模型" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: /切到 / })).toBeNull();
+    expect(await screen.findByRole("button", { name: "前往模型配置" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /切到 |填入「切换到 / })).toBeNull();
     view3.unmount();
 
     // 同名重复（两个已配置条目共用 beta-flash）-> 不给有歧义的预填按钮
@@ -5773,8 +5778,8 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
         : null,
     });
     const view4 = renderTrackedAt(`/agent/${convRec.id}`);
-    expect(await screen.findByRole("button", { name: "切换文本模型" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: /切到 / })).toBeNull();
+    expect(await screen.findByRole("button", { name: "前往模型配置" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /切到 |填入「切换到 / })).toBeNull();
     view4.unmount();
 
     // 4) 非 system_notice 消息（user / assistant 正文含相同字样）-> 严格只当普通文本展示，绝不渲染切换按钮
@@ -5794,8 +5799,8 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
     });
     const view5 = renderTrackedAt(`/agent/${convNonSys.id}`);
     expect(await screen.findAllByText(/可改用「beta-flash」/)).toHaveLength(2);
-    expect(screen.queryByRole("button", { name: /切到 / })).toBeNull();
-    expect(screen.queryByRole("button", { name: "切换文本模型" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /切到 |填入「切换到 / })).toBeNull();
+    expect(screen.queryByRole("button", { name: /前往模型配置|切换文本模型/ })).toBeNull();
     view5.unmount();
   });
 
@@ -5843,10 +5848,12 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
     });
     const view1 = renderTrackedAt(`/agent/${conv429.id}`);
     expect(await screen.findByRole("button", { name: "重试本轮" })).toBeVisible();
-    const switchBtn = screen.getByRole("button", { name: "切到 Beta Flash" });
+    const switchBtn = screen.getByRole("button", { name: "填入「切换到 Beta Flash」" });
+    expect(screen.queryByRole("button", { name: "前往模型配置" })).toBeNull();
     expect(screen.queryByRole("button", { name: "切换文本模型" })).toBeNull();
     await userEvent.click(switchBtn);
     expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("切换到 beta-flash");
+    expect(screen.getByText("已填入，发送后才切换。")).toBeVisible();
     expect(calls429.filter(c => c.method === "POST" || c.method === "PUT" || c.method === "PATCH")).toHaveLength(0);
     view1.unmount();
 
@@ -5891,8 +5898,8 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
     const noticeRow = document.querySelector<HTMLElement>('[data-message-id="ntc-ord-429"]')!;
     expect(within(noticeRow).getByRole("button", { name: "查看制作记录" })).toBeVisible();
     expect(within(noticeRow).queryByRole("button", { name: "重试本轮" })).toBeNull();
-    expect(within(noticeRow).queryByRole("button", { name: /切到 / })).toBeNull();
-    expect(within(noticeRow).queryByRole("button", { name: "切换文本模型" })).toBeNull();
+    expect(within(noticeRow).queryByRole("button", { name: /切到 |填入「切换到 / })).toBeNull();
+    expect(within(noticeRow).queryByRole("button", { name: /前往模型配置|切换文本模型/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "重试本轮" })).toBeNull();
     view2.unmount();
 
@@ -6043,11 +6050,179 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
       },
     });
     const view = renderTrackedAt(`/agent/${conv.id}`);
-    await userEvent.click(await screen.findByRole("button", { name: "重试本轮" }));
+    // 普通超时失败不堆砌「前往模型配置」按钮，仅保留「重试本轮」
+    expect(await screen.findByRole("button", { name: "重试本轮" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /前往模型配置|切换文本模型/ })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "重试本轮" }));
     await waitFor(() => expect(sentBodies).toHaveLength(1));
     expect(sentBodies[0]!.text).toBe(originalText);
     expect(sentBodies[0]!.reviewContext).toEqual(projectedReviewContext);
     expect(sentBodies[0]!.reviewConfirmation).toBeUndefined();
     view.unmount();
+  });
+
+  it("S23-C 首字反馈回归 1：前台连续流式 delta 更新不反复取消首帧 rAF", async () => {
+    const conv = conversationFixture("conv-raf-stable", "前台 rAF 稳定");
+    const requestId = "req-raf-1";
+    const userMsg = messageFixture({ id: "u-raf-1", requestId, role: "user", text: "写分镜", state: "running" });
+    const snap = snapshotFixture(conv);
+    const timingReports: Array<{ requestId: string; body: ClientFirstDisplayTiming }> = [];
+
+    let now = 1000;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const pendingFrames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    let cancelledStreamingRafs = 0;
+    const origRaf = window.requestAnimationFrame;
+    const origCancel = window.cancelAnimationFrame;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation(cb => {
+      const id = nextFrameId++;
+      pendingFrames.set(id, cb);
+      return id;
+    });
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(id => {
+      if (pendingFrames.delete(id)) cancelledStreamingRafs += 1;
+    });
+
+    try {
+      installWorkbenchRoutes({
+        conversations: [conv],
+        snapshots: { [conv.id]: snap },
+        onRequest: (url, call) => {
+          const m = /\/api\/agent\/v1\/requests\/([^/]+)\/client-timing$/.exec(url);
+          if (call.method === "POST" && m) {
+            timingReports.push({ requestId: decodeURIComponent(m[1]!), body: call.body as ClientFirstDisplayTiming });
+            return { status: 200, body: { recorded: true } };
+          }
+          if (call.method === "POST" && url.endsWith(`/${conv.id}/messages`)) {
+            snap.messages.items = [userMsg];
+            snap.activeRequestId = requestId;
+            return { status: 202, body: { receiptId: "rcp-raf", requestId, messageId: userMsg.id, state: "running", replayed: false, runId: null } };
+          }
+          if (url.endsWith(`/messages/${userMsg.id}`)) return { status: 200, body: userMsg };
+          return null;
+        },
+      });
+      const view = renderTrackedAt(`/agent/${conv.id}`);
+      await screen.findByRole("heading", { name: conv.title });
+      const sse = await waitFor(() => {
+        const s = FakeEventSource.instances.find(item => !item.closed && item.url.includes(conv.id));
+        expect(s).toBeDefined();
+        return s!;
+      });
+      sse.emit("open", {});
+
+      fireEvent.change(screen.getByRole("textbox", { name: "消息输入" }), { target: { value: "写分镜" } });
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+      await screen.findByText("写分镜");
+
+      // 首帧可读 delta 到达并挂载 <StreamingMessage>，预约首帧 rAF
+      now = 2000;
+      sse.emit("text.delta", { requestId, messageId: "a-raf-1", sequence: 0, text: "好的" });
+      await screen.findByText("好的");
+      const cancelsBeforeBurst = cancelledStreamingRafs;
+      expect(pendingFrames.size).toBeGreaterThanOrEqual(1);
+
+      // 在首帧 rAF 尚未触发前，连续推入首句与后续 delta 更新（包含 immediate 与后续内容）
+      now = 2008;
+      sse.emit("text.delta", { requestId, messageId: "a-raf-1", sequence: 1, text: "，先给出分镜方案。\n" });
+      await screen.findByText(/先给出分镜方案/);
+      now = 2012;
+      sse.emit("text.delta", { requestId, messageId: "a-raf-1", sequence: 2, text: "第一镜：海面日出。" });
+      await new Promise(resolve => setTimeout(resolve, 90));
+      await screen.findByText(/第一镜：海面日出/);
+
+      // 关键断言：流式续帧绝不得取消已经排队的首帧 rAF
+      expect(cancelledStreamingRafs).toBe(cancelsBeforeBurst);
+
+      // 首帧 rAF 执行 -> 准确上报第一帧渲染耗时，仅报一次
+      now = 2016;
+      const toRun = [...pendingFrames.values()];
+      pendingFrames.clear();
+      act(() => { for (const cb of toRun) cb(now); });
+      await waitFor(() => expect(timingReports).toHaveLength(1));
+      expect(timingReports[0]!.body).toMatchObject({
+        source: "submitted",
+        deltaToPaintMs: 16,
+        firstBatchChars: 2,
+      });
+      view.unmount();
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCancel;
+      clock.mockRestore();
+    }
+  });
+
+  it("S23-C 首字反馈回归 2：浏览器切后台（visibilityState=hidden）不把后台停留冒充前台卡死，也不伪造提速", () => {
+    let now = 0;
+    let hidden = false;
+    const reports = vi.fn();
+    const tracker = new TurnClientTimingTracker({
+      now: () => now,
+      report: reports,
+      isDocumentHidden: () => hidden,
+    });
+
+    // 1) 复现 21:17：发送后切后台，46s 首 delta 到达，156s 后切回前台触发 rAF -> 严禁上报 156s 假卡死或后续 persisted 假 0ms
+    tracker.markStreamSubscribed("conv-bg", null);
+    tracker.markSubmitStart("cmd-1", "conv-bg");
+    now = 50;
+    tracker.bindRequest("cmd-1", "conv-bg", "req-bg-1");
+    hidden = true;
+    tracker.handleVisibilityChange();
+    now = 46_000;
+    tracker.markFirstVisibleArrival("conv-bg", "req-bg-1", 4, "delta");
+    expect(tracker.hasPendingPaint("req-bg-1")).toBe(false);
+    now = 202_000;
+    hidden = false;
+    tracker.handleVisibilityChange();
+    tracker.markFirstPainted("req-bg-1");
+    tracker.markFirstVisibleArrival("conv-bg", "req-bg-1", 120, "persisted");
+    tracker.markFirstPainted("req-bg-1");
+    expect(reports).not.toHaveBeenCalled();
+
+    // 2) 首字前台抵达后、rAF 尚未触发前切后台，156s 后切回前台 -> 同样抑制上报
+    now = 300_000;
+    tracker.markSubmitStart("cmd-2", "conv-bg");
+    now = 300_050;
+    tracker.bindRequest("cmd-2", "conv-bg", "req-bg-2");
+    now = 346_000;
+    tracker.markFirstVisibleArrival("conv-bg", "req-bg-2", 2, "delta");
+    expect(tracker.hasPendingPaint("req-bg-2")).toBe(true);
+    hidden = true;
+    tracker.handleVisibilityChange();
+    expect(tracker.hasPendingPaint("req-bg-2")).toBe(false);
+    now = 502_000;
+    hidden = false;
+    tracker.handleVisibilityChange();
+    tracker.markFirstPainted("req-bg-2");
+    expect(reports).not.toHaveBeenCalled();
+
+    // 3) 对照：发送后曾短切后台但首字到达前已切回前台 -> 全程前台绘制如实上报
+    now = 600_000;
+    tracker.markSubmitStart("cmd-3", "conv-bg");
+    now = 600_040;
+    tracker.bindRequest("cmd-3", "conv-bg", "req-fg-3");
+    hidden = true;
+    tracker.handleVisibilityChange();
+    now = 605_000;
+    hidden = false;
+    tracker.handleVisibilityChange();
+    now = 610_000;
+    tracker.markFirstVisibleArrival("conv-bg", "req-fg-3", 3, "delta");
+    now = 610_016;
+    tracker.markFirstPainted("req-fg-3");
+    expect(reports).toHaveBeenCalledExactlyOnceWith("req-fg-3", {
+      source: "submitted",
+      clientTtftMs: 10_016,
+      submitToAckMs: 40,
+      ackToFirstDeltaMs: 9_960,
+      streamOpenToFirstDeltaMs: null,
+      deltaToPaintMs: 16,
+      firstBatchChars: 3,
+    });
   });
 });

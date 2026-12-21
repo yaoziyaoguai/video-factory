@@ -61,6 +61,7 @@ function elapsed(start: number | null, end: number): number | null {
 export class TurnClientTimingTracker {
   private readonly now: () => number;
   private readonly report: (requestId: string, timing: ClientFirstDisplayTiming) => void | Promise<void>;
+  private readonly isDocumentHidden: () => boolean;
   private readonly pendingCommands = new Map<string, SubmitTiming & { conversationId: string }>();
   private readonly streams = new Map<string, { at: number; activeRequestId: string | null } | null>();
   private readonly entries = new Map<string, TrackedTurn>();
@@ -70,9 +71,27 @@ export class TurnClientTimingTracker {
   constructor(options: {
     now?: () => number;
     report?: (requestId: string, timing: ClientFirstDisplayTiming) => void | Promise<void>;
+    isDocumentHidden?: () => boolean;
   } = {}) {
     this.now = options.now ?? (() => performance.now());
     this.report = options.report ?? ((id, timing) => reportClientTurnTiming(id, timing, this.lifetime.signal));
+    this.isDocumentHidden = options.isDocumentHidden ?? (() => typeof document !== "undefined" && document.visibilityState === "hidden");
+  }
+
+  // 浏览器切后台会挂起 rAF：正处于首字到达至绘制窗口的请求记为不可测并抑制上报，
+  // 既不把后台停留冒充前台卡死，也不伪造提速样本。
+  handleVisibilityChange(): void {
+    if (!this.isDocumentHidden()) return;
+    for (const [requestId, entry] of [...this.entries]) {
+      if (entry.arrival && entry.frameAt === null) {
+        this.suppress(requestId);
+      }
+    }
+  }
+
+  private suppress(requestId: string): void {
+    this.entries.delete(requestId);
+    remember(this.reported, requestId, true, MAX_REPORTED_IDS);
   }
 
   markSubmitStart(commandId: string, conversationId: string, at = this.now(), attachment?: SubmitTiming["attachment"]): void {
@@ -141,6 +160,10 @@ export class TurnClientTimingTracker {
 
   markFirstVisibleArrival(conversationId: string, requestId: string, chars: number, via: "delta" | "persisted", at = this.now()): void {
     if (chars <= 0 || !this.needsFirstArrival(conversationId, requestId, via)) return;
+    if (this.isDocumentHidden()) {
+      this.suppress(requestId);
+      return;
+    }
     const entry = this.entry(conversationId, requestId);
     const stream = this.streams.get(conversationId);
     entry.arrival = { at, chars: Math.min(MAX_MEASUREMENT, chars), via, streamOpen: stream?.at ?? null };
@@ -154,6 +177,10 @@ export class TurnClientTimingTracker {
   markFirstPainted(requestId: string): void {
     const entry = this.entries.get(requestId);
     if (!entry?.arrival || entry.frameAt !== null) return;
+    if (this.isDocumentHidden()) {
+      this.suppress(requestId);
+      return;
+    }
     entry.frameAt = this.now();
     this.flush(entry.conversationId);
   }

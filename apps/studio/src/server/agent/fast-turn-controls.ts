@@ -6,6 +6,7 @@ import {
   SUBTITLE_FROM_UPLOAD_TOOL_NAME,
   type SubtitleShortcutResolution,
 } from "./subtitle-shortcut.js";
+import { DELIVER_TEXT_DRAFT_TOOL_NAME } from "./text-creation-domain.js";
 import type { LocalCreationSpec, Run } from "../../shared/agent/generated/contracts.js";
 
 export type SubtitleShortcutKind = SubtitleShortcutResolution["kind"];
@@ -18,6 +19,7 @@ export const SUBTITLE_SHORTCUT_TOOLS: Readonly<Record<SubtitleShortcutKind, read
 export const SHORTCUT_ONLY_TOOL_NAMES = new Set<string>([
   SUBTITLE_FROM_UPLOAD_TOOL_NAME,
   COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
+  DELIVER_TEXT_DRAFT_TOOL_NAME,
 ]);
 
 // —— 受控下载进度解析、脱敏格式化与节流（仅限 import_material / compose_subtitled_audio） ——
