@@ -111,18 +111,58 @@ describe("Pi 工具最小字段提示与严格参数拒绝", () => {
 
     // 2) deliver_text_draft：字段说明在原始与 Gemini 展开视图均可见，且 sourceSectionIds:[] 与缺 workId 仍被拒
     assert.match(textTool.description, /reviewGroups\[\]\.workId/);
+    assert.match(textTool.description, /新建组\/项省 groupId\/itemId（禁自编）/);
+    assert.match(textTool.description, /纯口播只交 narrationText 省 text/);
     const gemText = sanitizeGeminiToolSchema(textTool.parameters) as {
       properties: {
-        items: { items: { properties: { sections: { items: { properties: { sourceSectionIds: { description?: string; minItems?: number } } } } } } };
-        reviewGroups: { items: { properties: { workId: { type?: string; description?: string } } } };
+        items: {
+          items: {
+            required?: string[];
+            properties: {
+              text: { description?: string };
+              narrationText: { description?: string };
+              sections: { description?: string; items: { properties: { sourceSectionIds: { description?: string; minItems?: number } } } };
+            };
+          };
+        };
+        reviewGroups: {
+          items: {
+            properties: {
+              workId: { type?: string; description?: string };
+              group: { properties: { groupId: { type?: string; description?: string }; key: { type?: string } } };
+              items: {
+                items: {
+                  properties: {
+                    itemId: { type?: string; description?: string };
+                    key: { type?: string };
+                    reviewInputs: { description?: string };
+                  };
+                };
+              };
+            };
+          };
+        };
       };
     };
-    const srcSec = gemText.properties.items.items.properties.sections.items.properties.sourceSectionIds;
-    const workId = gemText.properties.reviewGroups.items.properties.workId;
+    const itemSchema = gemText.properties.items.items;
+    const srcSec = itemSchema.properties.sections.items.properties.sourceSectionIds;
+    const rgProps = gemText.properties.reviewGroups.items.properties;
+    const workId = rgProps.workId;
+    assert.deepEqual(itemSchema.required, ["title", "kind"]);
+    assert.match(String(itemSchema.properties.text.description), /可省略.*勿重复/);
+    assert.match(String(itemSchema.properties.narrationText.description), /纯口播.*省略 text/);
+    assert.match(String(itemSchema.properties.sections.description), /仅结构化\/原分段修订/);
     assert.equal(srcSec.minItems, 1);
     assert.match(String(srcSec.description), /非空数组.*省略.*勿传 \[\]/);
     assert.equal(workId.type, "string");
     assert.match(String(workId.description), /reviewGroups\[\].*未传 newWorkTitle 时必填.*传 newWorkTitle 时省略/);
+    assert.equal(rgProps.group.properties.groupId.type, "string");
+    assert.match(String(rgProps.group.properties.groupId.description), /新建须省略.*禁自编.*reviewInputs/);
+    assert.equal(rgProps.group.properties.key.type, "string");
+    assert.equal(rgProps.items.items.properties.itemId.type, "string");
+    assert.match(String(rgProps.items.items.properties.itemId.description), /新建须省略.*禁自编.*reviewInputs/);
+    assert.equal(rgProps.items.items.properties.key.type, "string");
+    assert.match(String(rgProps.items.items.properties.reviewInputs.description), /已认可来源/);
 
     assert.throws(
       () => validateToolArguments(textTool as never, {
@@ -133,6 +173,44 @@ describe("Pi 工具最小字段提示与严格参数拒绝", () => {
         },
       }),
       /sourceSectionIds.*fewer than 1/s,
+    );
+    assert.throws(
+      () => validateToolArguments(textTool as never, {
+        type: "toolCall", id: "tc-t0b", name: DELIVER_TEXT_DRAFT_TOOL_NAME,
+        arguments: {
+          items: [{ title: "分镜", kind: "script", sections: [] }],
+          reviewGroups: [{ workId: "work_1", group: { title: "分镜" }, items: [{ itemIndex: 0, label: "分镜", role: "storyboard" }] }],
+        },
+      }),
+      /sections.*fewer than 1/s,
+    );
+    assert.throws(
+      () => validateToolArguments(textTool as never, {
+        type: "toolCall", id: "tc-t0c", name: DELIVER_TEXT_DRAFT_TOOL_NAME,
+        arguments: {
+          items: [{ title: "口播", kind: "script", text: 123, narrationText: "两句口播。" }],
+        },
+      }),
+      /text.*must be string/s,
+    );
+    assert.throws(
+      () => validateToolArguments(textTool as never, {
+        type: "toolCall", id: "tc-t0d", name: DELIVER_TEXT_DRAFT_TOOL_NAME,
+        arguments: {
+          items: [{ title: "口播", kind: "script", narrationText: 123 }],
+        },
+      }),
+      /narrationText.*must be string/s,
+    );
+    assert.throws(
+      () => validateToolArguments(textTool as never, {
+        type: "toolCall", id: "tc-t0e", name: DELIVER_TEXT_DRAFT_TOOL_NAME,
+        arguments: {
+          items: [{ title: "分镜", kind: "script", text: "内容" }],
+          reviewGroups: [{ workId: "work_1", group: { groupId: 0 }, items: [{ itemIndex: 0, itemId: 0 }] }],
+        },
+      }),
+      /groupId.*must be string/s,
     );
     assert.throws(
       () => validateToolArguments(textTool as never, {
@@ -159,6 +237,32 @@ describe("Pi 工具最小字段提示与严格参数拒绝", () => {
       },
     }) as Parameters<typeof normalizeTextDraftDeliveryPlan>[0]);
     assert.equal(okPlan.reviewGroups?.[0]?.workId, "work_1");
+
+    const okNarrationOnly = normalizeTextDraftDeliveryPlan(validateToolArguments(textTool as never, {
+      type: "toolCall", id: "tc-t3", name: DELIVER_TEXT_DRAFT_TOOL_NAME,
+      arguments: {
+        newWorkTitle: "雨天骑车",
+        items: [{ title: "口播脚本", kind: "script", narrationText: "第一句雨天口播。第二句骑车口播。" }],
+        reviewGroups: [{ group: { title: "口播" }, items: [{ itemIndex: 0, label: "口播脚本", role: "content" }] }],
+      },
+    }) as Parameters<typeof normalizeTextDraftDeliveryPlan>[0]);
+    assert.deepEqual(okNarrationOnly.items[0]!.content, {
+      format: "markdown",
+      text: "第一句雨天口播。第二句骑车口播。",
+      narrationText: "第一句雨天口播。第二句骑车口播。",
+    });
+    const okSectionsOnly = normalizeTextDraftDeliveryPlan(validateToolArguments(textTool as never, {
+      type: "toolCall", id: "tc-t4", name: DELIVER_TEXT_DRAFT_TOOL_NAME,
+      arguments: {
+        items: [{ title: "分段方案", kind: "script", sections: [{ id: "sec_1", title: "镜1", text: "雨滴打在车把。" }] }],
+        reviewGroups: [{ workId: "work_1", group: { title: "方案" }, items: [{ itemIndex: 0, label: "分段方案", role: "plan" }] }],
+      },
+    }) as Parameters<typeof normalizeTextDraftDeliveryPlan>[0]);
+    assert.deepEqual(okSectionsOnly.items[0]!.content, {
+      format: "markdown",
+      text: "",
+      sections: [{ id: "sec_1", title: "镜1", text: "雨滴打在车把。" }],
+    });
   });
 
   test("PiRuntimeHost 会话实证：模型实际收到的三工具声明含约束且非法调用被拦截", { timeout: 30_000 }, async (t: TestContext) => {
@@ -225,9 +329,12 @@ describe("Pi 工具最小字段提示与严格参数拒绝", () => {
     ]);
     await session.prompt("检查文字续写工具");
     const visibleTextTool = textTools.find(t => t.name === DELIVER_TEXT_DRAFT_TOOL_NAME)!;
+    const visibleParamsJson = JSON.stringify(visibleTextTool.parameters);
     assert.match(visibleTextTool.description, /reviewGroups\[\]\.workId/);
-    assert.match(JSON.stringify(visibleTextTool.parameters), /sourceSectionIds.*勿传 \[\]/);
-    assert.match(JSON.stringify(visibleTextTool.parameters), /WorkId.*未传 newWorkTitle 时必填/);
+    assert.match(visibleParamsJson, /sourceSectionIds.*勿传 \[\]/);
+    assert.match(visibleParamsJson, /WorkId.*未传 newWorkTitle 时必填/);
+    assert.match(visibleParamsJson, /新建须省略.*禁自编.*reviewInputs/);
+    assert.match(visibleParamsJson, /纯口播.*省略 text/);
     assert.equal(emptySrcBlocked, true);
   });
 });

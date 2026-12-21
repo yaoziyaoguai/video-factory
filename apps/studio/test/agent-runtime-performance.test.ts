@@ -219,6 +219,77 @@ test("S23 ArtifactDraftStream 兼容 deliver_text_draft 扁平与 deliver_artifa
   for (const frame of [...abortFrames, ...recFrames]) assert.equal(validateDraft(frame).ok, true);
 });
 
+test("ArtifactDraftStream 纯旁白未分段同文仅投影一份，不同/复合稿与部分 JSON 不猜测折叠", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const validateDraft = validatorFor("ArtifactDraft");
+  const line = "打烊前的半小时，书页翻动比霓虹更安静。";
+
+  // 1) 同文纯旁白（含首尾空白差异）在扁平与嵌套结构均只投影一份，与仅写 narrationText 形态一致
+  const flatSame = projectDraftItems({
+    items: [{ title: "开场旁白", kind: "script", text: `  ${line}\n`, narrationText: line }],
+  });
+  const nestedSame = projectDraftItems({
+    items: [{ mode: "create", title: "开场旁白", kind: "script", content: { format: "markdown", text: line, narrationText: line } }],
+  });
+  const narrationOnly = projectDraftItems({
+    items: [{ title: "开场旁白", kind: "script", narrationText: line }],
+  });
+  assert.equal(flatSame[0]!.text, `## 旁白原文\n\n${line}`);
+  assert.deepEqual(nestedSame, flatSame);
+  assert.deepEqual(narrationOnly, flatSame);
+
+  // 2) 不同文字、有说明/标题、中间空白差异、有分段及半成品分段一律原样保留
+  const keptCases = projectDraftItems({
+    items: [
+      { title: "带标题", kind: "script", text: `# 旁白\n\n${line}`, narrationText: line },
+      { title: "不同说明", kind: "script", text: "轻柔语气", narrationText: line },
+      { title: "中间空白不同", kind: "script", text: "第一句  第二句", narrationText: "第一句 第二句" },
+      { title: "分段同文", kind: "script", text: line, sections: [{ id: "s1", title: "镜 1", text: "书店空镜" }], narrationText: line },
+      { title: "半成品分段", kind: "script", text: line, sections: [{ id: "s1", title: "镜 1" }], narrationText: line },
+    ],
+  });
+  assert.equal(keptCases[0]!.text, `# 旁白\n\n${line}\n\n## 旁白原文\n\n${line}`);
+  assert.equal(keptCases[1]!.text, `轻柔语气\n\n## 旁白原文\n\n${line}`);
+  assert.equal(keptCases[2]!.text, "第一句  第二句\n\n## 旁白原文\n\n第一句 第二句");
+  assert.equal(keptCases[3]!.text, `${line}\n\n## 镜 1\n\n书店空镜\n\n## 旁白原文\n\n${line}`);
+  assert.equal(keptCases[4]!.text, `${line}\n\n## 旁白原文\n\n${line}`);
+
+  // 3) 流式部分 JSON：仅流出 text -> 半截 narrationText（不按截断猜测） -> 流完同文才折叠为一份
+  const frames: ArtifactDraft[] = [];
+  const stream = new ArtifactDraftStream("req-plain-narration", draft => frames.push(draft));
+  const tool = fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, {}, { id: "tc-plain-1" });
+  const partial = fauxAssistantMessage(tool);
+  const chunk1 = `{"items":[{"title":"开场旁白","kind":"script","text":"${line}"`;
+  const chunk2 = `,"narrationText":"打烊前的半小时`;
+  const chunk3 = `，书页翻动比霓虹更安静。"}]}`;
+
+  stream.accept({ type: "message_update", message: partial, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, partial, delta: chunk1 } });
+  t.mock.timers.tick(200);
+  assert.equal(frames.at(-1)!.items[0]!.text, line);
+
+  stream.accept({ type: "message_update", message: partial, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, partial, delta: chunk2 } });
+  t.mock.timers.tick(200);
+  assert.equal(frames.at(-1)!.items[0]!.text, `${line}\n\n## 旁白原文\n\n打烊前的半小时`);
+
+  stream.accept({ type: "message_update", message: partial, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, partial, delta: chunk3 } });
+  t.mock.timers.tick(200);
+  assert.equal(frames.at(-1)!.items[0]!.text, `## 旁白原文\n\n${line}`);
+
+  stream.accept({
+    type: "message_update",
+    message: partial,
+    assistantMessageEvent: {
+      type: "toolcall_end",
+      contentIndex: 0,
+      partial,
+      toolCall: { ...tool, arguments: { items: [{ title: "开场旁白", kind: "script", text: line, narrationText: line }] } },
+    },
+  });
+  assert.equal(frames.at(-1)!.items[0]!.text, `## 旁白原文\n\n${line}`);
+  for (const frame of frames) assert.equal(validateDraft(frame).ok, true);
+  stream.close();
+});
+
 test("OPT-02 十张不同参考图十次真实 Pi 缩放与逐步历史投影的 CPU 对照", async t => {
   const root = await directory(t);
   execFileSync("ffmpeg", ["-hide_banner","-loglevel","error","-f","lavfi","-i","testsrc2=size=1920x1080:rate=10","-frames:v","10","-threads","1","-q:v","3",path.join(root,"image-%02d.jpg")]);

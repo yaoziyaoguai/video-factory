@@ -6,6 +6,7 @@ import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { clearInMemoryContinueCommands, continueStorageKey } from "../src/client/agent/review-continue.js";
 import { loadReadingView, saveReadingView } from "../src/client/agent/workspace-state.js";
 import { MarkdownBody, MarkdownText } from "../src/client/agent/markdown.js";
+import { isDuplicatePlainNarration, markdownFullText, speechText } from "../src/shared/agent/markdown.js";
 import { ProposalCard, RunCard } from "../src/client/agent/ProductionCards.js";
 import { describeReplyProposalBlock, matchProposalFocusTarget } from "../src/client/agent/proposal-state.js";
 import type {
@@ -2037,6 +2038,38 @@ describe("R2 制作范围与 Markdown", () => {
     expect(image).toHaveAttribute("alt", "安全图");
     expect(container.querySelectorAll("img")).toHaveLength(1);
     expect(screen.getByText("危险图")).toBeInTheDocument();
+  });
+
+  it("纯旁白未分段且正文与旁白逐字相同仅显示一份逐字原文，避免 Markdown 误读；复合与不同稿原样保留", () => {
+    const raw = "*轻声* 1. 第一句\n- 第二句\n> 停顿\n#3 出口\n---";
+    const identical: MarkdownContent = { format: "markdown", text: `  ${raw}\n`, narrationText: raw };
+    expect(isDuplicatePlainNarration(identical)).toBe(true);
+    // 保留 speechText 与既有 markdownFullText（避免改动在途生产提示词与授权摘要）。
+    expect(speechText(identical)).toBe(raw);
+    expect(markdownFullText(identical)).toBe(`  ${raw}\n\n\n## 旁白原文\n\n${raw}`);
+
+    const { container, rerender } = render(<MarkdownBody content={identical} />);
+    const narration = container.querySelector(".agent-md-narration");
+    expect(narration).not.toBeNull();
+    expect(container.querySelectorAll("p")).toHaveLength(1);
+    expect(narration!.querySelector("p")!.textContent).toBe(raw);
+    expect(container.querySelector("em, strong, ul, ol, blockquote, hr, h4, h6")).toBeNull();
+    expect(container.textContent!.split(raw).length - 1).toBe(1);
+
+    // 不同文字、带标题/说明、前缀截断、中间空白差异、有分段复合稿均不得猜测折叠。
+    const keepBothCases: MarkdownContent[] = [
+      { format: "markdown", text: "# 口播稿\n\n早安。", narrationText: "早安。" },
+      { format: "markdown", text: "舒缓口吻，15 秒内说完。", narrationText: "早安。" },
+      { format: "markdown", text: "早安。晚安。", narrationText: "早安。" },
+      { format: "markdown", text: "早安  晚安", narrationText: "早安 晚安" },
+      { format: "markdown", text: "早安。", sections: [{ id: "s1", title: "镜 1", text: "窗边晨光。" }], narrationText: "早安。" },
+    ];
+    for (const content of keepBothCases) {
+      expect(isDuplicatePlainNarration(content)).toBe(false);
+      rerender(<MarkdownBody content={content} />);
+      expect(container.querySelector(".agent-md-narration p")!.textContent).toBe(content.narrationText);
+      expect(container.querySelectorAll("p").length).toBeGreaterThanOrEqual(2);
+    }
   });
 });
 

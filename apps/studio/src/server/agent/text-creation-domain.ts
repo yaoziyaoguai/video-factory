@@ -41,7 +41,7 @@ export interface ToolDeliverTextDraftItem {
   baseRevisionId?: string;
   title: string;
   kind: "script" | "prompt" | "analysis";
-  text: string;
+  text?: string;
   narrationText?: string;
   sections?: MarkdownSection[];
 }
@@ -71,6 +71,10 @@ export interface ToolDeliverTextDraft {
 const ID_SCHEMA = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$" } as const;
 const ID_REF = { $ref: "#/$defs/Id" };
 const WORK_ID_REF = { $ref: "#/$defs/WorkId" };
+const GROUP_ID_REF = { $ref: "#/$defs/GroupId" };
+const ITEM_ID_REF = { $ref: "#/$defs/ItemId" };
+const DRAFT_TEXT_REF = { $ref: "#/$defs/DraftText" };
+const NARRATION_TEXT_REF = { $ref: "#/$defs/NarrationText" };
 const SOURCE_REF = { $ref: "#/$defs/Source" };
 
 /** 窄 Pi 纯文字正式交付参数 Schema：仅暴露文字稿、内联新建作品标题与审阅组/来源/认可绑定，不改公开契约。 */
@@ -83,6 +87,22 @@ export const DELIVER_TEXT_DRAFT_PARAMETERS: TSchema = Type.Unsafe<ToolDeliverTex
     WorkId: {
       ...ID_SCHEMA,
       description: "既有作品 ID（位于 reviewGroups[] 内）：未传 newWorkTitle 时必填；传 newWorkTitle 时省略。",
+    },
+    GroupId: {
+      ...ID_SCHEMA,
+      description: "仅已有组真实 ID；新建须省略、禁自编（区别 reviewInputs）。",
+    },
+    ItemId: {
+      ...ID_SCHEMA,
+      description: "仅已有项真实 ID；新建须省略、禁自编（区别 reviewInputs）。",
+    },
+    DraftText: {
+      type: "string", maxLength: 64000,
+      description: "普通/短分镜默认只填此 Markdown；纯口播仅填 narrationText 或分段稿仅填 sections 时可省略，勿重复。",
+    },
+    NarrationText: {
+      type: "string", minLength: 1, maxLength: 1000,
+      description: "纯口播只填此逐字原句并省略 text。",
     },
     Source: {
       anyOf: [
@@ -104,17 +124,18 @@ export const DELIVER_TEXT_DRAFT_PARAMETERS: TSchema = Type.Unsafe<ToolDeliverTex
     items: {
       type: "array", minItems: 1, maxItems: 8,
       items: {
-        type: "object", additionalProperties: false, required: ["title", "kind", "text"],
+        type: "object", additionalProperties: false, required: ["title", "kind"],
         properties: {
           mode: { type: "string", enum: ["create", "revise"] },
           artifactId: ID_REF,
           baseRevisionId: ID_REF,
           title: { type: "string", minLength: 1, maxLength: 120 },
           kind: { type: "string", enum: ["script", "prompt", "analysis"] },
-          text: { type: "string", maxLength: 64000 },
-          narrationText: { type: "string", minLength: 1, maxLength: 1000 },
+          text: DRAFT_TEXT_REF,
+          narrationText: NARRATION_TEXT_REF,
           sections: {
             type: "array", minItems: 1, maxItems: 24,
+            description: "仅结构化/原分段修订用（可省 text，勿重复）。",
             items: {
               type: "object", additionalProperties: false, required: ["id", "title", "text"],
               properties: {
@@ -140,7 +161,8 @@ export const DELIVER_TEXT_DRAFT_PARAMETERS: TSchema = Type.Unsafe<ToolDeliverTex
           group: {
             type: "object", additionalProperties: false,
             properties: {
-              groupId: ID_REF, key: ID_REF,
+              groupId: GROUP_ID_REF,
+              key: ID_REF,
               title: { type: "string", minLength: 1, maxLength: 120 },
               nextIntent: { anyOf: [{ type: "string", minLength: 1, maxLength: 2000 }, { type: "null" }] },
             },
@@ -151,7 +173,8 @@ export const DELIVER_TEXT_DRAFT_PARAMETERS: TSchema = Type.Unsafe<ToolDeliverTex
               type: "object", additionalProperties: false, required: ["itemIndex"],
               properties: {
                 itemIndex: { type: "integer", minimum: 0, maximum: 7 },
-                itemId: ID_REF, key: ID_REF,
+                itemId: ITEM_ID_REF,
+                key: ID_REF,
                 label: { type: "string", minLength: 1, maxLength: 120 },
                 role: { type: "string", enum: ["content", "plan", "character", "scene", "storyboard", "other"] },
                 required: { type: "boolean" },
@@ -159,6 +182,7 @@ export const DELIVER_TEXT_DRAFT_PARAMETERS: TSchema = Type.Unsafe<ToolDeliverTex
                 inputSources: { type: "array", maxItems: 64, items: SOURCE_REF },
                 reviewInputs: {
                   type: "array", maxItems: 64,
+                  description: "已认可来源（非新建目标）。",
                   items: {
                     type: "object", additionalProperties: false, required: ["groupId", "itemId", "source", "confirmationId"],
                     properties: { groupId: ID_REF, itemId: ID_REF, source: SOURCE_REF, confirmationId: ID_REF },
@@ -269,21 +293,57 @@ export function normalizeTextDraftDeliveryPlan(
   }
 
   const items: DeliveryItem[] = input.items.map((item, idx) => {
-    const mode = item.mode ?? "create";
-    const title = item.title.trim();
-    const hasSections = Array.isArray(item.sections) && item.sections.length > 0;
-    if (!title) throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项标题不能为空。`);
-    if (!hasSections && !item.text.trim()) throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项正文不能为空。`);
-    if (hasSections && item.sections!.some(s => !s.title.trim() || !s.text.trim())) {
-      throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项段落标题与正文不能为空。`);
+    if (!item || typeof item !== "object") {
+      throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项草稿格式无效。`);
     }
-    if (item.narrationText !== undefined && !item.narrationText.trim()) {
+    const mode = item.mode ?? "create";
+    if (typeof item.title !== "string" || !item.title.trim()) {
+      throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项标题不能为空。`);
+    }
+    const title = item.title.trim();
+
+    const hasSectionsKey = Object.prototype.hasOwnProperty.call(item, "sections");
+    if (hasSectionsKey) {
+      if (!Array.isArray(item.sections) || item.sections.length === 0) {
+        throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项 sections 必须为非空数组。`);
+      }
+      if (item.sections.some(s => !s || typeof s !== "object" || typeof s.title !== "string" || !s.title.trim() || typeof s.text !== "string" || !s.text.trim())) {
+        throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项段落标题与正文不能为空。`);
+      }
+    }
+    const hasSections = hasSectionsKey && Array.isArray(item.sections) && item.sections.length > 0;
+
+    const hasNarrationKey = Object.prototype.hasOwnProperty.call(item, "narrationText");
+    if (hasNarrationKey && (typeof item.narrationText !== "string" || !item.narrationText.trim())) {
       throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项 narrationText 不能为空白。`);
     }
+    const hasNarration = hasNarrationKey && typeof item.narrationText === "string";
+
+    const hasTextKey = Object.prototype.hasOwnProperty.call(item, "text");
+    let resolvedText: string;
+    if (hasTextKey) {
+      if (typeof item.text !== "string") {
+        throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项 text 必须为字符串。`);
+      }
+      // 显式提供 text 键一律遵循现有契约：无 sections 时不得为空或空白，复合稿原样保留不裁剪。
+      if (!hasSections && !item.text.trim()) {
+        throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项正文不能为空。`);
+      }
+      resolvedText = item.text;
+    } else if (hasSections) {
+      // 省略 text 且提供合规 sections：映射公开 Markdown 合法空引言。
+      resolvedText = "";
+    } else if (hasNarration) {
+      // 省略 text 且提供完整 narrationText：映射公开 Markdown 正文为完整原句。
+      resolvedText = item.narrationText!;
+    } else {
+      throw new AgentToolError("INVALID_INPUT", `第 ${idx + 1} 项正文不能为空。`);
+    }
+
     const content: MarkdownContent = {
       format: "markdown",
-      text: item.text,
-      ...(item.narrationText !== undefined ? { narrationText: item.narrationText } : {}),
+      text: resolvedText,
+      ...(hasNarration ? { narrationText: item.narrationText } : {}),
       ...(hasSections ? { sections: item.sections as [MarkdownSection, ...MarkdownSection[]] } : {}),
     };
     if (mode === "revise") {
@@ -679,8 +739,8 @@ export function resolveTextCreationDomain(
     };
     const hint = `系统纯文字续作指引：meta={kind:text_continue,workId:${work.id},approvedGroupId:${group.id},approvedItemId:${item.id},confirmationId:${item.confirmationId}${metaExtra},approvedEditedByUser:${editedByUser}}。${
       editedByUser
-        ? "已认可文稿经用户手动修改，请先调 read_artifact 核对最新正文，再用 deliver_text_draft 在原 workId 下交付新审阅组并附 inputSources 与精确 reviewInputs（含 confirmationId）；不得另建新作品，交付后停手等审阅。"
-        : "已认可来源与精确 confirmationId 已在 frame-current-state.works 中就绪，请直接调用一次 deliver_text_draft 在原 workId 下交付本轮纯文字审阅组并附 inputSources 与精确 reviewInputs（含 confirmationId）；不得另建新作品，交付后停手等审阅。"
+        ? "已认可文稿经用户手动修改，请先调 read_artifact 核对最新正文，再用 deliver_text_draft 在原 workId 下交付新审阅组并附 inputSources 与精确 reviewInputs（含 confirmationId）；新建组/项省 groupId/itemId，短分镜只用 text，不得另建新作品，交付后停手等审阅。"
+        : "已认可来源与精确 confirmationId 已在 frame-current-state.works 中就绪，请直接调用一次 deliver_text_draft 在原 workId 下交付本轮纯文字审阅组并附 inputSources 与精确 reviewInputs（含 confirmationId）；新建组/项省 groupId/itemId，短分镜只用 text，不得另建新作品，交付后停手等审阅。"
     }`;
     return { domain: "text_continue", requestId: request.id, messageId: message.id, workId: work.id, approvedBinding, fastFinishEligible: true, hint };
   }
@@ -693,7 +753,7 @@ export function resolveTextCreationDomain(
   if (works.length === 0 && artifactCount === 0 && target === null) {
     return {
       domain: "text_draft", requestId: request.id, messageId: message.id, workId: null, approvedBinding: null, fastFinishEligible: true,
-      hint: "系统纯文字首轮指引：meta={kind:text_draft,existingWorks:0}。请直接调用一次 deliver_text_draft 交付本轮正式文字草稿：放进新作品审稿时传 newWorkTitle 并用 reviewGroups 绑定审阅组与事项（禁空建作品）；口播/旁白稿在 narrationText 完整保留逐字原旁白；交付后立即停手等审阅。",
+      hint: "系统纯文字首轮指引：meta={kind:text_draft,existingWorks:0}。请直接调用一次 deliver_text_draft 交付本轮正式文字草稿：入新作品审稿传 newWorkTitle 并用 reviewGroups 绑定新审阅组与事项（禁空建，省 groupId/itemId）；纯口播只交 narrationText 并省略 text；交付后立即停手等审阅。",
     };
   }
   if (works.length === 1 && isPureTextWork(db, scope.ownerId, scope.conversationId, works[0]!)) {
@@ -703,7 +763,7 @@ export function resolveTextCreationDomain(
     if (hasApproved || target !== null) {
       return {
         domain: "text_continue", requestId: request.id, messageId: message.id, workId: work.id, approvedBinding: null, fastFinishEligible: true,
-        hint: `系统纯文字续作指引：meta={kind:text_continue,workId:${work.id},hasTarget:${target !== null}}。请复用 frame-current-state.works 中的既有 workId、已认可来源（inputSources）与精确 confirmationId（reviewInputs），用 deliver_text_draft 交付本轮纯文字草稿（改已有稿先按需 read_artifact 再 mode="revise"）；不得另建新作品，交付后停手等审阅。`,
+        hint: `系统纯文字续作指引：meta={kind:text_continue,workId:${work.id},hasTarget:${target !== null}}。请复用 frame-current-state.works 中的既有 workId、已认可来源（inputSources）与精确 confirmationId（reviewInputs），用 deliver_text_draft 交付本轮纯文字草稿（新建组/项省 groupId/itemId，改已有稿先按需 read_artifact 再 mode="revise"）；不得另建新作品，交付后停手等审阅。`,
       };
     }
   }

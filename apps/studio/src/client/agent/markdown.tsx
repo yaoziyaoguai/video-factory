@@ -1,5 +1,6 @@
 import { Fragment, isValidElement, memo, type ReactNode } from "react";
 import type { MarkdownContent } from "../../shared/agent/generated/contracts.js";
+import { isDuplicatePlainNarration } from "../../shared/agent/markdown.js";
 
 // 极小 Markdown 渲染：只输出 React 文本节点，不经过 innerHTML，结构上排除脚本注入。
 // 支持：标题、无序/有序列表、围栏代码、粗体、行内代码、管道表格、安全链接与图片。
@@ -201,11 +202,12 @@ export const MarkdownText = memo(function MarkdownText({ text, sectioned = false
   );
 });
 
-// 分段主稿的阅读形态：全局说明在前，各段按播放顺序以自身标题成段；与 markdownFullText
-// 同一事实，不重排、不合并段落。无 sections 的旧稿就是 text 本身。
+// 分段主稿的阅读形态：全局说明在前，各段按播放顺序以自身标题成段，不重排、不合并段落。
+// 纯旁白未分段且正文与旁白逐字完全相同时，只保留逐字旁白区块，避免重复显示/复制与 Markdown 误读。
 export function MarkdownBody({ content }: { content: MarkdownContent }): ReactNode {
+  const skipDuplicateText = isDuplicatePlainNarration(content);
   return <>
-    {content.text.trim() ? <MarkdownText text={content.text} sectioned={Boolean(content.sections?.length)} /> : null}
+    {!skipDuplicateText && content.text.trim() ? <MarkdownText text={content.text} sectioned={Boolean(content.sections?.length)} /> : null}
     {content.sections?.map(section => <section className="agent-md-section" key={section.id}>
       <h5>{section.title}</h5>
       <MarkdownText text={section.text} sectioned />

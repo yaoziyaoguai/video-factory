@@ -1,6 +1,7 @@
 import { parseStreamingJson } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ArtifactDraft, ArtifactDraftItem } from "../../shared/agent/generated/contracts.js";
+import { isDuplicatePlainNarration } from "../../shared/agent/markdown.js";
 import { DELIVER_TEXT_DRAFT_TOOL_NAME } from "./text-creation-domain.js";
 import { newAgentId } from "./util.js";
 
@@ -107,11 +108,12 @@ export class ArtifactDraftStream {
   }
 }
 
-// 展示用的宽松全文：与 shared/agent/markdown.ts 的 markdownFullText 同一拼接形态，
-// 但容错半成品流式 JSON（title/text 未到位的段落跳过，不抛错）。
+// 展示用的宽松全文：沿用 markdownFullText 的拼接形态并容错半成品流式 JSON（title/text 未到位的段落跳过，不抛错）；
+// 未分段且正文与旁白逐字完全相同时，复用共享判断跳过重复正文，只保留一份旁白原文。
 function draftFullText(content: Record<string, unknown>): string {
   const parts: string[] = [];
-  const intro = typeof content.text === "string" ? content.text : "";
+  const skipDuplicateText = isDuplicatePlainNarration(content);
+  const intro = !skipDuplicateText && typeof content.text === "string" ? content.text : "";
   if (intro.trim()) parts.push(intro);
   if (Array.isArray(content.sections)) {
     for (const entry of content.sections) {

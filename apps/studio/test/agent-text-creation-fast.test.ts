@@ -1560,4 +1560,153 @@ describe("S23 A：纯文字创作受限域 A/B 实测、无关改写、反例、
       await waitIdle(asm.database, convId);
     }
   });
+
+  test("单字段交付映射、复合稿/旧载荷兼容、显式空值硬拒与真实形状回归（纯口播省 text + 续分镜不重输出 sections）", { timeout: 30_000 }, async (t: TestContext) => {
+    // 1) 正规化契约：省略 text 映射完整原句/合法空引言、复合稿不裁字、旧载荷与修订保留、显式空/空白/类型异常硬拒
+    const pureNarration = normalizeTextDraftDeliveryPlan({
+      items: [{ title: "口播", kind: "script", narrationText: "雨滴砸在车把上。踩稳这一程。" }],
+    });
+    assert.deepEqual(pureNarration.items[0]!.content, {
+      format: "markdown",
+      text: "雨滴砸在车把上。踩稳这一程。",
+      narrationText: "雨滴砸在车把上。踩稳这一程。",
+    });
+
+    const pureSections = normalizeTextDraftDeliveryPlan({
+      items: [{ title: "分段稿", kind: "script", sections: [{ id: "sec_1", title: "第一段", text: "段正文", sourceSectionIds: ["src_1"] }] }],
+    });
+    assert.deepEqual(pureSections.items[0]!.content, {
+      format: "markdown",
+      text: "",
+      sections: [{ id: "sec_1", title: "第一段", text: "段正文", sourceSectionIds: ["src_1"] }],
+    });
+
+    const sectionsWithNarrationOmitText = normalizeTextDraftDeliveryPlan({
+      items: [{ title: "分段配音稿", kind: "script", narrationText: "整条逐字旁白。", sections: [{ id: "sec_1", title: "镜1", text: "画面说明" }] }],
+    });
+    assert.deepEqual(sectionsWithNarrationOmitText.items[0]!.content, {
+      format: "markdown",
+      text: "",
+      narrationText: "整条逐字旁白。",
+      sections: [{ id: "sec_1", title: "镜1", text: "画面说明" }],
+    });
+
+    const compoundAndRevise = normalizeTextDraftDeliveryPlan({
+      items: [
+        { title: "复合稿", kind: "script", text: "全局说明不裁剪", narrationText: "逐字旁白", sections: [{ id: "sec_1", title: "镜1", text: "内容" }] },
+        { mode: "revise", artifactId: "art_1", baseRevisionId: "rev_1", title: "修订纯口播", kind: "script", narrationText: "修订后原句。" },
+      ],
+    });
+    assert.equal(compoundAndRevise.items[0]!.content.format, "markdown");
+    if (compoundAndRevise.items[0]!.content.format === "markdown") {
+      assert.equal(compoundAndRevise.items[0]!.content.text, "全局说明不裁剪");
+      assert.equal(compoundAndRevise.items[0]!.content.narrationText, "逐字旁白");
+      assert.equal(compoundAndRevise.items[0]!.content.sections?.length, 1);
+    }
+    assert.equal(compoundAndRevise.items[1]!.mode, "revise");
+    assert.deepEqual(compoundAndRevise.items[1]!.content, {
+      format: "markdown",
+      text: "修订后原句。",
+      narrationText: "修订后原句。",
+    });
+
+    const badItems: Array<{ name: string; item: Record<string, unknown>; match: RegExp }> = [
+      { name: "无任何正文", item: { title: "空稿", kind: "script" }, match: /正文不能为空/ },
+      { name: "显式空text+口播", item: { title: "空text", kind: "script", text: "", narrationText: "原句" }, match: /正文不能为空/ },
+      { name: "显式空白text+口播", item: { title: "空白text", kind: "script", text: "  ", narrationText: "原句" }, match: /正文不能为空/ },
+      { name: "text类型异常null", item: { title: "null", kind: "script", text: null, narrationText: "原句" }, match: /text 必须为字符串/ },
+      { name: "显式undefined text键", item: { title: "undef", kind: "script", text: undefined, narrationText: "原句" }, match: /text 必须为字符串/ },
+      { name: "narrationText空白", item: { title: "空白口播", kind: "script", narrationText: "   " }, match: /narrationText 不能为空白/ },
+      { name: "narrationText空串", item: { title: "空口播", kind: "script", text: "正文", narrationText: "" }, match: /narrationText 不能为空白/ },
+      { name: "sections空数组", item: { title: "空段", kind: "script", text: "正文", sections: [] }, match: /sections 必须为非空数组/ },
+      { name: "sourceSectionIds空数组", item: { title: "空引用", kind: "script", sections: [{ id: "s1", title: "段", text: "文", sourceSectionIds: [] }] }, match: /sourceSectionIds/ },
+    ];
+    for (const c of badItems) {
+      assert.throws(
+        () => normalizeTextDraftDeliveryPlan({ items: [c.item as unknown as ToolDeliverTextDraft["items"][number]] }),
+        c.match,
+        `非法项必须硬拒：${c.name}`,
+      );
+    }
+
+    // 2) 真实端到端形状回归：Turn 1 纯口播仅交 narrationText（省 text/groupId/itemId/key）-> Turn 2 自编新组 groupId 仍被拒，正确省略后纯 Markdown 分镜不重复 sections 落库
+    const root = await mkdtemp(path.join(tmpdir(), "frame-s23-single-field-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const asm = await assembleOfflineAgent({ dataDir: root, uiOrigin: "http://localhost:5173", media: {} });
+    t.after(() => asm.close());
+    const convId = asm.service.createConversation(OWNER_ID, { commandId: "cmd-single-field", title: "雨天单字段回归" }).conversation.id;
+
+    const line = "雨滴砸在车把上，整条街只剩下轮胎切开积水的声音。别急着躲雨，踩稳这一程，风里都是清醒的味道。";
+    asm.faux!.setResponses([
+      () => fauxAssistantMessage([fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, {
+        newWorkTitle: "雨天骑车小短片",
+        items: [{ title: "口播脚本", kind: "script", narrationText: line }],
+        reviewGroups: [{ group: { title: "口播脚本", nextIntent: "按这版脚本写两个分镜" }, items: [{ itemIndex: 0, label: "口播脚本", role: "content" }] }],
+      })]),
+    ]);
+    await asm.service.sendMessage(OWNER_ID, convId, chatInput(ONLINE_BENCHMARK_TURN1));
+    await waitIdle(asm.database, convId);
+
+    const w1 = asm.service.snapshot(OWNER_ID, convId).works[0]!;
+    const g1 = w1.reviewGroups[0]!;
+    const i1 = g1.items[0]!;
+    const src1 = i1.draft as Extract<ContentSource, { kind: "artifact_revision" }>;
+    const rev1 = asm.service.readRevision(OWNER_ID, src1.artifactId, src1.revisionId);
+    assert.deepEqual(rev1.content, { format: "markdown", text: line, narrationText: line });
+
+    let fakeGroupRejected = false;
+    asm.faux!.setResponses([
+      ctx => {
+        const w = (((measureUpstreamContext(ctx).frameState?.works as Work[] | undefined) ?? [])[0]!);
+        const confId = w.reviewGroups[0]!.items[0]!.confirmationId!;
+        return fauxAssistantMessage([fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, {
+          items: [{ title: "分镜 1", kind: "script", text: "### 镜头 1\n雨滴特写打在车把上。" }],
+          reviewGroups: [{
+            workId: w.id,
+            group: { groupId: "grp-rain-ride-storyboard-v1", title: "文字分镜" },
+            items: [{ itemIndex: 0, label: "分镜 1", role: "storyboard", inputSources: [src1], reviewInputs: [{ groupId: g1.id, itemId: i1.id, source: src1, confirmationId: confId }] }],
+          }],
+        })]);
+      },
+      ctx => {
+        const lastTr = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+        fakeGroupRejected = Boolean(lastTr.isError) && lastTr.content.some(b => b.type === "text" && /没有找到审阅组/.test(b.text));
+        const w = (((measureUpstreamContext(ctx).frameState?.works as Work[] | undefined) ?? [])[0]!);
+        const confId = w.reviewGroups[0]!.items[0]!.confirmationId!;
+        return fauxAssistantMessage([fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, {
+          items: [
+            { title: "分镜 1", kind: "script", text: "### 镜头 1（0-4s）\n低角度特写雨滴拍打黑色车把与积水反光。" },
+            { title: "分镜 2", kind: "script", text: "### 镜头 2（4-8s）\n侧跟拍骑行者穿行细雨与霓虹街角。" },
+          ],
+          reviewGroups: [{
+            workId: w.id,
+            group: { title: "文字分镜", nextIntent: null },
+            items: [
+              { itemIndex: 0, label: "分镜 1", role: "storyboard", inputSources: [src1], reviewInputs: [{ groupId: g1.id, itemId: i1.id, source: src1, confirmationId: confId }] },
+              { itemIndex: 1, label: "分镜 2", role: "storyboard", inputSources: [src1], reviewInputs: [{ groupId: g1.id, itemId: i1.id, source: src1, confirmationId: confId }] },
+            ],
+          }],
+        })]);
+      },
+      () => fauxAssistantMessage("已交付两个纯 Markdown 分镜。"),
+    ]);
+    await asm.service.sendMessage(OWNER_ID, convId, chatInput("认可「口播脚本」v1 这版脚本并继续制作。", {
+      reviewConfirmation: { workId: w1.id, groupId: g1.id, items: [{ itemId: i1.id, source: src1 }], action: "approve_and_continue" },
+    }));
+    await waitIdle(asm.database, convId);
+
+    assert.equal(fakeGroupRejected, true, "自编新组 group.groupId 必须被服务端硬拒");
+    const w2 = asm.service.snapshot(OWNER_ID, convId).works[0]!;
+    assert.equal(w2.reviewGroups.length, 2);
+    assert.equal(w2.reviewGroups[1]!.items.length, 2);
+    for (const sbItem of w2.reviewGroups[1]!.items) {
+      const sbSrc = sbItem.draft as Extract<ContentSource, { kind: "artifact_revision" }>;
+      const sbRev = asm.service.readRevision(OWNER_ID, sbSrc.artifactId, sbSrc.revisionId);
+      assert.equal(sbRev.content.format, "markdown");
+      if (sbRev.content.format === "markdown") {
+        assert.equal(sbRev.content.sections, undefined, "普通/短分镜纯 Markdown 不应带重复 sections");
+        assert.match(sbRev.content.text, /镜头/);
+      }
+    }
+  });
 });

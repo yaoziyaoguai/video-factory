@@ -5258,7 +5258,7 @@ export function buildTextDraftDeliveryTool(
   return {
     name: DELIVER_TEXT_DRAFT_TOOL_NAME,
     label: "交付文字草稿",
-    description: "纯文字正式交付（1-8 项 script/prompt/analysis，不等于认可，完成后停等）：新建作品审稿时传 newWorkTitle 并用 reviewGroups 绑定审阅组与事项（同事务原子建作品，禁空建）；既有作品续作/改稿在 reviewGroups[].workId 传既有 workId，按已认可稿继续须附 inputSources 与精确 reviewInputs.confirmationId；口播/旁白稿用 narrationText 完整保留逐字原旁白，分段稿用 sections，改已有稿先 read_artifact 再 mode=\"revise\"。",
+    description: "纯文字正式交付（1-8 项，不等于认可，完成后停等）：新建作品传 newWorkTitle 配 reviewGroups（禁空建）；续作在 reviewGroups[].workId 传既有 workId 并附 inputSources 与 reviewInputs.confirmationId；新建组/项省 groupId/itemId（禁自编）；普通/短分镜只交 text，纯口播只交 narrationText 省 text，结构化/原分段修订才用 sections；改稿先 read_artifact 再 mode=\"revise\"。",
     defaultActive: false,
     parameters: DELIVER_TEXT_DRAFT_PARAMETERS,
     async execute(toolCallId, args) {
