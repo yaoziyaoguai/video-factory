@@ -55,6 +55,9 @@ const FLOW_UNKNOWN_BACKOFF_SCHEDULE_MS = [0, 0, 3_000, 6_000, 12_000, 20_000] as
 const CANDIDATE_BATCH_SIZE = 32;
 const LOCAL_CONCURRENCY = 1;
 const PROVIDER_CONCURRENCY = 2;
+const FLOW_VIDEO_INTERLEAVE_MAX_IN_FLIGHT = 2;
+// 同 run 有限交错前，在途镜 generating_bound 证据允许的最大时钟滞后；超过则须先原单刷新一次。
+const FLOW_GENERATING_EVIDENCE_MAX_AGE_MS = 30_000;
 
 type CandidateLane = "cancel" | "unapplied" | "fresh" | "recovery";
 type ChannelKind = "local" | "provider";
@@ -77,6 +80,9 @@ export class ProductionWorker {
   private readonly identity = newAgentId("worker");
   private readonly active = new Map<string, { kind: ChannelKind; promise: Promise<void>; stop: AbortController }>();
   private readonly flowUnknownBackoff = new Map<string, FlowUnknownBackoffState>();
+  // 同 run 有限交错的进程内单调轮询序，仅作等摘要观测时的公平补充；跨重启与跨租约完全依赖 ledger_observations。
+  private interleaveTouchSeq = 0;
+  private readonly lastAttemptTouch = new Map<string, number>();
   // 同通道内新建/进行中（queued/running）与旧单恢复（unknown/终态对账）的统一轮换指针：
   // local 无持有占用时先给已释放占用的待收敛旧单 1 次机会再轮换；provider 先给新单再交替，
   // 单槽与双槽共用同一优先级与轮换循环，避免持续新单饿死旧单或旧单挤占新单。
@@ -443,14 +449,280 @@ export class ProductionWorker {
     const row = runRow(this.db, lease.runId);
     return row.lease_owner === this.identity && row.execution_epoch === lease.epoch && row.lease_until! > this.clock();
   }
+  private latestAppliedObservationPair(attemptId: string): {
+    byId?: { id: number; obs: ExecutionObservation };
+    byObservedAt?: { id: number; obs: ExecutionObservation };
+  } {
+    const byIdRow = stmt(this.db, `SELECT id, observation_json FROM ledger_observations
+      WHERE attempt_id=? AND applied=1 ORDER BY id DESC LIMIT 1`).get(attemptId) as { id: number; observation_json: string } | undefined;
+    if (!byIdRow) return {};
+    const byTimeRow = stmt(this.db, `SELECT id, observation_json FROM ledger_observations
+      WHERE attempt_id=? AND applied=1 ORDER BY json_extract(observation_json,'$.observedAt') DESC, id DESC LIMIT 1`)
+      .get(attemptId) as { id: number; observation_json: string } | undefined;
+    const byId = { id: byIdRow.id, obs: JSON.parse(byIdRow.observation_json) as ExecutionObservation };
+    const byObservedAt = byTimeRow
+      ? (byTimeRow.id === byIdRow.id ? byId : { id: byTimeRow.id, obs: JSON.parse(byTimeRow.observation_json) as ExecutionObservation })
+      : byId;
+    return { byId, byObservedAt };
+  }
+  private isFlowVideoDownloadPending(attempt: AttemptRow): boolean {
+    if (attempt.phase === "prepared" || terminal(attempt.state)) return false;
+    const { byObservedAt } = this.latestAppliedObservationPair(attempt.id);
+    if (!byObservedAt) return false;
+    const obs = byObservedAt.obs;
+    if (obs.attemptId !== attempt.id || obs.state !== attempt.state) return false;
+    if (obs.providerTaskId && attempt.provider_task_id && obs.providerTaskId !== attempt.provider_task_id) return false;
+    return obs.flowVideoStage === "download_pending";
+  }
+  private latestSiblingFlowProgress(
+    runId: string,
+    excludeAttemptId: string,
+  ): { maxId: number; maxObservedAtMs: number | null } | null {
+    const rows = stmt(this.db, `SELECT l.id, json_extract(l.observation_json,'$.observedAt') AS observedAt
+      FROM ledger_observations l
+      JOIN production_attempts a ON a.id = l.attempt_id
+      WHERE a.run_id = ?
+        AND a.id <> ?
+        AND l.applied = 1
+        AND (
+          json_extract(l.observation_json,'$.flowVideoStage') = 'download_pending'
+          OR json_extract(l.observation_json,'$.state') = 'succeeded'
+        )`).all(runId, excludeAttemptId) as { id: number; observedAt: string | null }[];
+    if (rows.length === 0) return null;
+    let maxId = -1;
+    let maxObservedAtMs: number | null = null;
+    for (const row of rows) {
+      if (row.id > maxId) maxId = row.id;
+      const ms = typeof row.observedAt === "string" ? Date.parse(row.observedAt) : Number.NaN;
+      if (Number.isFinite(ms) && (maxObservedAtMs === null || ms > maxObservedAtMs)) {
+        maxObservedAtMs = ms;
+      }
+    }
+    return { maxId, maxObservedAtMs };
+  }
+  private isFreshGeneratingBound(run: RunRow, attempt: AttemptRow, now: string): boolean {
+    if (attempt.phase !== "observed" || attempt.state !== "running" || attempt.billing_conflict !== 0) return false;
+    if (typeof attempt.provider_task_id !== "string" || attempt.provider_task_id.trim().length === 0) return false;
+    const { byId, byObservedAt } = this.latestAppliedObservationPair(attempt.id);
+    if (!byId || !byObservedAt) return false;
+    // 新旧不混：最新入库与最新观测时间必须一致，防止旧租约迟到观测回潮误放行新镜。
+    if (byId.id !== byObservedAt.id
+      && (byId.obs.observedAt !== byObservedAt.obs.observedAt || byObservedAt.obs.flowVideoStage !== "generating_bound" || byObservedAt.obs.state !== attempt.state)) {
+      return false;
+    }
+    const obs = byId.obs;
+    if (obs.attemptId !== attempt.id
+      || obs.state !== "running"
+      || obs.providerTaskId !== attempt.provider_task_id
+      || obs.flowVideoStage !== "generating_bound") {
+      return false;
+    }
+    // 结构化新鲜度判定：证据不得早于本次 run 创建/授权，不得明显陈旧；
+    // 若同 run 其他镜在当前绑定证据之后发生过 download_pending 或 succeeded，须先刷新本镜再决定是否续发。
+    const obsMs = Date.parse(obs.observedAt);
+    const nowMs = Date.parse(now);
+    const runCreatedMs = Date.parse(run.created_at);
+    if (!Number.isFinite(obsMs) || !Number.isFinite(nowMs) || !Number.isFinite(runCreatedMs)) return false;
+    if (obsMs < runCreatedMs || nowMs - obsMs > FLOW_GENERATING_EVIDENCE_MAX_AGE_MS) return false;
+    const sibling = this.latestSiblingFlowProgress(run.id, attempt.id);
+    if (sibling !== null) {
+      if (sibling.maxId > byId.id) return false;
+      if (sibling.maxObservedAtMs !== null && sibling.maxObservedAtMs > obsMs) return false;
+    }
+    return true;
+  }
+  private submittedInFlightAttempts(
+    operations: readonly OperationRow[],
+    attempts: readonly AttemptRow[],
+  ): { op: OperationRow; attempt: AttemptRow; opIndex: number }[] {
+    const out: { op: OperationRow; attempt: AttemptRow; opIndex: number }[] = [];
+    for (const [opIndex, op] of operations.entries()) {
+      const active = attempts.filter(a => a.operation_id === op.id && a.phase !== "prepared" && !terminal(a.state)).at(-1);
+      if (active) out.push({ op, attempt: active, opIndex });
+    }
+    return out;
+  }
+  private pickFairInFlightOperation(
+    inFlight: readonly { op: OperationRow; attempt: AttemptRow; opIndex: number }[],
+  ): OperationRow | undefined {
+    if (inFlight.length === 0) return undefined;
+    if (inFlight.length === 1) return inFlight[0]!.op;
+    const lastIdByAttempt = new Map(
+      inFlight.map(item => [item.attempt.id, this.latestAppliedObservationPair(item.attempt.id).byId?.id ?? 0]),
+    );
+    const ranked = [...inFlight].sort((a, b) => {
+      const aObs = lastIdByAttempt.get(a.attempt.id) ?? 0;
+      const bObs = lastIdByAttempt.get(b.attempt.id) ?? 0;
+      // 刚过 submit_started 尚未落观测的尝试优先恢复。
+      if ((aObs === 0) !== (bObs === 0)) return aObs === 0 ? -1 : 1;
+      const aTouch = this.lastAttemptTouch.get(a.attempt.id);
+      const bTouch = this.lastAttemptTouch.get(b.attempt.id);
+      if (aTouch !== undefined && bTouch !== undefined && aTouch !== bTouch) return aTouch - bTouch;
+      if (aObs !== bObs) return aObs - bObs;
+      return a.opIndex - b.opIndex;
+    });
+    return ranked[0]!.op;
+  }
+  private isFlowVideoInterleaveRunEligible(
+    run: RunRow,
+    operations: readonly OperationRow[],
+    specByOpId: ReadonlyMap<string, OperationSpec>,
+    now: string,
+  ): boolean {
+    if (operations.length < 2 || run.proposal_id === null) return false;
+    const nowMs = Date.parse(now);
+    if (!Number.isFinite(nowMs)) return false;
+    const snapshot = snapshotFor(this.db, run);
+    if (snapshot.kind !== "paid") return false;
+    const proposal = stmt(this.db, `SELECT state, expires_at, accepted_run_id, owner_id, conversation_id
+      FROM proposals WHERE id=?`).get(run.proposal_id) as {
+      state: string; expires_at: string; accepted_run_id: string | null; owner_id: string; conversation_id: string;
+    } | undefined;
+    if (!proposal || proposal.state !== "accepted" || proposal.accepted_run_id !== run.id
+      || proposal.owner_id !== run.owner_id || proposal.conversation_id !== run.conversation_id) {
+      return false;
+    }
+    const proposalExpMs = Date.parse(proposal.expires_at);
+    if (!Number.isFinite(proposalExpMs) || proposalExpMs <= nowMs) return false;
+    const auth = stmt(this.db, "SELECT proposal_id, max_minor FROM authorizations WHERE run_id=?")
+      .get(run.id) as { proposal_id: string; max_minor: number } | undefined;
+    if (!auth || auth.proposal_id !== run.proposal_id || auth.max_minor !== snapshot.spec.maxSpend.amountMinor) {
+      return false;
+    }
+
+    let firstBindingKey: string | null = null;
+    let firstParamsKey: string | null = null;
+    const seenPrompts = new Set<string>();
+    for (const op of operations) {
+      const spec = specByOpId.get(op.id);
+      if (!spec || spec.kind !== "video" || spec.model.providerId !== "flow-browser") return false;
+      // 独立纯文本 Flow video x1 无依赖：仅允许单条冻结文本输入且不带任何首尾帧/参考图/源视频槽位。
+      if (spec.inputs.length !== 1 || spec.inputs[0].kind !== "text") return false;
+      const params = spec.parameters;
+      if (params.firstFrameSlot !== undefined || params.lastFrameSlot !== undefined
+        || params.referenceImageSlots !== undefined || params.sourceVideoSlot !== undefined
+        || params.videoMode !== undefined) {
+        return false;
+      }
+      if ((params.outputCount ?? 1) !== 1) return false;
+      const eq = spec.externalQuote;
+      if (
+        !eq
+        || eq.channel !== "flow_video"
+        || eq.unit !== "flow_video_credits"
+        || eq.outputCount !== 1
+        || typeof eq.quoteId !== "string" || eq.quoteId.trim().length === 0
+        || typeof eq.inputDigest !== "string" || eq.inputDigest.trim().length === 0
+        || typeof eq.credits !== "number" || !Number.isFinite(eq.credits) || eq.credits < 0
+        || typeof eq.maxCredits !== "number" || !Number.isFinite(eq.maxCredits) || eq.maxCredits < eq.credits
+        || typeof eq.expiresAt !== "string" || !Number.isFinite(Date.parse(eq.expiresAt))
+      ) {
+        return false;
+      }
+      const normPrompt = spec.inputs[0].text.trim().split(/\s+/u).join(" ");
+      if (!normPrompt || seenPrompts.has(normPrompt)) return false;
+      seenPrompts.add(normPrompt);
+      const bindingKey = canonicalJson(spec.model);
+      const paramsKey = canonicalJson({
+        ...params,
+        outputCount: 1,
+        quotePerAttempt: spec.quotePerAttempt,
+        externalCredits: eq.credits,
+        externalMaxCredits: eq.maxCredits,
+      });
+      if (firstBindingKey === null) {
+        firstBindingKey = bindingKey;
+        firstParamsKey = paramsKey;
+      } else if (bindingKey !== firstBindingKey || paramsKey !== firstParamsKey) {
+        return false;
+      }
+    }
+    return true;
+  }
+  private canLaunchInterleavedFlowVideo(
+    run: RunRow,
+    operations: readonly OperationRow[],
+    attempts: readonly AttemptRow[],
+    specByOpId: ReadonlyMap<string, OperationSpec>,
+    targetOp: OperationRow,
+  ): boolean {
+    if (this.stopped || run.state !== "running" || run.issue_json !== null) return false;
+    if (this.hasUnappliedObservation(run.id)) return false;
+    if (operations.some(o => o.state === "failed" || o.state === "cancelled")) return false;
+    if (attempts.some(a => a.state === "failed" || a.state === "cancelled" || a.state === "unknown" || a.billing_conflict !== 0)) {
+      return false;
+    }
+    const seenTaskIds = new Set<string>();
+    for (const a of attempts) {
+      if (!a.provider_task_id) continue;
+      if (seenTaskIds.has(a.provider_task_id)) return false;
+      seenTaskIds.add(a.provider_task_id);
+    }
+    const now = this.clock();
+    if (!this.isFlowVideoInterleaveRunEligible(run, operations, specByOpId, now)) return false;
+    const inFlight = this.submittedInFlightAttempts(operations, attempts);
+    if (inFlight.length !== 1 || inFlight.length >= FLOW_VIDEO_INTERLEAVE_MAX_IN_FLIGHT) return false;
+    const active = inFlight[0]!;
+    if (active.op.id === targetOp.id) return false;
+    if (this.isFlowVideoDownloadPending(active.attempt) || !this.isFreshGeneratingBound(run, active.attempt, now)) {
+      return false;
+    }
+    if (targetOp.state !== "pending") return false;
+    const targetSpec = specByOpId.get(targetOp.id);
+    if (!targetSpec || targetSpec.kind !== "video") return false;
+    if (!this.canSubmitOnChannel(run.id, targetSpec)) return false;
+    const targetQuoteExpMs = targetSpec.externalQuote?.expiresAt ? Date.parse(targetSpec.externalQuote.expiresAt) : Number.NaN;
+    if (!Number.isFinite(targetQuoteExpMs) || targetQuoteExpMs <= Date.parse(now)) return false;
+    // 若其他操作已存在未终态 prepared 尝试，禁止越过它启动第三条尝试。
+    const preparedOthers = attempts.filter(a => a.operation_id !== targetOp.id && a.phase === "prepared" && !terminal(a.state));
+    if (preparedOthers.length > 0) return false;
+    const mine = attempts.filter(a => a.operation_id === targetOp.id);
+    const activePrepared = mine.filter(a => a.phase === "prepared" && !terminal(a.state));
+    if (mine.length > 0 && !(mine.length === 1 && activePrepared.length === 1)) return false;
+    const additionalReserve = activePrepared.length === 1 ? 0 : quoteMinor(targetSpec);
+    return this.hasBudgetFor(run, additionalReserve);
+  }
+  private pickNextFlowInterleaveSubmitOp(
+    run: RunRow,
+    operations: readonly OperationRow[],
+    attempts: readonly AttemptRow[],
+    specByOpId: ReadonlyMap<string, OperationSpec>,
+  ): OperationRow | undefined {
+    // 若已有 prepare 中断恢复的待提交尝试，优先复查并续发该镜；否则选取首个未发镜。
+    const preparedPending = operations.filter(op =>
+      op.state === "pending" && attempts.some(a => a.operation_id === op.id && a.phase === "prepared" && !terminal(a.state)),
+    );
+    if (preparedPending.length > 1) return undefined;
+    const candidate = preparedPending[0]
+      ?? operations.find(op => op.state === "pending" && !attempts.some(a => a.operation_id === op.id));
+    if (!candidate) return undefined;
+    return this.canLaunchInterleavedFlowVideo(run, operations, attempts, specByOpId, candidate)
+      ? candidate
+      : undefined;
+  }
   private nextOperation(run: RunRow): OperationRow | undefined {
     const operations = operationsFor(this.db, run.id), attempts = attemptsFor(this.db, run.id);
-    if (run.state === "cancel_requested") return operations.find(op =>
-      attempts.some(a => a.operation_id === op.id && a.phase !== "prepared" && !terminal(a.state)));
+    const inFlight = this.submittedInFlightAttempts(operations, attempts);
+    if (run.state === "cancel_requested") {
+      const dl = inFlight.find(item => this.isFlowVideoDownloadPending(item.attempt));
+      return dl?.op ?? inFlight[0]?.op;
+    }
     // 无 taskId 只说明没有远端查询渠道，不等于没有本地结果（M0/R1）：在途 unknown 一律交端口
     // 恢复查询——端口先读本地完成收据与落盘文件，无果时返回幂等的稳定 unknown，不会外呼。
     // 纯账务未核的终态尝试才按渠道判断是否续查，避免无意义的周期查询。
     const specByOpId = new Map(operations.map(op => [op.id, JSON.parse(op.spec_json) as OperationSpec]));
+    if (!terminal(run.state) && inFlight.length > 0) {
+      // download_pending 优先独占查询，绝不切去查他镜或新发镜打断详情页。
+      const downloadPending = inFlight.find(item => this.isFlowVideoDownloadPending(item.attempt));
+      if (downloadPending) return downloadPending.op;
+      const hasStoppedOrUnknown = operations.some(o => o.state === "failed" || o.state === "cancelled")
+        || attempts.some(a => a.state === "failed" || a.state === "cancelled" || a.state === "unknown");
+      if (!hasStoppedOrUnknown && inFlight.length === 1) {
+        const nextToSubmit = this.pickNextFlowInterleaveSubmitOp(run, operations, attempts, specByOpId);
+        if (nextToSubmit) return nextToSubmit;
+      }
+      return this.pickFairInFlightOperation(inFlight);
+    }
     // 操作值得继续处理：还没开始、有在途尝试（unknown 交端口核对）、或按次数与账务仍有重试空间。
     const actionable = (op: OperationRow): boolean => {
       const mine = attempts.filter(a => a.operation_id === op.id);
@@ -534,14 +806,34 @@ export class ProductionWorker {
           if (!(error instanceof AgentError)) throw error;
           this.db.transaction(() => {
             this.db.prepare("UPDATE production_attempts SET state='cancelled' WHERE id=?").run(attempt!.id);
-            this.fail(run.id, "INPUT_UNAVAILABLE", error.message);
+            const hasOtherInFlight = attemptsFor(this.db, run.id).some(a => a.id !== attempt!.id && a.phase !== "prepared" && !terminal(a.state));
+            if (hasOtherInFlight) {
+              this.db.prepare("UPDATE production_operations SET state='failed' WHERE run_id=? AND id=?").run(run.id, spec.operationId);
+              this.db.prepare("UPDATE production_runs SET issue_json=? WHERE id=?").run(canonicalJson({ code: "INPUT_UNAVAILABLE", message: error.message }), run.id);
+              this.refresh(run.id);
+            } else {
+              this.fail(run.id, "INPUT_UNAVAILABLE", error.message);
+            }
           }).immediate(); return;
         }
         const permitted = this.db.transaction(() => {
-          if (!this.owns(lease) || runRow(this.db, run.id).state === "cancel_requested") return false;
+          const latestRun = runRow(this.db, run.id);
+          if (!this.owns(lease) || latestRun.state === "cancel_requested" || terminal(latestRun.state)) return false;
           if (!this.canSubmitOnChannel(run.id, spec)) return false;
-          // prepared 可能来自上次执行；迟到费用更正必须在真正提交前生效。
-          if (!this.withinBudget(run)) return false;
+          const latestAttempts = attemptsFor(this.db, run.id);
+          const hasOtherInFlight = latestAttempts.some(a => a.id !== attempt!.id && a.phase !== "prepared" && !terminal(a.state));
+          if (hasOtherInFlight) {
+            // 有限交错提交前原子复查：租约、未应用观测、同授权同规格、生成中绑定态、过期与额度缺一不可。
+            const latestOps = operationsFor(this.db, run.id);
+            const latestSpecByOpId = new Map(latestOps.map(op => [op.id, JSON.parse(op.spec_json) as OperationSpec]));
+            const targetOp = latestOps.find(op => op.id === spec.operationId);
+            if (!targetOp || !this.canLaunchInterleavedFlowVideo(latestRun, latestOps, latestAttempts, latestSpecByOpId, targetOp)) {
+              return false;
+            }
+          } else {
+            // prepared 可能来自上次执行；迟到费用更正必须在真正提交前生效。
+            if (!this.withinBudget(latestRun)) return false;
+          }
           this.db.prepare("UPDATE production_attempts SET phase='submit_started',state='unknown' WHERE id=? AND phase='prepared'").run(attempt!.id);
           this.db.prepare("UPDATE production_operations SET state='running' WHERE run_id=? AND id=?").run(run.id, spec.operationId);
           this.refresh(run.id, undefined, false, attempt!.id);
@@ -553,6 +845,7 @@ export class ProductionWorker {
         const observation = await this.call(attempt.id, () => this.port.submit(input, issueSubmitPermit(attempt!.id, lease.epoch), signal));
         await this.enrichDeliveryQcBeforeObserve(run.id, observation, signal);
         this.observe(lease, observation);
+        this.lastAttemptTouch.set(attempt.id, ++this.interleaveTouchSeq);
       } else {
         const query = this.recoveryQuery(run.id, spec, attempt);
         const releaseStoppedRun = (run.state === "cancelled" || run.state === "failed")
@@ -560,6 +853,7 @@ export class ProductionWorker {
         const observation = await this.call(attempt.id, () => releaseStoppedRun ? this.port.cancel(query) : this.port.query(query));
         if (!releaseStoppedRun) await this.enrichDeliveryQcBeforeObserve(run.id, observation, signal);
         this.observe(lease, observation, releaseStoppedRun);
+        this.lastAttemptTouch.set(attempt.id, ++this.interleaveTouchSeq);
         this.updateFlowUnknownBackoff(run.id, spec, attempt.id, observation, releaseStoppedRun);
       }
       // submit 已退出后再核对全部已提交尝试；active 是整段 execute，不能拿它阻断自己的收敛。
@@ -584,12 +878,18 @@ export class ProductionWorker {
       return;
     }
     const latestRun = runRow(this.db, runId);
-    const latestAttempt = attemptsFor(this.db, runId).find(a => a.id === attemptId);
+    const allAttempts = attemptsFor(this.db, runId);
+    const latestAttempt = allAttempts.find(a => a.id === attemptId);
+    // 若同 run 仍有其他非 unknown 在途镜（例如交错中的另一镜正在生成或下载），不得退避整个 run 饿死活跃镜。
+    const hasOtherActiveNonUnknown = allAttempts.some(a =>
+      a.id !== attemptId && a.phase !== "prepared" && !terminal(a.state) && a.state !== "unknown",
+    );
     if (
       latestRun.state !== "unknown"
       || observation.state !== "unknown"
       || !latestAttempt
       || latestAttempt.state !== "unknown"
+      || hasOtherActiveNonUnknown
     ) {
       this.flowUnknownBackoff.delete(runId);
       return;
@@ -627,8 +927,10 @@ export class ProductionWorker {
     const operations = operationsFor(this.db, lease.runId);
     const cancelUnsupported = runRow(this.db, lease.runId).issue_json
       && JSON.parse(runRow(this.db, lease.runId).issue_json!).code === "CANCEL_UNSUPPORTED";
-    for (const attempt of attemptsFor(this.db, lease.runId)) {
-      if (attempt.phase === "prepared" || terminal(attempt.state)) continue;
+    const activeAttempts = attemptsFor(this.db, lease.runId)
+      .filter(a => a.phase !== "prepared" && !terminal(a.state))
+      .sort((a, b) => Number(this.isFlowVideoDownloadPending(b)) - Number(this.isFlowVideoDownloadPending(a)));
+    for (const attempt of activeAttempts) {
       const op = JSON.parse(operations.find(row => row.id === attempt.operation_id)!.spec_json) as OperationSpec;
       const query = this.recoveryQuery(lease.runId, op, attempt);
       const observed = await this.call(attempt.id, () => this.port.query(query));
@@ -662,10 +964,16 @@ export class ProductionWorker {
       if (run.state === "cancel_requested" || terminal(run.state) || !this.canSubmitOnChannel(run.id, op)) return;
       const previous = attempts.filter(a => a.operation_id === op.operationId);
       if (previous.some(a => !terminal(a.state) || !a.billing_final || a.billing_conflict) || previous.length >= op.maxCreateAttempts) return;
+      const hasOtherInFlight = attempts.some(a => a.operation_id !== op.operationId && a.phase !== "prepared" && !terminal(a.state));
       // 本地免费运行没有报价与额度事实：预留记 0，不进预算门（§4.2.1 不造假账单）。
       const free = snapshotFor(this.db, run).kind === "local";
       const reserve = free ? 0 : quoteMinor(op);
-      if (!free && !this.withinBudget(run, reserve)) return;
+      if (hasOtherInFlight) {
+        const ops = operationsFor(this.db, run.id);
+        const specByOpId = new Map(ops.map(row => [row.id, JSON.parse(row.spec_json) as OperationSpec]));
+        const targetOp = ops.find(row => row.id === op.operationId);
+        if (!targetOp || !this.canLaunchInterleavedFlowVideo(run, ops, attempts, specByOpId, targetOp)) return;
+      } else if (!free && !this.withinBudget(run, reserve)) return;
       const id = newAgentId("att");
       this.db.prepare("INSERT INTO production_attempts(id,run_id,operation_id,ordinal,request_identity,phase,state,reserve_minor) VALUES(?,?,?,?,?,'prepared','prepared',?)")
         .run(id, run.id, op.operationId, previous.length + 1, newAgentId("submit"), reserve);
@@ -673,7 +981,7 @@ export class ProductionWorker {
       return attemptsFor(this.db, run.id).find(a => a.id === id);
     }).immediate();
   }
-  private withinBudget(run: RunRow, additionalReserve = 0): boolean {
+  private hasBudgetFor(run: RunRow, additionalReserve = 0): boolean {
     const snapshot = snapshotFor(this.db, run);
     // 本地运行报价与账务为空（§4.2.1），没有额度事实可判，不进预算门。
     if (snapshot.kind === "local") return true;
@@ -682,7 +990,10 @@ export class ProductionWorker {
       const reserved = a.billing_final && !a.billing_conflict || a.phase === "prepared" && terminal(a.state) ? 0 : Math.max(0, a.reserve_minor - a.billed_minor);
       return sum + Math.max(candidate, a.billed_minor + reserved);
     }, 0);
-    if (held + additionalReserve <= snapshot.spec.maxSpend.amountMinor) return true;
+    return held + additionalReserve <= snapshot.spec.maxSpend.amountMinor;
+  }
+  private withinBudget(run: RunRow, additionalReserve = 0): boolean {
+    if (this.hasBudgetFor(run, additionalReserve)) return true;
     this.fail(run.id, "BUDGET_EXHAUSTED", "实际费用已超出剩余额度，没有提交后续操作。");
     return false;
   }
@@ -944,11 +1255,15 @@ export class ProductionWorker {
       if (observation.usage) mergeAttemptUsage(this.db, attempt.id, observation.usage);
       mergeBilling(this.db, attempt, observation.billing, op.kind === "render");
       if(op.kind!=="render")queueUnsettled(this.db,attempt.id,this.clock());
-      if (state === "succeeded") this.db.prepare("UPDATE production_operations SET state='succeeded' WHERE run_id=? AND id=?").run(run.id, op.operationId);
-      else if (state === "failed" || state === "cancelled") {
+      if (state === "succeeded") {
+        this.db.prepare("UPDATE production_operations SET state='succeeded' WHERE run_id=? AND id=?").run(run.id, op.operationId);
+        this.lastAttemptTouch.delete(attempt.id);
+      } else if (state === "failed" || state === "cancelled") {
         const current = attemptsFor(this.db, run.id).find(a => a.id === attempt.id)!;
-        const retry = state === "failed" && !terminal(run.state) && run.state !== "cancel_requested" && current.billing_final && !current.billing_conflict && current.ordinal < op.maxCreateAttempts;
+        const siblingFailed = operationsFor(this.db, run.id).some(o => o.id !== op.operationId && (o.state === "failed" || o.state === "cancelled"));
+        const retry = state === "failed" && !siblingFailed && !terminal(run.state) && run.state !== "cancel_requested" && current.billing_final && !current.billing_conflict && current.ordinal < op.maxCreateAttempts;
         this.db.prepare("UPDATE production_operations SET state=? WHERE run_id=? AND id=?").run(retry ? "pending" : state, run.id, op.operationId);
+        this.lastAttemptTouch.delete(attempt.id);
       }
       if (cancelling && !terminal(state)) this.db.prepare("UPDATE production_runs SET issue_json=? WHERE id=?")
         .run(canonicalJson({ code: "CANCEL_UNSUPPORTED", message: "尚未确认取消，已停止后续步骤，继续核对已提交任务。" }), run.id);
@@ -1192,6 +1507,11 @@ export class ProductionWorker {
       };
       const inFlight = attempts.some(a => !terminal(a.state) && a.phase !== "prepared" && resolvable(a));
       const unresolvedUnknown = attempts.some(a => a.state === "unknown" && a.phase !== "prepared" && !resolvable(a));
+      const hasFailedOp = ops.some(o => o.state === "failed" || o.state === "cancelled");
+      if (hasFailedOp && run.state !== "cancel_requested") {
+        // 任一镜失败即撤销尚未提交的 prepared 尝试，确保未发镜全部停发。
+        this.db.prepare("UPDATE production_attempts SET state='cancelled' WHERE run_id=? AND phase='prepared' AND state='prepared'").run(runId);
+      }
       if (run.state === "cancel_requested") {
         if (submittedConsumed && !inFlight) {
           state = ops.every(o => o.state === "succeeded") ? "succeeded" : "cancelled";
@@ -1205,9 +1525,14 @@ export class ProductionWorker {
       } else if (unknown) {
         state = "unknown";
         issue = canonicalJson({ code: "PROVIDER_UNKNOWN", message: unknownMessageOverride ?? this.unknownIssueMessage(runId, ops, attempts) });
-      } else if (ops.some(o => o.state === "failed" || o.state === "cancelled")) {
-        state = "failed";
-        issue = canonicalJson({ code: "PROVIDER_FAILED", message: this.failureIssueMessage(runId, ops, attempts) });
+      } else if (hasFailedOp) {
+        const existingCode = issue ? (JSON.parse(issue) as { code?: string }).code : undefined;
+        const preserveExistingIssue = existingCode === "INPUT_UNAVAILABLE" || existingCode === "BUDGET_EXHAUSTED";
+        if (!preserveExistingIssue) {
+          issue = canonicalJson({ code: "PROVIDER_FAILED", message: this.failureIssueMessage(runId, ops, attempts) });
+        }
+        // 已有操作失败但仍有已提交在途尝试（有限交错中的另一镜）：继续收敛已发镜，收敛后再结失败终态。
+        state = inFlight ? "running" : "failed";
       } else if (ops.every(o => o.state === "succeeded")) { state = "succeeded"; issue = null; }
       else { state = attempts.length ? "running" : "queued"; if (issue && JSON.parse(issue).code === "PROVIDER_UNKNOWN") issue = null; }
     }
@@ -1215,6 +1540,7 @@ export class ProductionWorker {
     if (terminal(state)) {
       this.db.prepare("DELETE FROM production_input_locks WHERE run_id=?").run(runId);
       this.db.prepare("UPDATE production_operations SET state='cancelled' WHERE run_id=? AND state='pending'").run(runId);
+      for (const a of attempts) this.lastAttemptTouch.delete(a.id);
     }
     run = runRow(this.db, runId);
     const after = toRun(this.db, run);

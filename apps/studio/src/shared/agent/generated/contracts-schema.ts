@@ -5971,6 +5971,14 @@ export const contractsSchema: Record<string, unknown> = {
           "type": "boolean",
           "const": true,
           "description": "在缺少远端身份时，取消端口已经核对持久归属且暂时无可操作证据。缺省不等于已核对。"
+        },
+        "flowVideoStage": {
+          "type": "string",
+          "enum": [
+            "generating_bound",
+            "download_pending"
+          ],
+          "description": "可选：Flow 视频在途阶段信号；generating_bound 表示已绑定真实页面任务卡且仍在远端生成，download_pending 表示正在详情页导出/等待下载（须独占查询）。缺省沿用原串行语义。"
         }
       },
       "required": [

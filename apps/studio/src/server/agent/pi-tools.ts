@@ -28,6 +28,7 @@ import {
 import { createHash } from "node:crypto";
 import {
   allowsPureSpeechProposalDespiteRenderDeferral,
+  allowsPureTextNewVideoProposalDespitePreservedShotNoRedo,
   assessCandidateReviewIntent,
   assessMediaReadIntent,
   extractExplicitVersionNumbers,
@@ -1991,8 +1992,34 @@ export class BusinessTools implements PiBusinessTools {
       || newerTexts.some(text => isWatchOnlyInstruction(text));
     if (!hasWatchOnly) return false;
     const isPureSpeechProposal = spec.operations.length > 0 && spec.operations.every(op => op.kind === "speech");
-    if (!isPureSpeechProposal) return true;
-    return !allowsPureSpeechProposalDespiteRenderDeferral(turnTexts, newerTexts);
+    if (isPureSpeechProposal) {
+      return !allowsPureSpeechProposalDespiteRenderDeferral(turnTexts, newerTexts);
+    }
+    const hasOldVideoOrImageInputSource = spec.inputSources.some(src => {
+      if (src.kind !== "artifact_revision") return false;
+      const row = this.db.prepare(
+        "SELECT kind FROM artifacts WHERE id = ? AND owner_id = ? AND conversation_id = ?",
+      ).get(src.artifactId, context.actorId, context.conversationId) as { kind: string } | undefined;
+      return !row || row.kind === "video" || row.kind === "image";
+    });
+    // 仅限新建独立交付项（outputTarget.item.mode=create）且无任何旧视频/图片输入的纯文生视频草稿；
+    // 若输出指向已有旧镜修订或携带旧媒体输入，禁止通过此局部例外。
+    const isPureTextNewVideoDraftProposal =
+      spec.purpose === "draft"
+      && spec.outputTarget?.item.mode === "create"
+      && !hasOldVideoOrImageInputSource
+      && spec.operations.length > 0
+      && spec.operations.every(op =>
+        op.kind === "video"
+        && videoImageSlots(op.parameters).length === 0
+        && !hasFlowSourceVideo(op.parameters)
+        && op.inputs.length === 1
+        && op.inputs[0]!.kind === "text",
+      );
+    if (isPureTextNewVideoDraftProposal) {
+      return !allowsPureTextNewVideoProposalDespitePreservedShotNoRedo(turnTexts, newerTexts);
+    }
+    return true;
   }
 
   private assertEditTargetVersionMatches(

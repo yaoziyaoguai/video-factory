@@ -109,6 +109,10 @@ export interface FlowQuoteRequest {
   outputCount: number;
 }
 
+export interface FlowQuoteBatchItem extends FlowQuoteRequest {
+  itemId: string;
+}
+
 export type FlowTaskImageRole = "first_frame" | "last_frame" | "reference";
 
 export interface FlowQuoteImageInput {
@@ -137,6 +141,8 @@ export interface FlowCreateTaskRequest {
   sourceVideoPath?: string;
 }
 
+export type FlowVideoStage = "generating_bound" | "download_pending";
+
 export interface FlowTaskReply {
   attemptId: string;
   taskId?: string;
@@ -148,7 +154,9 @@ export interface FlowTaskReply {
   downloadBalanceBefore?: number;
   observedBalanceAfter?: number;
   observedBalanceDelta?: number;
+  balanceOverlap?: boolean;
   downloadOption?: FlowVideoDownloadOption;
+  flowVideoStage?: FlowVideoStage;
   mediaSha256?: string;
   contentType?: string;
   code?: FlowSidecarCode;
@@ -164,6 +172,7 @@ export interface FlowDownloadedMedia {
 
 export interface FlowBrowserClient {
   quote(req: FlowQuoteRequest, clock?: AgentClock, mode?: "renew"): Promise<ExternalMembershipQuote>;
+  quoteBatch?(items: readonly FlowQuoteBatchItem[], clock?: AgentClock): Promise<ReadonlyMap<string, ExternalMembershipQuote>>;
   createTask(req: FlowCreateTaskRequest): Promise<FlowTaskReply>;
   getTask(attemptId: string, channel?: FlowChannel): Promise<FlowTaskReply>;
   cancelTask(attemptId: string): Promise<FlowTaskReply>;
@@ -202,7 +211,31 @@ export type FlowCapabilityHint = "first_frame_slot_unavailable";
 const ALLOWED_CAPABILITY_HINTS: ReadonlySet<FlowCapabilityHint> = new Set([
   "first_frame_slot_unavailable",
 ]);
+const ALLOWED_FLOW_VIDEO_STAGES: ReadonlySet<FlowVideoStage> = new Set([
+  "generating_bound",
+  "download_pending",
+]);
 const SHA256_RE = /^[a-f0-9]{64}$/;
+
+function parseFlowVideoStage(
+  value: unknown,
+  channel: FlowChannel,
+  state: FlowSidecarTaskState,
+  taskId: string | undefined,
+  code: FlowSidecarCode | undefined,
+): FlowVideoStage | undefined {
+  if (
+    channel !== "flow_video"
+    || state !== "submitted"
+    || !taskId
+    || code !== undefined
+    || typeof value !== "string"
+  ) {
+    return undefined;
+  }
+  const trimmed = value.trim() as FlowVideoStage;
+  return ALLOWED_FLOW_VIDEO_STAGES.has(trimmed) ? trimmed : undefined;
+}
 
 function parseCapabilityHint(value: unknown): FlowCapabilityHint | undefined {
   if (typeof value !== "string") return undefined;
@@ -292,6 +325,8 @@ export interface FlowBrowserUdsClientOptions {
   requestTimeoutMs?: number;
   downloadTimeoutMs?: number;
   maxDownloadBytes?: number;
+  /** 单行脱敏耗时诊断出口（绝不输出 prompt/原文/凭据）；生产默认 console.info。 */
+  diagnosticLog?: (line: string) => void;
 }
 
 const FLOW_DEFAULT_REQUEST_TIMEOUT_MS = 95_000;
@@ -301,6 +336,71 @@ const FLOW_VIDEO_QUERY_TIMEOUT_MS = 180_000;
 // 真实 Flow 有图提交需逐张经系统文件框上传并挂槽复核（慢时单张上传可达 45 秒），按图数线性增加等待且封顶至 3 张。
 const FLOW_VIDEO_CREATE_TIMEOUT_PER_IMAGE_MS = 60_000;
 const FLOW_VIDEO_CREATE_MAX_TIMED_IMAGES = 3;
+// 与老侧车 64 KiB 未知路由排空上限保持 8 KiB 安全余量，确保老侧车对 /quotes/batch 稳定返回 404 而非 413。
+const FLOW_QUOTE_BATCH_MAX_WIRE_BYTES = 56 * 1024;
+const FLOW_QUOTE_BATCH_MAX_ITEMS = 64;
+const BATCH_SHARE_FORBIDDEN_PARAM_KEYS: ReadonlySet<string> = new Set([
+  "imageInputs",
+  "videoMode",
+  "sourceVideoSha256",
+  "hasFirstFrame",
+  "hasLastFrame",
+  "referenceImageCount",
+  "firstFrameSlot",
+  "lastFrameSlot",
+  "referenceImageSlots",
+  "sourceVideoSlot",
+]);
+
+function isUnsupportedQuoteBatchError(error: unknown): error is FlowSidecarHttpError {
+  return (
+    error instanceof FlowSidecarHttpError
+    && error.stage === "quote"
+    && (error.status === 404 || error.status === 405 || error.status === 501)
+    && error.code !== "TASK_NOT_FOUND"
+    && error.code !== "MEDIA_UNAVAILABLE"
+  );
+}
+
+function stripOutputCount(params: Record<string, unknown>): Record<string, unknown> {
+  const { outputCount: _ignored, ...rest } = params;
+  return rest;
+}
+
+function pureTextFlowVideoBatchSpecKey(
+  op: Extract<OperationRequest | OperationSpec, { kind: "video" | "music" }>,
+  payload: FlowQuoteRequest,
+): string | null {
+  if (op.kind !== "video" || payload.channel !== "flow_video" || payload.outputCount !== 1) return null;
+  if (payload.parameters.outputCount !== 1) return null;
+  if (videoImageSlots(op.parameters).length > 0 || hasFlowSourceVideo(op.parameters)) return null;
+  for (const key of BATCH_SHARE_FORBIDDEN_PARAM_KEYS) {
+    if (key in payload.parameters) return null;
+  }
+  return canonicalJson({
+    channel: payload.channel,
+    modelId: payload.modelId,
+    outputCount: payload.outputCount,
+    parameters: payload.parameters,
+  });
+}
+
+function chunkQuoteBatchItems<T extends FlowQuoteBatchItem>(items: readonly T[]): T[][] {
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  for (const item of items) {
+    const candidate = [...current, item];
+    const wireBytes = Buffer.byteLength(JSON.stringify({ items: candidate }), "utf8");
+    if (current.length > 0 && (candidate.length > FLOW_QUOTE_BATCH_MAX_ITEMS || wireBytes > FLOW_QUOTE_BATCH_MAX_WIRE_BYTES)) {
+      chunks.push(current);
+      current = [item];
+    } else {
+      current = candidate;
+    }
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
 
 /** 仅连接本机受限 Unix Domain Socket 的 Flow 侧车 HTTP/JSON 客户端，零 TCP/公网回退。 */
 export class FlowBrowserUdsClient implements FlowBrowserClient {
@@ -311,6 +411,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
   private readonly videoQueryTimeoutMs: number;
   private readonly downloadTimeoutMs: number;
   private readonly maxDownloadBytes: number;
+  readonly diagnosticLog: (line: string) => void;
 
   constructor(options: FlowBrowserUdsClientOptions) {
     if (!options.socketPath || !options.socketPath.startsWith("/") || options.socketPath.includes("\0")) {
@@ -324,6 +425,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     this.videoQueryTimeoutMs = options.requestTimeoutMs ?? FLOW_VIDEO_QUERY_TIMEOUT_MS;
     this.downloadTimeoutMs = options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
     this.maxDownloadBytes = options.maxDownloadBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
+    this.diagnosticLog = options.diagnosticLog ?? (line => console.info(line));
   }
 
   private createTaskTimeoutMs(channel: FlowChannel, images: readonly FlowTaskImageInput[] | undefined): number {
@@ -539,66 +641,57 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     });
   }
 
-  async quote(req: FlowQuoteRequest, clock?: AgentClock, mode?: "renew"): Promise<ExternalMembershipQuote> {
-    let raw: Record<string, unknown>;
-    try {
-      raw = await this.requestJson(
-        "quote",
-        "POST",
-        "/quote",
-        req,
-        req.channel === "flow_video" ? this.videoQuoteTimeoutMs : this.requestTimeoutMs,
-      );
-    } catch (error) {
-      if (error instanceof FlowSidecarHttpError) {
-        if (error.state === "auth_required" || error.code === "AUTH_REQUIRED" || error.status === 401 || error.status === 403) {
+  private mapQuoteRequestError(error: unknown, channel: FlowChannel): never {
+    if (error instanceof FlowSidecarHttpError) {
+      if (error.state === "auth_required" || error.code === "AUTH_REQUIRED" || error.status === 401 || error.status === 403) {
+        throw new AgentError(
+          "CAPABILITY_UNAVAILABLE",
+          `Flow 云端浏览器需要核查 Google 账号登录或会员权益后才能核价与生成（${error.message}）；未创建提案，也未回退公开计费 API。`,
+        );
+      }
+      if (error.state === "quote_unavailable" || error.code === "QUOTE_UNAVAILABLE" || error.code === "PRICE_UNAVAILABLE") {
+        if (channel === "flow_music") {
           throw new AgentError(
             "CAPABILITY_UNAVAILABLE",
-            `Flow 云端浏览器需要核查 Google 账号登录或会员权益后才能核价与生成（${error.message}）；未创建提案，也未回退公开计费 API。`,
-          );
-        }
-        if (error.state === "quote_unavailable" || error.code === "QUOTE_UNAVAILABLE" || error.code === "PRICE_UNAVAILABLE") {
-          if (req.channel === "flow_music") {
-            throw new AgentError(
-              "CAPABILITY_UNAVAILABLE",
-              `Flow Music 缺少可核实的整次操作总价，也未能核实单份会员生成条件（${error.message}）。请检查会员状态、余额和产出数量。`,
-            );
-          }
-          throw new AgentError(
-            "CAPABILITY_UNAVAILABLE",
-            `Flow 官方页面当前缺少可核实的整次操作总价（${error.message}）；不以套餐约数折算，未创建提案。`,
-          );
-        }
-        if (error.code === "INVALID_INPUT") {
-          throw new AgentError(
-            "INVALID_INPUT",
-            `Flow 核价拒绝了本次输入参数（${error.message}）；未创建提案。`,
-          );
-        }
-        if (error.code === "CAPABILITY_UNAVAILABLE") {
-          throw new AgentError(
-            "CAPABILITY_UNAVAILABLE",
-            capabilityUnavailableQuoteMessage(req.channel, error.message, error.capabilityHint),
-          );
-        }
-        if (error.code === "RATE_LIMITED" || error.code === "BROWSER_UNAVAILABLE") {
-          throw new AgentError(
-            "TEMPORARILY_UNAVAILABLE",
-            `Flow 云端浏览器暂时不可用（${error.message}）；未创建提案，请稍后重试。`,
+            `Flow Music 缺少可核实的整次操作总价，也未能核实单份会员生成条件（${error.message}）。请检查会员状态、余额和产出数量。`,
           );
         }
         throw new AgentError(
           "CAPABILITY_UNAVAILABLE",
-          `Flow 网页未给出有效实时报价（${error.message}）；按规则无明确网页报价时不能生成，未创建提案。`,
+          `Flow 官方页面当前缺少可核实的整次操作总价（${error.message}）；不以套餐约数折算，未创建提案。`,
         );
       }
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ECONNREFUSED" || code === "EACCES") {
-        throw new AgentError("TEMPORARILY_UNAVAILABLE", "北京云端 Flow 浏览器侧车未就绪或 Unix Socket 不可连；无法获取真实网页报价，未回退公开计费 API。");
+      if (error.code === "INVALID_INPUT") {
+        throw new AgentError(
+          "INVALID_INPUT",
+          `Flow 核价拒绝了本次输入参数（${error.message}）；未创建提案。`,
+        );
       }
-      throw new AgentError("TEMPORARILY_UNAVAILABLE", "向 Flow 云端浏览器核价超时或连接中断；未创建提案，请稍后重试。");
+      if (error.code === "CAPABILITY_UNAVAILABLE") {
+        throw new AgentError(
+          "CAPABILITY_UNAVAILABLE",
+          capabilityUnavailableQuoteMessage(channel, error.message, error.capabilityHint),
+        );
+      }
+      if (error.code === "RATE_LIMITED" || error.code === "BROWSER_UNAVAILABLE") {
+        throw new AgentError(
+          "TEMPORARILY_UNAVAILABLE",
+          `Flow 云端浏览器暂时不可用（${error.message}）；未创建提案，请稍后重试。`,
+        );
+      }
+      throw new AgentError(
+        "CAPABILITY_UNAVAILABLE",
+        `Flow 网页未给出有效实时报价（${error.message}）；按规则无明确网页报价时不能生成，未创建提案。`,
+      );
     }
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ECONNREFUSED" || code === "EACCES") {
+      throw new AgentError("TEMPORARILY_UNAVAILABLE", "北京云端 Flow 浏览器侧车未就绪或 Unix Socket 不可连；无法获取真实网页报价，未回退公开计费 API。");
+    }
+    throw new AgentError("TEMPORARILY_UNAVAILABLE", "向 Flow 云端浏览器核价超时或连接中断；未创建提案，请稍后重试。");
+  }
 
+  private assertNoQuoteBodyError(raw: Record<string, unknown>, channel: FlowChannel): void {
     const bodyCode = parseSidecarCode(raw.code);
     if (raw.state === "auth_required" || bodyCode === "AUTH_REQUIRED") {
       throw new AgentError(
@@ -607,7 +700,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       );
     }
     if (raw.state === "quote_unavailable" || bodyCode === "QUOTE_UNAVAILABLE" || bodyCode === "PRICE_UNAVAILABLE") {
-      if (req.channel === "flow_music") {
+      if (channel === "flow_music") {
         throw new AgentError(
           "CAPABILITY_UNAVAILABLE",
           `Flow Music 无法核实单次报价或会员余额（${bodyCode ?? "QUOTE_UNAVAILABLE"}）。请检查会员登录状态后再试。`,
@@ -628,7 +721,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       throw new AgentError(
         "CAPABILITY_UNAVAILABLE",
         capabilityUnavailableQuoteMessage(
-          req.channel,
+          channel,
           `${FLOW_CODE_MESSAGES.CAPABILITY_UNAVAILABLE}（CAPABILITY_UNAVAILABLE）`,
           parseCapabilityHint(raw.capabilityHint),
         ),
@@ -640,28 +733,65 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
         `${FLOW_CODE_MESSAGES[bodyCode]}（${bodyCode}）；未创建提案，请稍后重试。`,
       );
     }
+  }
+
+  private parseQuoteReply(
+    raw: Record<string, unknown>,
+    req: FlowQuoteRequest,
+    clock?: AgentClock,
+    mode?: "renew" | "batch",
+  ): ExternalMembershipQuote {
+    this.assertNoQuoteBodyError(raw, req.channel);
     const expectedUnit = expectedUnitForChannel(req.channel);
+    const expectedDigest = flowQuoteInputDigest(req);
     const quoteId = parseOpaqueId(raw.quoteId);
     const credits = raw.credits;
     const unit = raw.unit;
     const rawParams = typeof raw.parameters === "object" && raw.parameters !== null && !Array.isArray(raw.parameters)
       ? raw.parameters as Record<string, unknown>
       : null;
-    // 重核不能用请求值补齐缺失回显。侧车以 parameters.modelId 和完整核心参数绑定报价。
+    // 重核与批量核价不能用请求值补齐缺失回显，必须严格核对参数、摘要和无错误字段。
     if (mode === "renew" && (
       !rawParams || canonicalJson(rawParams) !== canonicalJson(req.parameters) || raw.outputCount !== req.outputCount
       || (raw.modelId !== undefined && raw.modelId !== req.modelId)
       || (raw.prompt !== undefined && raw.prompt !== req.prompt)
-      || (raw.inputDigest !== undefined && raw.inputDigest !== flowQuoteInputDigest(req))
+      || (raw.inputDigest !== undefined && raw.inputDigest !== expectedDigest)
       || raw.code !== undefined || raw.state !== undefined
     )) {
       throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
     }
-    const outputCount = raw.outputCount !== undefined
+    const outputCount = mode === "batch"
       ? parseOutputCount(raw.outputCount)
-      : rawParams?.outputCount !== undefined
-        ? parseOutputCount(rawParams.outputCount)
-        : parseOutputCount(req.outputCount);
+      : raw.outputCount !== undefined
+        ? parseOutputCount(raw.outputCount)
+        : rawParams?.outputCount !== undefined
+          ? parseOutputCount(rawParams.outputCount)
+          : parseOutputCount(req.outputCount);
+    if (mode === "batch") {
+      if (
+        !rawParams
+        || outputCount === null
+        || rawParams.outputCount !== outputCount
+        || canonicalJson(stripOutputCount(rawParams)) !== canonicalJson(stripOutputCount(req.parameters))
+        || (raw.modelId !== undefined && raw.modelId !== req.modelId)
+        || (raw.prompt !== undefined && raw.prompt !== req.prompt)
+        || typeof raw.inputDigest !== "string"
+        || raw.inputDigest !== expectedDigest
+        || raw.code !== undefined
+        || raw.state !== undefined
+      ) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
+      }
+      if (
+        raw.observedBalance !== undefined
+        && (typeof raw.observedBalance !== "number" || !Number.isFinite(raw.observedBalance) || raw.observedBalance < 0)
+      ) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 批量核价返回的余额字段无效；按规则不能生成，未创建提案。");
+      }
+      if (typeof raw.expiresAt !== "string" || !Number.isFinite(Date.parse(raw.expiresAt))) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 批量核价缺少有效报价有效期；按规则不能生成，未创建提案。");
+      }
+    }
     const unpricedMusic = credits === null && req.channel === "flow_music"
       && req.outputCount === 1 && raw.outputCount === 1
       && typeof raw.observedBalance === "number" && Number.isFinite(raw.observedBalance) && raw.observedBalance > 0
@@ -691,11 +821,120 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       ...(observedBalance !== undefined ? { observedBalance } : {}),
       ...(expiresAt !== undefined ? { expiresAt } : {}),
       quotedAt: clock ? clock() : new Date().toISOString(),
-      inputDigest: flowQuoteInputDigest(req),
+      inputDigest: expectedDigest,
     };
   }
 
-  private parseTaskReply(raw: Record<string, unknown>, fallbackAttemptId: string): FlowTaskReply {
+  async quote(req: FlowQuoteRequest, clock?: AgentClock, mode?: "renew"): Promise<ExternalMembershipQuote> {
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.requestJson(
+        "quote",
+        "POST",
+        "/quote",
+        req,
+        req.channel === "flow_video" ? this.videoQuoteTimeoutMs : this.requestTimeoutMs,
+      );
+    } catch (error) {
+      this.mapQuoteRequestError(error, req.channel);
+    }
+    return this.parseQuoteReply(raw, req, clock, mode);
+  }
+
+  async quoteBatch(
+    items: readonly FlowQuoteBatchItem[],
+    clock?: AgentClock,
+  ): Promise<ReadonlyMap<string, ExternalMembershipQuote>> {
+    const quotes = new Map<string, ExternalMembershipQuote>();
+    if (items.length === 0) return quotes;
+    const seenItemIds = new Set<string>();
+    for (const item of items) {
+      const validId = parseOpaqueId(item.itemId);
+      if (!validId || validId !== item.itemId || seenItemIds.has(validId)) {
+        throw new AgentError("INVALID_INPUT", "Flow 批量核价请求缺少唯一且合法的项目标识；未创建提案。");
+      }
+      seenItemIds.add(validId);
+    }
+    const primaryChannel: FlowChannel = items.some(item => item.channel === "flow_video") ? "flow_video" : "flow_music";
+    const timeoutMs = primaryChannel === "flow_video" ? this.videoQuoteTimeoutMs : this.requestTimeoutMs;
+    const started = performance.now();
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.requestJson("quote", "POST", "/quotes/batch", { items }, timeoutMs);
+    } catch (error) {
+      if (isUnsupportedQuoteBatchError(error)) {
+        // 仅当老侧车明确不支持 batch 路由（404/405/501）时回退逐个 /quote；其余错误绝不吞错。
+        const fallbackStarted = performance.now();
+        const fallbackQuoteIds = new Set<string>();
+        for (const item of items) {
+          const { itemId: _ignoredItemId, ...singleReq } = item;
+          const singleQuote = await this.quote(singleReq, clock);
+          if (fallbackQuoteIds.has(singleQuote.quoteId)) {
+            throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
+          }
+          fallbackQuoteIds.add(singleQuote.quoteId);
+          quotes.set(item.itemId, singleQuote);
+        }
+        const totalMs = Math.round(performance.now() - started);
+        const fallbackMs = Math.round(performance.now() - fallbackStarted);
+        this.diagnosticLog(
+          `[flow-browser-quote] stage=quote_batch status=fallback reason=unsupported_status http_status=${error.status} items=${items.length} fallback_ms=${fallbackMs} duration_ms=${totalMs}`,
+        );
+        return quotes;
+      }
+      const durationMs = Math.round(performance.now() - started);
+      const errCode = error instanceof FlowSidecarHttpError ? (error.code ?? `HTTP_${error.status}`) : ((error as NodeJS.ErrnoException).code ?? "TRANSPORT_ERROR");
+      this.diagnosticLog(
+        `[flow-browser-quote] stage=quote_batch status=error code=${errCode} items=${items.length} duration_ms=${durationMs}`,
+      );
+      this.mapQuoteRequestError(error, primaryChannel);
+    }
+
+    this.assertNoQuoteBodyError(raw, primaryChannel);
+    if (raw.code !== undefined || raw.state !== undefined) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
+    }
+    if (!Array.isArray(raw.quotes) || raw.quotes.length !== items.length) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 批量核价返回条目数量与请求不一致；按规则不能生成，未创建提案。");
+    }
+
+    const seenQuoteIds = new Set<string>();
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i]!;
+      const entry = raw.quotes[i];
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 批量核价返回项格式无效；按规则不能生成，未创建提案。");
+      }
+      const record = entry as Record<string, unknown>;
+      if (record.itemId !== item.itemId) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
+      }
+      const { itemId: _ignoredItemId, ...singleReq } = item;
+      const parsed = this.parseQuoteReply(record, singleReq, clock, "batch");
+      if (seenQuoteIds.has(parsed.quoteId)) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
+      }
+      seenQuoteIds.add(parsed.quoteId);
+      quotes.set(item.itemId, parsed);
+    }
+
+    const diag = typeof raw.diagnostics === "object" && raw.diagnostics !== null && !Array.isArray(raw.diagnostics)
+      ? raw.diagnostics as Record<string, unknown>
+      : null;
+    const driverCalls = typeof diag?.driverCalls === "number" && Number.isInteger(diag.driverCalls) ? diag.driverCalls : -1;
+    const sharedHits = typeof diag?.sharedHits === "number" && Number.isInteger(diag.sharedHits) ? diag.sharedHits : -1;
+    const durationMs = Math.round(performance.now() - started);
+    this.diagnosticLog(
+      `[flow-browser-quote] stage=quote_batch status=ok items=${items.length} driver_calls=${driverCalls} shared=${sharedHits} duration_ms=${durationMs}`,
+    );
+    return quotes;
+  }
+
+  private parseTaskReply(
+    raw: Record<string, unknown>,
+    fallbackAttemptId: string,
+    allowVideoStage = true,
+  ): FlowTaskReply {
     const attemptId = parseOpaqueId(raw.attemptId) ?? fallbackAttemptId;
     const channel = raw.channel === "flow_video" || raw.channel === "flow_music" ? raw.channel : null;
     const state = typeof raw.state === "string" && ALLOWED_STATES.has(raw.state) ? raw.state as FlowSidecarTaskState : null;
@@ -705,12 +944,14 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     }
     const num = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) ? v : undefined;
     const nonNeg = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+    const balanceOverlap = raw.balanceOverlap === true;
     // 旧侧车可能用报价或余额差填充 creditsSpent，任务回执没有逐单扣费来源。
+    // 同积分池交叠（balanceOverlap=true）保留真实原始余额观测，但严禁透传或推导单笔 observedBalanceDelta。
     const creditsQuoted = nonNeg(raw.creditsQuoted);
     const observedBalanceBefore = nonNeg(raw.observedBalanceBefore);
     const downloadBalanceBefore = nonNeg(raw.downloadBalanceBefore);
     const observedBalanceAfter = nonNeg(raw.observedBalanceAfter);
-    const observedBalanceDelta = num(raw.observedBalanceDelta);
+    const observedBalanceDelta = balanceOverlap ? undefined : num(raw.observedBalanceDelta);
     const downloadOption = parseDownloadOption(raw.downloadOption, channel);
     const mediaSha256 = typeof raw.mediaSha256 === "string" && SHA256_RE.test(raw.mediaSha256.trim().toLowerCase())
       ? raw.mediaSha256.trim().toLowerCase()
@@ -721,6 +962,9 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     const taskId = parseOpaqueId(raw.taskId);
     const code = parseSidecarCode(raw.code) ?? undefined;
     const notSubmitted = typeof raw.notSubmitted === "boolean" ? raw.notSubmitted : undefined;
+    const flowVideoStage = allowVideoStage && notSubmitted !== true
+      ? parseFlowVideoStage(raw.flowVideoStage, channel, state, taskId, code)
+      : undefined;
     return {
       attemptId,
       ...(taskId ? { taskId } : {}),
@@ -732,7 +976,9 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       ...(downloadBalanceBefore !== undefined ? { downloadBalanceBefore } : {}),
       ...(observedBalanceAfter !== undefined ? { observedBalanceAfter } : {}),
       ...(observedBalanceDelta !== undefined ? { observedBalanceDelta } : {}),
+      ...(balanceOverlap ? { balanceOverlap: true } : {}),
       ...(downloadOption !== undefined ? { downloadOption } : {}),
+      ...(flowVideoStage !== undefined ? { flowVideoStage } : {}),
       ...(mediaSha256 ? { mediaSha256 } : {}),
       ...(contentType ? { contentType } : {}),
       ...(code ? { code } : {}),
@@ -751,7 +997,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       }
       const { images: _ignoredImages, ...metadata } = wireBody;
       const raw = await this.requestBinaryTask(metadata, sourceVideoPath);
-      return this.parseTaskReply(raw, req.attemptId);
+      return this.parseTaskReply(raw, req.attemptId, true);
     }
     const raw = await this.requestJson(
       "submit",
@@ -760,18 +1006,18 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       wireBody,
       this.createTaskTimeoutMs(wireBody.channel, wireBody.images),
     );
-    return this.parseTaskReply(raw, req.attemptId);
+    return this.parseTaskReply(raw, req.attemptId, true);
   }
 
   async getTask(attemptId: string, channel?: FlowChannel): Promise<FlowTaskReply> {
     const raw = await this.requestJson("query", "GET", `/tasks/${encodeURIComponent(attemptId)}`, undefined,
       channel === "flow_video" ? this.videoQueryTimeoutMs : this.requestTimeoutMs);
-    return this.parseTaskReply(raw, attemptId);
+    return this.parseTaskReply(raw, attemptId, true);
   }
 
   async cancelTask(attemptId: string): Promise<FlowTaskReply> {
     const raw = await this.requestJson("cancel", "POST", `/tasks/${encodeURIComponent(attemptId)}/cancel`, {});
-    return this.parseTaskReply(raw, attemptId);
+    return this.parseTaskReply(raw, attemptId, false);
   }
 
   async downloadMedia(attemptId: string, attemptDir: string, expectedSha256?: string | null): Promise<FlowDownloadedMedia> {
@@ -1198,7 +1444,9 @@ export function buildFlowQuotePayload(
 }
 
 /**
- * 提案准备/换绑事务外调用：对所有绑定 flow-browser 的操作向北京 UDS 侧车逐项获取真实网页实时会员报价。
+ * 提案准备/换绑事务外调用：对所有绑定 flow-browser 的操作向北京 UDS 侧车获取真实网页实时会员报价。
+ * 同一提案内同一规格的纯文本 `flow_video` x1（>=2 镜且无图、源视频、视频模式）优先经显式 batch 端点只做一次网页实测，
+ * 仍为每镜冻结独立摘要、报价、有效期和不可复用的 quoteId；单镜、异规格、媒体/音乐和不支持 batch 的老侧车均自动走单镜 /quote。
  * 若操作不含 flow-browser，不触发任何 UDS 调用。
  */
 export async function quoteFlowOperations(
@@ -1208,6 +1456,7 @@ export async function quoteFlowOperations(
   client: FlowBrowserClient | undefined,
   clock: AgentClock,
   probes?: ReadonlyMap<string, RenderFileProbe>,
+  diagnosticLog?: (line: string) => void,
 ): Promise<Map<string, ExternalMembershipQuote>> {
   const quotes = new Map<string, ExternalMembershipQuote>();
   const flowOps = operations.filter(
@@ -1235,7 +1484,15 @@ export async function quoteFlowOperations(
       }
     }
   }
-  const requests = flowOps.map(op => ({ id: op.operationId, payload: buildFlowQuotePayload(db, op, scope, probes) }));
+  const requests = flowOps.map((op, index) => {
+    const payload = buildFlowQuotePayload(db, op, scope, probes);
+    return {
+      id: op.operationId,
+      itemId: `q-${index}`,
+      payload,
+      specKey: pureTextFlowVideoBatchSpecKey(op, payload),
+    };
+  });
   // Frame 的侧车在 Flow 项目网格按提示词分词区分成片卡片：同提案里多条 flow_video 描述相同会导致首条扣分后后续无法区分结果，在首次核价前拦截。
   const seenVideoPrompts = new Map<string, number>();
   let videoIndex = 0;
@@ -1252,10 +1509,116 @@ export async function quoteFlowOperations(
     }
     seenVideoPrompts.set(normalizedPrompt, videoIndex);
   }
-  for (const { id, payload } of requests) {
-    quotes.set(id, await client.quote(payload, clock));
+
+  const log = diagnosticLog ?? (client instanceof FlowBrowserUdsClient ? client.diagnosticLog : undefined);
+  const started = performance.now();
+  let batchItemCount = 0;
+  let batchCallCount = 0;
+  let singleCallCount = 0;
+  let sharedGroupCount = 0;
+  const quoteBatch = client.quoteBatch?.bind(client);
+
+  try {
+    if (!quoteBatch) {
+      for (const { id, payload } of requests) {
+        singleCallCount += 1;
+        quotes.set(id, await client.quote(payload, clock));
+      }
+    } else {
+      type RequestEntry = (typeof requests)[number];
+      const groupsBySpec = new Map<string, RequestEntry[]>();
+      const executionPlan: Array<{ kind: "single"; entry: RequestEntry } | { kind: "group"; specKey: string; entries: RequestEntry[] }> = [];
+      for (const entry of requests) {
+        if (entry.specKey === null) {
+          executionPlan.push({ kind: "single", entry });
+          continue;
+        }
+        const existingGroup = groupsBySpec.get(entry.specKey);
+        if (existingGroup) {
+          existingGroup.push(entry);
+        } else {
+          const groupEntries = [entry];
+          groupsBySpec.set(entry.specKey, groupEntries);
+          executionPlan.push({ kind: "group", specKey: entry.specKey, entries: groupEntries });
+        }
+      }
+
+      const seenBatchQuoteIds = new Set<string>();
+      for (const step of executionPlan) {
+        if (step.kind === "single" || step.entries.length < 2) {
+          const entry = step.kind === "single" ? step.entry : step.entries[0]!;
+          singleCallCount += 1;
+          const singleQuote = await client.quote(entry.payload, clock);
+          if (seenBatchQuoteIds.has(singleQuote.quoteId)) {
+            throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
+          }
+          seenBatchQuoteIds.add(singleQuote.quoteId);
+          quotes.set(entry.id, singleQuote);
+          continue;
+        }
+        sharedGroupCount += 1;
+        const batchItems = step.entries.map(entry => ({
+          itemId: entry.itemId,
+          ...entry.payload,
+        }));
+        const entryByItemId = new Map(step.entries.map(entry => [entry.itemId, entry]));
+        for (const chunk of chunkQuoteBatchItems(batchItems)) {
+          if (chunk.length < 2) {
+            const only = entryByItemId.get(chunk[0]!.itemId)!;
+            singleCallCount += 1;
+            const singleQuote = await client.quote(only.payload, clock);
+            if (seenBatchQuoteIds.has(singleQuote.quoteId)) {
+              throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
+            }
+            seenBatchQuoteIds.add(singleQuote.quoteId);
+            quotes.set(only.id, singleQuote);
+            continue;
+          }
+          batchCallCount += 1;
+          batchItemCount += chunk.length;
+          const batchQuotes = await quoteBatch(chunk, clock);
+          if (batchQuotes.size !== chunk.length) {
+            throw new AgentError("CAPABILITY_UNAVAILABLE", "Flow 批量核价返回条目数量与请求不一致；按规则不能生成，未创建提案。");
+          }
+          for (const item of chunk) {
+            const entry = entryByItemId.get(item.itemId)!;
+            const quote = batchQuotes.get(item.itemId);
+            if (
+              !quote
+              || quote.channel !== entry.payload.channel
+              || quote.unit !== expectedUnitForChannel(entry.payload.channel)
+              || quote.inputDigest !== flowQuoteInputDigest(entry.payload)
+              || !parseOpaqueId(quote.quoteId)
+              || parseOutputCount(quote.outputCount) === null
+              || quote.credits === null
+              || !Number.isFinite(quote.credits)
+              || quote.credits < 0
+              || quote.maxCredits !== quote.credits
+              || seenBatchQuoteIds.has(quote.quoteId)
+            ) {
+              throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
+            }
+            seenBatchQuoteIds.add(quote.quoteId);
+            quotes.set(entry.id, quote);
+          }
+        }
+      }
+    }
+
+    if (quotes.size !== requests.length) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", FLOW_CODE_MESSAGES.QUOTE_MISMATCH);
+    }
+    log?.(
+      `[flow-browser-quote] stage=proposal status=ok total=${requests.length} batch_items=${batchItemCount} batch_calls=${batchCallCount} single_calls=${singleCallCount} shared_groups=${sharedGroupCount} duration_ms=${Math.round(performance.now() - started)}`,
+    );
+    return quotes;
+  } catch (error) {
+    const code = error instanceof AgentError ? error.code : "UNEXPECTED_ERROR";
+    log?.(
+      `[flow-browser-quote] stage=proposal status=error code=${code} total=${requests.length} batch_items=${batchItemCount} batch_calls=${batchCallCount} single_calls=${singleCallCount} shared_groups=${sharedGroupCount} duration_ms=${Math.round(performance.now() - started)}`,
+    );
+    throw error;
   }
-  return quotes;
 }
 
 // —— MediaExecutionPort 实现 ——
@@ -1353,10 +1716,12 @@ function flowUsageFrom(
   const downloadOption = reply.downloadOption === "1080p_credits" && !allowCreditHdDownload
     ? undefined
     : reply.downloadOption;
+  // 同积分池交叠时保留真实原始余额观测、独立报价与下载选项，仅抑制单笔 observedBalanceDelta（绝不推算单镜扣费）。
+  const isolateBalanceDelta = reply.balanceOverlap === true;
   return {
     externalUnit: expectedUnitForChannel(channel),
     ...(creditsQuoted !== null ? { estimatedExternalAmount: creditsQuoted } : {}),
-    ...(reply.observedBalanceDelta !== undefined ? { observedBalanceDelta: reply.observedBalanceDelta } : {}),
+    ...(!isolateBalanceDelta && reply.observedBalanceDelta !== undefined ? { observedBalanceDelta: reply.observedBalanceDelta } : {}),
     ...(mediaFacts ? {
       mediaDurationMs: mediaFacts.durationMs,
       ...(mediaFacts.width !== undefined ? { width: mediaFacts.width } : {}),
@@ -1651,12 +2016,13 @@ export class FlowMediaPort implements MediaExecutionPort {
         operationId: op.operationId,
         attemptId: input.attemptId,
         requestIdentity: input.requestIdentity,
-        providerTaskId: reply.taskId ?? null,
+        providerTaskId: null,
         accountBinding: op.model,
       },
       op,
       effectiveQuote,
       reply,
+      "submit",
     );
   }
 
@@ -1765,7 +2131,7 @@ export class FlowMediaPort implements MediaExecutionPort {
       );
     }
 
-    return this.handleTaskReply({ ...query, providerTaskId: effectiveTaskId }, op, quote, reply);
+    return this.handleTaskReply({ ...query, providerTaskId: effectiveTaskId }, op, quote, reply, "query");
   }
 
   async cancel(query: RecoveryQuery): Promise<ExecutionObservation> {
@@ -1803,7 +2169,21 @@ export class FlowMediaPort implements MediaExecutionPort {
       );
     }
 
-    return this.handleTaskReply({ ...query, providerTaskId: effectiveTaskId }, op, quote, reply);
+    return this.handleTaskReply({ ...query, providerTaskId: effectiveTaskId }, op, quote, reply, "cancel");
+  }
+
+  private clearOverlappedAttemptBalance(attemptId: string): void {
+    // json_patch 不会移除已有键；一旦确认同池交叠，仅清除遗留的单笔差额与推算花费，保留原始余额观测。
+    this.db.prepare(
+      `UPDATE production_attempts
+       SET usage_json = json_remove(
+         usage_json,
+         '$.observedBalanceDelta',
+         '$.creditsSpent',
+         '$.flow.creditsSpent'
+       )
+       WHERE id = ? AND usage_json IS NOT NULL`,
+    ).run(attemptId);
   }
 
   private async handleTaskReply(
@@ -1811,6 +2191,7 @@ export class FlowMediaPort implements MediaExecutionPort {
     op: Extract<OperationSpec, { kind: "video" | "music" }>,
     quote: ExternalMembershipQuote,
     reply: FlowTaskReply,
+    source: "submit" | "query" | "cancel",
   ): Promise<ExecutionObservation> {
     const expectedChannel: FlowChannel = op.kind === "video" ? "flow_video" : "flow_music";
     const expectedUnit = expectedUnitForChannel(expectedChannel);
@@ -1821,18 +2202,31 @@ export class FlowMediaPort implements MediaExecutionPort {
         query.providerTaskId,
       );
     }
-    const taskId = reply.taskId ?? query.providerTaskId ?? null;
+    const replyTaskId = parseOpaqueId(reply.taskId);
+    const taskId = replyTaskId ?? query.providerTaskId ?? null;
     if (op.kind === "video" && query.providerTaskId && taskId !== query.providerTaskId) {
       return this.observations.stableUnknown(query.attemptId, "Flow 视频任务号与原回执不一致，保留原任务继续核对。", query.providerTaskId);
     }
+    const balanceOverlap = reply.balanceOverlap === true;
     const partialUsage = flowUsageFrom(expectedChannel, quote, reply, isFlowCreditHdAuthorized(op));
 
     if (reply.state === "queued" || reply.state === "submitted") {
-      if (taskId) {
-        this.db.transaction(() =>
-          recordAttemptOutput(this.db, this.clock(), query.attemptId, { providerTaskId: taskId }),
-        )();
+      if (taskId || balanceOverlap) {
+        this.db.transaction(() => {
+          if (taskId) {
+            recordAttemptOutput(this.db, this.clock(), query.attemptId, { providerTaskId: taskId });
+          }
+          if (balanceOverlap) {
+            this.clearOverlappedAttemptBalance(query.attemptId);
+          }
+        })();
       }
+      // 仅本次新观测（非取消）、flow_video、submitted、真实同一 taskId 且无错误冲突时透传阶段信号；不入库、不沿用旧标记。
+      const sameVerifiedTaskId = replyTaskId !== undefined
+        && (query.providerTaskId === null || replyTaskId === query.providerTaskId);
+      const flowVideoStage = source !== "cancel" && sameVerifiedTaskId && reply.notSubmitted !== true
+        ? parseFlowVideoStage(reply.flowVideoStage, expectedChannel, reply.state, replyTaskId, reply.code)
+        : undefined;
       return {
         observationId: `obs-${digestOf({ attemptId: query.attemptId, scope: `flow-${reply.state}`, taskId, at: this.clock() }).slice(0, 24)}`,
         attemptId: query.attemptId,
@@ -1840,20 +2234,27 @@ export class FlowMediaPort implements MediaExecutionPort {
         providerTaskId: taskId,
         blob: null,
         observedAt: this.clock(),
-        message: reply.state === "queued" ? "Flow 云端浏览器任务排队中。" : "Flow 云端浏览器正在生成。",
+        message: flowVideoStage === "download_pending"
+          ? "Flow 视频已生成，正在等待导出并下载成品。"
+          : reply.state === "queued"
+            ? "Flow 云端浏览器任务排队中。"
+            : "Flow 云端浏览器正在生成。",
         billing: null,
+        ...(flowVideoStage !== undefined ? { flowVideoStage } : {}),
       };
     }
 
     const codeDetail = reply.code ? `${FLOW_CODE_MESSAGES[reply.code]}（${reply.code}）` : null;
 
     if (reply.state === "auth_required") {
+      if (balanceOverlap) this.clearOverlappedAttemptBalance(query.attemptId);
       const msg = `${codeDetail ?? FLOW_CODE_MESSAGES.AUTH_REQUIRED}；未自动重试，完成登录后可重新核价或查询原任务。`;
       if (reply.notSubmitted === true) return this.preRefusal(query.attemptId, msg);
       return this.observations.stableUnknown(query.attemptId, msg, taskId);
     }
 
     if (reply.state === "unknown") {
+      if (balanceOverlap) this.clearOverlappedAttemptBalance(query.attemptId);
       return this.observations.unstableUnknown(
         query.attemptId,
         taskId,
@@ -1863,12 +2264,13 @@ export class FlowMediaPort implements MediaExecutionPort {
     }
 
     if (reply.state === "cancelled") {
-      this.db.transaction(() =>
+      this.db.transaction(() => {
         recordAttemptOutput(this.db, this.clock(), query.attemptId, {
           ...(taskId ? { providerTaskId: taskId } : {}),
           usage: partialUsage,
-        }),
-      )();
+        });
+        if (balanceOverlap) this.clearOverlappedAttemptBalance(query.attemptId);
+      })();
       const obs = {
         ...this.observations.deterministic(query.attemptId, "cancelled", taskId, codeDetail ? `Flow 任务已停止（${codeDetail}）。` : "Flow 任务已安全取消。"),
         usage: partialUsage,
@@ -1879,14 +2281,16 @@ export class FlowMediaPort implements MediaExecutionPort {
     if (reply.state === "failed") {
       const detail = codeDetail ? `Flow 任务未完成：${codeDetail}。` : "Flow 任务失败，官方页面未返回可交付成品。";
       if (reply.notSubmitted === true) {
+        if (balanceOverlap) this.clearOverlappedAttemptBalance(query.attemptId);
         return this.preRefusal(query.attemptId, detail);
       }
-      this.db.transaction(() =>
+      this.db.transaction(() => {
         recordAttemptOutput(this.db, this.clock(), query.attemptId, {
           ...(taskId ? { providerTaskId: taskId } : {}),
           usage: partialUsage,
-        }),
-      )();
+        });
+        if (balanceOverlap) this.clearOverlappedAttemptBalance(query.attemptId);
+      })();
       return {
         ...this.observations.deterministic(query.attemptId, "failed", taskId, detail),
         usage: partialUsage,
@@ -1905,6 +2309,7 @@ export class FlowMediaPort implements MediaExecutionPort {
   ): Promise<ExecutionObservation> {
     const attemptDir = path.join(this.options.workRoot, query.attemptId);
     const expectedChannel: FlowChannel = op.kind === "video" ? "flow_video" : "flow_music";
+    const balanceOverlap = reply.balanceOverlap === true;
     const partialUsage = flowUsageFrom(expectedChannel, quote, reply, isFlowCreditHdAuthorized(op));
     const failNonCompliant = (reason: string): ExecutionObservation =>
       this.db.transaction(() => {
@@ -1913,6 +2318,7 @@ export class FlowMediaPort implements MediaExecutionPort {
           ...(query.providerTaskId ? { providerTaskId: query.providerTaskId } : {}),
           usage: partialUsage,
         });
+        if (balanceOverlap) this.clearOverlappedAttemptBalance(query.attemptId);
         return { ...obs, usage: partialUsage };
       }).immediate();
     return withAttemptFiles(this.db, this.options.workRoot, query.attemptId, async () => {
@@ -2039,6 +2445,7 @@ export class FlowMediaPort implements MediaExecutionPort {
             digest: stored.digest,
             usage,
           });
+          if (balanceOverlap) this.clearOverlappedAttemptBalance(query.attemptId);
           return stored;
         });
         return {

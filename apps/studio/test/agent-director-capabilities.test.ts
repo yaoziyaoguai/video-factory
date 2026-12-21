@@ -228,7 +228,13 @@ async function seedUploadedImage(runtime: AgentRuntime, dir: string, convId: str
   const rev = insertRevision(runtime.database, clock(), getArtifactRow(runtime.database, ownerId, artifactId)!, null, {
     title: name,
     kind: "image",
-    content: { format: "media", blobId: blob.id, mimeType: "image/png", durationMs: null },
+    content: {
+      format: "media",
+      blobId: blob.id,
+      mimeType: "image/png",
+      durationMs: null,
+      upload: { fileName: name, sizeBytes: blob.size_bytes, rights: "owned_or_licensed", width: 1280, height: 720 },
+    },
   }, null, "user_upload");
   return { artifactId, revisionId: rev.id, digest: rev.digest, blobId: blob.id };
 }
@@ -1666,6 +1672,122 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
   });
   assert.equal(riskyMixed.ok, false);
   assert.match(riskyMixed.text, /先准备 1 条短小样/);
+
+  // 9) 正例：纯文生英文运镜描述无图时不得误当要求引用首帧图（覆盖 First frame / from / with / keep ... still / across first and last frame）
+  for (const enMotionPrompt of [
+    "First frame extreme close-up: a bright circle. Then slow pull-back into a dark room.",
+    "Camera pulls back from the first frame to reveal a quiet street at dawn.",
+    "Open with a first frame of morning mist drifting over a dark lake.",
+    "Keep the first frame still for 1s, then slowly dolly forward.",
+    "Smooth transition across first and last frame under soft moonlight.",
+  ]) {
+    const enCameraMotionTextOnly = await tryPrepare(
+      `请生成一段视频原片：${enMotionPrompt}`,
+      {
+        workId, title: "英文运镜纯文生", purpose: "draft", scope: "英文运镜纯文生",
+        inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
+        maxSpend: { currency: "CNY", amountMinor: 4000 },
+        operations: [{
+          operationId: "t2v-ff-desc", outputSlot: "t2v-out", kind: "video", model: arkModel,
+          inputs: [{ kind: "text", text: enMotionPrompt }],
+          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+        }],
+        finalOutput: { operationId: "t2v-ff-desc", outputSlot: "t2v-out" },
+      },
+    );
+    assert.equal(enCameraMotionTextOnly.ok, true, `纯文生英文运镜描述不应误判首帧图引用(${enMotionPrompt}): ${enCameraMotionTextOnly.text}`);
+  }
+
+  // 10) 正例：同提案按镜混用（角色镜已绑图 + 纯文生空镜 prompt 含英文 "Keep the first frame still for 1s" 运镜描述）仍允许放行
+  const mixedEnMotionEmptyShot = await tryPrepare(
+    "林晚镜头用这张人物参考图，再加一个无人空镜",
+    {
+      workId, title: "混用含英文运镜空镜", purpose: "draft", scope: "混用英文运镜",
+      inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
+      maxSpend: { currency: "CNY", amountMinor: 4000 },
+      operations: [
+        charBoundOp("mff1"),
+        {
+          operationId: "mff2", outputSlot: "mff2-out", kind: "video", model: arkModel,
+          inputs: [{ kind: "text", text: "First frame extreme close-up: a bright circle on dark water. Keep the first frame still for 1s, no people." }],
+          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+        },
+      ],
+      finalOutput: { operationId: "mff2", outputSlot: "mff2-out" },
+    },
+  );
+  assert.equal(mixedEnMotionEmptyShot.ok, true, `混用中空镜英文运镜描述不应误报首帧图: ${mixedEnMotionEmptyShot.text}`);
+
+  // 10b) 反例：混用中空镜 prompt 若明确要求绑定首帧图文件（如 first-frame image）却未绑图 -> 必须拦截
+  const mixedEnShotDemandsImage = await tryPrepare(
+    "林晚镜头用这张人物参考图，再加一个无人空镜",
+    {
+      workId, title: "混用中空镜要求首帧图却漏图", purpose: "draft", scope: "混用空镜漏首帧图",
+      inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
+      maxSpend: { currency: "CNY", amountMinor: 4000 },
+      operations: [
+        charBoundOp("mff3"),
+        {
+          operationId: "mff4", outputSlot: "mff4-out", kind: "video", model: arkModel,
+          inputs: [{ kind: "text", text: "Open with the first-frame image on dark water, no people." }],
+          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+        },
+      ],
+      finalOutput: { operationId: "mff4", outputSlot: "mff4-out" },
+    },
+  );
+  assert.equal(mixedEnShotDemandsImage.ok, false, "混用空镜 prompt 明确要求 first-frame image 却未绑图必须拦截");
+  assert.match(mixedEnShotDemandsImage.text, /提示词要求使用参考图\/首帧图，但未绑定图片/);
+
+  // 11) 反例：明确要求使用/绑定英文首帧图（use/bind/attach、uploaded/attached/provided、first frame image/photo/ref/file、first and last frame images）且未绑图 -> 必须拦截
+  for (const enImgReq of [
+    "Please use the uploaded first frame to generate this shot.",
+    "Bind the first frame to shot 1.",
+    "Attach the first frame for this clip.",
+    "Generate from the provided first frame.",
+    "Keep the attached first frame at the start.",
+    "Generate shot 1 with the first-frame image attached.",
+    "Start from the first frame photo.",
+    "Use the first-frame ref file.",
+    "Use the first and last frames to generate this transition.",
+    "Generate with the first and last frame images.",
+  ]) {
+    const enDropped = await tryPrepare(
+      enImgReq,
+      {
+        workId, title: "英文要求首帧图却丢图", purpose: "draft", scope: "英文首帧图丢图",
+        inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
+        maxSpend: { currency: "CNY", amountMinor: 4000 },
+        operations: [{
+          operationId: "en-drop", outputSlot: "en-drop-out", kind: "video", model: arkModel,
+          inputs: [{ kind: "text", text: "A bright circle glowing in the dark." }],
+          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+        }],
+        finalOutput: { operationId: "en-drop", outputSlot: "en-drop-out" },
+      },
+    );
+    assert.equal(enDropped.ok, false, `要求首帧图却丢图必须拦截: ${enImgReq}`);
+    assert.match(enDropped.text, /整批丢弃图片/);
+  }
+
+  // 12) 反例：消息实际上传/引用了图片，即使文案含“纯文生”也绝不覆盖已引用图片语义（须明确放弃参考图才可免绑）
+  const pureTextDoesNotOverrideRefImage = await tryPrepare(
+    "纯文生生成一段新镜头：First frame extreme close-up: a bright circle.",
+    {
+      workId, title: "有图引用不能靠纯文生覆盖", purpose: "draft", scope: "保留已引用图语义",
+      inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
+      maxSpend: { currency: "CNY", amountMinor: 4000 },
+      operations: [{
+        operationId: "ref-keep", outputSlot: "ref-keep-out", kind: "video", model: arkModel,
+        inputs: [{ kind: "text", text: "First frame extreme close-up: a bright circle." }],
+        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+      }],
+      finalOutput: { operationId: "ref-keep", outputSlot: "ref-keep-out" },
+    },
+    { uploads: [{ artifactId: refImg.artifactId, revisionId: refImg.revisionId }] },
+  );
+  assert.equal(pureTextDoesNotOverrideRefImage.ok, false, "存在真实图片引用时，不能靠“纯文生”二字绕过丢图保护");
+  assert.match(pureTextDoesNotOverrideRefImage.text, /整批丢弃图片/);
 });
 
 // —— 7. Carbon 审计返修 2：裸词防误锁、否定与改选语境支持、明确指定渠道仍严格防暗换 ——

@@ -591,6 +591,120 @@ class TestFlowDirectVideoSwitch(unittest.TestCase):
             self.assertNotIn("slash", page.keys)
             self.assertFalse(page.global_settings_clicked)
 
+    def test_chinese_and_english_slash_video_exact_whitelist_and_fake_menu_rejection(self) -> None:
+        # 1) 中文精确白名单 `/video 直接生成视频` 与无空格拼接 `/video直接生成视频` 均可自动切入并完成报价与提交
+        for idx_zh, zh_label in enumerate(("/video 直接生成视频", "/video直接生成视频")):
+            page = _MockFlowProjectPage(mode="new_agent")
+            page.slash_items_override = [
+                _btn(
+                    0,
+                    "/image 直接生成图片",
+                    role="list item",
+                    text="/image 直接生成图片",
+                    bbox=page.slash_image_bbox,
+                ),
+                _btn(
+                    0,
+                    zh_label,
+                    role="list item",
+                    text=zh_label,
+                    bbox=page.slash_video_bbox,
+                ),
+            ]
+            patches = self._wire_page(page)
+            zh_submit_req = UiSubmitRequest(
+                attempt_id=f"att-direct-video-zh-{idx_zh}",
+                channel=self.submit_req.channel,
+                model_id=self.submit_req.model_id,
+                prompt=self.submit_req.prompt,
+                parameters=dict(self.submit_req.parameters),
+                output_count=self.submit_req.output_count,
+                quote_id=f"qt-direct-zh-{idx_zh}",
+                max_credits=self.submit_req.max_credits,
+                unit=self.submit_req.unit,
+                image_paths=(),
+                output_dir=self.root / "media" / f"att-direct-video-zh-{idx_zh}" / "raw",
+            )
+            with self.subTest(zh_label=zh_label), patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+                res = self.driver.quote(self.quote_req)
+                self.assertEqual((res.credits, res.observed_balance), (24, 25050))
+                self.assertEqual(page.mode, "direct_video")
+                self.assertIn(page.slash_video_bbox, page.bbox_clicks)
+                self.assertNotIn(page.slash_image_bbox, page.bbox_clicks)
+                self.assertEqual([k for k in page.keys if k == "slash"], ["slash"])
+                self.assertFalse(page.global_settings_clicked)
+
+                sub = self.driver.submit(zh_submit_req)
+                self.assertEqual((sub.state, sub.not_submitted), ("submitted", False))
+                self.assertEqual(page.generate_clicks, 1)
+
+        # 2) 全英文新版智能体入口 + 英文 `/video Generate a video directly` -> 英文直接视频原生页
+        en_page = _MockFlowProjectPage(mode="new_agent")
+        orig_snapshot = en_page.snapshot
+        orig_click_control = en_page.click_control
+
+        def _en_snapshot(*, not_submitted: bool = True) -> dict[str, Any]:
+            snap = orig_snapshot(not_submitted=not_submitted)
+            for ctrl in snap["controls"]:
+                if ctrl.get("name") == AGENT_ENTRY_NAME:
+                    ctrl["name"] = "Describe your goal, type @ to add media, type / to write a prompt directly"
+                elif ctrl.get("name") == DIRECT_ENTRY_NAME:
+                    ctrl["name"] = "Describe the video"
+                elif ctrl.get("name") == "移除命令":
+                    ctrl["name"] = "Remove command"
+                    ctrl["text"] = "Remove command"
+                elif ctrl.get("name") == "设置触发器":
+                    ctrl["name"] = "Settings trigger"
+                    ctrl["text"] = "Video · 720p · 8s x1"
+            return snap
+
+        def _en_click_control(ctrl: dict[str, Any], *, not_submitted: bool = True, submitting: bool = False) -> None:
+            if ctrl.get("name") == "Settings trigger":
+                en_page.control_clicks.append("Settings trigger")
+                en_page.popover_open = True
+                return
+            orig_click_control(ctrl, not_submitted=not_submitted, submitting=submitting)
+
+        en_page.snapshot = _en_snapshot  # type: ignore[method-assign]
+        en_page.click_control = _en_click_control  # type: ignore[method-assign]
+        patches = self._wire_page(en_page)
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+            res = self.driver.quote(self.quote_req)
+            self.assertEqual((res.credits, res.observed_balance), (24, 25050))
+            self.assertEqual(en_page.mode, "direct_video")
+            self.assertIn(en_page.slash_video_bbox, en_page.bbox_clicks)
+
+        # 3) 中英文假菜单/前缀伪装/跨字段篡改/非 list item/in_grid/重名/停用 -> 全部拒绝且 Esc 关闭，不删草稿
+        zh_valid = _btn(0, "/video 直接生成视频", role="list item", text="/video 直接生成视频", bbox=[320, 710, 260, 34])
+        en_valid = _btn(0, "/video Generate a video directly", role="list item", text="/video Generate a video directly", bbox=[320, 750, 260, 34])
+        zh_image = _btn(0, "/image 直接生成图片", role="list item", text="/image 直接生成图片", bbox=[320, 670, 260, 34])
+        spoof_cases = (
+            ("zh_delete_spoof", [zh_image, _btn(0, "/video 删除所有项目视频", role="list item", text="/video 删除所有项目视频", bbox=[320, 710, 260, 34])]),
+            ("zh_suffix_spoof", [zh_image, _btn(0, "/video 直接生成视频 并删除旧片", role="list item", text="/video 直接生成视频 并删除旧片", bbox=[320, 710, 260, 34])]),
+            ("zh_partial_non_exact", [zh_image, _btn(0, "/video 生成视频", role="list item", text="/video 生成视频", bbox=[320, 710, 260, 34])]),
+            ("bare_slash_video", [zh_image, _btn(0, "/video", role="list item", text="/video", bbox=[320, 710, 260, 34])]),
+            ("zh_text_field_tamper", [zh_image, _btn(0, "/video 直接生成视频", role="list item", text="/video 删除全部", bbox=[320, 710, 260, 34])]),
+            ("zh_desc_field_tamper", [zh_image, _btn(0, "/video 直接生成视频", role="list item", text="/video 直接生成视频", description="删除项目", bbox=[320, 710, 260, 34])]),
+            ("zh_wrong_role_button", [zh_image, _btn(0, "/video 直接生成视频", role="button", text="/video 直接生成视频", bbox=[320, 710, 260, 34])]),
+            ("zh_in_grid_spoof", [zh_image, {**zh_valid, "in_grid": True}]),
+            ("zh_disabled_item", [zh_image, {**zh_valid, "states": ["showing", "visible"]}]),
+            ("duplicate_zh_and_en", [zh_image, zh_valid, en_valid]),
+            ("mixed_zh_name_en_text", [zh_image, _btn(0, "/video 直接生成视频", role="list item", text="/video Generate a video directly", bbox=[320, 710, 260, 34])]),
+        )
+        for label, items in spoof_cases:
+            page = _MockFlowProjectPage(mode="new_agent")
+            page.slash_items_override = items
+            patches = self._wire_page(page, fast_clock=True)
+            with self.subTest(spoof=label), patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], patches[8]:
+                with self.assertRaises(UiDriverError) as err:
+                    self.driver.quote(self.quote_req)
+                self.assertEqual((err.exception.code, err.exception.not_submitted), ("CAPABILITY_UNAVAILABLE", True))
+                self.assertNotIn(page.slash_video_bbox, page.bbox_clicks)
+                self.assertNotIn("Return", page.keys)
+                self.assertNotIn("BackSpace", page.keys)
+                self.assertIn("Escape", page.keys)
+                self.assertFalse(page.slash_menu_open)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

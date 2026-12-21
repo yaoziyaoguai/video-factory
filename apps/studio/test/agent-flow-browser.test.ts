@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdirSync, readFileSync, statSync } from "node:fs";
@@ -29,13 +29,16 @@ import {
   FlowSidecarHttpError,
   FlowMediaPort,
   flowQuoteInputDigest,
+  quoteFlowOperations,
   reboundFlowVideoParameters,
   type FlowBrowserClient,
   type FlowChannel,
   type FlowCreateTaskRequest,
   type FlowCreditUnit,
+  type FlowQuoteBatchItem,
   type FlowQuoteRequest,
 } from "../src/server/agent/flow-browser-media.js";
+import { issueSubmitPermit } from "../src/server/agent/submit-permit.js";
 import { LocalRenderPort, localRenderAvailability } from "../src/server/agent/local-render.js";
 import {
   FLOW_VIDEO_BASE_URL,
@@ -110,8 +113,12 @@ interface StoredTask {
   creditsQuoted: number;
   creditsSpent?: number;
   observedBalanceBefore?: number;
+  downloadBalanceBefore?: number;
   observedBalanceAfter?: number;
   observedBalanceDelta?: number;
+  balanceOverlap?: boolean;
+  downloadOption?: string;
+  flowVideoStage?: string;
   mediaFile?: string;
   mediaSha256?: string;
   headerSha256?: string;
@@ -133,6 +140,7 @@ interface RecordedRawTaskRequest {
 interface FakeFlowSidecar {
   socketPath: string;
   quoteCalls: Record<string, unknown>[];
+  quoteBatchCalls: Record<string, unknown>[];
   createCalls: Record<string, unknown>[];
   createRawCalls: RecordedRawTaskRequest[];
   queryCalls: string[];
@@ -140,6 +148,7 @@ interface FakeFlowSidecar {
   mediaCalls: string[];
   tasks: Map<string, StoredTask>;
   onQuote: (body: Record<string, unknown>) => { status?: number; body: Record<string, unknown> };
+  onQuoteBatch?: ((body: Record<string, unknown>) => { status?: number; body: Record<string, unknown> }) | undefined;
   onCreate: (body: Record<string, unknown>, req: IncomingMessage, res: ServerResponse) => Promise<void> | void;
   onCancel?: (attemptId: string, existing: StoredTask | undefined) => { status?: number; body: Record<string, unknown> };
   close: () => Promise<void>;
@@ -152,6 +161,7 @@ async function startFakeFlowSidecar(
   const socketPath = path.join(dir, "flow.sock");
   const tasks = new Map<string, StoredTask>();
   const quoteCalls: Record<string, unknown>[] = [];
+  const quoteBatchCalls: Record<string, unknown>[] = [];
   const createCalls: Record<string, unknown>[] = [];
   const createRawCalls: RecordedRawTaskRequest[] = [];
   const queryCalls: string[] = [];
@@ -162,6 +172,7 @@ async function startFakeFlowSidecar(
   const sidecar: FakeFlowSidecar = {
     socketPath,
     quoteCalls,
+    quoteBatchCalls,
     createCalls,
     createRawCalls,
     queryCalls,
@@ -228,8 +239,12 @@ async function startFakeFlowSidecar(
       creditsQuoted: task.creditsQuoted,
       ...(task.creditsSpent !== undefined ? { creditsSpent: task.creditsSpent } : {}),
       ...(task.observedBalanceBefore !== undefined ? { observedBalanceBefore: task.observedBalanceBefore } : {}),
+      ...(task.downloadBalanceBefore !== undefined ? { downloadBalanceBefore: task.downloadBalanceBefore } : {}),
       ...(task.observedBalanceAfter !== undefined ? { observedBalanceAfter: task.observedBalanceAfter } : {}),
       ...(task.observedBalanceDelta !== undefined ? { observedBalanceDelta: task.observedBalanceDelta } : {}),
+      ...(task.balanceOverlap !== undefined ? { balanceOverlap: task.balanceOverlap } : {}),
+      ...(task.downloadOption !== undefined ? { downloadOption: task.downloadOption } : {}),
+      ...(task.flowVideoStage !== undefined ? { flowVideoStage: task.flowVideoStage } : {}),
       ...(task.mediaSha256 ? { mediaSha256: task.mediaSha256 } : {}),
       ...(task.contentType ? { contentType: task.contentType } : {}),
       ...(task.code ? { code: task.code } : {}),
@@ -253,6 +268,19 @@ async function startFakeFlowSidecar(
       const reply = sidecar.onQuote(body);
       res.writeHead(reply.status ?? 200, { "content-type": "application/json" });
       res.end(JSON.stringify(reply.body));
+      return;
+    }
+    if (req.method === "POST" && url === "/quotes/batch") {
+      const body = await readJsonBody(req);
+      quoteBatchCalls.push(body);
+      if (sidecar.onQuoteBatch) {
+        const reply = sidecar.onQuoteBatch(body);
+        res.writeHead(reply.status ?? 200, { "content-type": "application/json" });
+        res.end(JSON.stringify(reply.body));
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ code: "INVALID_INPUT" }));
       return;
     }
     if (req.method === "POST" && url === "/tasks") {
@@ -4768,5 +4796,1326 @@ describe("Google Flow 云端浏览器 UDS 通道与独立会员积分回归", ()
     assert.match(userMsg, /尚未生成/);
     assert.match(userMsg, /改用参考图/);
     assert.doesNotMatch(userMsg, /referenceImageSlots|first_frame_slot_unavailable|槽位/);
+  });
+
+  it("同规格6镜纯文本 flow_video x1 只经一次批量读价，独立ID/摘要/单次认领、跨提案价格变化不缓存、生成前涨价拦截与脱敏诊断", async t => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-batch-6-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const clip15 = path.join(dir, "clip15.mp4");
+    const clip15Sha = await makeVideoFixture(clip15, "1280x720", 15, 15);
+    const sidecar = await startFakeFlowSidecar(dir, {
+      videoFile: clip15,
+      videoSha256: clip15Sha,
+      wavFile: sharedFixtures.wavFile,
+      wavSha256: sharedFixtures.wavSha256,
+    });
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const now = "2026-12-20T12:00:00.000Z";
+    let liveCredits = 60;
+    let liveBalance = 20000;
+    let batchSeq = 0;
+    const claimedQuoteIds = new Set<string>();
+    let failNextCreateWithPriceExceeded = false;
+    const diagLines: string[] = [];
+
+    sidecar.onQuoteBatch = body => {
+      const items = body.items as FlowQuoteBatchItem[];
+      return {
+        status: 200,
+        body: {
+          quotes: items.map(item => ({
+            itemId: item.itemId,
+            inputDigest: flowQuoteInputDigest(item),
+            channel: item.channel,
+            quoteId: `qt-batch-${++batchSeq}`,
+            credits: liveCredits,
+            unit: "flow_video_credits",
+            outputCount: 1,
+            parameters: { ...item.parameters, outputCount: 1 },
+            observedBalance: liveBalance,
+            expiresAt: "2026-12-20T12:15:00.000Z",
+          })),
+          diagnostics: {
+            itemCount: items.length,
+            groupCount: 1,
+            driverCalls: 1,
+            sharedHits: Math.max(0, items.length - 1),
+            durationMs: 18,
+          },
+        },
+      };
+    };
+
+    const defaultCreate = sidecar.onCreate;
+    sidecar.onCreate = (body, req, res) => {
+      const quoteId = String(body.quoteId ?? "");
+      if (claimedQuoteIds.has(quoteId)) {
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "CONFLICT", notSubmitted: true }));
+        return;
+      }
+      if (failNextCreateWithPriceExceeded) {
+        failNextCreateWithPriceExceeded = false;
+        res.writeHead(422, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: "PRICE_EXCEEDED", notSubmitted: true }));
+        return;
+      }
+      claimedQuoteIds.add(quoteId);
+      return defaultCreate(body, req, res);
+    };
+
+    const udsClient = new FlowBrowserUdsClient({
+      socketPath: sidecar.socketPath,
+      requestTimeoutMs: 5_000,
+      diagnosticLog: line => diagLines.push(line),
+    });
+    const { runtime, flowVideoBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+      flowClient: udsClient,
+    });
+    t.after(() => runtime.close());
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-batch-6", title: "你睡着的八小时" });
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "你睡着的八小时");
+    const prompts = Array.from({ length: 6 }, (_, idx) => `SECRET_PROMPT_SLEEP8H_${idx + 1}：凌晨三点月光落进卧室镜头 ${idx + 1}`);
+    const makeSixShotSpec = (title: string): ProductionIntent => {
+      const ops: OperationRequest[] = prompts.map((text, idx) => ({
+        operationId: `shot-${idx + 1}`,
+        kind: "video" as const,
+        outputSlot: `clip-${idx + 1}`,
+        inputs: [{ kind: "text" as const, text }],
+        maxCreateAttempts: 1,
+        model: flowVideoBinding,
+        modelSource: "user_named" as const,
+        parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 },
+      }));
+      return {
+        workId: work.workId,
+        title,
+        purpose: "production",
+        scope: "6 镜 15 秒纯文本视频",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget(title),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [ops[0]!, ...ops.slice(1)],
+        finalOutput: { operationId: "shot-6", outputSlot: "clip-6" },
+      };
+    };
+
+    const { proposal: p1 } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-prep-6-p1",
+      spec: makeSixShotSpec("八小时-提案1"),
+    });
+    assert.equal(sidecar.quoteBatchCalls.length, 1, "同规格 6 镜应仅调用 1 次 POST /quotes/batch");
+    assert.equal(sidecar.quoteCalls.length, 0, "命中批量核价时不应额外调用 POST /quote");
+    assert.match(p1.priceDisclosure, /360 flow_video_credits/);
+    assert.match(p1.priceDisclosure, /每镜最多另用 5 flow_video_credits，共 6 镜合计最多另用 30 flow_video_credits/);
+
+    const p1Ops = p1.spec.operations.filter((op): op is Extract<typeof op, { kind: "video" }> => op.kind === "video");
+    assert.equal(p1Ops.length, 6);
+    const p1QuoteIds = p1Ops.map(op => op.externalQuote!.quoteId);
+    const p1Digests = p1Ops.map(op => op.externalQuote!.inputDigest);
+    assert.equal(new Set(p1QuoteIds).size, 6, "6 镜必须持有互不相同的 quoteId");
+    assert.equal(new Set(p1Digests).size, 6, "不同 prompt 必须生成独立 inputDigest");
+    for (const op of p1Ops) {
+      assert.equal(op.externalQuote!.credits, 60);
+      assert.equal(op.externalQuote!.maxCredits, 60);
+      assert.equal(op.externalQuote!.outputCount, 1);
+      assert.equal(op.externalQuote!.expiresAt, "2026-12-20T12:15:00.000Z");
+    }
+
+    // 脱敏耗时诊断检查：含 stage / duration_ms，绝不泄漏任何 prompt 或 operationId。
+    assert.ok(diagLines.some(line => line.includes("stage=quote_batch") && line.includes("status=ok") && line.includes("items=6") && line.includes("duration_ms=")));
+    assert.ok(diagLines.some(line => line.includes("stage=proposal") && line.includes("status=ok") && line.includes("batch_calls=1") && line.includes("duration_ms=")));
+    for (const line of diagLines) {
+      assert.doesNotMatch(line, /SECRET_PROMPT_SLEEP8H|凌晨三点|shot-1/);
+    }
+
+    // 执行提案 1：第 1 镜提交前遇实时涨价 PRICE_EXCEEDED，验证原有生成前复验门禁与预算保护不放松。
+    failNextCreateWithPriceExceeded = true;
+    const admit1 = runtime.service.acceptProposal("owner-1", p1.id, {
+      commandId: "cmd-admit-6-p1",
+      proposalDigest: p1.digest,
+    });
+    const run1 = await runUntilTerminal(runtime, admit1.run.id);
+    assert.equal(run1.state, "failed");
+    assert.match(run1.issue?.message ?? "", /PRICE_EXCEEDED|高于已确认上限/);
+
+    // 提案 2：网页涨价至 75 后再次准备同规格 6 镜提案 -> 绝不跨提案缓存，全部按新价 75 冻结并独立认领执行完成。
+    liveCredits = 75;
+    liveBalance = 19500;
+    const { proposal: p2 } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-prep-6-p2",
+      spec: makeSixShotSpec("八小时-提案2"),
+    });
+    assert.equal(sidecar.quoteBatchCalls.length, 2, "第二提案绝不跨提案复用缓存");
+    const p2Ops = p2.spec.operations.filter((op): op is Extract<typeof op, { kind: "video" }> => op.kind === "video");
+    const p2QuoteIds = p2Ops.map(op => op.externalQuote!.quoteId);
+    assert.equal(new Set(p2QuoteIds).size, 6);
+    for (const qid of p2QuoteIds) {
+      assert.equal(p1QuoteIds.includes(qid), false, "第二提案必须生成全新 quoteId");
+    }
+    assert.ok(p2Ops.every(op => op.externalQuote!.credits === 75 && op.externalQuote!.maxCredits === 75));
+
+    const admit2 = runtime.service.acceptProposal("owner-1", p2.id, {
+      commandId: "cmd-admit-6-p2",
+      proposalDigest: p2.digest,
+    });
+    const run2 = await runUntilTerminal(runtime, admit2.run.id);
+    assert.equal(run2.state, "succeeded", JSON.stringify(run2.issue));
+    assert.equal(claimedQuoteIds.size, 6, "6 镜应各自独立单次认领自己的 quoteId");
+  });
+
+  it("单镜、异规格、图片引用、源视频 edit、音乐与非 x1 均不复用批量核价", async t => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-batch-isolated-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const sidecar = await startFakeFlowSidecar(dir, sharedFixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const now = "2026-12-20T12:00:00.000Z";
+    let bSeq = 0;
+    sidecar.onQuoteBatch = body => {
+      const items = body.items as FlowQuoteBatchItem[];
+      return {
+        status: 200,
+        body: {
+          quotes: items.map(item => ({
+            itemId: item.itemId,
+            inputDigest: flowQuoteInputDigest(item),
+            channel: item.channel,
+            quoteId: `qt-mix-batch-${++bSeq}`,
+            credits: 60,
+            unit: "flow_video_credits",
+            outputCount: 1,
+            parameters: { ...item.parameters, outputCount: 1 },
+            observedBalance: 5000,
+            expiresAt: "2026-12-20T12:15:00.000Z",
+          })),
+          diagnostics: { itemCount: items.length, groupCount: 1, driverCalls: 1, sharedHits: items.length - 1, durationMs: 5 },
+        },
+      };
+    };
+
+    const udsClient = new FlowBrowserUdsClient({ socketPath: sidecar.socketPath, requestTimeoutMs: 5_000, diagnosticLog: () => {} });
+    const { runtime, flowVideoBinding, flowMusicBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+      flowClient: udsClient,
+    });
+    t.after(() => runtime.close());
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-iso", title: "隔离测试" });
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "隔离测试");
+
+    // 1) 单镜纯文本：直接走 POST /quote，不调用 POST /quotes/batch。
+    await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-prep-single",
+      spec: {
+        workId: work.workId,
+        title: "单镜视频",
+        purpose: "production",
+        scope: "1 镜",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("单镜视频"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "solo-1",
+          kind: "video",
+          outputSlot: "clip",
+          inputs: [{ kind: "text", text: "海边独行者背影" }],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 },
+        }],
+        finalOutput: { operationId: "solo-1", outputSlot: "clip" },
+      },
+    });
+    assert.equal(sidecar.quoteBatchCalls.length, 0);
+    assert.equal(sidecar.quoteCalls.length, 1);
+
+    // 准备参考图与源视频 blob，验证同图/同源视频/同音乐/异规格全部不复用。
+    const pngPath = path.join(dir, "ref.png");
+    await execFileAsync("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=steelblue:s=64x64:d=1", "-frames:v", "1", pngPath]);
+    const pngBlob = await runtime.production!.blobs.persistFromFileAsync("owner-1", conv.id, pngPath, "image/png", null);
+    const srcMp4Path = path.join(dir, "src8.mp4");
+    await makeVideoFixture(srcMp4Path, "1280x720", 8, 8);
+    const srcMp4Blob = await runtime.production!.blobs.persistFromFileAsync("owner-1", conv.id, srcMp4Path, "video/mp4", 8000);
+
+    sidecar.quoteCalls.length = 0;
+    sidecar.quoteBatchCalls.length = 0;
+
+    await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-prep-mixed",
+      spec: {
+        workId: work.workId,
+        title: "混合多规格提案",
+        purpose: "production",
+        scope: "3 镜同规格 + 异规格 + 参考图 + 源视频 + 音乐",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("混合多规格提案"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [
+          // 同规格组 A (3 镜被异规格/媒体隔开，应合并成 1 次 batch)
+          { operationId: "g1", kind: "video", outputSlot: "c1", inputs: [{ kind: "text", text: "纯文本组A镜1" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+          // 异画幅
+          { operationId: "diff-ar", kind: "video", outputSlot: "c2", inputs: [{ kind: "text", text: "竖屏9:16镜头" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "9:16", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+          // 异音轨
+          { operationId: "diff-audio", kind: "video", outputSlot: "c3", inputs: [{ kind: "text", text: "无声镜头" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "none", hdMaxCredits: 5 } },
+          // 异高清预算
+          { operationId: "diff-hd0", kind: "video", outputSlot: "c4", inputs: [{ kind: "text", text: "零高清预算镜头" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 0 } },
+          // 缺省高清预算
+          { operationId: "diff-hd-omit", kind: "video", outputSlot: "c5", inputs: [{ kind: "text", text: "无高清预算字段镜头" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" } },
+          // 组 A 第 2 镜
+          { operationId: "g2", kind: "video", outputSlot: "c6", inputs: [{ kind: "text", text: "纯文本组A镜2" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+          // 2 镜相同参考图：均不得进 batch
+          { operationId: "img-1", kind: "video", outputSlot: "c7", inputs: [{ kind: "blob", blobId: pngBlob.id, digest: pngBlob.digest }, { kind: "text", text: "参考图镜1" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", referenceImageSlots: [0] } },
+          { operationId: "img-2", kind: "video", outputSlot: "c8", inputs: [{ kind: "blob", blobId: pngBlob.id, digest: pngBlob.digest }, { kind: "text", text: "参考图镜2" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", referenceImageSlots: [0] } },
+          // 2 镜相同源视频 edit：均不得进 batch
+          { operationId: "sv-1", kind: "video", outputSlot: "c9", inputs: [{ kind: "blob", blobId: srcMp4Blob.id, digest: srcMp4Blob.digest }, { kind: "text", text: "源视频编辑1" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native", sourceVideoSlot: 0, videoMode: "edit" } },
+          { operationId: "sv-2", kind: "video", outputSlot: "c10", inputs: [{ kind: "blob", blobId: srcMp4Blob.id, digest: srcMp4Blob.digest }, { kind: "text", text: "源视频编辑2" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 8, aspectRatio: "16:9", resolution: "720p", audioMode: "native", sourceVideoSlot: 0, videoMode: "edit" } },
+          // 2 首同规格音乐：均不得进 batch
+          { operationId: "m-1", kind: "music", outputSlot: "a1", inputs: [{ kind: "text", text: "夜晚钢琴曲1" }], maxCreateAttempts: 1, model: flowMusicBinding, modelSource: "user_named",
+            parameters: { format: "wav", outputCount: 1 } },
+          { operationId: "m-2", kind: "music", outputSlot: "a2", inputs: [{ kind: "text", text: "夜晚钢琴曲2" }], maxCreateAttempts: 1, model: flowMusicBinding, modelSource: "user_named",
+            parameters: { format: "wav", outputCount: 1 } },
+          // 组 A 第 3 镜
+          { operationId: "g3", kind: "video", outputSlot: "c11", inputs: [{ kind: "text", text: "纯文本组A镜3" }], maxCreateAttempts: 1, model: flowVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+        ],
+        finalOutput: { operationId: "g3", outputSlot: "c11" },
+      },
+    });
+    assert.equal(sidecar.quoteBatchCalls.length, 1, "仅组A（3镜同规格纯文本）走 1 次 batch");
+    assert.equal((sidecar.quoteBatchCalls[0]!.items as unknown[]).length, 3);
+    assert.equal(sidecar.quoteCalls.length, 10, "其余 4 异规格单镜 + 2 图 + 2 源视频 + 2 音乐全部独立走 /quote");
+
+    // 2) 非 x1 (outputCount=2) 纯文本多镜也不进 batch
+    sidecar.quoteCalls.length = 0;
+    sidecar.quoteBatchCalls.length = 0;
+    const x2Quotes = await quoteFlowOperations(
+      runtime.database,
+      { ownerId: "owner-1", conversationId: conv.id },
+      {
+        inputSources: [],
+        operations: [
+          { operationId: "x2-1", kind: "video", outputSlot: "v1", inputs: [{ kind: "text", text: "双份镜1" }], maxCreateAttempts: 1, model: flowVideoBinding,
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 2 } },
+          { operationId: "x2-2", kind: "video", outputSlot: "v2", inputs: [{ kind: "text", text: "双份镜2" }], maxCreateAttempts: 1, model: flowVideoBinding,
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 2 } },
+        ],
+      },
+      udsClient,
+      () => now,
+    );
+    assert.equal(x2Quotes.size, 2);
+    assert.equal(sidecar.quoteBatchCalls.length, 0, "outputCount!=1 不得进入批量复用");
+    assert.equal(sidecar.quoteCalls.length, 2);
+  });
+
+  it("老侧车明确不支持 batch（404/405/501）回退逐个 /quote，其余错误绝不吞错不回退，且兼容无 quoteBatch 的老客户端", async t => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-batch-fallback-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const sidecar = await startFakeFlowSidecar(dir, sharedFixtures);
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const now = "2026-12-20T12:00:00.000Z";
+    const diagLines: string[] = [];
+    const udsClient = new FlowBrowserUdsClient({
+      socketPath: sidecar.socketPath,
+      requestTimeoutMs: 5_000,
+      diagnosticLog: line => diagLines.push(line),
+    });
+
+    const items: FlowQuoteBatchItem[] = Array.from({ length: 6 }, (_, idx) => ({
+      itemId: `q-${idx}`,
+      channel: "flow_video",
+      modelId: "omni-flash-1.2",
+      prompt: `FALLBACK_SECRET_PROMPT_${idx + 1}`,
+      parameters: { modelId: "omni-flash-1.2", durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1 },
+      outputCount: 1,
+    }));
+
+    // 1) 老侧车默认 404 + 405 + 501：均明确回退逐项调用 6 次 POST /quote。
+    for (const status of [404, 405, 501] as const) {
+      sidecar.quoteBatchCalls.length = 0;
+      sidecar.quoteCalls.length = 0;
+      sidecar.onQuoteBatch = status === 404
+        ? undefined
+        : () => ({ status, body: { code: "INVALID_INPUT" } });
+      const res = await udsClient.quoteBatch(items, () => now);
+      assert.equal(res.size, 6);
+      assert.equal(sidecar.quoteBatchCalls.length, 1);
+      assert.equal(sidecar.quoteCalls.length, 6, `HTTP ${status} 应回退逐个调用 /quote`);
+      assert.equal(new Set([...res.values()].map(q => q.quoteId)).size, 6);
+    }
+    assert.ok(diagLines.some(line => line.includes("status=fallback") && line.includes("http_status=404")));
+    for (const line of diagLines) {
+      assert.doesNotMatch(line, /FALLBACK_SECRET_PROMPT/);
+    }
+
+    // 2) 非“不支持”错误（400/401/403/422/429/500/503）：绝不回退逐个 /quote，绝不吞错！
+    const nonFallbackCases: readonly [number, string, string][] = [
+      [400, "INVALID_INPUT", "INVALID_INPUT"],
+      [401, "AUTH_REQUIRED", "CAPABILITY_UNAVAILABLE"],
+      [403, "REGION_UNSUPPORTED", "CAPABILITY_UNAVAILABLE"],
+      [422, "QUOTE_UNAVAILABLE", "CAPABILITY_UNAVAILABLE"],
+      [422, "CAPABILITY_UNAVAILABLE", "CAPABILITY_UNAVAILABLE"],
+      [422, "INSUFFICIENT_CREDITS", "CAPABILITY_UNAVAILABLE"],
+      [429, "RATE_LIMITED", "TEMPORARILY_UNAVAILABLE"],
+      [500, "INTERNAL_ERROR", "CAPABILITY_UNAVAILABLE"],
+      [503, "BROWSER_UNAVAILABLE", "TEMPORARILY_UNAVAILABLE"],
+    ];
+    for (const [status, sidecarCode, expectedAgentCode] of nonFallbackCases) {
+      sidecar.quoteBatchCalls.length = 0;
+      sidecar.quoteCalls.length = 0;
+      sidecar.onQuoteBatch = () => ({ status, body: { code: sidecarCode, notSubmitted: true } });
+      await assert.rejects(
+        () => udsClient.quoteBatch(items, () => now),
+        (err: unknown) => err instanceof AgentError && err.code === expectedAgentCode,
+        `HTTP ${status} ${sidecarCode} 不得吞错`,
+      );
+      assert.equal(sidecar.quoteBatchCalls.length, 1);
+      assert.equal(sidecar.quoteCalls.length, 0, `HTTP ${status} ${sidecarCode} 绝不得回退逐个 /quote`);
+    }
+
+    // 3) 老客户端 mock（未实现 quoteBatch）：quoteFlowOperations 仍自动逐项走 client.quote。
+    const { runtime, flowVideoBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: null,
+      clock: () => now,
+    });
+    t.after(() => runtime.close());
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-legacy-client", title: "老客户端兼容" });
+    let legacyCalls = 0;
+    const legacyClient: FlowBrowserClient = {
+      async quote(req) {
+        legacyCalls += 1;
+        return {
+          channel: req.channel,
+          quoteId: `qt-legacy-${legacyCalls}`,
+          credits: 60,
+          maxCredits: 60,
+          unit: "flow_video_credits",
+          outputCount: 1,
+          expiresAt: "2026-12-20T12:15:00.000Z",
+          inputDigest: flowQuoteInputDigest(req),
+        };
+      },
+      async createTask() { throw new Error("unused"); },
+      async getTask() { throw new Error("unused"); },
+      async cancelTask() { throw new Error("unused"); },
+      async downloadMedia() { throw new Error("unused"); },
+    };
+    const legacyQuotes = await quoteFlowOperations(
+      runtime.database,
+      { ownerId: "owner-1", conversationId: conv.id },
+      {
+        inputSources: [],
+        operations: [1, 2, 3].map(n => ({
+          operationId: `l-${n}`,
+          kind: "video" as const,
+          outputSlot: `c-${n}`,
+          inputs: [{ kind: "text" as const, text: `老客户端镜头${n}` }],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+        })),
+      },
+      legacyClient,
+      () => now,
+    );
+    assert.equal(legacyQuotes.size, 3);
+    assert.equal(legacyCalls, 3);
+  });
+
+  it("批量核价严格拦截畸形响应、错序、缺项、多余项、重复 quoteId、摘要/参数串绑、缺价（防静态价）与缺有效期", async t => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-batch-malformed-"));
+    const sidecar = await startFakeFlowSidecar(dir, sharedFixtures);
+    t.after(async () => {
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const now = "2026-12-20T12:00:00.000Z";
+    const udsClient = new FlowBrowserUdsClient({ socketPath: sidecar.socketPath, requestTimeoutMs: 5_000, diagnosticLog: () => {} });
+    const items: FlowQuoteBatchItem[] = [0, 1, 2].map(idx => ({
+      itemId: `q-${idx}`,
+      channel: "flow_video",
+      modelId: "omni-flash-1.2",
+      prompt: `校验畸形响应镜头 ${idx}`,
+      parameters: { modelId: "omni-flash-1.2", durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1, hdMaxCredits: 5 },
+      outputCount: 1,
+    }));
+    const validQuotes = () => items.map((item, idx) => ({
+      itemId: item.itemId,
+      inputDigest: flowQuoteInputDigest(item),
+      channel: item.channel,
+      quoteId: `qt-valid-${idx}`,
+      credits: 60,
+      unit: "flow_video_credits",
+      outputCount: 1,
+      parameters: { ...item.parameters, outputCount: 1 },
+      observedBalance: 1000,
+      expiresAt: "2026-12-20T12:15:00.000Z",
+    }));
+
+    const malformedBodies: readonly [string, Record<string, unknown>][] = [
+      ["quotes非数组", { quotes: "bad" }],
+      ["缺项", { quotes: validQuotes().slice(0, 2) }],
+      ["多余项", { quotes: [...validQuotes(), { ...validQuotes()[0]!, itemId: "q-extra", quoteId: "qt-extra" }] }],
+      ["错序", { quotes: [validQuotes()[1]!, validQuotes()[0]!, validQuotes()[2]!] }],
+      ["串绑inputDigest", { quotes: validQuotes().map((q, i) => i === 1 ? { ...q, inputDigest: validQuotes()[0]!.inputDigest } : q) }],
+      ["缺失inputDigest", { quotes: validQuotes().map((q, i) => i === 0 ? (({ inputDigest: _d, ...rest }) => rest)(q) : q) }],
+      ["重复quoteId", { quotes: validQuotes().map((q, i) => i === 2 ? { ...q, quoteId: validQuotes()[0]!.quoteId } : q) }],
+      ["参数篡改duration", { quotes: validQuotes().map((q, i) => i === 1 ? { ...q, parameters: { ...q.parameters, durationSeconds: 8 } } : q) }],
+      ["参数篡改hdMaxCredits", { quotes: validQuotes().map((q, i) => i === 1 ? { ...q, parameters: { ...q.parameters, hdMaxCredits: 0 } } : q) }],
+      ["缺失outputCount", { quotes: validQuotes().map((q, i) => i === 0 ? (({ outputCount: _o, ...rest }) => rest)(q) : q) }],
+      ["缺失credits防静态价", { quotes: validQuotes().map((q, i) => i === 0 ? (({ credits: _c, ...rest }) => rest)(q) : q) }],
+      ["null credits防静态价", { quotes: validQuotes().map((q, i) => i === 0 ? { ...q, credits: null } : q) }],
+      ["负credits", { quotes: validQuotes().map((q, i) => i === 0 ? { ...q, credits: -5 } : q) }],
+      ["缺失expiresAt", { quotes: validQuotes().map((q, i) => i === 1 ? (({ expiresAt: _e, ...rest }) => rest)(q) : q) }],
+      ["非法observedBalance", { quotes: validQuotes().map((q, i) => i === 1 ? { ...q, observedBalance: "1000" } : q) }],
+      ["顶层混入错误state", { state: "quote_unavailable", quotes: validQuotes() }],
+    ];
+
+    for (const [label, badBody] of malformedBodies) {
+      sidecar.quoteCalls.length = 0;
+      sidecar.onQuoteBatch = () => ({ status: 200, body: badBody });
+      await assert.rejects(
+        () => udsClient.quoteBatch(items, () => now),
+        (err: unknown) => err instanceof AgentError && err.code === "CAPABILITY_UNAVAILABLE",
+        `畸形响应场景【${label}】必须拒收`,
+      );
+      assert.equal(sidecar.quoteCalls.length, 0, `畸形响应场景【${label}】不得静默回退 /quote`);
+    }
+  });
+
+  it("跨进程真 UDS 联调：TS FlowBrowserUdsClient 直连 Python scripts/flow_browser_api.py 完成 6 镜 1 次读价、独立认领与涨价重测", async t => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-py-ts-bridge-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const clip15 = path.join(dir, "clip15.mp4");
+    await makeVideoFixture(clip15, "1280x720", 15, 15);
+    const socketPath = path.join(dir, "py-flow.sock");
+    const stateDir = path.join(dir, "state");
+    const priceFile = path.join(dir, "price.json");
+    const statsFile = path.join(dir, "driver-stats.json");
+    await writeFile(priceFile, JSON.stringify({ credits: 60, balance: 25000 }), "utf8");
+
+    const pyScript = `
+import json, pathlib, shutil, sys
+sys.path.insert(0, ${JSON.stringify(REPO_ROOT)})
+import scripts.flow_browser_api as api
+import scripts.flow_browser_contract as contract
+from scripts.ultra_media_common import TaskLedger
+
+price_file = pathlib.Path(${JSON.stringify(priceFile)})
+stats_file = pathlib.Path(${JSON.stringify(statsFile)})
+video_src = pathlib.Path(${JSON.stringify(clip15)})
+
+class BridgeDriver:
+    def __init__(self):
+        self.quote_calls = 0
+        self.submit_calls = 0
+    def _save(self):
+        stats_file.write_text(json.dumps({"quoteCalls": self.quote_calls, "submitCalls": self.submit_calls}), encoding="utf-8")
+    def quote(self, req):
+        self.quote_calls += 1
+        self._save()
+        cfg = json.loads(price_file.read_text(encoding="utf-8"))
+        return api.UiQuoteResult(
+            channel=req.channel,
+            credits=cfg["credits"],
+            unit=contract.VIDEO_CREDIT_UNIT,
+            output_count=1,
+            parameters={**req.parameters, "outputCount": 1},
+            observed_balance=cfg["balance"],
+            expires_at="2026-12-20T12:15:00Z",
+        )
+    def submit(self, req):
+        self.submit_calls += 1
+        self._save()
+        dest = req.output_dir / "raw.mp4"
+        shutil.copy2(video_src, dest)
+        return api.UiTaskResult(
+            state="succeeded",
+            task_id=f"py-ui-{req.attempt_id}",
+            credits_quoted=req.max_credits,
+            observed_balance_before=25000,
+            observed_balance_after=25000 - int(req.max_credits),
+            media_path=dest,
+        )
+    def query(self, req):
+        return api.UiTaskResult(state="unknown", task_id=req.task_id)
+    def cancel(self, req):
+        return api.UiTaskResult(state="cancelled", task_id=req.task_id, not_submitted=False)
+
+state_dir = pathlib.Path(${JSON.stringify(stateDir)})
+state_dir.mkdir(parents=True, exist_ok=True)
+driver = BridgeDriver()
+driver._save()
+service = api.FlowBrowserApiService(
+    ledger=TaskLedger(state_dir / "tasks.db"),
+    driver=driver,
+    media_root=state_dir / "media",
+    clock=lambda: "2026-12-20T12:00:00Z",
+)
+server = api.FlowBrowserUdsServer(socket_path=pathlib.Path(${JSON.stringify(socketPath)}), service=service)
+print("READY", flush=True)
+try:
+    server.serve_forever()
+finally:
+    server.close()
+`;
+    const pyProc = spawn("python3", ["-c", pyScript], { stdio: ["ignore", "pipe", "pipe"] });
+    const pyStderr: string[] = [];
+    pyProc.stderr.on("data", (chunk: Buffer) => pyStderr.push(chunk.toString("utf8")));
+    await new Promise<void>((resolve, reject) => {
+      let stdoutBuf = "";
+      const timer = setTimeout(() => reject(new Error(`Python UDS 侧车启动超时: ${pyStderr.join("")}`)), 10_000);
+      pyProc.once("exit", code => {
+        clearTimeout(timer);
+        reject(new Error(`Python UDS 侧车提前退出(${code}): ${pyStderr.join("")}`));
+      });
+      pyProc.stdout.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        if (stdoutBuf.includes("READY")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+
+    process.env.AGENT_FLOW_BROWSER_SOCKET = socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      pyProc.kill("SIGTERM");
+      await new Promise<void>(resolve => {
+        const done = () => resolve();
+        pyProc.once("exit", done);
+        setTimeout(() => { pyProc.kill("SIGKILL"); resolve(); }, 3_000);
+      });
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const now = "2026-12-20T12:00:00.000Z";
+    const udsClient = new FlowBrowserUdsClient({ socketPath, requestTimeoutMs: 10_000, diagnosticLog: () => {} });
+    const { runtime, flowVideoBinding } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath,
+      clock: () => now,
+      flowClient: udsClient,
+    });
+    t.after(() => runtime.close());
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-py-bridge", title: "真UDS联调" });
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "真UDS联调");
+    const makeSpec = (title: string): ProductionIntent => {
+      const ops: OperationRequest[] = Array.from({ length: 6 }, (_, idx) => ({
+        operationId: `py-shot-${idx + 1}`,
+        kind: "video" as const,
+        outputSlot: `clip-${idx + 1}`,
+        inputs: [{ kind: "text" as const, text: `BRIDGE_SECRET_PROMPT_${idx + 1}：雨夜街灯倒影第 ${idx + 1} 镜` }],
+        maxCreateAttempts: 1,
+        model: flowVideoBinding,
+        modelSource: "user_named" as const,
+        parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 },
+      }));
+      return {
+        workId: work.workId,
+        title,
+        purpose: "production",
+        scope: "6 镜真 UDS 联调",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget(title),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [ops[0]!, ...ops.slice(1)],
+        finalOutput: { operationId: "py-shot-6", outputSlot: "clip-6" },
+      };
+    };
+
+    // 1) 提案 1：6 镜经真实 Python UDS 侧车仅触发 1 次 driver.quote，且全部独立认领执行成功。
+    const { proposal: p1 } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-py-prep-1",
+      spec: makeSpec("跨进程联调-1"),
+    });
+    const stats1 = JSON.parse(readFileSync(statsFile, "utf8")) as { quoteCalls: number; submitCalls: number };
+    assert.equal(stats1.quoteCalls, 1, "真实 Python 侧车同规格 6 镜应仅执行 1 次网页读价");
+    const admit1 = runtime.service.acceptProposal("owner-1", p1.id, {
+      commandId: "cmd-py-admit-1",
+      proposalDigest: p1.digest,
+    });
+    const run1 = await runUntilTerminal(runtime, admit1.run.id);
+    assert.equal(run1.state, "succeeded", JSON.stringify(run1.issue));
+    const statsAfterRun = JSON.parse(readFileSync(statsFile, "utf8")) as { quoteCalls: number; submitCalls: number };
+    assert.equal(statsAfterRun.submitCalls, 6, "6 镜应各自独立认领并提交 1 次");
+
+    // 2) 网页涨价后提案 2 绝不复用旧缓存，且 Python stderr 诊断不含任何 prompt。
+    await writeFile(priceFile, JSON.stringify({ credits: 75, balance: 24600 }), "utf8");
+    const { proposal: p2 } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-py-prep-2",
+      spec: makeSpec("跨进程联调-2"),
+    });
+    const stats2 = JSON.parse(readFileSync(statsFile, "utf8")) as { quoteCalls: number; submitCalls: number };
+    assert.equal(stats2.quoteCalls, 2, "第二提案必须再次触发 1 次网页实测，绝不跨提案缓存");
+    const p2Ops = p2.spec.operations.filter((op): op is Extract<typeof op, { kind: "video" }> => op.kind === "video");
+    assert.ok(p2Ops.every(op => op.externalQuote!.credits === 75));
+    const stderrText = pyStderr.join("");
+    assert.match(stderrText, /\[flow-browser-api\] quote_batch status=ok items=6 groups=1 driver_calls=1 shared=5 duration_ms=/);
+    assert.doesNotMatch(stderrText, /BRIDGE_SECRET_PROMPT|雨夜街灯/);
+  });
+
+  it("视频阶段信号 flowVideoStage 经 UDS 客户端与 FlowMediaPort 精确透传，明确下载等待进度，拦截全部失效边界且兼容老侧车", async t => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-stage-ts-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const clip15 = path.join(dir, "clip15.mp4");
+    const clip15Sha = await makeVideoFixture(clip15, "1280x720", 15, 15);
+    const sidecar = await startFakeFlowSidecar(dir, {
+      videoFile: clip15,
+      videoSha256: clip15Sha,
+      wavFile: sharedFixtures.wavFile,
+      wavSha256: sharedFixtures.wavSha256,
+    });
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const now = "2026-12-03T17:50:00.000Z";
+    const udsClient = new FlowBrowserUdsClient({ socketPath: sidecar.socketPath, requestTimeoutMs: 5_000, diagnosticLog: () => {} });
+    const { runtime, flowVideoBinding, flowMusicBinding, port } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+      flowClient: udsClient,
+    });
+    t.after(() => runtime.close());
+
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-stage-ts", title: "阶段信号测试" });
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "阶段信号测试");
+
+    const { proposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-prep-stage-ts",
+      spec: {
+        workId: work.workId,
+        title: "阶段信号单镜",
+        purpose: "production",
+        scope: "1 镜视频 + 1 首音乐",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("阶段信号单镜"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [
+          {
+            operationId: "vid-stage-1",
+            kind: "video",
+            outputSlot: "v1",
+            inputs: [{ kind: "text", text: "阶段信号视频镜头" }],
+            maxCreateAttempts: 1,
+            model: flowVideoBinding,
+            modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 },
+          },
+          {
+            operationId: "mus-stage-1",
+            kind: "music",
+            outputSlot: "m1",
+            inputs: [{ kind: "text", text: "阶段信号音乐" }],
+            maxCreateAttempts: 1,
+            model: flowMusicBinding,
+            modelSource: "user_named",
+            parameters: { format: "wav", outputCount: 1 },
+          },
+        ],
+        finalOutput: { operationId: "vid-stage-1", outputSlot: "v1" },
+      },
+    });
+    const admit = runtime.service.acceptProposal("owner-1", proposal.id, {
+      commandId: "cmd-admit-stage-ts",
+      proposalDigest: proposal.digest,
+    });
+    const runId = admit.run.id;
+    const videoOp = proposal.spec.operations.find((op): op is Extract<typeof op, { kind: "video" }> => op.kind === "video")!;
+    const musicOp = proposal.spec.operations.find((op): op is Extract<typeof op, { kind: "music" }> => op.kind === "music")!;
+
+    // 写入合法 attempt 行以直接观测 FlowMediaPort.submit / query / cancel 返回的 ExecutionObservation。
+    const insertAttempt = (attemptId: string, operationId: string) => {
+      runtime.database.prepare(
+        `INSERT INTO production_attempts(id, run_id, operation_id, ordinal, request_identity, phase, state, reserve_minor)
+         VALUES (?, ?, ?, 1, ?, 'submit_started', 'running', 0)`,
+      ).run(attemptId, runId, operationId, `req-${attemptId}`);
+    };
+    insertAttempt("att-stage-v1", videoOp.operationId);
+    insertAttempt("att-stage-m1", musicOp.operationId);
+
+    // 1) submit 返回 submitted + generating_bound -> 精确透传。
+    sidecar.onCreate = (body, _req, res) => {
+      const attemptId = String(body.attemptId);
+      const isVideo = body.channel === "flow_video";
+      const task: StoredTask = {
+        attemptId,
+        taskId: isVideo ? "card-stage-v1" : "song-stage-m1",
+        channel: isVideo ? "flow_video" : "flow_music",
+        unit: isVideo ? "flow_video_credits" : "flow_music_credits",
+        state: "submitted",
+        creditsQuoted: isVideo ? 20 : 10,
+        flowVideoStage: "generating_bound",
+      };
+      sidecar.tasks.set(attemptId, task);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        attemptId: task.attemptId,
+        taskId: task.taskId,
+        channel: task.channel,
+        state: task.state,
+        unit: task.unit,
+        creditsQuoted: task.creditsQuoted,
+        flowVideoStage: task.flowVideoStage,
+      }));
+    };
+
+    const subObs = await port.submit({
+      runId,
+      snapshotId: admit.run.snapshotId,
+      attemptId: "att-stage-v1",
+      requestIdentity: "req-att-stage-v1",
+      operationId: videoOp.operationId,
+      operation: videoOp,
+      resolvedInputs: [],
+    }, issueSubmitPermit("att-stage-v1", 1));
+    assert.equal(validatorFor("ExecutionObservation")(subObs).ok, true, "带 flowVideoStage 的观测须通过正式契约校验");
+    assert.equal(subObs.state, "running");
+    assert.equal(subObs.providerTaskId, "card-stage-v1");
+    assert.equal(subObs.flowVideoStage, "generating_bound");
+    assert.equal(subObs.message, "Flow 云端浏览器正在生成。");
+
+    // 音乐通道即使侧车塞了 flowVideoStage，也绝不透传。
+    const musObs = await port.submit({
+      runId,
+      snapshotId: admit.run.snapshotId,
+      attemptId: "att-stage-m1",
+      requestIdentity: "req-att-stage-m1",
+      operationId: musicOp.operationId,
+      operation: musicOp,
+      resolvedInputs: [],
+    }, issueSubmitPermit("att-stage-m1", 1));
+    assert.equal(musObs.state, "running");
+    assert.equal(musObs.flowVideoStage, undefined);
+
+    const queryVideo = () => port.query({
+      kind: "provider",
+      runId,
+      operationId: videoOp.operationId,
+      attemptId: "att-stage-v1",
+      requestIdentity: "req-att-stage-v1",
+      providerTaskId: "card-stage-v1",
+      accountBinding: videoOp.model,
+    });
+
+    // 2) 新 query 同一 taskId 切换为 download_pending -> 透传且给出人类可读下载等待文案。
+    sidecar.tasks.set("att-stage-v1", {
+      attemptId: "att-stage-v1",
+      taskId: "card-stage-v1",
+      channel: "flow_video",
+      unit: "flow_video_credits",
+      state: "submitted",
+      creditsQuoted: 20,
+      flowVideoStage: "download_pending",
+    });
+    const dlObs = await queryVideo();
+    assert.equal(validatorFor("ExecutionObservation")(dlObs).ok, true);
+    assert.equal(dlObs.state, "running");
+    assert.equal(dlObs.flowVideoStage, "download_pending");
+    assert.match(dlObs.message ?? "", /导出.*下载|等待.*下载/);
+
+    // 3) 老侧车/无信号/不靠文案 + 全部失效边界：绝不沿用过期 download_pending。
+    const invalidTasks: readonly [string, StoredTask][] = [
+      ["老侧车无字段即使文案含下载", { attemptId: "att-stage-v1", taskId: "card-stage-v1", channel: "flow_video", unit: "flow_video_credits", state: "submitted", creditsQuoted: 20, message: "正在等待高清下载" }],
+      ["未知枚举值", { attemptId: "att-stage-v1", taskId: "card-stage-v1", channel: "flow_video", unit: "flow_video_credits", state: "submitted", creditsQuoted: 20, flowVideoStage: "upscaling_hd" }],
+      ["非submitted_queued", { attemptId: "att-stage-v1", taskId: "card-stage-v1", channel: "flow_video", unit: "flow_video_credits", state: "queued", creditsQuoted: 20, flowVideoStage: "generating_bound" }],
+      ["有错误码code", { attemptId: "att-stage-v1", taskId: "card-stage-v1", channel: "flow_video", unit: "flow_video_credits", state: "submitted", creditsQuoted: 20, code: "RATE_LIMITED", flowVideoStage: "generating_bound" }],
+      ["本次无taskId仅靠旧ID回填", { attemptId: "att-stage-v1", taskId: "", channel: "flow_video", unit: "flow_video_credits", state: "submitted", creditsQuoted: 20, flowVideoStage: "generating_bound" }],
+      ["taskId冲突", { attemptId: "att-stage-v1", taskId: "card-OTHER", channel: "flow_video", unit: "flow_video_credits", state: "submitted", creditsQuoted: 20, flowVideoStage: "generating_bound" }],
+    ];
+    for (const [label, task] of invalidTasks) {
+      sidecar.tasks.set("att-stage-v1", task);
+      const obs = await queryVideo();
+      assert.equal(obs.flowVideoStage, undefined, `失效边界【${label}】不得透传或沿用 flowVideoStage`);
+    }
+
+    // 4) cancel 路径即使返回 submitted + generating_bound 也绝不透传。
+    sidecar.onCancel = () => ({
+      status: 200,
+      body: {
+        attemptId: "att-stage-v1",
+        taskId: "card-stage-v1",
+        channel: "flow_video",
+        unit: "flow_video_credits",
+        state: "submitted",
+        flowVideoStage: "generating_bound",
+      },
+    });
+    const cancelObs = await port.cancel({
+      kind: "provider",
+      runId,
+      operationId: videoOp.operationId,
+      attemptId: "att-stage-v1",
+      requestIdentity: "req-att-stage-v1",
+      providerTaskId: "card-stage-v1",
+      accountBinding: videoOp.model,
+    });
+    assert.equal(cancelObs.flowVideoStage, undefined);
+
+    // 5) 终态 succeeded 及后续本地缓存重查均不得带 flowVideoStage。
+    sidecar.tasks.set("att-stage-v1", {
+      attemptId: "att-stage-v1",
+      taskId: "card-stage-v1",
+      channel: "flow_video",
+      unit: "flow_video_credits",
+      state: "succeeded",
+      creditsQuoted: 20,
+      flowVideoStage: "download_pending",
+      mediaFile: clip15,
+      mediaSha256: clip15Sha,
+      headerSha256: clip15Sha,
+      contentType: "video/mp4",
+    });
+    const doneObs = await queryVideo();
+    assert.equal(doneObs.state, "succeeded");
+    assert.equal(doneObs.flowVideoStage, undefined);
+    const cachedObs = await queryVideo();
+    assert.equal(cachedObs.state, "succeeded");
+    assert.equal(cachedObs.flowVideoStage, undefined);
+  });
+
+  it("多镜在途交叠余额隔离：清除 TS 遗留旧差不推算、保留独立报价与 1080p 选项，并跨进程真 Python 侧车联调单笔/交叠对照", async t => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-flow-overlap-ts-"));
+    const prevSocket = process.env.AGENT_FLOW_BROWSER_SOCKET;
+    const clip15 = path.join(dir, "clip15.mp4");
+    const clip15Sha = await makeVideoFixture(clip15, "1280x720", 15, 15);
+    const clip1080 = path.join(dir, "clip1080.mp4");
+    const clip1080Sha = await makeVideoFixture(clip1080, "1920x1080", 15, 15);
+
+    // 第一部分：TS 端收到 balanceOverlap=true 时剥离混叠余额并清除 production_attempts.usage_json 中遗留旧差。
+    const sidecar = await startFakeFlowSidecar(dir, {
+      videoFile: clip1080,
+      videoSha256: clip1080Sha,
+      wavFile: sharedFixtures.wavFile,
+      wavSha256: sharedFixtures.wavSha256,
+    });
+    process.env.AGENT_FLOW_BROWSER_SOCKET = sidecar.socketPath;
+    t.after(async () => {
+      if (prevSocket === undefined) delete process.env.AGENT_FLOW_BROWSER_SOCKET;
+      else process.env.AGENT_FLOW_BROWSER_SOCKET = prevSocket;
+      await sidecar.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const now = "2026-12-20T12:00:00.000Z";
+    const udsClient = new FlowBrowserUdsClient({ socketPath: sidecar.socketPath, requestTimeoutMs: 5_000, diagnosticLog: () => {} });
+    const { runtime, flowVideoBinding, port } = await createFlowRuntime({
+      dataDir: dir,
+      socketPath: sidecar.socketPath,
+      clock: () => now,
+      flowClient: udsClient,
+    });
+    t.after(() => runtime.close());
+    const { conversation: conv } = runtime.service.createConversation("owner-1", { commandId: "cmd-conv-ov-ts", title: "交叠余额隔离" });
+    const work = seedConfirmedWork(runtime.database, now, { ownerId: "owner-1", conversationId: conv.id }, "交叠余额隔离");
+
+    sidecar.onQuote = body => ({
+      status: 200,
+      body: {
+        channel: body.channel,
+        quoteId: "qt-ov-ts-1",
+        credits: 60,
+        unit: "flow_video_credits",
+        outputCount: 1,
+        parameters: { ...(body.parameters as Record<string, unknown>), outputCount: 1 },
+        observedBalance: 10000,
+        expiresAt: "2026-12-20T12:15:00.000Z",
+      },
+    });
+    const { proposal } = await runtime.service.prepareProposal("owner-1", conv.id, {
+      commandId: "cmd-prep-ov-ts",
+      spec: {
+        workId: work.workId,
+        title: "遗留旧差清理",
+        purpose: "production",
+        scope: "1 镜 15 秒高清",
+        reviewInputs: [work.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("遗留旧差清理"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [{
+          operationId: "ov-op-1",
+          kind: "video",
+          outputSlot: "v1",
+          inputs: [{ kind: "text", text: "交叠余额遗留清理验证" }],
+          maxCreateAttempts: 1,
+          model: flowVideoBinding,
+          modelSource: "user_named",
+          parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 },
+        }],
+        finalOutput: { operationId: "ov-op-1", outputSlot: "v1" },
+      },
+    });
+    const admit = runtime.service.acceptProposal("owner-1", proposal.id, {
+      commandId: "cmd-admit-ov-ts",
+      proposalDigest: proposal.digest,
+    });
+    const op = proposal.spec.operations[0]!;
+    assert.equal(op.kind, "video");
+    const attId = "att-ov-stale-clean";
+    runtime.database.prepare(
+      `INSERT INTO production_attempts(id, run_id, operation_id, ordinal, request_identity, phase, state, reserve_minor, usage_json)
+       VALUES (?, ?, ?, 1, ?, 'submit_started', 'running', 0, ?)`,
+    ).run(
+      attId,
+      admit.run.id,
+      op.operationId,
+      `req-${attId}`,
+      JSON.stringify({
+        externalUnit: "flow_video_credits",
+        estimatedExternalAmount: 60,
+        observedBalanceDelta: -25,
+        creditsSpent: 25,
+        flow: {
+          channel: "flow_video",
+          quoteId: "qt-ov-ts-1",
+          creditsQuoted: 60,
+          outputCount: 1,
+          observedBalanceBefore: 10000,
+          downloadBalanceBefore: 9940,
+          observedBalanceAfter: 9975,
+        },
+      }),
+    );
+
+    // 侧车标记 balanceOverlap=true 时，TS UDS 客户端与 FlowMediaPort 保留真实原始余额观测，仅抑制并清除被污染的 observedBalanceDelta / creditsSpent。
+    sidecar.tasks.set(attId, {
+      attemptId: attId,
+      taskId: "card-ov-ts-1",
+      channel: "flow_video",
+      unit: "flow_video_credits",
+      state: "succeeded",
+      creditsQuoted: 60,
+      observedBalanceBefore: 10000,
+      downloadBalanceBefore: 9940,
+      observedBalanceAfter: 9820,
+      observedBalanceDelta: -180,
+      balanceOverlap: true,
+      downloadOption: "1080p_credits",
+      mediaFile: clip1080,
+      mediaSha256: clip1080Sha,
+      headerSha256: clip1080Sha,
+      contentType: "video/mp4",
+    });
+
+    const rawReply = await udsClient.getTask(attId, "flow_video");
+    assert.equal(rawReply.balanceOverlap, true);
+    assert.equal(rawReply.creditsQuoted, 60);
+    assert.equal(rawReply.downloadOption, "1080p_credits");
+    assert.equal(rawReply.observedBalanceBefore, 10000);
+    assert.equal(rawReply.downloadBalanceBefore, 9940);
+    assert.equal(rawReply.observedBalanceAfter, 9820);
+    assert.equal(rawReply.observedBalanceDelta, undefined);
+
+    const obsDone = await port.query({
+      kind: "provider",
+      runId: admit.run.id,
+      operationId: op.operationId,
+      attemptId: attId,
+      requestIdentity: `req-${attId}`,
+      providerTaskId: "card-ov-ts-1",
+      accountBinding: op.model,
+    });
+    assert.equal(obsDone.state, "succeeded");
+    assert.equal(obsDone.usage?.estimatedExternalAmount, 60);
+    assert.equal(obsDone.usage?.observedBalanceDelta, undefined);
+    assert.equal(obsDone.usage?.flow?.creditsQuoted, 60);
+    assert.equal(obsDone.usage?.flow?.downloadOption, "1080p_credits");
+    assert.equal(obsDone.usage?.flow?.observedBalanceBefore, 10000);
+    assert.equal(obsDone.usage?.flow?.downloadBalanceBefore, 9940);
+    assert.equal(obsDone.usage?.flow?.observedBalanceAfter, 9820);
+
+    const storedUsageRow = runtime.database.prepare("SELECT usage_json FROM production_attempts WHERE id=?").get(attId) as { usage_json: string };
+    const storedUsage = JSON.parse(storedUsageRow.usage_json) as Record<string, unknown>;
+    assert.equal("observedBalanceDelta" in storedUsage, false, "DB usage_json 不得遗留旧 observedBalanceDelta");
+    assert.equal("creditsSpent" in storedUsage, false, "DB usage_json 不得遗留 creditsSpent");
+    const storedFlow = storedUsage.flow as Record<string, unknown>;
+    assert.equal(storedFlow.creditsQuoted, 60);
+    assert.equal(storedFlow.downloadOption, "1080p_credits");
+    assert.equal(storedFlow.observedBalanceBefore, 10000);
+    assert.equal(storedFlow.downloadBalanceBefore, 9940);
+    assert.equal(storedFlow.observedBalanceAfter, 9820);
+    assert.equal("creditsSpent" in storedFlow, false);
+
+    // 第二部分：跨进程真 Python flow_browser_api.py <-> TS FlowBrowserUdsClient + FlowMediaPort 联调
+    // 量化验证：非重叠单笔1保留 delta=-60；双镜交叠双方均清除 delta 且透传阶段信号；交叠后单笔2恢复 delta=-60。
+    const pySocketPath = path.join(dir, "py-stage-overlap.sock");
+    const pyStateDir = path.join(dir, "py-state");
+    const ctrlFile = path.join(dir, "ctrl.json");
+    await writeFile(ctrlFile, JSON.stringify({ phaseByAttempt: {} }), "utf8");
+
+    const pyBridgeScript = `
+import json, pathlib, shutil, sys
+sys.path.insert(0, ${JSON.stringify(REPO_ROOT)})
+import scripts.flow_browser_api as api
+import scripts.flow_browser_contract as contract
+from scripts.ultra_media_common import TaskLedger
+
+ctrl_file = pathlib.Path(${JSON.stringify(ctrlFile)})
+video_src = pathlib.Path(${JSON.stringify(clip15)})
+
+class StageOverlapDriver:
+    def quote(self, req):
+        return api.UiQuoteResult(
+            channel=req.channel,
+            credits=60,
+            unit=contract.VIDEO_CREDIT_UNIT,
+            output_count=1,
+            parameters={**req.parameters, "outputCount": 1},
+            observed_balance=25000,
+            expires_at="2026-12-20T12:15:00Z",
+        )
+    def _build(self, attempt_id, output_dir, default_phase):
+        cfg = json.loads(ctrl_file.read_text(encoding="utf-8"))
+        phase = cfg.get("phaseByAttempt", {}).get(attempt_id, default_phase)
+        tid = f"pycard-{attempt_id}"
+        if phase in ("generating_bound", "download_pending"):
+            return api.UiTaskResult(
+                state="submitted",
+                task_id=tid,
+                credits_quoted=60,
+                observed_balance_before=25000,
+                not_submitted=False,
+                flow_video_stage=phase,
+            )
+        dest = output_dir / f"{attempt_id}.mp4"
+        shutil.copy2(video_src, dest)
+        delta = -120 if "overlap" in attempt_id else -60
+        return api.UiTaskResult(
+            state="succeeded",
+            task_id=tid,
+            credits_quoted=60,
+            credits_spent=-delta,
+            observed_balance_before=25000,
+            observed_balance_after=25000 + delta,
+            observed_balance_delta=delta,
+            media_path=dest,
+        )
+    def submit(self, req):
+        return self._build(req.attempt_id, req.output_dir, "generating_bound")
+    def query(self, req):
+        return self._build(req.attempt_id, req.output_dir, "succeeded")
+    def cancel(self, req):
+        return api.UiTaskResult(state="cancelled", task_id=req.task_id, not_submitted=False)
+
+state_dir = pathlib.Path(${JSON.stringify(pyStateDir)})
+state_dir.mkdir(parents=True, exist_ok=True)
+service = api.FlowBrowserApiService(
+    ledger=TaskLedger(state_dir / "tasks.db"),
+    driver=StageOverlapDriver(),
+    media_root=state_dir / "media",
+    clock=lambda: "2026-12-20T12:00:00Z",
+)
+server = api.FlowBrowserUdsServer(socket_path=pathlib.Path(${JSON.stringify(pySocketPath)}), service=service)
+print("READY", flush=True)
+try:
+    server.serve_forever()
+finally:
+    server.close()
+`;
+    const pyProc = spawn("python3", ["-c", pyBridgeScript], { stdio: ["ignore", "pipe", "pipe"] });
+    const pyErr: string[] = [];
+    pyProc.stderr.on("data", (chunk: Buffer) => pyErr.push(chunk.toString("utf8")));
+    await new Promise<void>((resolve, reject) => {
+      let out = "";
+      const timer = setTimeout(() => reject(new Error(`Python 侧车启动超时: ${pyErr.join("")}`)), 10_000);
+      pyProc.once("exit", code => { clearTimeout(timer); reject(new Error(`Python 侧车提前退出(${code}): ${pyErr.join("")}`)); });
+      pyProc.stdout.on("data", (chunk: Buffer) => {
+        out += chunk.toString("utf8");
+        if (out.includes("READY")) { clearTimeout(timer); resolve(); }
+      });
+    });
+    t.after(async () => {
+      pyProc.kill("SIGTERM");
+      await new Promise<void>(resolve => {
+        pyProc.once("exit", () => resolve());
+        setTimeout(() => { pyProc.kill("SIGKILL"); resolve(); }, 3_000);
+      });
+    });
+
+    const pyClient = new FlowBrowserUdsClient({ socketPath: pySocketPath, requestTimeoutMs: 10_000, diagnosticLog: () => {} });
+    const pyDir = path.join(dir, "studio-py");
+    const { runtime: pyRuntime, flowVideoBinding: pyVideoBinding, port: pyPort } = await createFlowRuntime({
+      dataDir: pyDir,
+      socketPath: pySocketPath,
+      clock: () => now,
+      flowClient: pyClient,
+    });
+    t.after(() => pyRuntime.close());
+    const { conversation: pyConv } = pyRuntime.service.createConversation("owner-1", { commandId: "cmd-py-ov-conv", title: "跨进程交叠对照" });
+    const pyWork = seedConfirmedWork(pyRuntime.database, now, { ownerId: "owner-1", conversationId: pyConv.id }, "跨进程交叠对照");
+    const { proposal: pyProp } = await pyRuntime.service.prepareProposal("owner-1", pyConv.id, {
+      commandId: "cmd-py-ov-prep",
+      spec: {
+        workId: pyWork.workId,
+        title: "4镜单笔与交叠对照",
+        purpose: "production",
+        scope: "4 镜 15 秒",
+        reviewInputs: [pyWork.reviewInput],
+        inputSources: [],
+        outputTarget: finalVideoTarget("4镜单笔与交叠对照"),
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+        operations: [
+          { operationId: "solo-1", kind: "video", outputSlot: "c1", inputs: [{ kind: "text", text: "对照单笔1" }], maxCreateAttempts: 1, model: pyVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+          { operationId: "ov-1", kind: "video", outputSlot: "c2", inputs: [{ kind: "text", text: "对照交叠A" }], maxCreateAttempts: 1, model: pyVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+          { operationId: "ov-2", kind: "video", outputSlot: "c3", inputs: [{ kind: "text", text: "对照交叠B" }], maxCreateAttempts: 1, model: pyVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+          { operationId: "solo-2", kind: "video", outputSlot: "c4", inputs: [{ kind: "text", text: "对照单笔2" }], maxCreateAttempts: 1, model: pyVideoBinding, modelSource: "user_named",
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", hdMaxCredits: 5 } },
+        ],
+        finalOutput: { operationId: "solo-2", outputSlot: "c4" },
+      },
+    });
+    const pyAdmit = pyRuntime.service.acceptProposal("owner-1", pyProp.id, {
+      commandId: "cmd-py-ov-admit",
+      proposalDigest: pyProp.digest,
+    });
+    const pyOp = (id: string) => pyProp.spec.operations.find((o): o is Extract<typeof o, { kind: "video" }> => o.kind === "video" && o.operationId === id)!;
+    const mkAttempt = (attemptId: string, operationId: string) => {
+      pyRuntime.database.prepare(
+        `INSERT INTO production_attempts(id, run_id, operation_id, ordinal, request_identity, phase, state, reserve_minor)
+         VALUES (?, ?, ?, 1, ?, 'submit_started', 'running', 0)`,
+      ).run(attemptId, pyAdmit.run.id, operationId, `req-${attemptId}`);
+    };
+    const setPhases = (phaseByAttempt: Record<string, string>) => writeFile(ctrlFile, JSON.stringify({ phaseByAttempt }), "utf8");
+
+    // 1) 非重叠单笔 1：generating_bound -> download_pending -> succeeded，保留 delta=-60。
+    mkAttempt("att-py-solo-1", "solo-1");
+    await setPhases({ "att-py-solo-1": "generating_bound" });
+    const s1Sub = await pyPort.submit({
+      runId: pyAdmit.run.id, snapshotId: pyAdmit.run.snapshotId, attemptId: "att-py-solo-1",
+      requestIdentity: "req-att-py-solo-1", operationId: "solo-1", operation: pyOp("solo-1"), resolvedInputs: [],
+    }, issueSubmitPermit("att-py-solo-1", 1));
+    assert.equal(validatorFor("ExecutionObservation")(s1Sub).ok, true);
+    assert.equal(s1Sub.flowVideoStage, "generating_bound");
+
+    await setPhases({ "att-py-solo-1": "download_pending" });
+    const s1Dl = await pyPort.query({
+      kind: "provider", runId: pyAdmit.run.id, operationId: "solo-1", attemptId: "att-py-solo-1",
+      requestIdentity: "req-att-py-solo-1", providerTaskId: s1Sub.providerTaskId, accountBinding: pyVideoBinding,
+    });
+    assert.equal(s1Dl.flowVideoStage, "download_pending");
+    assert.match(s1Dl.message ?? "", /导出.*下载|等待.*下载/);
+
+    await setPhases({ "att-py-solo-1": "succeeded" });
+    const s1Done = await pyPort.query({
+      kind: "provider", runId: pyAdmit.run.id, operationId: "solo-1", attemptId: "att-py-solo-1",
+      requestIdentity: "req-att-py-solo-1", providerTaskId: s1Sub.providerTaskId, accountBinding: pyVideoBinding,
+    });
+    assert.equal(s1Done.state, "succeeded");
+    assert.equal(s1Done.flowVideoStage, undefined);
+    assert.equal(s1Done.usage?.observedBalanceDelta, -60);
+    assert.equal(s1Done.usage?.flow?.observedBalanceBefore, 25000);
+    assert.equal(s1Done.usage?.flow?.observedBalanceAfter, 24940);
+
+    // 2) 双镜交叠：镜 A 在 generating_bound 在途时提交镜 B -> 双方均清除余额差且完整保留独立报价 60。
+    mkAttempt("att-py-overlap-a", "ov-1");
+    mkAttempt("att-py-overlap-b", "ov-2");
+    await setPhases({ "att-py-overlap-a": "generating_bound", "att-py-overlap-b": "generating_bound" });
+    const ovASub = await pyPort.submit({
+      runId: pyAdmit.run.id, snapshotId: pyAdmit.run.snapshotId, attemptId: "att-py-overlap-a",
+      requestIdentity: "req-att-py-overlap-a", operationId: "ov-1", operation: pyOp("ov-1"), resolvedInputs: [],
+    }, issueSubmitPermit("att-py-overlap-a", 1));
+    assert.equal(ovASub.flowVideoStage, "generating_bound");
+
+    const ovBSub = await pyPort.submit({
+      runId: pyAdmit.run.id, snapshotId: pyAdmit.run.snapshotId, attemptId: "att-py-overlap-b",
+      requestIdentity: "req-att-py-overlap-b", operationId: "ov-2", operation: pyOp("ov-2"), resolvedInputs: [],
+    }, issueSubmitPermit("att-py-overlap-b", 1));
+    assert.equal(ovBSub.flowVideoStage, "generating_bound");
+
+    await setPhases({ "att-py-overlap-a": "download_pending", "att-py-overlap-b": "download_pending" });
+    const ovADl = await pyPort.query({
+      kind: "provider", runId: pyAdmit.run.id, operationId: "ov-1", attemptId: "att-py-overlap-a",
+      requestIdentity: "req-att-py-overlap-a", providerTaskId: ovASub.providerTaskId, accountBinding: pyVideoBinding,
+    });
+    assert.equal(ovADl.flowVideoStage, "download_pending");
+
+    await setPhases({ "att-py-overlap-a": "succeeded", "att-py-overlap-b": "succeeded" });
+    const ovADone = await pyPort.query({
+      kind: "provider", runId: pyAdmit.run.id, operationId: "ov-1", attemptId: "att-py-overlap-a",
+      requestIdentity: "req-att-py-overlap-a", providerTaskId: ovASub.providerTaskId, accountBinding: pyVideoBinding,
+    });
+    const ovBDone = await pyPort.query({
+      kind: "provider", runId: pyAdmit.run.id, operationId: "ov-2", attemptId: "att-py-overlap-b",
+      requestIdentity: "req-att-py-overlap-b", providerTaskId: ovBSub.providerTaskId, accountBinding: pyVideoBinding,
+    });
+    for (const [label, obs] of [["交叠前一单A", ovADone], ["交叠后一单B", ovBDone]] as const) {
+      assert.equal(obs.state, "succeeded", label);
+      assert.equal(obs.flowVideoStage, undefined, label);
+      assert.equal(obs.usage?.estimatedExternalAmount, 60, `${label} 保留真实独立报价`);
+      assert.equal(obs.usage?.flow?.creditsQuoted, 60, `${label} 保留 creditsQuoted`);
+      assert.equal(obs.usage?.observedBalanceDelta, undefined, `${label} 禁止推导单镜余额差`);
+      assert.equal(obs.usage?.flow?.observedBalanceBefore, 25000, `${label} 保留真实原始余额观测 before`);
+      assert.equal(obs.usage?.flow?.observedBalanceAfter, 24880, `${label} 保留真实原始余额观测 after`);
+    }
+
+    // 3) 交叠结束后非重叠单笔 2：恢复正常 delta=-60，严禁影响非重叠任务。
+    mkAttempt("att-py-solo-2", "solo-2");
+    await setPhases({ "att-py-solo-2": "succeeded" });
+    const s2Done = await pyPort.submit({
+      runId: pyAdmit.run.id, snapshotId: pyAdmit.run.snapshotId, attemptId: "att-py-solo-2",
+      requestIdentity: "req-att-py-solo-2", operationId: "solo-2", operation: pyOp("solo-2"), resolvedInputs: [],
+    }, issueSubmitPermit("att-py-solo-2", 1));
+    assert.equal(s2Done.state, "succeeded");
+    assert.equal(s2Done.usage?.observedBalanceDelta, -60);
+    assert.equal(s2Done.usage?.flow?.observedBalanceBefore, 25000);
+    assert.equal(s2Done.usage?.flow?.observedBalanceAfter, 24940);
   });
 });

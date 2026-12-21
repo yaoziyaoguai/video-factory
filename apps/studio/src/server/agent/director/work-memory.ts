@@ -1395,9 +1395,20 @@ export function resolveRequestedVideoProviders(text: string): {
   };
 }
 
-const EXPLICIT_IMAGE_REQUEST = /(?:(?:用|使用|按|基于|根据|拿着|照着|保留|保持|沿用|延续|带上?|绑定?|挂上?)(?:这|那|上面|刚才)?(?:几|两)?(?:张|幅)?(?:(?:人物|角色|主角|女主|男主|人像|场景|风格|分镜|产品|商品|服装)?参考图|首帧图?|尾帧图?|人物图|角色图|场景图|分镜图|上传的?图片?)|首尾帧|图生视频|\bi2v\b|\breference\s+images?\b|\bfirst[- ]frame\b)/i;
+// 英文首帧图要求：区分“要求使用/绑定首帧图”与纯文生英文运镜描述（如 "Camera pulls back from the first frame..." / "Keep the first frame still for 1s..."）。
+// 仅匹配显式绑定动词、显式文件来源修饰（uploaded/attached/provided/given）或显式图片/文件/槽位名词，
+// 避免无文件修饰的 from/with/keep、形容词 still 或泛化 first and last frame 误判为图片引用。
+const EN_FIRST_FRAME_IMAGE_REQUEST_SRC =
+  String.raw`(?:\b(?:use|using|bind|binding|attach|attaching|lock|anchor|pin)\s+(?:the\s+|this\s+|that\s+|my\s+|our\s+|an?\s+)?(?:(?:uploaded|attached|provided|given|above)\s+)?(?:first[- ]frame|first[- ]and[- ]last[- ]frames?)\b|\b(?:uploaded|attached|provided|given)\s+(?:first[- ]frame|first[- ]and[- ]last[- ]frames?)\b|\b(?:first[- ]frame|first[- ]and[- ]last[- ]frames?)\s+(?:(?:still\s+)?(?:images?|photos?|pictures?)|refs?|references?|slots?|inputs?|assets?|files?|png|jpe?g|webp)\b)`;
+const EXPLICIT_IMAGE_REQUEST = new RegExp(
+  `(?:(?:用|使用|按|基于|根据|拿着|照着|保留|保持|沿用|延续|带上?|绑定?|挂上?)(?:这|那|上面|刚才)?(?:几|两)?(?:张|幅)?(?:(?:人物|角色|主角|女主|男主|人像|场景|风格|分镜|产品|商品|服装)?参考图|首帧图?|尾帧图?|人物图|角色图|场景图|分镜图|上传的?图片?)|首尾帧|图生视频|\\bi2v\\b|\\breference\\s+images?\\b|${EN_FIRST_FRAME_IMAGE_REQUEST_SRC})`,
+  "i",
+);
 const EXPLICIT_ALL_SHOTS_IMAGE_REQUEST = /(?:(?:每(?:一)?(?:个|条|段)?(?:镜头?|分镜|片段|场景|幕)|(?:所有|全部|整批|每个|各)(?:的)?(?:镜头?|分镜|视频|片段)|全程)[^,。!?;；\n]{0,12}(?:都|均|全部|必须|一律|全)?[^,。!?;；\n]{0,8}(?:用|使用|带|绑|绑定|按|基于|挂|加|保留|保持|沿用|延续|走)(?:上|着)?(?:这|那)?(?:张|些|几张)?(?:(?:人物|角色|主角|女主|男主|人像|场景|风格|分镜|产品|商品|服装)?参考图|首帧图?|尾帧图?|人物图|角色图|场景图|分镜图|图|图生视频|\bi2v\b)|(?:every|all)\s+(?:the\s+)?(?:shots?|clips?|scenes?)\s+(?:must\s+|should\s+)?(?:use|bind|include|keep|follow|with)\s+(?:the\s+)?(?:reference|first[- ]frame|images?))/i;
-const OP_PROMPT_IMAGE_CUE = /(?:参考图|首帧图?|尾帧图?|沿用[^,。!?;；\n]{0,4}图|按[^,。!?;；\n]{0,4}图|照着[^,。!?;；\n]{0,4}图|\breference\s+images?\b|\bfirst[- ]frame\b)/i;
+const OP_PROMPT_IMAGE_CUE = new RegExp(
+  `(?:参考图|首帧图?|尾帧图?|沿用[^,。!?;；\\n]{0,4}图|按[^,。!?;；\\n]{0,4}图|照着[^,。!?;；\\n]{0,4}图|\\breference\\s+images?\\b|${EN_FIRST_FRAME_IMAGE_REQUEST_SRC})`,
+  "i",
+);
 const CHARACTER_IMAGE_CONTEXT_CUE = /(?:人物(?:参考)?图|角色(?:参考)?图|主角(?:参考)?图|女主(?:参考)?图|男主(?:参考)?图|人像|肖像|人物一致性|角色一致性|\b(?:character|hero|heroine|protagonist|portrait|person|avatar)\b)/i;
 const EXPLICIT_NO_CHARACTER_SHOT = /(?:无人(?:物|空镜|场景|风景)?|无角色|不含(?:人物|角色|主角)|不出现(?:人物|角色|主角)|纯空镜|纯风景|空镜转场|\bno\s+(?:people|person|characters?|humans?)\b)/i;
 const GENERIC_CHARACTER_SHOT_CUE = /(?:主角|女主|男主|主人公|(?<!无)人物|(?<!无)角色|女孩|男孩|少女|少年|女子|男子|女人|男人|女生|男生|她|(?<!其)他|\b(?:protagonist|hero|heroine|character|girl|boy|woman|man)\b)/i;

@@ -264,6 +264,7 @@ class UiTaskResult:
     content_type: str | None = None
     code: str | None = None
     not_submitted: bool | None = None
+    flow_video_stage: str | None = None
 
 
 class FlowUiDriver(Protocol):

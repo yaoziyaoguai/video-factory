@@ -404,7 +404,7 @@ const FORBID_SPEECH_PRODUCTION_RE = new RegExp(
 
 // 明确停止、取消或只给文字方案（绝不把配音描述里的“停顿”误判为停止）。
 const STOP_OR_TEXT_ONLY_PROPOSAL_RE =
-  /(?:(?:先)?(?:停(?:一下|下|止|掉)|暂停(?:制作|执行|任务|一下|下)?(?=$|[\s，,。！？!?;；])|取消(?:制作|执行|任务|吧)?|算了|先别做了|先不做(?:了)?|都先不做|别做了|不要做了|别做(?:了)?(?=$|[\s，,。！？!?;；])|停(?=$|[\s，,。！？!?;；])|停止(?:制作|执行|任务|生成)?|别继续|不要继续)|(?:只|仅|先只)(?:给|发|看|出|写|保留)(?:我|用户)?[^。！？!?\n，,；;]{0,8}(?:文字|文案|脚本|方案|大纲|建议|诊断|提纲)(?:吧|就行|即可)?(?=$|[\s，,。！？!?;；])|\b(?:stop|cancel|abort|never\s*mind|text\s+plan\s+only)\b)/iu;
+  /(?:(?:先)?(?:停(?:一下|下|止|掉|手)|暂停(?:制作|执行|任务|一下|下)?(?=$|[\s，,。！？!?;；])|取消(?:制作|执行|任务|吧)?|算了|先别做了|先不做(?:了)?|都先不做|别做了|不要做了|别做(?:了)?(?=$|[\s，,。！？!?;；])|停(?=$|[\s，,。！？!?;；])|停止(?:制作|执行|任务|生成)?|别继续|不要继续)|(?:只|仅|先只)(?:给|发|看|出|写|保留)(?:我|用户)?[^。！？!?\n，,；;]{0,8}(?:文字|文案|脚本|方案|大纲|建议|诊断|提纲)(?:吧|就行|即可)?(?=$|[\s，,。！？!?;；])|\b(?:stop|cancel|abort|never\s*mind|text\s+plan\s+only)\b)/iu;
 
 // 疑问、犹豫、条件或含混试探语句：一律保守拦截，绝不越权放行提案。
 const SPEECH_AMBIGUOUS_OR_CONDITIONAL_RE =
@@ -466,6 +466,136 @@ export function allowsPureSpeechProposalDespiteRenderDeferral(
       && EXPLICIT_SPEECH_REQUEST_CLAUSE_RE.test(clause),
     );
   });
+}
+
+// 仅后期剪辑/渲染/出片延后分句（如“后续剪辑等我说”），绝不放宽“等我说再生成/制作”。
+const POST_EDIT_DEFERRAL_CLAUSE_RE =
+  /^(?:(?:后续|后期|之后)?(?:的)?(?:剪辑|剪合|混剪|拼接|合成|渲染|出片)(?:都|也)?(?:先不做|暂不做|暂缓|等(?:我|用户)(?:看过|看完|确认|通知|回复|说)(?:之?后)?(?:再(?:做|剪|说))?)|等(?:我|用户)(?:看过|看完|确认|通知|回复|说)(?:之?后)?再(?:剪|剪辑|混剪|拼接|合成|渲染|出片))$/u;
+
+// 具体旧镜（字母/序号区间或列举，或已有/旧原片镜头）“保留+不重做”整句/成对分句；绝不剥离无具体对象的裸“绝不重做”。
+const CONCRETE_OLD_SHOT_SRC =
+  "(?:(?:镜头?|分镜|原片|片段)?\\s*[A-Z](?:\\s*(?:到|至|[-–—~～]|[、,，/和与及])\\s*(?:镜头?|分镜|原片|片段)?\\s*[A-Z])*"
+  + "|(?:第\\s*\\d+|镜\\s*\\d+)(?:\\s*(?:到|至|[-–—~～]|[、,，/和与及])\\s*(?:第|镜)?\\s*\\d+)*\\s*镜?"
+  + "|(?:已有|原有|现有|之前|此前|旧)(?:的)?(?:原片|镜头|分镜|片段))";
+const PRESERVE_CONCRETE_NO_REDO_RE = new RegExp(
+  `^(?:(?:请|先|务必|都)?(?:保留|保持|留着|沿用)\\s*${CONCRETE_OLD_SHOT_SRC}(?:原片|镜头|分镜|片段)?|${CONCRETE_OLD_SHOT_SRC}(?:原片|镜头|分镜|片段)?(?:都|均)?(?:保留|保持|留着|沿用))(?:[，,]\\s*|\\s*)(?:(?:这[些几个条段]?|它们|旧镜|上述(?:原片|镜头)?)?(?:都|均|也)?(?:绝不|绝对不|不要|别|不用|不必|无须|无需|勿|不再|不)(?:再)?(?:重做|重新做|重拍|修改|改动|动))$`,
+  "u",
+);
+
+// 仅锚定整分句起首的主动明确新拍授权（纯文生视频原片），杜绝在任意位置搜索“生成/新”或被前置否定绕过。
+const OUTBOUND_NEG_PREFIX_RE = new RegExp(OUTBOUND_NEG_PREFIX, "u");
+const EXPLICIT_PURE_TEXT_NEW_VIDEO_CLAUSE_RE =
+  /^(?:(?:(?:我|本人)(?:明确)?授权|明确授权|授权)\s*(?:另(?:做|(?:外|行)?(?:制作|生成))|补充?(?:制作|生成)|(?:制作|生成)\s*(?:(?:以下|这)?\s*\d+\s*[条个镜段]|(?:此前)?未生成|新的?))|(?:(?:请|帮我|给我|现在|直接)\s*)?(?:另做|另(?:外|行)?(?:制作|生成)|补充?(?:制作|生成)|新(?:制作|生成))|(?:请|帮我|给我|现在|直接)\s*(?:制作|生成)\s*(?:(?:以下|这)?\s*\d+\s*[条个镜段]|(?:此前)?未生成|新的?))[^，,。！？!?;；\n:：]{0,20}(?:纯文生(?:视频)?(?:原片|镜头)|文生视频(?:原片|镜头))[:：]?$/u;
+
+// 仅限明确文字/提示词层面的拼接/合并整分句（^...$ 锚定且宾语全为文字/提示词项），
+// 绝不放行原片/视频/画面/镜头/成片、混合文字+原片、模糊代词（它们/这些/上面）或后续合并视频/剪辑动作。
+const PROMPT_TEXT_ATOM_SRC =
+  "(?:(?:各镜|每镜|各|每|这|那|上述|以下)?(?:[一二三四五六七八九十\\d]+)?(?:条|句|段|份|组)?(?:的)?\\s*"
+  + "(?:(?:英文|中文|中英文|完整|公共|统一|通用|固定|基础|主|子|分镜|镜头|新)(?:的)?\\s*){0,2}"
+  + "(?:英文|提示词|prompt|文本|文字|文案|句子|词(?:语)?|描述|风格(?:词|描述|前缀|后缀|要求|约束|设定)?|前缀|后缀|词条|指令))";
+const PROMPT_TEXT_LIST_SRC = `${PROMPT_TEXT_ATOM_SRC}(?:\\s*(?:和|与|及|跟|、)\\s*${PROMPT_TEXT_ATOM_SRC})*`;
+const PROMPT_TEXT_DEST_SRC =
+  "(?:(?:完整|最终|统一)?(?:英文|中文)?(?:提示词|prompt|文本|文案|描述))";
+const PURE_TEXT_PROMPT_COMBINE_CLAUSE_RE = new RegExp(
+  `^(?:(?:你|系统)?\\s*(?:只要|只需(?:要)?|仅需(?:要)?|只用|只|仅|请|直接|然后|并|并且)\\s*)*`
+  + `(?:(?:把|将)\\s*${PROMPT_TEXT_LIST_SRC}\\s*(?:直接|一起)?`
+  + `(?:(?:拼(?:到一起|在一起|起来|接(?:到一起|在一起|起来)?|上)|合并(?:到一起|在一起|起来)?)`
+  + `(?:\\s*(?:给|到|用于|作为)\\s*(?:每(?:一)?(?:条|个)?镜(?:头)?|各镜(?:头)?|对应镜头|${PROMPT_TEXT_DEST_SRC}))?`
+  + `|(?:拼|合并)成\\s*${PROMPT_TEXT_DEST_SRC})`
+  + `|(?:拼接|合并)\\s*${PROMPT_TEXT_LIST_SRC}(?:\\s*(?:给|到|用于|作为)\\s*(?:每(?:一)?(?:条|个)?镜(?:头)?|各镜(?:头)?|对应镜头|${PROMPT_TEXT_DEST_SRC}))?)`
+  + `(?:就行|即可|就好|吧)?$`,
+  "iu",
+);
+
+// 复用既有否定前缀，拦截否定/拒绝授权或下单、改期搁置、重做/重新生成旧镜以及混合剪辑/自动出片分句。
+const VIDEO_EDIT_TARGET_SRC = "(?:成片|视频|原片|镜头|画面|片段|正片|长片)";
+const VIDEO_PROPOSAL_VETO_CLAUSE_RE = new RegExp(
+  `(?:(?:没(?:有)?|未|不|绝不|拒绝|禁止|取消|撤回)授权`
+  + `|(?:${OUTBOUND_NEG_PREFIX}|没(?:有)?|暂不|先不|先别|不)\\s*(?:再|去|继续|现在|立刻|马上)?(?:制作|生成|拍(?:摄)?|下单|做了?)`
+  + `|(?:过会儿|待会儿?|一会儿?|回头|稍后|晚点|改天)再(?:说|做|拍|生成)`
+  + `|重新(?:生成|制作|做|拍(?:摄)?|剪(?:辑)?)|重(?:做|拍|剪|生成)|返修`
+  + `|剪(?!影|纸|刀)(?:成|辑|合|出|掉|去|接|到一起|在一起|起来|[^，,。！？!?\\n]{0,8}${VIDEO_EDIT_TARGET_SRC})`
+  + `|混剪|拼(?!音|写|图)(?:接|成|到一起|在一起|起来|[^，,。！？!?\\n]{0,8}${VIDEO_EDIT_TARGET_SRC})`
+  + `|合成(?:成片|视频)|合并(?:成|起来|到一起|在一起|[^，,。！？!?\\n]{0,8}${VIDEO_EDIT_TARGET_SRC})|导出|渲染|出片`
+  + `|(?:把|将)[^，,。！？!?\\n]{0,16}(?:剪|拼|合成|合并|替|换|改|修|删|返修|重做|重新))`,
+  "iu",
+);
+
+/**
+ * 局部精准例外（仅用于 Pi 提案准备门的纯文生新原片独立 draft 提案）：
+ * - 不改变全局 isWatchOnlyInstruction、付费/确认/续剪保护；
+ * - 存在任何后到未消费用户消息时保守拒绝本例外；
+ * - 仅当同一条已消费主动消息明确保留具体旧镜且不重做（可干净剥离）并整分句锚定主动明确授权另拍纯文生新原片，
+ *   且复用既有只看/先确认/停止/禁付费/含混检查与否定重做混剪拦截全部通过时，才放行独立 draft 提案准备。
+ */
+export function allowsPureTextNewVideoProposalDespitePreservedShotNoRedo(
+  turnUserTexts: readonly string[],
+  newerUnconsumedTexts: readonly string[] = [],
+): boolean {
+  if (turnUserTexts.length === 0 || newerUnconsumedTexts.length > 0) return false;
+
+  let matchedSameMessage = false;
+  for (const raw of turnUserTexts) {
+    const active = removeReportedClauses(stripQuoted(raw));
+    if (!active) continue;
+    if (
+      STOP_OR_TEXT_ONLY_PROPOSAL_RE.test(active)
+      || FORBID_EXTRA_PAID_RE.test(active)
+      || SPEECH_AMBIGUOUS_OR_CONDITIONAL_RE.test(active)
+    ) {
+      return false;
+    }
+
+    let hasPreservedOldShotNoRedo = false;
+    const keptClauses: string[] = [];
+    const sentences = active.split(/[。！？!?\n；;]+/u).map(s => s.trim()).filter(Boolean);
+    for (const sentence of sentences) {
+      const clauses = sentence.split(/[，,]+/u).map(c => c.trim()).filter(Boolean);
+      for (let i = 0; i < clauses.length; i += 1) {
+        const clause = clauses[i]!;
+        if (PRESERVE_CONCRETE_NO_REDO_RE.test(clause)) {
+          hasPreservedOldShotNoRedo = true;
+          continue;
+        }
+        const nextClause = clauses[i + 1];
+        if (nextClause && PRESERVE_CONCRETE_NO_REDO_RE.test(`${clause}，${nextClause}`)) {
+          hasPreservedOldShotNoRedo = true;
+          i += 1;
+          continue;
+        }
+        if (RENDER_DEFERRAL_ONLY_CLAUSE_RE.test(clause) || POST_EDIT_DEFERRAL_CLAUSE_RE.test(clause)) {
+          continue;
+        }
+        keptClauses.push(clause);
+      }
+    }
+
+    const remainder = keptClauses.join("，");
+    if (remainder) {
+      const withoutPreserved = remainder.replace(PRESERVED_TRACK_NEGATION_RE, " ").replace(/\s+/g, " ").trim();
+      if (
+        isWatchOnlyInstruction(remainder)
+        || (withoutPreserved && SPEECH_NON_RENDER_FORBID_RE.test(withoutPreserved))
+        || ZH_CONFIRM_FIRST_RE.test(remainder)
+        || STOP_OR_TEXT_ONLY_PROPOSAL_RE.test(remainder)
+        || keptClauses.some(clause =>
+          !PURE_TEXT_PROMPT_COMBINE_CLAUSE_RE.test(clause) && VIDEO_PROPOSAL_VETO_CLAUSE_RE.test(clause),
+        )
+      ) {
+        return false;
+      }
+    }
+
+    if (
+      hasPreservedOldShotNoRedo
+      && keptClauses.some(clause =>
+        !OUTBOUND_NEG_PREFIX_RE.test(clause) && EXPLICIT_PURE_TEXT_NEW_VIDEO_CLAUSE_RE.test(clause),
+      )
+    ) {
+      matchedSameMessage = true;
+    }
+  }
+  return matchedSameMessage;
 }
 
 function isNonOutboundTextPlanClause(clause: string): boolean {
