@@ -108,6 +108,7 @@ import {
   DELIVER_TEXT_DRAFT_TOOL_NAME,
   formatTextDeliveryReply,
   inspectTextDeliveryStatus,
+  isTextCreationCandidateMessage,
   resolveTextCreationDomain,
   TEXT_CREATION_TOOLS,
   type TextCreationResolution,
@@ -1805,8 +1806,12 @@ export class ConversationRunner {
         && this.steering.size === 0
         ? resolveSubtitleShortcut(this.options.db, request.id, request.message_id)
         : null;
+      const hasTextCreationTrigger = Boolean(
+        initialMessageForShortcut && isTextCreationCandidateMessage(initialMessageForShortcut),
+      );
       const textCreation = !startedContinuation
         && !shortcut
+        && hasTextCreationTrigger
         && request.skill_id === null
         && this.pendingSteerSources.length === 0
         && this.steering.size === 0

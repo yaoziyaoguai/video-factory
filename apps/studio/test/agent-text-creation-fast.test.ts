@@ -28,6 +28,7 @@ import {
 import {
   assessPureTextRoute,
   DELIVER_TEXT_DRAFT_TOOL_NAME,
+  resolveTextCreationDomain,
   TEXT_CREATION_TOOLS,
   type TextCreationDomain,
 } from "../src/server/agent/text-creation-domain.js";
@@ -959,6 +960,74 @@ describe("S23 A：纯文字创作受限域 A/B 实测、无关改写、反例、
       }) as { reasoning?: { effort?: string }; tools?: { type?: string }[] };
       assert.equal(out.reasoning?.effort, "high", `domain=${domain ?? "normal"} 请求载荷推理档位必须保持 high`);
       assert.equal((out.tools ?? []).some(t => t.type === "web_search"), domain === null, `domain=${domain ?? "normal"} 托管 web_search 开关不符`);
+    }
+  });
+
+  test("非候选普通聊天零忙态捷径查询，真正候选仍完整保留忙态门禁保护", { timeout: 30_000 }, async (t: TestContext) => {
+    const root = await mkdtemp(path.join(tmpdir(), "frame-s23-precheck-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const asm = await assembleOfflineAgent({ dataDir: root, uiOrigin: "http://localhost:5173" });
+    t.after(() => asm.close());
+    const convId = asm.service.createConversation(OWNER_ID, { commandId: "cmd-conv-precheck", title: "预筛零查询" }).conversation.id;
+
+    const origPrepare = asm.database.prepare.bind(asm.database);
+    let busyQueryExecutions = 0;
+    const isTextDomainBusySql = (sql: string): boolean => (
+      (sql.includes("FROM director_continuations") && sql.includes("continuation_request_id = ?") && sql.includes("armed_on_proposal"))
+      || (sql.includes("FROM production_runs") && sql.includes("state IN ('queued','running','unknown','cancel_requested')"))
+      || (sql.includes("FROM proposals") && sql.includes("state = 'ready'"))
+      || (sql.includes("FROM edit_jobs") && sql.includes("state IN ('queued','running','ready')"))
+    );
+    asm.database.prepare = ((sql: string) => {
+      const prepared = origPrepare(sql);
+      if (isTextDomainBusySql(sql)) {
+        const origGet = prepared.get.bind(prepared);
+        prepared.get = ((...args: unknown[]) => {
+          busyQueryExecutions += 1;
+          return origGet(...args);
+        }) as typeof prepared.get;
+      }
+      return prepared;
+    }) as typeof asm.database.prepare;
+
+    let normalTools: string[] = [];
+    let busyCandidateTools: string[] = [];
+    try {
+      // 1) 普通聊天：执行路径与直接调用 resolveTextCreationDomain 均不得触发任何忙态查询
+      asm.faux!.setResponses([
+        ctx => {
+          normalTools = getCurrentTools(ctx.messages).map(tool => tool.name);
+          return fauxAssistantMessage("我们可以先定节奏骨架，再拆镜头。");
+        },
+      ]);
+      const normalSent = await asm.service.sendMessage(OWNER_ID, convId, chatInput("接下来帮我聊聊视频节奏怎么安排。"));
+      await waitIdle(asm.database, convId);
+      assert.equal(busyQueryExecutions, 0, "普通聊天经 Executor 不得触发任何纯文字忙态查询");
+      assert.ok(normalTools.includes("start_work") && !normalTools.includes(DELIVER_TEXT_DRAFT_TOOL_NAME));
+
+      // 直接调用 resolveTextCreationDomain 对普通聊天（即使请求处于 queued）也必须零忙态查询返回 null
+      asm.database.prepare("UPDATE requests SET state = 'queued' WHERE id = ?").run(normalSent.receipt.requestId);
+      assert.equal(resolveTextCreationDomain(asm.database, normalSent.receipt.requestId, normalSent.receipt.messageId), null);
+      assert.equal(busyQueryExecutions, 0, "直接调用 resolveTextCreationDomain 对非候选普通聊天亦不得触发忙态查询");
+      asm.database.prepare("UPDATE requests SET state = 'completed' WHERE id = ?").run(normalSent.receipt.requestId);
+
+      // 2) 真正纯文字候选在会话存在待确认提案（busy）时：必须执行忙态核验并回退 normal 全能力
+      asm.database.prepare(
+        `INSERT INTO proposals(id, conversation_id, owner_id, digest, spec_json, state, price_disclosure, expires_at, created_seq, created_at, updated_at)
+         VALUES('prop-busy-1', ?, ?, 'dig-busy-1', '{}', 'ready', '免费', '2026-12-22T12:00:00.000Z', 1, ?, ?)`,
+      ).run(convId, OWNER_ID, NOW, NOW);
+      asm.faux!.setResponses([
+        ctx => {
+          busyCandidateTools = getCurrentTools(ctx.messages).map(tool => tool.name);
+          return fauxAssistantMessage("检测到会话存在待确认提案，已在普通全能力域处理。");
+        },
+      ]);
+      await asm.service.sendMessage(OWNER_ID, convId, chatInput(ONLINE_BENCHMARK_TURN1));
+      await waitIdle(asm.database, convId);
+      assert.ok(busyQueryExecutions > 0, "真正纯文字候选必须执行忙态核验查询");
+      assert.ok(busyCandidateTools.includes("start_work") && !busyCandidateTools.includes(DELIVER_TEXT_DRAFT_TOOL_NAME), "会话处于忙态时必须保守退回 normal 全能力");
+    } finally {
+      asm.database.prepare = origPrepare;
     }
   });
 });

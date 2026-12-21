@@ -406,6 +406,62 @@ export interface TextCreationResolution {
   hint: string;
 }
 
+/** 仅基于已读初始消息做零数据库查询的候选预筛：非纯文字/审阅继续候选立即返回 false，不触发任何忙态或历史查询。 */
+export function isTextCreationCandidateMessage(
+  message: Pick<
+    MessageRow,
+    | "role"
+    | "kind"
+    | "text"
+    | "feedback_json"
+    | "review_context_json"
+    | "review_confirmation_json"
+    | "uploads_json"
+    | "library_selections_json"
+    | "references_json"
+    | "instruction_facts_json"
+  >,
+): boolean {
+  if (
+    message.role !== "user"
+    || message.kind !== "chat"
+    || message.feedback_json !== null
+    || (message.review_context_json !== null && message.review_confirmation_json !== null)
+  ) {
+    return false;
+  }
+  let uploads: unknown;
+  let libs: unknown;
+  let refs: Partial<MessageReferences>;
+  try {
+    uploads = message.uploads_json ? (JSON.parse(message.uploads_json) as UploadAttachment[]) : [];
+    libs = message.library_selections_json ? (JSON.parse(message.library_selections_json) as unknown[]) : [];
+    refs = JSON.parse(message.references_json) as Partial<MessageReferences>;
+  } catch {
+    return false;
+  }
+  if (
+    !Array.isArray(uploads)
+    || uploads.length > 0
+    || !Array.isArray(libs)
+    || libs.length > 0
+    || (refs.proposalIds?.length ?? 0) > 0
+    || (refs.runIds?.length ?? 0) > 0
+    || (refs.materialBatchIds?.length ?? 0) > 0
+  ) {
+    return false;
+  }
+  if (!factsCompatibleWithTextDomain(message)) return false;
+
+  if (message.review_context_json !== null || message.review_confirmation_json !== null) {
+    const boundCtx = projectBoundContinueContext(message);
+    if (!boundCtx || !isSourceBoundContinueContext(boundCtx)) return false;
+    return NEUTRAL_CONTINUE_BUTTON_RE.test(message.text.normalize("NFKC").trim())
+      || assessPureTextRoute(message.text).eligible;
+  }
+  return assessPureTextRoute(message.text).eligible;
+}
+
 /** 保守准入纯文字受限域（text_draft / text_continue）；混合目标、提问、附件、技能、坏事实或不确定均返回 null 交回 normal。 */
 export function resolveTextCreationDomain(db: AgentDatabase, requestId: string, messageId: string): TextCreationResolution | null {
   if (!db.open || !requestId || !messageId) return null;
@@ -413,27 +469,21 @@ export function resolveTextCreationDomain(db: AgentDatabase, requestId: string, 
   if (!request || (request.state !== "queued" && request.state !== "running") || request.stop_requested !== 0 || request.delivery_closed !== 0 || request.skill_id !== null || request.message_id !== messageId) {
     return null;
   }
+  const scope = { ownerId: request.owner_id, conversationId: request.conversation_id };
+  const message = stmt(db, "SELECT * FROM messages WHERE id = ? AND owner_id = ?").get(messageId, scope.ownerId) as MessageRow | undefined;
+  if (!message || message.conversation_id !== scope.conversationId || message.request_id !== request.id || !isTextCreationCandidateMessage(message)) {
+    return null;
+  }
+
   const conversation = getConversation(db, request.owner_id, request.conversation_id);
   if (!conversation || conversation.archived_at) return null;
-  const scope = { ownerId: request.owner_id, conversationId: request.conversation_id };
   if (hasBusyConversationState(db, scope.ownerId, scope.conversationId, request.id)) return null;
 
   const userRows = stmt(db, "SELECT id FROM messages WHERE conversation_id = ? AND owner_id = ? AND request_id = ? AND role = 'user' ORDER BY created_seq ASC, rowid ASC")
     .all(scope.conversationId, scope.ownerId, request.id) as { id: string }[];
   if (userRows.length !== 1 || userRows[0]?.id !== messageId) return null;
 
-  const message = stmt(db, "SELECT * FROM messages WHERE id = ? AND owner_id = ?").get(messageId, scope.ownerId) as MessageRow | undefined;
-  if (!message || message.conversation_id !== scope.conversationId || message.request_id !== request.id || message.role !== "user" || message.kind !== "chat" || message.feedback_json !== null || (message.review_context_json !== null && message.review_confirmation_json !== null)) {
-    return null;
-  }
-
-  const uploads = message.uploads_json ? (JSON.parse(message.uploads_json) as UploadAttachment[]) : [];
-  const libs = message.library_selections_json ? (JSON.parse(message.library_selections_json) as unknown[]) : [];
   const refs = JSON.parse(message.references_json) as Partial<MessageReferences>;
-  if (!Array.isArray(uploads) || uploads.length > 0 || !Array.isArray(libs) || libs.length > 0 || (refs.proposalIds?.length ?? 0) > 0 || (refs.runIds?.length ?? 0) > 0 || (refs.materialBatchIds?.length ?? 0) > 0) {
-    return null;
-  }
-  if (!factsCompatibleWithTextDomain(message)) return null;
 
   const rawTarget = message.target_json ?? request.target_json;
   const target = rawTarget ? (JSON.parse(rawTarget) as Target) : null;
