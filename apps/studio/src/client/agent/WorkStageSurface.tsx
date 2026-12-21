@@ -14,10 +14,12 @@ import type { EditSession } from "./useEditSession.js";
 import type { FinishedVideoFeedback } from "./EditSuggestions.js";
 import { ArtifactIcon, FrameEmptyPreview, StageSkeleton, stageOwnedLabel } from "./FramePresentation.js";
 import { MediaPreview, ProposalCard, RevisionBody, RunCard, type MediaPlaybackState } from "./ProductionCards.js";
+import { matchProposalFocusTarget, type ProposalFocusTarget, type ProposalUiDraftStore } from "./proposal-state.js";
+export type { ProposalFocusTarget };
 import { WorkCenter } from "./WorkCenter.js";
 import {
   MaterialBatchCard, StandaloneScriptApproval, WorkStagePanel,
-  type AdoptPreview, type ContinueReconciliationState, type ContinueReviewTarget, type ReviewAction, type ReviewEntry, type ReviewNavigation, type StoredContinueCommand,
+  type AdoptPreview, type ContinueReconciliationState, type ContinueReviewTarget, type ReviewAction, type ReviewEntry, type ReviewNavigation, type StageChatTarget, type StoredContinueCommand,
 } from "./WorkStagePanel.js";
 import {
   buildNaturalChatAction,
@@ -79,7 +81,11 @@ export interface WorkStageSurfaceProps {
   referenceErrors: Record<string, string>;
   unreadArtifactIds: readonly string[] | undefined;
   proposalsOpen: boolean;
+  proposalsActive?: boolean | undefined;
+  proposalTarget?: ProposalFocusTarget | null | undefined;
+  proposalDrafts?: ProposalUiDraftStore | undefined;
   onProposalsOpenChange: (open: boolean) => void;
+  onOpenProposalTarget?: ((target: { workId: string | null; proposalId: string }) => void) | undefined;
   budgetRemaining: number | null | undefined;
   mediaPoolModels: Bootstrap["models"];
   accepting: string[];
@@ -116,7 +122,7 @@ export interface WorkStageSurfaceProps {
   onSelectWork: (id: string | null) => void;
   onOpenReview: (target: ReviewNavigation) => void;
   onCacheRevision: (revision: ArtifactRevision) => void;
-  onBindStageTarget: (target: { artifactId: string; revisionId: string; workId: string; segment?: { runId: string; segmentId: string } | null }) => void;
+  onBindStageTarget: (target: StageChatTarget) => void;
   onConfirmReview: (work: Work, group: ReviewGroup, action: ReviewAction, entries: readonly ReviewEntry[], label: string) => Promise<boolean>;
   onContinueReview: (
     work: Work,
@@ -134,6 +140,8 @@ export interface WorkStageSurfaceProps {
   onRetryReferences: () => void;
   onAcceptProposal: (proposal: Proposal) => void;
   onRebindProposal: (proposal: Proposal, changes: RebindProposal["changes"]) => Promise<Proposal>;
+  onClearRebindError?: ((proposalId: string) => void) | undefined;
+  onReconcileRebind?: ((proposal: Proposal) => Promise<boolean>) | undefined;
   onReplyProposal: (proposal: Proposal) => void;
   onOpenModelsSettings: (() => void) | undefined;
   editSession?: EditSession | undefined;
@@ -156,14 +164,14 @@ export function WorkStageSurface({
   works, artifacts, runs, proposals, materialBatches, artifactCursor, proposalCursor, runCursor, workCursor,
   activeRequestId, activeWorkId = null, requestProgress = null, activeWork, selectedRun, inspectedRun, openArtifactHead, openRevision, originalLabels, selection, standaloneScript,
   viewingOldRevision, previewReadOnly, unresolvedVideo, lockedArtifacts, openBatchId, selectedWorkId, lastSelectedWorkId,
-  reviewNavigation, reviewBuffers, revisionCache, referenceErrors, unreadArtifactIds, proposalsOpen, onProposalsOpenChange,
+  reviewNavigation, reviewBuffers, revisionCache, referenceErrors, unreadArtifactIds, proposalsOpen, proposalsActive = true, proposalTarget = null, proposalDrafts, onProposalsOpenChange, onOpenProposalTarget,
   budgetRemaining, mediaPoolModels, accepting, rebindingIds, canSend, isSimulated, materialAdoptDisabled, reviewBusyKeys,
   reviewRequests, workRequests = {}, feedback, feedbackOpen, onToggleFeedbackOpen, feedbackDraft, feedbackSaved, savingFeedback,
   onUpdateFeedback, onSaveFeedback, onOpenRun, onCloseRun, onRetryRunRead, onRetryRevisionRead, onCancelRun, onOpenArtifact,
   onLoadMoreOutputs, onLoadMoreWorks, onBackToWork, onDiscussArtifact, onApproveStandalone, onPrepareSimulatedProposal,
   onCloseBatch, onAdoptMaterial, onShowChat, onSelectWork, onOpenReview, onCacheRevision, onBindStageTarget,
   onConfirmReview, onContinueReview, continueReconciliations, continueStorageVersion, onReconcilePendingContinue, onViewContinueProgress, onAdoptPreview, onEnsureRun, onRetryReferences, onAcceptProposal,
-  onRebindProposal, onReplyProposal, onOpenModelsSettings,
+  onRebindProposal, onClearRebindError, onReconcileRebind, onReplyProposal, onOpenModelsSettings,
   editSession, activeEditJob = null, finishedVideoFeedback = null, narrow = false, onCloseEdit, onOpenEditJob,
   onPlayEditFinished, onSelectFinishedCandidate, onContinueEditModify, onOpenFinishedRecut, autoExpandRemixRevisionId = null,
   onComposeAction, onPlaybackAnchorChange,
@@ -183,7 +191,23 @@ export function WorkStageSurface({
   const openDeliveryFacts = openRevision
     ? describeDeliveryFacts(openRevision, { run: openRun, proposal: openProposal, revisions: revisionCache })
     : null;
+  const openArtifactLocked = Boolean(openArtifactHead && lockedArtifacts.has(openArtifactHead.id));
+  const canCarryStandaloneFeedback = Boolean(openArtifactHead && !previewReadOnly && !openArtifactLocked && feedbackDraft.trim());
   const standalonePausedRef = useRef(false);
+  const proposalItemRefs = useRef(new Map<string, HTMLDivElement>());
+  const showProposalCards = proposalsOpen && proposalsActive;
+  const matchedProposalTargetId = showProposalCards ? matchProposalFocusTarget(proposals, proposalTarget) : null;
+  useEffect(() => {
+    if (!matchedProposalTargetId || !proposalTarget) return;
+    const frame = requestAnimationFrame(() => {
+      const node = proposalItemRefs.current.get(matchedProposalTargetId);
+      if (!node || !node.isConnected) return;
+      const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+      node.scrollIntoView?.({ behavior: reduceMotion ? "auto" : "smooth", block: "start", inline: "nearest" });
+      node.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [matchedProposalTargetId, proposalTarget]);
   const onPlaybackAnchorChangeRef = useRef(onPlaybackAnchorChange);
   onPlaybackAnchorChangeRef.current = onPlaybackAnchorChange;
   const standaloneKey = openArtifactHead && openRevision ? `${openArtifactHead.id}:${openRevision.revisionId}` : "";
@@ -263,7 +287,11 @@ export function WorkStageSurface({
             {viewingOldRevision && !unresolvedVideo ? <button className="agent-feedback-trigger" type="button"
               onClick={() => onOpenArtifact(openArtifactHead.id)}>打开新版 v{openArtifactHead.revisionNumber}</button> : null}
           </>
-          : <button className="agent-feedback-trigger" type="button" disabled={lockedArtifacts.has(openArtifactHead.id)} onClick={onDiscussArtifact}><Pencil />{lockedArtifacts.has(openArtifactHead.id) ? "制作中 · 输入已锁定" : "提意见"}</button>}</div></header>
+          : <button className="agent-feedback-trigger" type="button" disabled={openArtifactLocked}
+            title={openArtifactLocked ? "制作中，暂不可修改"
+              : canCarryStandaloneFeedback ? "带到对话后可修改再发送"
+              : "绑定到对话后可修改再发送"}
+            onClick={onDiscussArtifact}><Pencil />{openArtifactLocked ? "制作中 · 输入已锁定" : canCarryStandaloneFeedback ? "带意见到对话" : "提意见"}</button>}</div></header>
         <div className={standaloneScript ? "agent-standalone-script" : undefined}>
         <section aria-label={standaloneScript ? "草稿与修改" : undefined}>
         {standaloneScript ? <div className="agent-work-pane-title"><h3>草稿与修改</h3>{openRevision ? <span>v{openRevision.revisionNumber}</span> : null}</div> : null}
@@ -295,9 +323,9 @@ export function WorkStageSurface({
             }))}>按原目标剪合</button> : null}
             {chatHidden ? <button className="agent-text-link" type="button" onClick={onShowChat}>展开对话</button> : null}
           </> : previewReadOnly ? <>{openRevision && <span className="agent-stage-muted">{unresolvedVideo ? "未能唯一定位这版视频的审阅事项，当前仅供查看。请从作品中选择要讨论的事项。" : "正在看历史版本，意见和修改请回到最新稿。"}</span>}{feedbackDraft ? <label>旧稿的未发送意见<textarea aria-label="意见" readOnly value={feedbackDraft} /></label> : null}</> : <>
-            <button className="agent-text-link" type="button" onClick={onToggleFeedbackOpen}>{lockedArtifacts.has(openArtifactHead.id) ? "留下下一版意见" : "只记录意见"}</button>
-            {isSimulated && openRevision?.content.format === "markdown" && selection ? <button className="agent-text-link" type="button" disabled={lockedArtifacts.has(openArtifactHead.id)} onClick={() => onPrepareSimulatedProposal(openArtifactHead, selection.revisionId)}>准备模拟提案</button> : null}
-            {feedbackOpen ? <div className="agent-feedback-box"><label>这条意见只记录，不会自动改稿<textarea value={feedbackDraft} onChange={event => onUpdateFeedback(event.target.value)} placeholder="留给这一版的意见…" aria-label="意见" /></label><button type="button" onClick={onSaveFeedback} disabled={!feedbackDraft.trim() || savingFeedback}>记录意见</button></div> : null}
+            <button className="agent-text-link" type="button" onClick={onToggleFeedbackOpen}>{openArtifactLocked ? "留下下一版意见" : "只记录意见"}</button>
+            {isSimulated && openRevision?.content.format === "markdown" && selection ? <button className="agent-text-link" type="button" disabled={openArtifactLocked} onClick={() => onPrepareSimulatedProposal(openArtifactHead, selection.revisionId)}>准备模拟提案</button> : null}
+            {feedbackOpen ? <div className="agent-feedback-box"><label>{openArtifactLocked ? "仅记录给下一版，不会改稿" : canCarryStandaloneFeedback ? "仅记录，不会改稿；点上方「带意见到对话」可修改再发送" : "仅记录，不会改稿"}<textarea value={feedbackDraft} onChange={event => onUpdateFeedback(event.target.value)} placeholder="留给这一版的意见…" aria-label="意见" /></label><button type="button" onClick={onSaveFeedback} disabled={!feedbackDraft.trim() || savingFeedback}>记录意见</button></div> : null}
           </>}
           {feedbackSaved ? <span role="status" className="agent-feedback-saved">{feedbackSaved}</span> : null}
         </footer>
@@ -363,11 +391,9 @@ export function WorkStageSurface({
         queueHint={activeRequestId && activeWorkId !== (selectedWorkId ?? lastSelectedWorkId)
           ? (activeWork ? `「${activeWork.title}」正在处理` : "当前请求正在处理")
           : undefined}
-        onOpenProposals={proposals.length ? () => {
-          onProposalsOpenChange(true);
-          requestAnimationFrame(() => {
-            document.querySelector<HTMLElement>(".agent-proposals-list")?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
-          });
+        onOpenProposals={proposals.length ? target => {
+          if (onOpenProposalTarget) onOpenProposalTarget(target);
+          else onProposalsOpenChange(true);
         } : undefined}
         onOpenRun={onOpenRun}
         onEnsureRun={onEnsureRun} onOpenArtifact={onOpenArtifact} referenceErrors={referenceErrors}
@@ -375,7 +401,26 @@ export function WorkStageSurface({
         simulated={isSimulated} openBatchId={openBatchId}
         onRevisionLoaded={onCacheRevision}
       /></WorkCenter></div> : null}
-      {proposals.length || proposalCursor ? <details className="agent-proposals-list" open={proposalsOpen} onToggle={event => onProposalsOpenChange(event.currentTarget.open)}><summary>制作提案 · {proposals.length}</summary>{proposalsOpen ? <>{proposals.map(proposal => <ProposalCard key={proposal.id} budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onRebind={onRebindProposal} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAcceptProposal} onReply={onReplyProposal} busy={accepting.includes(proposal.id)} rebinding={rebindingIds.includes(proposal.id)} artifacts={artifacts} revisions={revisionCache} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} />)}{proposalCursor ? <button type="button" onClick={() => onLoadMoreOutputs("proposals")}>更多提案</button> : null}</> : null}</details> : null}
+      {proposals.length || proposalCursor ? <details className="agent-proposals-list" open={proposalsOpen} onToggle={event => { if (event.target !== event.currentTarget) return; onProposalsOpenChange(event.currentTarget.open); }}><summary>制作提案 · {proposals.length}</summary>{showProposalCards ? <>{proposals.map(proposal => {
+        const targeted = matchedProposalTargetId === proposal.id;
+        const proposalWork = proposal.spec.workId ? works.find(item => item.id === proposal.spec.workId) : null;
+        return <div
+          key={proposal.id}
+          className="agent-proposal-stage-item"
+          data-proposal-primary={proposal.id}
+          data-proposal-item-id={proposal.id}
+          data-proposal-work-id={proposal.spec.workId ?? ""}
+          data-proposal-targeted={targeted || undefined}
+          tabIndex={-1}
+          ref={node => {
+            if (node) proposalItemRefs.current.set(proposal.id, node);
+            else proposalItemRefs.current.delete(proposal.id);
+          }}
+        >
+          {works.length > 1 ? <p className="agent-proposal-stage-work">{proposalWork ? `所属作品：${proposalWork.title}` : "独立提案"}</p> : null}
+          <ProposalCard budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onRebind={onRebindProposal} onClearRebindError={onClearRebindError} onReconcileRebind={onReconcileRebind} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAcceptProposal} onReply={onReplyProposal} busy={accepting.includes(proposal.id)} rebinding={rebindingIds.includes(proposal.id)} artifacts={artifacts} revisions={revisionCache} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} draftStore={proposalDrafts} />
+        </div>;
+      })}{proposalCursor ? <button type="button" onClick={() => onLoadMoreOutputs("proposals")}>更多提案</button> : null}</> : null}</details> : null}
     </div>
   </>;
 }

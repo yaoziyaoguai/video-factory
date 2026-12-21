@@ -136,6 +136,23 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+/** 点 (px, py) 到线段 (ax, ay)-(bx, by) 的欧氏距离，用于衡量重捕候选是否落在合理运动走廊内。 */
+function distancePointToSegment(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq <= 1e-6) return Math.hypot(px - ax, py - ay);
+  const t = clamp(((px - ax) * abx + (py - ay) * aby) / lenSq, 0, 1);
+  return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
+}
+
 function smoothstep(u: number): number {
   const c = clamp(u, 0, 1);
   return c * c * (3 - 2 * c);
@@ -421,8 +438,13 @@ class StreamingRegionTracker {
   private prevFeat: PatchFeature | null = null;
   private anchorBox: PixelTrackBox;
   private curBox: PixelTrackBox;
+  private lastGoodBox: PixelTrackBox;
   private vx = 0;
   private vy = 0;
+  private lastGoodVx = 0;
+  private lastGoodVy = 0;
+  private trackedStreak = 0;
+  private hadEstablishedMotion = false;
   private lostStreak = 0;
   private lastTracked = false;
   public initialRefSimilarity = 0;
@@ -443,6 +465,7 @@ class StreamingRegionTracker {
     this.initialBox = { ...options.initialBox };
     this.anchorBox = { ...options.initialBox };
     this.curBox = { ...options.initialBox };
+    this.lastGoodBox = { ...options.initialBox };
     this.refFeat = extractPatchFeature(
       options.referenceRgba,
       options.refWidth,
@@ -549,8 +572,13 @@ class StreamingRegionTracker {
     this.prevFeat = bestFeat;
     this.anchorBox = { ...bestBox };
     this.curBox = { ...bestBox };
+    this.lastGoodBox = { ...bestBox };
     this.vx = 0;
     this.vy = 0;
+    this.lastGoodVx = 0;
+    this.lastGoodVy = 0;
+    this.trackedStreak = 1;
+    this.hadEstablishedMotion = false;
     this.lostStreak = 0;
     this.lastTracked = true;
 
@@ -574,8 +602,13 @@ class StreamingRegionTracker {
     if (!this.anchorFeat) return;
     this.prevFeat = this.anchorFeat;
     this.curBox = { ...this.anchorBox };
+    this.lastGoodBox = { ...this.anchorBox };
     this.vx = 0;
     this.vy = 0;
+    this.lastGoodVx = 0;
+    this.lastGoodVy = 0;
+    this.trackedStreak = 1;
+    this.hadEstablishedMotion = false;
     this.lostStreak = 0;
     this.lastTracked = true;
   }
@@ -598,43 +631,61 @@ class StreamingRegionTracker {
       return this.makeState(frameOffset, timelineFrame, this.initialBox, "low_confidence", 0, 0, 0, 0, 0, 0, 128);
     }
 
-    const predCx = clamp(this.curBox.cx + (this.lastTracked ? this.vx * 0.6 : 0), 0, this.frameWidth - 1);
-    const predCy = clamp(this.curBox.cy + (this.lastTracked ? this.vy * 0.6 : 0), 0, this.frameHeight - 1);
-    // 粗搜索半径兼顾紧邻非重叠双生干扰物检测（>=1.35 倍框尺寸），确保邻近同形目标落入响应图以触发歧义门禁。
-    const baseRadius = clamp(Math.round(Math.max(this.curBox.width, this.curBox.height) * 1.35), 56, 136);
+    const speed = Math.hypot(this.vx, this.vy);
+    const boxMaxDim = Math.max(this.curBox.width, this.curBox.height);
+    const boxMinDim = Math.min(this.curBox.width, this.curBox.height);
+    const predCx = clamp(this.curBox.cx + (this.lastTracked ? this.vx * 0.9 : 0), 0, this.frameWidth - 1);
+    const predCy = clamp(this.curBox.cy + (this.lastTracked ? this.vy * 0.9 : 0), 0, this.frameHeight - 1);
+
+    // 失锁期间同时覆盖原位置（目标遮挡后静止）与惯性外推位置（高速目标穿遮挡继续移动），避免高速失锁后无法重捕。
+    const coastSteps = this.lostStreak > 0 ? Math.min(this.lostStreak + 1, 8) : 0;
+    const coastCx = this.lostStreak > 0
+      ? clamp(this.lastGoodBox.cx + this.lastGoodVx * coastSteps, 0, this.frameWidth - 1)
+      : predCx;
+    const coastCy = this.lostStreak > 0
+      ? clamp(this.lastGoodBox.cy + this.lastGoodVy * coastSteps, 0, this.frameHeight - 1)
+      : predCy;
+    const searchCx = this.lostStreak > 0 ? (this.lastGoodBox.cx + coastCx) * 0.5 : predCx;
+    const searchCy = this.lostStreak > 0 ? (this.lastGoodBox.cy + coastCy) * 0.5 : predCy;
+    const coastHalfSpan = this.lostStreak > 0
+      ? Math.hypot(coastCx - this.lastGoodBox.cx, coastCy - this.lastGoodBox.cy) * 0.5
+      : 0;
+
+    // 粗搜索半径兼顾紧邻非重叠双生干扰物检测（>=1.35 倍框尺寸）与高速运动余量。
+    const baseRadius = clamp(
+      Math.round(Math.max(boxMaxDim * 1.35, speed * 1.2 + boxMaxDim * 0.75)),
+      56,
+      160,
+    );
     const searchRadius = this.lostStreak > 0
-      ? clamp(baseRadius + this.lostStreak * 10, 64, 176)
+      ? clamp(Math.round(baseRadius + coastHalfSpan + this.lostStreak * 8), 64, 220)
       : baseRadius;
-    const minStep = clamp(Math.round(Math.min(this.curBox.width, this.curBox.height) / 11), 3, 7);
-    const step = Math.max(minStep, Math.ceil((searchRadius * 2) / 24));
-    const halfCols = Math.max(2, Math.ceil(searchRadius / step));
+    const minStep = clamp(Math.round(boxMinDim / 11), 3, 7);
+    const maxCellStep = Math.max(minStep, Math.min(10, Math.floor(boxMinDim * 0.24)));
+    const step = clamp(Math.ceil((searchRadius * 2) / 28), minStep, maxCellStep);
+    const halfCols = Math.max(2, Math.min(18, Math.ceil(searchRadius / step)));
     const gridN = halfCols * 2 + 1;
     const rawMap = new Float32Array(gridN * gridN);
     rawMap.fill(-2);
 
-    let bestIx = halfCols;
-    let bestIy = halfCols;
-    let bestRaw = -2;
     let bestPenalized = -2;
     let bestPenIx = halfCols;
     let bestPenIy = halfCols;
 
     for (let iy = 0; iy < gridN; iy++) {
-      const cy = predCy + (iy - halfCols) * step;
+      const cy = searchCy + (iy - halfCols) * step;
       if (cy < -this.curBox.height * 0.25 || cy > this.frameHeight + this.curBox.height * 0.25) continue;
       for (let ix = 0; ix < gridN; ix++) {
-        const cx = predCx + (ix - halfCols) * step;
+        const cx = searchCx + (ix - halfCols) * step;
         if (cx < -this.curBox.width * 0.25 || cx > this.frameWidth + this.curBox.width * 0.25) continue;
         const candBox: PixelTrackBox = { ...this.curBox, cx, cy };
         const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, 3, candBox, this.cfg.minTextureStd);
         const s = this.scoreAgainstTemplates(feat).combined;
         rawMap[iy * gridN + ix] = s;
-        if (s > bestRaw) {
-          bestRaw = s;
-          bestIx = ix;
-          bestIy = iy;
-        }
-        const distNorm = Math.hypot(cx - predCx, cy - predCy) / Math.max(1, searchRadius);
+        const distPx = this.lostStreak > 0
+          ? distancePointToSegment(cx, cy, this.lastGoodBox.cx, this.lastGoodBox.cy, coastCx, coastCy)
+          : Math.hypot(cx - predCx, cy - predCy);
+        const distNorm = distPx / Math.max(1, searchRadius);
         const penalized = s - 0.012 * distNorm * distNorm;
         if (penalized > bestPenalized) {
           bestPenalized = penalized;
@@ -644,43 +695,11 @@ class StreamingRegionTracker {
       }
     }
 
-    // 歧义检测：在粗响应图上搜索主峰主瓣之外的最强独立局部极大值，并对次高峰做同精度精搜以消除网格相位误差。
-    const exclusionPx = Math.max(Math.min(this.curBox.width, this.curBox.height) * 0.65, 16);
-    const exclusionCells = Math.max(2, Math.ceil(exclusionPx / step));
-    const exclusionSq = exclusionCells * exclusionCells;
-    let secondPeak = -2;
-    let secondIx = -1;
-    let secondIy = -1;
-    for (let iy = 0; iy < gridN; iy++) {
-      for (let ix = 0; ix < gridN; ix++) {
-        const ddx = ix - bestIx;
-        const ddy = iy - bestIy;
-        if (ddx * ddx + ddy * ddy < exclusionSq) continue;
-        const v = rawMap[iy * gridN + ix]!;
-        if (v <= secondPeak) continue;
-        let isLocalMax = true;
-        for (let ny = Math.max(0, iy - 1); ny <= Math.min(gridN - 1, iy + 1) && isLocalMax; ny++) {
-          for (let nx = Math.max(0, ix - 1); nx <= Math.min(gridN - 1, ix + 1); nx++) {
-            if (nx === ix && ny === iy) continue;
-            if (rawMap[ny * gridN + nx]! > v) {
-              isLocalMax = false;
-              break;
-            }
-          }
-        }
-        if (isLocalMax) {
-          secondPeak = v;
-          secondIx = ix;
-          secondIy = iy;
-        }
-      }
-    }
-
     // 精定位：先按细步长细搜主峰，再联合测试多尺度与微角度旋转，最后抛物线亚像素收尾。
     let bestBox: PixelTrackBox = {
       ...this.curBox,
-      cx: predCx + (bestPenIx - halfCols) * step,
-      cy: predCy + (bestPenIy - halfCols) * step,
+      cx: searchCx + (bestPenIx - halfCols) * step,
+      cy: searchCy + (bestPenIy - halfCols) * step,
     };
     const evalBox = (box: PixelTrackBox) => {
       const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, 3, box, this.cfg.minTextureStd);
@@ -689,7 +708,7 @@ class StreamingRegionTracker {
     };
     let bestEval = evalBox(bestBox);
 
-    const fineRad = Math.min(step, 6);
+    const fineRad = Math.min(step, 8);
     const fineStep = fineRad > 2 ? 2 : 1;
     for (let dy = -fineRad; dy <= fineRad; dy += fineStep) {
       for (let dx = -fineRad; dx <= fineRad; dx += fineStep) {
@@ -774,9 +793,56 @@ class StreamingRegionTracker {
       }
     }
 
-    // 用与主峰相同的尺寸/角度对次高峰做细定位，确保歧义分差无网格相位偏置。
-    let secBestCx = secondIx >= 0 ? predCx + (secondIx - halfCols) * step : 0;
-    let secBestCy = secondIy >= 0 ? predCy + (secondIy - halfCols) * step : 0;
+    // 歧义检测：以最终定位的 bestBox 为排除中心搜索粗响应图外最强独立次高峰，
+    // 防止双生干扰物原始响应略高于主目标时因排除中心错位而漏检歧义。
+    const exclusionPx = Math.max(Math.min(bestBox.width, bestBox.height) * 0.65, 16);
+    const exclusionSqPx = exclusionPx * exclusionPx;
+    let secondPeak = -2;
+    let secondIx = -1;
+    let secondIy = -1;
+    let fallbackSecondPeak = -2;
+    let fallbackSecondIx = -1;
+    let fallbackSecondIy = -1;
+    for (let iy = 0; iy < gridN; iy++) {
+      const cy = searchCy + (iy - halfCols) * step;
+      const ddy = cy - bestBox.cy;
+      for (let ix = 0; ix < gridN; ix++) {
+        const cx = searchCx + (ix - halfCols) * step;
+        const ddx = cx - bestBox.cx;
+        if (ddx * ddx + ddy * ddy < exclusionSqPx) continue;
+        const v = rawMap[iy * gridN + ix]!;
+        if (v > fallbackSecondPeak) {
+          fallbackSecondPeak = v;
+          fallbackSecondIx = ix;
+          fallbackSecondIy = iy;
+        }
+        if (v <= secondPeak) continue;
+        let isLocalMax = true;
+        for (let ny = Math.max(0, iy - 1); ny <= Math.min(gridN - 1, iy + 1) && isLocalMax; ny++) {
+          for (let nx = Math.max(0, ix - 1); nx <= Math.min(gridN - 1, ix + 1); nx++) {
+            if (nx === ix && ny === iy) continue;
+            if (rawMap[ny * gridN + nx]! > v) {
+              isLocalMax = false;
+              break;
+            }
+          }
+        }
+        if (isLocalMax) {
+          secondPeak = v;
+          secondIx = ix;
+          secondIy = iy;
+        }
+      }
+    }
+    if (secondIx < 0 && fallbackSecondIx >= 0) {
+      secondPeak = fallbackSecondPeak;
+      secondIx = fallbackSecondIx;
+      secondIy = fallbackSecondIy;
+    }
+
+    // 用与主峰相同的尺寸/角度对次高峰做细定位（始终保持在 bestBox 排除半径之外），消除网格相位偏置。
+    let secBestCx = secondIx >= 0 ? searchCx + (secondIx - halfCols) * step : 0;
+    let secBestCy = secondIy >= 0 ? searchCy + (secondIy - halfCols) * step : 0;
     if (secondIx >= 0 && secondPeak >= 0.2) {
       const secRad = Math.min(8, Math.ceil(step * 0.75));
       const secStep = secRad > 2 ? 2 : 1;
@@ -786,6 +852,7 @@ class StreamingRegionTracker {
         for (let dx = -secRad; dx <= secRad; dx += secStep) {
           const cx = baseSecCx + dx;
           const cy = baseSecCy + dy;
+          if (Math.hypot(cx - bestBox.cx, cy - bestBox.cy) < exclusionPx) continue;
           const s = evalBox({ ...bestBox, cx, cy }).combined;
           if (s > secondPeak) {
             secondPeak = s;
@@ -802,6 +869,7 @@ class StreamingRegionTracker {
             if (dx === 0 && dy === 0) continue;
             const cx = refSecCx + dx;
             const cy = refSecCy + dy;
+            if (Math.hypot(cx - bestBox.cx, cy - bestBox.cy) < exclusionPx) continue;
             const s = evalBox({ ...bestBox, cx, cy }).combined;
             if (s > secondPeak) {
               secondPeak = s;
@@ -820,7 +888,22 @@ class StreamingRegionTracker {
     const covPrev = computeCellCoverage(bestEval.feat, this.prevFeat);
     const cellCoverage = Math.max(covAnchor, covPrev);
 
-    const isAmbiguous = secondPeak >= this.cfg.minAmbiguousSecondPeak && peakMargin < this.cfg.minPeakMargin;
+    // 防止原目标被遮挡瞬间直接“瞬移劫持”到邻近相似干扰物：在已建立稳定速度后，
+    // 候选位置偏离运动走廊超过合理单帧加速阈值的突跳判为歧义并保守保留原画。
+    const refSpeed = this.lastTracked ? speed : Math.hypot(this.lastGoodVx, this.lastGoodVy);
+    const maxSingleFrameAccelPx = Math.max(boxMinDim * 0.72, refSpeed * 1.4 + 22);
+    const isOffCorridorJump = this.lastTracked
+      ? (this.trackedStreak >= 3 && Math.hypot(bestBox.cx - predCx, bestBox.cy - predCy) > maxSingleFrameAccelPx)
+      : (
+          this.hadEstablishedMotion
+          && this.lostStreak <= 10
+          && distancePointToSegment(bestBox.cx, bestBox.cy, this.lastGoodBox.cx, this.lastGoodBox.cy, coastCx, coastCy)
+            > maxSingleFrameAccelPx + this.lostStreak * Math.max(2.5, refSpeed * 0.25)
+        );
+
+    const isAmbiguous =
+      (secondPeak >= this.cfg.minAmbiguousSecondPeak && peakMargin < this.cfg.minPeakMargin)
+      || (isOffCorridorJump && bestEval.combined >= this.cfg.minAmbiguousSecondPeak);
     const needsReacquire = this.lostStreak > 0;
     const minSim = needsReacquire ? this.cfg.minReacquireSim : this.cfg.minTrackCombinedSim;
     const minCov = needsReacquire ? Math.min(0.66, this.cfg.minCellCoverage + 0.1) : this.cfg.minCellCoverage;
@@ -833,17 +916,18 @@ class StreamingRegionTracker {
     if (isAmbiguous) {
       this.lostStreak++;
       this.lastTracked = false;
+      this.trackedStreak = 0;
       this.vx *= 0.5;
       this.vy *= 0.5;
       return this.makeState(
         frameOffset,
         timelineFrame,
-        bestBox,
+        this.lastGoodBox,
         "ambiguous",
         Math.max(0, bestEval.combined),
         Math.max(0, bestEval.refSim),
         Math.max(0, bestEval.anchorSim),
-        peakMargin,
+        isOffCorridorJump ? 0 : peakMargin,
         cellCoverage,
         0,
         bestEval.feat.meanY,
@@ -853,13 +937,14 @@ class StreamingRegionTracker {
     if (!simOk || !covOk) {
       this.lostStreak++;
       this.lastTracked = false;
+      this.trackedStreak = 0;
       this.vx *= 0.4;
       this.vy *= 0.4;
       const status: TrackFrameStatus = !covOk || bestEval.anchorSim < this.cfg.minTrackAnchorSim ? "occluded" : "low_confidence";
       return this.makeState(
         frameOffset,
         timelineFrame,
-        this.curBox,
+        this.lastGoodBox,
         status,
         Math.max(0, bestEval.combined),
         Math.max(0, bestEval.refSim),
@@ -871,17 +956,34 @@ class StreamingRegionTracker {
       );
     }
 
-    // 成功跟踪：更新位置、阻尼速度与高置信外观模板。
+    // 成功跟踪：首步快速锁定真实速度，后续阻尼平滑；重捕后按跨遮挡均值恢复速度避免高速二次失锁。
     if (this.lastTracked) {
       const dx = bestBox.cx - this.curBox.cx;
       const dy = bestBox.cy - this.curBox.cy;
-      this.vx = this.vx * 0.45 + dx * 0.55;
-      this.vy = this.vy * 0.45 + dy * 0.55;
+      if (this.trackedStreak <= 1) {
+        this.vx = dx;
+        this.vy = dy;
+      } else {
+        this.vx = this.vx * 0.3 + dx * 0.7;
+        this.vy = this.vy * 0.3 + dy * 0.7;
+      }
+      this.trackedStreak++;
     } else {
-      this.vx = 0;
-      this.vy = 0;
+      const span = this.lostStreak + 1;
+      if (span <= 10) {
+        this.vx = clamp((bestBox.cx - this.lastGoodBox.cx) / span, -80, 80);
+        this.vy = clamp((bestBox.cy - this.lastGoodBox.cy) / span, -80, 80);
+      } else {
+        this.vx = 0;
+        this.vy = 0;
+      }
+      this.trackedStreak = 1;
     }
+    if (this.trackedStreak >= 3) this.hadEstablishedMotion = true;
     this.curBox = bestBox;
+    this.lastGoodBox = { ...bestBox };
+    this.lastGoodVx = this.vx;
+    this.lastGoodVy = this.vy;
     this.lostStreak = 0;
     this.lastTracked = true;
 
@@ -937,26 +1039,41 @@ class StreamingRegionTracker {
   }
 }
 
-/** 对连续有效跟踪段做对称 5 点高斯时序平滑，剔除孤立 1 帧闪烁并在遮挡边界施加柔顺权重过渡。 */
+/** 对连续有效跟踪段做局部线性无偏 5 点高斯时序平滑，剔除遮挡/歧义夹缝中的短闪孤岛并在边界施加柔顺权重过渡。 */
 function finalizeTrackStates(
   states: TrackedFrameState[],
   initialRefSimilarity: number,
   suppressedReason?: string,
+  maxRotationDeg = DEFAULT_REGION_TRACKER_THRESHOLDS.maxRotationDeg,
 ): RegionTrackResult {
   const n = states.length;
-  // 1. 剔除两侧均被抑制的孤立 1 帧尖峰（保留单帧总长情形，并沿用两侧共同抑制类型）。
+  // 1. 剔除两侧均被抑制的 1-2 帧短闪孤岛（防止遮挡/歧义中间残留悬空半透明贴片），保留段首/段尾真实短段。
   if (n >= 3) {
-    for (let i = 1; i < n - 1; i++) {
-      if (states[i]!.status === "tracked" && states[i - 1]!.status !== "tracked" && states[i + 1]!.status !== "tracked") {
-        const prevStatus = states[i - 1]!.status;
-        const nextStatus = states[i + 1]!.status;
-        states[i]!.status = prevStatus === nextStatus ? prevStatus : "low_confidence";
-        states[i]!.weight = 0;
+    let idx = 0;
+    while (idx < n) {
+      if (states[idx]!.status !== "tracked") {
+        idx++;
+        continue;
       }
+      let end = idx;
+      while (end < n && states[end]!.status === "tracked") end++;
+      const islandLen = end - idx;
+      if (idx > 0 && end < n && islandLen <= 2) {
+        const prevStatus = states[idx - 1]!.status;
+        const nextStatus = states[end]!.status;
+        const mergedStatus: TrackFrameStatus = prevStatus === nextStatus ? prevStatus : "low_confidence";
+        for (let k = idx; k < end; k++) {
+          states[k]!.status = mergedStatus;
+          states[k]!.weight = 0;
+        }
+      }
+      idx = end;
     }
   }
 
-  // 2. 在每段连续 tracked 区间内做 5 点对称高斯轨迹平滑，不跨越遮挡/歧义断层。
+  // 2. 在每段连续 tracked 区间内做 5 点高斯加权局部线性回归平滑（不跨越遮挡/歧义断层）：
+  //    - 内部点（k∈[2..segLen-3]）一阶矩 s1=0，数学上与原对称 5 点高斯完全一致，完整保留静态与中间抑抖；
+  //    - 首尾与遮挡两侧（k=0,1,segLen-2,segLen-1）消除非对称截断导致的一阶平移滞后/前冲，保匀速轨迹零滞后与锚点对齐。
   const kernel = [0.06, 0.24, 0.4, 0.24, 0.06];
   let i = 0;
   while (i < n) {
@@ -976,26 +1093,41 @@ function finalizeTrackStates(
         rotationDeg: s.rotationDeg,
       }));
       for (let k = 0; k < segLen; k++) {
-        let wSum = 0;
-        let cx = 0, cy = 0, width = 0, height = 0, rot = 0;
+        let s0 = 0, s1 = 0, s2 = 0;
+        let cx0 = 0, cx1 = 0;
+        let cy0 = 0, cy1 = 0;
+        let w0 = 0, w1 = 0;
+        let h0 = 0, h1 = 0;
+        let r0 = 0, r1 = 0;
         for (let tap = -2; tap <= 2; tap++) {
           const idx = k + tap;
           if (idx < 0 || idx >= segLen) continue;
           const kw = kernel[tap + 2]!;
           const p = orig[idx]!;
-          cx += p.cx * kw;
-          cy += p.cy * kw;
-          width += p.width * kw;
-          height += p.height * kw;
-          rot += p.rotationDeg * kw;
-          wSum += kw;
+          const kwT = kw * tap;
+          s0 += kw;
+          s1 += kwT;
+          s2 += kwT * tap;
+          cx0 += kw * p.cx;
+          cx1 += kwT * p.cx;
+          cy0 += kw * p.cy;
+          cy1 += kwT * p.cy;
+          w0 += kw * p.width;
+          w1 += kwT * p.width;
+          h0 += kw * p.height;
+          h1 += kwT * p.height;
+          r0 += kw * p.rotationDeg;
+          r1 += kwT * p.rotationDeg;
         }
+        const det = s0 * s2 - s1 * s1;
+        const evalFit = (y0: number, y1: number) =>
+          Math.abs(s1) <= 1e-9 || det <= 1e-9 ? y0 / s0 : (s2 * y0 - s1 * y1) / det;
         const st = states[i + k]!;
-        st.cx = cx / wSum;
-        st.cy = cy / wSum;
-        st.width = width / wSum;
-        st.height = height / wSum;
-        st.rotationDeg = rot / wSum;
+        st.cx = evalFit(cx0, cx1);
+        st.cy = evalFit(cy0, cy1);
+        st.width = Math.max(MIN_PATCH_BOX_PX, evalFit(w0, w1));
+        st.height = Math.max(MIN_PATCH_BOX_PX, evalFit(h0, h1));
+        st.rotationDeg = clamp(evalFit(r0, r1), -maxRotationDeg, maxRotationDeg);
       }
     }
     // 3. 在内部遮挡/歧义起止边缘施加 1-2 帧柔和权重淡入淡出（被遮挡帧自身仍严格保持 weight=0）。
@@ -1040,6 +1172,84 @@ function finalizeTrackStates(
   };
 }
 
+export interface PartialTrackLossRange {
+  startFrame: number;
+  endFrame: number;
+  startMs: number;
+  endMs: number;
+}
+
+export interface PartialTrackLossSummary {
+  substantial: boolean;
+  untrackedFrames: number;
+  totalFrames: number;
+  ranges: PartialTrackLossRange[];
+  warning: string | null;
+}
+
+/**
+ * 汇总已产出局部跟踪叠层中的实质部分失锁范围（遮挡/歧义/低置信均已保守保留原画面），
+ * 供 local-render 既有 trackedWarnings 如实披露失锁时间段，避免用户误以为全程已贴合。
+ */
+export function summarizePartialTrackLoss(
+  trackResult: RegionTrackResult,
+  fps: number,
+  patchNumber: number,
+): PartialTrackLossSummary {
+  const totalFrames = trackResult.frames.length;
+  const untrackedFrames = Math.max(0, totalFrames - trackResult.trackedFrames);
+  if (totalFrames === 0 || trackResult.trackedFrames === 0 || untrackedFrames === 0) {
+    return { substantial: false, untrackedFrames, totalFrames, ranges: [], warning: null };
+  }
+
+  const safeFps = Math.max(1, fps);
+  const ranges: PartialTrackLossRange[] = [];
+  let maxRunLen = 0;
+  let i = 0;
+  while (i < totalFrames) {
+    if (trackResult.frames[i]!.status === "tracked") {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < totalFrames && trackResult.frames[j]!.status !== "tracked") j++;
+    const runLen = j - i;
+    if (runLen > maxRunLen) maxRunLen = runLen;
+    const startFrame = trackResult.frames[i]!.timelineFrame;
+    const endFrame = trackResult.frames[j - 1]!.timelineFrame + 1;
+    ranges.push({
+      startFrame,
+      endFrame,
+      startMs: Math.round((startFrame * 1000) / safeFps),
+      endMs: Math.round((endFrame * 1000) / safeFps),
+    });
+    i = j;
+  }
+
+  const substantial = maxRunLen >= 3 || untrackedFrames >= Math.max(3, Math.ceil(totalFrames * 0.08));
+  if (!substantial) {
+    return { substantial: false, untrackedFrames, totalFrames, ranges, warning: null };
+  }
+
+  const shownRanges = ranges
+    .slice(0, 4)
+    .map(r => `${(r.startMs / 1000).toFixed(2)}s–${(r.endMs / 1000).toFixed(2)}s`)
+    .join("、");
+  const extraCount = ranges.length > 4 ? `等共 ${ranges.length} 段` : "";
+  const reasonParts: string[] = [];
+  if (trackResult.occludedFrames > 0) reasonParts.push(`遮挡 ${trackResult.occludedFrames} 帧`);
+  if (trackResult.ambiguousFrames > 0) reasonParts.push(`歧义 ${trackResult.ambiguousFrames} 帧`);
+  if (trackResult.lowConfidenceFrames > 0) reasonParts.push(`低置信 ${trackResult.lowConfidenceFrames} 帧`);
+  const detail = reasonParts.length ? `（${reasonParts.join("，")}）` : "";
+  return {
+    substantial: true,
+    untrackedFrames,
+    totalFrames,
+    ranges,
+    warning: `画面贴片 #${patchNumber} 存在部分区间局部跟踪失锁（共 ${untrackedFrames}/${totalFrames} 帧，范围 ${shownRanges}${extraCount}${detail}），失锁区间已保守保留原画面。`,
+  };
+}
+
 /** 纯内存帧序列局部跟踪入口（供确定性单测与离线评估直接调用）。 */
 export function trackRegionSequence(input: TrackSequenceInput): RegionTrackResult {
   const numFrames = input.framesRgb.length;
@@ -1070,6 +1280,7 @@ export function trackRegionSequence(input: TrackSequenceInput): RegionTrackResul
   const states = new Array<TrackedFrameState>(numFrames);
   states[anchorIdx] = tracker.initAnchor(input.framesRgb[anchorIdx]!, anchorIdx, startTimelineFrame + anchorIdx);
 
+  const maxRotationDeg = input.thresholds?.maxRotationDeg ?? DEFAULT_REGION_TRACKER_THRESHOLDS.maxRotationDeg;
   if (!tracker.isAnchorValid()) {
     for (let i = 0; i < numFrames; i++) {
       if (i === anchorIdx) continue;
@@ -1079,7 +1290,7 @@ export function trackRegionSequence(input: TrackSequenceInput): RegionTrackResul
         timelineFrame: startTimelineFrame + i,
       };
     }
-    return finalizeTrackStates(states, tracker.initialRefSimilarity, tracker.suppressedReason);
+    return finalizeTrackStates(states, tracker.initialRefSimilarity, tracker.suppressedReason, maxRotationDeg);
   }
 
   for (let i = anchorIdx + 1; i < numFrames; i++) {
@@ -1092,7 +1303,7 @@ export function trackRegionSequence(input: TrackSequenceInput): RegionTrackResul
     }
   }
 
-  return finalizeTrackStates(states, tracker.initialRefSimilarity, tracker.suppressedReason);
+  return finalizeTrackStates(states, tracker.initialRefSimilarity, tracker.suppressedReason, maxRotationDeg);
 }
 
 /** 计算参考图（RGBA）的平均亮度（仅统计非透明像素），供合成阶段温和曝光匹配使用。 */
@@ -1575,8 +1786,8 @@ export async function prepareTrackedImagePatchOverlay(
       fc,
       "-map",
       "[track_rgb]",
-      "-vsync",
-      "0",
+      "-fps_mode",
+      "passthrough",
       "-f",
       "rawvideo",
       "-pix_fmt",
@@ -1662,7 +1873,8 @@ export async function prepareTrackedImagePatchOverlay(
     }
   }
 
-  const trackResult = finalizeTrackStates(states, tracker.initialRefSimilarity, tracker.suppressedReason);
+  const maxRotationDeg = input.thresholds?.maxRotationDeg ?? DEFAULT_REGION_TRACKER_THRESHOLDS.maxRotationDeg;
+  const trackResult = finalizeTrackStates(states, tracker.initialRefSimilarity, tracker.suppressedReason, maxRotationDeg);
   if (trackResult.trackedFrames === 0) {
     return {
       overlayFile: null,

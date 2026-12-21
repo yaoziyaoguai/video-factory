@@ -1113,19 +1113,55 @@ export function resolveUploads(
   });
 }
 
+const IMAGE_UPLOAD_PREPARE_CONCURRENCY = 4;
+
 export async function imagesForUploads(
   blobs: ProductionBlobs,
   ownerId: string,
   uploads: readonly UploadAttachment[],
+  deps?: {
+    readImage?: typeof readModelImage;
+    projectImage?: typeof resizeImageForModel;
+  },
 ): Promise<ImageContent[]> {
-  const images: ImageContent[] = [];
+  // 先逐项完成当前用户归属校验（不跳过授权、不跨用户复用），再按本轮 (digest, mimeType) 去重并有界并发缩放。
+  const authorized: Array<{ key: string; file: string; mimeType: string; sizeBytes: number }> = [];
   for (const upload of uploads) {
     if (!upload.mimeType.startsWith("image/")) continue;
     const blob = blobs.get(ownerId, upload.blobId);
-    const file = blobs.filePath(blob.digest);
-    const { bytes, mimeType } = await readModelImage(file, upload.mimeType, blob.size_bytes);
-    const resized = await resizeImageForModel(bytes, mimeType);
-    images.push({ type: "image", data: resized.data, mimeType: resized.mimeType });
+    authorized.push({
+      key: `${blob.digest}:${upload.mimeType}`,
+      file: blobs.filePath(blob.digest),
+      mimeType: upload.mimeType,
+      sizeBytes: blob.size_bytes,
+    });
   }
-  return images;
+  if (authorized.length === 0) return [];
+
+  const readImage = deps?.readImage ?? readModelImage;
+  const projectImage = deps?.projectImage ?? resizeImageForModel;
+  const uniqueTasks: Array<{ key: string; file: string; mimeType: string; sizeBytes: number }> = [];
+  const seenKeys = new Set<string>();
+  for (const entry of authorized) {
+    if (seenKeys.has(entry.key)) continue;
+    seenKeys.add(entry.key);
+    uniqueTasks.push(entry);
+  }
+
+  const projectedByKey = new Map<string, { data: string; mimeType: string }>();
+  let cursor = 0;
+  const workerCount = Math.min(IMAGE_UPLOAD_PREPARE_CONCURRENCY, uniqueTasks.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (cursor < uniqueTasks.length) {
+      const item = uniqueTasks[cursor++]!;
+      const { bytes, mimeType } = await readImage(item.file, item.mimeType, item.sizeBytes);
+      const resized = await projectImage(bytes, mimeType);
+      projectedByKey.set(item.key, { data: resized.data, mimeType: resized.mimeType });
+    }
+  }));
+
+  return authorized.map(entry => {
+    const projected = projectedByKey.get(entry.key)!;
+    return { type: "image" as const, data: projected.data, mimeType: projected.mimeType };
+  });
 }

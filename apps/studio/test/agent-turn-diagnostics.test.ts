@@ -14,7 +14,7 @@ import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assem
 import type { AgentDatabase } from "../src/server/agent/db.js";
 import type { TransientRetryPolicy } from "../src/server/agent/executor.js";
 import { defaultTextBindingOf, initializeTextModelSettings, textModelsView, textRegistrationOf } from "../src/server/agent/text-model-settings.js";
-import { formatTurnDiagnostic, NativeTurnTiming, parseClientFirstDisplayTiming, turnDiagnostics, type ClientFirstDisplayTiming, type TurnDiagnostic, type TurnDiagnosticEvent } from "../src/server/agent/turn-diagnostics.js";
+import { formatTurnDiagnostic, NativeTurnTiming, parseClientFirstDisplayTiming, readTurnDiagnosticRecord, turnDiagnostics, type ClientFirstDisplayTiming, type TurnDiagnostic, type TurnDiagnosticEvent } from "../src/server/agent/turn-diagnostics.js";
 import type { AgentClock } from "../src/server/agent/util.js";
 import type { ConnectionModel, ProviderConnection, ThinkingLevel } from "../src/shared/agent/generated/contracts.js";
 
@@ -1159,4 +1159,248 @@ it("真实 HTTP 上游：HTTP 200 SSE 欠费帧与 HTTP 402 均归入 quota_exce
   assert.equal(diag402.upstreamCalls[0]!.responseStatus, 402);
   assert.equal(diag402.upstreamCalls[0]!.failureCategory, "quota_exceeded");
   assert.equal(diag402.failureCategory, "quota_exceeded");
+});
+
+it("B1 区分上游响应钩子延迟、首个内容事件(toolcall/thinking/text)与文本首字，无信号留空，覆盖工具先行、断流与重试", async t => {
+  // 1) 真实 HTTP 上游：场景 A 工具先行 + 思考先于正文；场景 B 首包 200 后无内容断流触发前置重试
+  let callIndex = 0;
+  const upstream = await startControllableUpstream(async ({ response }) => {
+    callIndex += 1;
+    if (callIndex === 1) {
+      // 工具先行：延迟 80ms 发 HTTP 200 响应头，再延迟 60ms 发 toolcall，无可见正文
+      await sleep(80);
+      response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+      response.flushHeaders();
+      await sleep(60);
+      for (const ev of functionCallEvents("call_b1_1", "start_work", { title: "B1测试作品" })) {
+        response.write(sseFrame(ev));
+      }
+      response.end();
+      return;
+    }
+    if (callIndex === 2) {
+      // 工具后第二轮：延迟 50ms 发响应头，立即发 thinking，再延迟 120ms 才发可见正文
+      await sleep(50);
+      response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+      response.flushHeaders();
+      response.write(sseFrame(["response.created", { response: { id: "resp_b1_2" } }]));
+      response.write(sseFrame(["response.output_item.added", { output_index: 0, item: { type: "reasoning", id: "rs_b1", summary: [] } }]));
+      response.write(sseFrame(["response.reasoning_summary_part.added", { output_index: 0, summary_index: 0, part: { type: "summary_text", text: "" } }]));
+      response.write(sseFrame(["response.reasoning_summary_text.delta", { output_index: 0, summary_index: 0, delta: "先梳理结论" }]));
+      response.write(sseFrame(["response.reasoning_summary_part.done", { output_index: 0, summary_index: 0, part: { type: "summary_text", text: "先梳理结论" } }]));
+      response.write(sseFrame(["response.output_item.done", { output_index: 0, item: { type: "reasoning", id: "rs_b1", summary: [{ type: "summary_text", text: "先梳理结论" }] } }]));
+      await sleep(120);
+      response.write(sseFrame(["response.output_item.added", { output_index: 1, item: { type: "message", role: "assistant", content: [] } }]));
+      response.write(sseFrame(["response.output_text.delta", { output_index: 1, content_index: 0, delta: "已完成准备工作。" }]));
+      response.write(sseFrame(["response.output_item.done", { output_index: 1, item: { type: "message", role: "assistant", content: [{ type: "output_text", text: "已完成准备工作。", annotations: [] }] } }]));
+      response.write(sseFrame(["response.completed", { response: { id: "resp_b1_2", status: "completed", usage: { input_tokens: 180, output_tokens: 24 } } }]));
+      response.end();
+      return;
+    }
+    if (callIndex === 3) {
+      // 场景 B：返回 HTTP 200 并建流后未输出任何真实内容即断流
+      await sleep(60);
+      response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+      response.flushHeaders();
+      response.write(sseFrame(["response.created", { response: { id: "resp_b1_drop" } }]));
+      await sleep(30);
+      response.destroy();
+      return;
+    }
+    if (callIndex === 4) {
+      // 场景 C 第 1 次尝试：瞬时 HTTP 503 触发前置重试
+      await sleep(45);
+      response.writeHead(503, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "503 UNAVAILABLE: temporary overload" } }));
+      return;
+    }
+    // 场景 C 第 2 次尝试（重试成功）：延迟 40ms 返回 HTTP 200 并输出正文
+    await sleep(40);
+    response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+    response.flushHeaders();
+    for (const ev of textEvents(["重试后首字到达"], { id: "resp_b1_retry_ok" })) {
+      response.write(sseFrame(ev));
+    }
+    response.end();
+  });
+
+  try {
+    await withDiagnosticApp({ upstreamUrl: upstream.baseUrl, transientRetry: { maxRetries: 1, delaysMs: [20] } }, async world => {
+      await configureTextModel(world.baseUrl);
+      const conv = await apiJson("POST", world.baseUrl, "/api/agent/v1/conversations", { commandId: nextCmd(), title: "B1首响与首字区分" });
+      const convId: string = conv.body.id;
+
+      // 场景 A：工具先行 + 思考先于正文
+      const sentA = await apiJson("POST", world.baseUrl, `/api/agent/v1/conversations/${convId}/messages`, {
+        commandId: nextCmd(),
+        text: "请先建作品再汇报",
+        target: null,
+        skillId: null,
+        proposalRef: null,
+        mode: "new",
+        steerRequestId: null,
+      });
+      assert.equal(sentA.status, 202);
+      assert.equal(await waitForTerminalRequest(world.db, sentA.body.requestId), "completed");
+      const diagA = (await apiJson("GET", world.baseUrl, `/api/agent/v1/requests/${sentA.body.requestId}/diagnostics`)).body.diagnostic as TurnDiagnostic;
+      assert.equal(diagA.upstreamCalls.length, 2);
+
+      const [toolCall, replyCall] = diagA.upstreamCalls as [TurnDiagnostic["upstreamCalls"][number], TurnDiagnostic["upstreamCalls"][number]];
+      assert.equal(toolCall.responseStatus, 200);
+      assert.ok(toolCall.responseOffsetMs !== null && toolCall.responseOffsetMs >= toolCall.startOffsetMs);
+      assert.ok(toolCall.responseLatencyMs !== null && toolCall.responseLatencyMs >= 50, `toolCall responseLatencyMs=${toolCall.responseLatencyMs}`);
+      assert.equal(toolCall.firstContentKind, "toolcall");
+      assert.ok(toolCall.firstContentOffsetMs !== null && toolCall.firstContentOffsetMs >= toolCall.responseOffsetMs!);
+      assert.equal(toolCall.firstTextOffsetMs, null, "工具先行轮没有可见用户正文，firstTextOffsetMs 必须留空");
+
+      assert.equal(replyCall.responseStatus, 200);
+      assert.ok(replyCall.responseOffsetMs !== null && replyCall.responseLatencyMs !== null && replyCall.responseLatencyMs >= 30);
+      assert.equal(replyCall.firstContentKind, "thinking");
+      assert.ok(replyCall.firstContentOffsetMs !== null);
+      assert.ok(replyCall.firstTextOffsetMs !== null && replyCall.firstTextOffsetMs - replyCall.firstContentOffsetMs! >= 80,
+        `思考应明显早于可见文本首字：content=+${replyCall.firstContentOffsetMs}ms text=+${replyCall.firstTextOffsetMs}ms`);
+      assert.equal(diagA.firstTextOffsetMs, replyCall.firstTextOffsetMs);
+
+      const formattedA = formatTurnDiagnostic(diagA);
+      assert.match(formattedA, /resp=\+\d+ms\(\d+ms\)/);
+      assert.match(formattedA, /1st_content=toolcall@\+\d+ms/);
+      assert.match(formattedA, /1st_content=thinking@\+\d+ms/);
+
+      // 场景 B：HTTP 200 建流后无内容断流 -> 记录实际响应延迟，内容与首字严格留空
+      const sentB = await apiJson("POST", world.baseUrl, `/api/agent/v1/conversations/${convId}/messages`, {
+        commandId: nextCmd(),
+        text: "测试无内容断流诊断",
+        target: null,
+        skillId: null,
+        proposalRef: null,
+        mode: "new",
+        steerRequestId: null,
+      });
+      assert.equal(sentB.status, 202);
+      assert.equal(await waitForTerminalRequest(world.db, sentB.body.requestId), "failed");
+      const diagB = (await apiJson("GET", world.baseUrl, `/api/agent/v1/requests/${sentB.body.requestId}/diagnostics`)).body.diagnostic as TurnDiagnostic;
+      assert.equal(diagB.upstreamCalls.length, 1);
+      const droppedCall = diagB.upstreamCalls[0]!;
+      assert.equal(droppedCall.responseStatus, 200);
+      assert.ok(droppedCall.responseOffsetMs !== null && droppedCall.responseLatencyMs !== null && droppedCall.responseLatencyMs >= 35);
+      assert.equal(droppedCall.firstContentOffsetMs, null, "无内容断流不得虚报首次内容事件");
+      assert.equal(droppedCall.firstContentKind, null);
+      assert.equal(droppedCall.firstTextOffsetMs, null);
+
+      // 场景 C：首包 503 -> pre_output_retry 重试成功，两次调用各自独立记录延迟与内容信号
+      const sentC = await apiJson("POST", world.baseUrl, `/api/agent/v1/conversations/${convId}/messages`, {
+        commandId: nextCmd(),
+        text: "测试503重试诊断",
+        target: null,
+        skillId: null,
+        proposalRef: null,
+        mode: "new",
+        steerRequestId: null,
+      });
+      assert.equal(sentC.status, 202);
+      assert.equal(await waitForTerminalRequest(world.db, sentC.body.requestId), "completed");
+      const diagC = (await apiJson("GET", world.baseUrl, `/api/agent/v1/requests/${sentC.body.requestId}/diagnostics`)).body.diagnostic as TurnDiagnostic;
+      assert.equal(diagC.summary.retryCount, 1);
+      assert.equal(diagC.upstreamCalls.length, 2);
+      const [failAttempt, retryOkCall] = diagC.upstreamCalls as [TurnDiagnostic["upstreamCalls"][number], TurnDiagnostic["upstreamCalls"][number]];
+      assert.equal(failAttempt.attempt, 1);
+      assert.equal(failAttempt.failureCategory, "upstream_unavailable");
+      assert.equal(failAttempt.firstContentOffsetMs, null);
+      assert.equal(failAttempt.firstContentKind, null);
+      assert.equal(failAttempt.firstTextOffsetMs, null);
+
+      assert.equal(retryOkCall.attempt, 2);
+      assert.equal(retryOkCall.responseStatus, 200);
+      assert.ok(retryOkCall.responseOffsetMs !== null && retryOkCall.responseLatencyMs !== null && retryOkCall.responseLatencyMs >= 20);
+      assert.equal(retryOkCall.firstContentKind, "text");
+      assert.equal(retryOkCall.firstContentOffsetMs, retryOkCall.firstTextOffsetMs);
+
+      // 3) 兼容历史已落库 server_json（缺少新增字段）与显式 0ms 边界：不输出 undefinedms，且严格保留 0
+      const legacyPayload = {
+        ...diagA,
+        upstreamCalls: diagA.upstreamCalls.map(call => {
+          const legacyCall = { ...call } as Record<string, unknown>;
+          delete legacyCall.responseOffsetMs;
+          delete legacyCall.responseLatencyMs;
+          delete legacyCall.firstContentOffsetMs;
+          delete legacyCall.firstContentKind;
+          return legacyCall;
+        }),
+      };
+      world.db.prepare("UPDATE turn_diagnostics SET server_json = ? WHERE request_id = ?")
+        .run(JSON.stringify(legacyPayload), sentA.body.requestId);
+      const legacyRead = readTurnDiagnosticRecord(world.db, sentA.body.requestId);
+      assert.ok(legacyRead);
+      assert.equal(legacyRead.upstreamCalls[0]!.responseOffsetMs, null);
+      assert.equal(legacyRead.upstreamCalls[0]!.responseLatencyMs, null);
+      assert.equal(legacyRead.upstreamCalls[0]!.firstContentOffsetMs, null);
+      assert.equal(legacyRead.upstreamCalls[0]!.firstContentKind, null);
+      const formattedLegacy = formatTurnDiagnostic(legacyRead);
+      assert.doesNotMatch(formattedLegacy, /undefined/);
+      assert.doesNotMatch(formattedLegacy, /resp=/);
+      assert.doesNotMatch(formattedLegacy, /1st_content=/);
+      assert.doesNotMatch(formatTurnDiagnostic(legacyPayload as unknown as TurnDiagnostic), /undefined/);
+
+      const zeroPayload = {
+        ...diagC,
+        firstTextOffsetMs: 0,
+        serverTtftMs: 0,
+        upstreamCalls: [{
+          ...retryOkCall,
+          responseOffsetMs: 0,
+          responseLatencyMs: 0,
+          firstContentOffsetMs: 0,
+          firstContentKind: "text" as const,
+          firstTextOffsetMs: 0,
+        }],
+      };
+      world.db.prepare("UPDATE turn_diagnostics SET server_json = ? WHERE request_id = ?")
+        .run(JSON.stringify(zeroPayload), sentC.body.requestId);
+      const zeroRead = readTurnDiagnosticRecord(world.db, sentC.body.requestId);
+      assert.ok(zeroRead);
+      assert.equal(zeroRead.upstreamCalls[0]!.responseOffsetMs, 0);
+      assert.equal(zeroRead.upstreamCalls[0]!.responseLatencyMs, 0);
+      assert.equal(zeroRead.upstreamCalls[0]!.firstContentOffsetMs, 0);
+      assert.equal(zeroRead.upstreamCalls[0]!.firstContentKind, "text");
+      const formattedZero = formatTurnDiagnostic(zeroRead);
+      assert.match(formattedZero, /resp=\+0ms\(0ms\)/);
+      assert.match(formattedZero, /1st_content=text@\+0ms/);
+      assert.match(formattedZero, /1st_text=\+0ms/);
+    });
+  } finally {
+    await upstream.close();
+  }
+
+  // 2) 无响应钩子与仅空白 delta：相关时间字段必须严格留空，绝不猜测或跨次污染
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const timing = new NativeTurnTiming(0, () => "2026-12-21T00:00:00.000Z", () => null);
+  timing.startPrompt(0);
+  const emit = (ev: unknown) => timing.observe(ev as Parameters<NativeTurnTiming["observe"]>[0]);
+
+  now = 10;
+  timing.onProviderRequest();
+  now = 60;
+  timing.closeOpenUpstreamOnThrow("Connection error.", false);
+
+  now = 100;
+  timing.onProviderRequest();
+  now = 145;
+  timing.onProviderResponse(200);
+  now = 155;
+  emit({ type: "message_start", message: { role: "assistant" } });
+  now = 165;
+  emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "   \n" } });
+  now = 210;
+  emit({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "stream closed", content: [], usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } });
+
+  assert.equal(timing.upstreamCalls.length, 2);
+  assert.deepEqual(
+    [timing.upstreamCalls[0]!.responseStatus, timing.upstreamCalls[0]!.responseOffsetMs, timing.upstreamCalls[0]!.responseLatencyMs, timing.upstreamCalls[0]!.firstContentOffsetMs, timing.upstreamCalls[0]!.firstContentKind, timing.upstreamCalls[0]!.firstTextOffsetMs],
+    [null, null, null, null, null, null],
+  );
+  assert.deepEqual(
+    [timing.upstreamCalls[1]!.responseStatus, timing.upstreamCalls[1]!.responseOffsetMs, timing.upstreamCalls[1]!.responseLatencyMs, timing.upstreamCalls[1]!.firstContentOffsetMs, timing.upstreamCalls[1]!.firstContentKind, timing.upstreamCalls[1]!.firstTextOffsetMs],
+    [200, 145, 45, null, null, null],
+  );
 });

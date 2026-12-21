@@ -786,3 +786,122 @@ test("createSubtitle 权限与隔离边界：用户上传/库导入/跨作品/�
     { code: "INVALID_INPUT", message: "音轨中没有可用的字幕。" },
   );
 });
+
+test("B3 时刻、倍数与单位归一：八点半=08:30=八点三十分≠8.5元/83分，10x=十倍，单位冲突显式标示不静默吞错", () => {
+  // 1) canonicalizeSpeechForCalibration 时刻与倍数等价及反例
+  assert.deepEqual(canonicalizeSpeechForCalibration("八点半发车").numbers, ["08:30"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("08:30发车").numbers, ["08:30"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("8:30发车").numbers, ["08:30"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("八点三十分发车").numbers, ["08:30"], "八点三十分绝不可被拆成 83分");
+  assert.deepEqual(canonicalizeSpeechForCalibration("8点30分发车").numbers, ["08:30"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("八点零五分发车").numbers, ["08:05"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("6点整结束").numbers, ["06:00"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("八点半公司开会").numbers, ["08:30"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("八点半人员到齐").numbers, ["08:30"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("八点半天气预报").numbers, ["08:30"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("8.5元").numbers, ["8.5"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("八点五元").numbers, ["8.5"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("零点五元").numbers, ["0.5"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("负三点五度").numbers, ["-3.5"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("-3.5%").numbers, ["-3.5%"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("负百分之三点五").numbers, ["-3.5%"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("83分").numbers, ["83"]);
+  assert.notDeepEqual(
+    canonicalizeSpeechForCalibration("八点半").numbers,
+    canonicalizeSpeechForCalibration("8.5元").numbers,
+    "八点半=08:30 绝不等价于 8.5元",
+  );
+  assert.notDeepEqual(
+    canonicalizeSpeechForCalibration("八点三十分").numbers,
+    canonicalizeSpeechForCalibration("83分").numbers,
+    "八点三十分绝不等价于 83分",
+  );
+  assert.deepEqual(canonicalizeSpeechForCalibration("速度提升10x").numbers, ["10倍"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("速度提升十倍").numbers, ["10倍"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("速度提升10倍").numbers, ["10倍"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("分辨率1920x1080").numbers, ["1920", "1080"], "分辨率 1920x1080 不得误判为倍数");
+
+  // 2) calibratePaidSpeechSubtitles：时刻/倍数等价写法正常无告警校准
+  const equivScript = "第一趟车08:30发车，票价25元。处理速度提升10x，请提前10分钟到站。";
+  const equivTiming = synthesizeAsrTiming([
+    { tokens: ["第一趟车", "八点半", "发车", "票价", "二十五", "元"], startMs: 100, stepMs: 220 },
+    { tokens: ["处理", "速度", "提升", "十倍", "请", "提前", "十", "分钟", "到站"], startMs: 2200, stepMs: 200 },
+  ]);
+  const equivRes = calibratePaidSpeechSubtitles(equivTiming, 5000, equivScript);
+  assert.equal(equivRes.calibrated, true);
+  assert.equal(equivRes.reviewNotice, undefined, "八点半↔08:30 与 十倍↔10x 等价写法不应误报数字冲突");
+
+  // 3) 时刻误识为小数金额（8.5元）或误拆为 83分：绝不静默放行，必须给出数字冲突核听提示或保留转写
+  const badDecimalScript = "第一趟车八点半发车，票价二十五元，请提前十分钟到站。";
+  const badDecimalTiming = synthesizeAsrTiming([
+    { tokens: ["第一趟车", "8.5", "元", "发车", "票价", "25", "元", "请", "提前", "10", "分钟", "到站"], startMs: 100, stepMs: 200 },
+  ]);
+  const badDecimalRes = calibratePaidSpeechSubtitles(badDecimalTiming, 3200, badDecimalScript);
+  assert.ok(badDecimalRes.reviewNotice, "8.5元 对 八点半 必须显式标示数字冲突提示");
+  assert.match(badDecimalRes.reviewNotice!, /8\.5|八点半/);
+
+  // 4) 同数值不同单位（5米 vs 5吨）：绝不因数值均为 5 静默通过无提示
+  const unitConflictScript = "第一段桥体全长5米，第二段承重5吨。";
+  const unitConflictTiming = synthesizeAsrTiming([
+    { tokens: ["第一段", "桥体", "全长", "5", "吨", "第二段", "承重", "5", "吨"], startMs: 100, stepMs: 220 },
+  ]);
+  const unitConflictRes = calibratePaidSpeechSubtitles(unitConflictTiming, 3000, unitConflictScript);
+  assert.ok(unitConflictRes.reviewNotice, "5吨 对 5米 的单位冲突必须显式标示核听提示");
+  assert.match(unitConflictRes.reviewNotice!, /5吨.*5米/);
+
+  // 5) F3 审计 P1 回归：中文小数/负小数/连续尾数/带单位小数绝不被 clockZh 误吃或截断，明确带“分”或半/刻/整仍为时刻
+  const decimalCases: Array<[string, string[]]> = [
+    ["误差零点零五毫米", ["0.05"]],
+    ["单价八点零五元", ["8.05"]],
+    ["提升一点零五倍", ["1.05倍"]],
+    ["利率三点零五%", ["3.05%"]],
+    ["负三点零五", ["-3.05"]],
+    ["零点零零一", ["0.001"]],
+    ["三点零五六", ["3.056"]],
+    ["三点零五万", ["30500"]],
+    ["八点零五", ["8.05"]],
+    ["8点30", ["8", "30"]],
+    ["8点15元", ["8", "15"]],
+    ["一点半小时", ["1"]],
+  ];
+  for (const [input, expected] of decimalCases) {
+    assert.deepEqual(canonicalizeSpeechForCalibration(input).numbers, expected, `中文小数/歧义无分表达不应误作时刻: ${input}`);
+  }
+  // 校准对照：中文小数与阿拉伯小数完全等价（零误报），且不截断连续尾数
+  const decScript = "误差0.05毫米，单价8.05元，提升1.05倍，利率3.05%，系数3.056。";
+  const decTiming = synthesizeAsrTiming([
+    { tokens: ["误差", "零点零五", "毫米", "单价", "八点零五", "元", "提升", "一点零五", "倍", "利率", "三点零五", "%", "系数", "三点零五六"], startMs: 100, stepMs: 200 },
+  ]);
+  const decRes = calibratePaidSpeechSubtitles(decTiming, Math.max(4000, (decTiming.ends.at(-1) ?? 0) + 400), decScript);
+  assert.equal(decRes.calibrated, true);
+  assert.equal(decRes.reviewNotice, undefined, "零点零五毫米/八点零五元/一点零五倍/三点零五%/三点零五六 与阿拉伯小数应等价零误报");
+
+  // 6) G3 回归：无“分”纯中文 11..59（含“十”非单独“十”）与上游 ASR 一致识别为时刻；歧义无“分”的 八点零五/8点30/八点十 及后接单位/尾数不误作时刻
+  assert.deepEqual(canonicalizeSpeechForCalibration("第一趟车八点三十发车").numbers, ["1", "08:30"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("我们九点二十五出发").numbers, ["09:25"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("八点十五见").numbers, ["08:15"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("八点十一开播").numbers, ["08:11"]);
+  assert.deepEqual(canonicalizeSpeechForCalibration("八点十").numbers, ["8", "10"], "无分单独“十”不强认时刻");
+  assert.ok(!canonicalizeSpeechForCalibration("三点二十五元").numbers.includes("03:25"), "后接金额不误作时刻");
+  assert.ok(!canonicalizeSpeechForCalibration("三点二十五%").numbers.includes("03:25"), "后接百分比不误作时刻");
+  assert.ok(!canonicalizeSpeechForCalibration("三点二十五倍").numbers.includes("03:25"), "后接倍数不误作时刻");
+  assert.ok(!canonicalizeSpeechForCalibration("三点十二毫米").numbers.includes("03:12"), "后接数量单位不误作时刻");
+  assert.ok(!canonicalizeSpeechForCalibration("八点三十分钟").numbers.includes("08:30"), "后接分钟不误作时刻");
+  assert.ok(!canonicalizeSpeechForCalibration("八点二十五万").numbers.includes("08:25"), "后接量级万不误作时刻");
+
+  const g3Script = "第一趟车08:30发车，我们09:25出发，08:15见。";
+  const g3Timing = synthesizeAsrTiming([
+    { tokens: ["第一趟车", "八点三十", "发车", "我们", "九点二十五", "出发", "八点十五", "见"], startMs: 100, stepMs: 220 },
+  ]);
+  const g3Res = calibratePaidSpeechSubtitles(g3Timing, Math.max(4000, (g3Timing.ends.at(-1) ?? 0) + 400), g3Script);
+  assert.equal(g3Res.calibrated, true);
+  assert.equal(g3Res.reviewNotice, undefined, "八点三十↔08:30、九点二十五↔09:25、八点十五↔08:15 应无告警对齐");
+
+  // 错误时刻仍能识别（原稿 09:25，转写 九点三十五 -> 必须显式标示数字冲突提示）
+  const g3WrongTiming = synthesizeAsrTiming([
+    { tokens: ["第一趟车", "八点三十", "发车", "我们", "九点三十五", "出发", "八点十五", "见"], startMs: 100, stepMs: 220 },
+  ]);
+  const g3WrongRes = calibratePaidSpeechSubtitles(g3WrongTiming, Math.max(4000, (g3WrongTiming.ends.at(-1) ?? 0) + 400), g3Script);
+  assert.ok(g3WrongRes.reviewNotice, "错误时刻 九点三十五 对 09:25 必须显式报冲突");
+  assert.match(g3WrongRes.reviewNotice!, /九点三十五|09:25/);
+});

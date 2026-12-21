@@ -12,6 +12,7 @@ import { nextSeq } from "../src/server/agent/conversation-store.js";
 import { EditService } from "../src/server/agent/edit-service.js";
 import { EventHub } from "../src/server/agent/event-log.js";
 import { probeVideoFile } from "../src/server/agent/media-probe.js";
+import { ASR_CACHE_VERSION, asrCacheKey } from "../src/server/agent/subtitle-service.js";
 import { digestOf } from "../src/server/agent/util.js";
 import { seedConfirmedWork } from "./helpers/creative-work-fixture.js";
 import { buildLocalRuntime } from "./helpers/native-render.js";
@@ -256,8 +257,8 @@ assert silent == {"words": [], "starts": [], "ends": [], "uncertainMs": []}, sil
 `, program]);
 });
 
-test("ASR-CACHE 缓存版本升至 words-vad-v6：speech 与 highlights 路径均不复用旧 words-vad-v5 记录", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "frame-asr-cache-v5-"));
+test("ASR-CACHE 缓存版本升至 words-vad-v7：speech 与 highlights 路径均不复用旧 words-vad-v5/v6 记录", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "frame-asr-cache-v7-"));
   const runtime = await buildLocalRuntime(root);
   const now = "2026-12-16T04:00:00.000Z";
   const ownerId = "editor";
@@ -331,7 +332,7 @@ test("ASR-CACHE 缓存版本升至 words-vad-v6：speech 与 highlights 路径�
         ver,
       ]);
 
-    // 预写入旧版 words-vad-v5 缓存，核验 speech 与 highlights 均不会误命中旧结果。
+    // 预写入旧版 words-vad-v5 与 words-vad-v6 缓存，核验 speech 与 highlights 均不会误命中旧结果。
     const staleTiming = JSON.stringify({
       words: [{ text: "旧缓存不该命中。", offsetMs: 100, durationMs: 1000 }],
       starts: [100],
@@ -339,6 +340,8 @@ test("ASR-CACHE 缓存版本升至 words-vad-v6：speech 与 highlights 路径�
     });
     db.prepare("INSERT INTO edit_speech VALUES(?,?,?,?)").run(ownerId, conversation.id, keyFor(clip1, "words-vad-v5"), staleTiming);
     db.prepare("INSERT INTO edit_speech VALUES(?,?,?,?)").run(ownerId, conversation.id, keyFor(clip2, "words-vad-v5"), staleTiming);
+    db.prepare("INSERT INTO edit_speech VALUES(?,?,?,?)").run(ownerId, conversation.id, keyFor(clip1, "words-vad-v6"), staleTiming);
+    db.prepare("INSERT INTO edit_speech VALUES(?,?,?,?)").run(ownerId, conversation.id, keyFor(clip2, "words-vad-v6"), staleTiming);
 
     const makeWorkAndReq = (text: string) => {
       const next = seedConfirmedWork(db, now, scope);
@@ -367,16 +370,22 @@ test("ASR-CACHE 缓存版本升至 words-vad-v6：speech 与 highlights 路径�
     });
     const r1 = await waitReady(j1.id);
     assert.equal(r1.state, "ready", r1.stage);
-    assert.equal(r1.cacheHits, 0, "speech 路径不得命中旧 words-vad-v5 缓存");
+    assert.equal(r1.cacheHits, 0, "speech 路径不得命中旧 words-vad-v5/v6 缓存");
     assert.equal(transcribeCalls, 1);
     assert.ok(r1.decision!.items.some(item => item.label.includes("新版识音结果")));
 
-    const v6Row1 = db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?")
-      .pluck()
-      .get(ownerId, conversation.id, keyFor(clip1, "words-vad-v6")) as string | undefined;
-    assert.ok(v6Row1?.includes("新版识音结果"), "新识别结果必须落入 words-vad-v6 缓存键");
+    assert.equal(ASR_CACHE_VERSION, "words-vad-v7");
+    assert.equal(asrCacheKey(clip1.digest, clip1.audioLeadMs), keyFor(clip1, "words-vad-v7"));
+    assert.notEqual(asrCacheKey(clip1.digest, clip1.audioLeadMs), keyFor(clip1, "words-vad-v6"));
+    assert.notEqual(asrCacheKey(clip1.digest, clip1.audioLeadMs), keyFor(clip1, "words-vad-v5"));
+    assert.notEqual(asrCacheKey(clip1.digest, 0), asrCacheKey(clip1.digest, 120));
 
-    // highlights 双段对白路径：clip1 应命中刚写入的 words-vad-v6 缓存，clip2 应跳过旧 v5 缓存并写入 v6。
+    const v7Row1 = db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?")
+      .pluck()
+      .get(ownerId, conversation.id, asrCacheKey(clip1.digest, clip1.audioLeadMs)) as string | undefined;
+    assert.ok(v7Row1?.includes("新版识音结果"), "新识别结果必须落入共享 words-vad-v7 缓存键");
+
+    // highlights 双段对白路径：clip1 应命中刚写入的 words-vad-v7 缓存，clip2 应跳过旧 v5/v6 缓存并写入 v7。
     const wHighlights = makeWorkAndReq("两段同场戏保留完整对白和接话");
     const j2 = edits.suggest(scope, wHighlights.requestId, {
       action: "suggest",
@@ -388,16 +397,237 @@ test("ASR-CACHE 缓存版本升至 words-vad-v6：speech 与 highlights 路径�
     });
     const r2 = await waitReady(j2.id);
     assert.equal(r2.state, "ready", r2.stage);
-    assert.equal(r2.cacheHits, 1, "highlights 对白路径应对 clip1 命中 words-vad-v6，对 clip2 跳过旧 words-vad-v5");
+    assert.equal(r2.cacheHits, 1, "highlights 对白路径应对 clip1 命中 words-vad-v7，对 clip2 跳过旧 words-vad-v5/v6");
     assert.equal(transcribeCalls, 2);
     assert.ok(r2.decision!.items.some(item => item.dialogue?.includes("新版识音结果")));
-    const v6Row2 = db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?")
+    const v7Row2 = db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?")
       .pluck()
-      .get(ownerId, conversation.id, keyFor(clip2, "words-vad-v6")) as string | undefined;
-    assert.ok(v6Row2?.includes("新版识音结果"), "highlights 路径新识别结果必须落入 words-vad-v6 缓存键");
+      .get(ownerId, conversation.id, asrCacheKey(clip2.digest, clip2.audioLeadMs)) as string | undefined;
+    assert.ok(v7Row2?.includes("新版识音结果"), "highlights 路径新识别结果必须落入共享 words-vad-v7 缓存键");
   } finally {
     await edits.close();
     await runtime.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("ASR-ZH-NUM 中文歧义数字局部二次复查：仅唯一匹配且有时间与相邻证据时改该处，保护数量小数单位、确认小数、非中文及不匹配标疑点", () => {
+  const program = fileURLToPath(new URL("../../../scripts/frame-transcribe.py", import.meta.url));
+  execFileSync("python3", ["-I", "-B", "-c", `
+import io
+import runpy
+import struct
+import subprocess
+import sys
+from types import SimpleNamespace
+
+class FakeArray:
+    def __init__(self, data):
+        self.data = list(data)
+    def __len__(self):
+        return len(self.data)
+    def __getitem__(self, item):
+        return FakeArray(self.data[item])
+    def astype(self, _):
+        return self
+    def __truediv__(self, denom):
+        return FakeArray([x / denom for x in self.data])
+
+class FakeNumpy:
+    float32 = float
+    def frombuffer(self, buf, dtype="<i2"):
+        return FakeArray([0] * (len(buf) // 2))
+
+sys.modules["numpy"] = FakeNumpy()
+
+fake_vocab = {
+    "<|0.00|>": 50364,
+    "<|zh|>": 50260,
+    "8": 23,
+    "8.": 901,
+    "5": 20,
+    "25": 1495,
+    "八": 3001,
+    "点": 3002,
+    "半": 3003,
+}
+
+scenario = {"pass1": [], "pass2": [], "lang": "zh", "calls": []}
+
+class FakeModel:
+    def __init__(self, *a, **k):
+        self.hf_tokenizer = SimpleNamespace(get_vocab=lambda: fake_vocab)
+    def transcribe(self, samples, **options):
+        scenario["calls"].append((len(samples), options))
+        if options.get("suppress_tokens") is not None:
+            return iter([SimpleNamespace(avg_logprob=-0.2, words=scenario["pass2"])]), SimpleNamespace(language="zh", duration_after_vad=1.5)
+        if options["language"] is None and scenario["lang"] == "zh":
+            return iter(()), SimpleNamespace(language=scenario["lang"], duration_after_vad=5.0)
+        return iter([SimpleNamespace(avg_logprob=-0.2, words=scenario["pass1"])]), SimpleNamespace(language=scenario["lang"], duration_after_vad=5.0)
+
+sys.modules["faster_whisper"] = SimpleNamespace(WhisperModel=FakeModel)
+ns = runpy.run_path(sys.argv[1])
+ns["recognize"].__globals__["speech_edges"] = lambda pcm: ([], [])
+
+def run_case(total_sec, pass1_words, pass2_words, lang="zh"):
+    scenario["pass1"] = [SimpleNamespace(**w) for w in pass1_words]
+    scenario["pass2"] = [SimpleNamespace(**w) for w in pass2_words]
+    scenario["lang"] = lang
+    scenario["calls"] = []
+    raw = b"\\x00\\x00" * (total_sec * 16000)
+    class FakeProc:
+        def __init__(self, *a, **k): self.stdout = io.BytesIO(raw)
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def wait(self): return 0
+        def poll(self): return 0
+        def kill(self): pass
+    subprocess.Popen = FakeProc
+    res = ns["recognize"]("model", "case.wav")
+    return res, scenario["calls"]
+
+# 1) 正例：局部窗二次解码证实“八点半”（含繁体归一化），仅替换 8.5 处，其余词与时轴严格保留；digit_suppress 保留 <|...|>, 禁用数字 token
+res1, calls1 = run_case(
+    6,
+    [
+        dict(word="第一", start=0.0, end=0.24, probability=0.9),
+        dict(word="车", start=0.50, end=0.76, probability=0.9),
+        dict(word="8.", start=0.76, end=0.96, probability=0.84),
+        dict(word="5", start=1.22, end=1.40, probability=0.70),
+        dict(word="发", start=1.40, end=1.70, probability=0.9),
+        dict(word="25", start=2.90, end=3.28, probability=0.97),
+        dict(word="元,", start=3.28, end=3.70, probability=0.83),
+    ],
+    [
+        # 局部窗起点 760-600=160ms，故 0.34..0.60 => 500..760ms
+        dict(word="車", start=0.34, end=0.60, probability=0.93),
+        dict(word="八", start=0.60, end=0.80, probability=0.14),
+        dict(word="點", start=0.80, end=1.04, probability=0.93),
+        dict(word="半", start=1.04, end=1.28, probability=0.98),
+        dict(word="發", start=1.28, end=1.54, probability=0.99),
+    ],
+)
+assert [w["text"] for w in res1["words"]] == ["第一", "车", "八", "点", "半", "发", "25", "元,"], res1["words"]
+assert [w["offsetMs"] for w in res1["words"]] == [0, 500, 760, 960, 1200, 1400, 2900, 3280], res1["words"]
+assert res1["words"][4]["offsetMs"] + res1["words"][4]["durationMs"] <= res1["words"][5]["offsetMs"]
+p2_calls = [c for c in calls1 if c[1].get("suppress_tokens") is not None]
+assert len(p2_calls) == 1, calls1
+assert p2_calls[0][1]["language"] == "zh" and p2_calls[0][1]["initial_prompt"] is None
+sup = set(p2_calls[0][1]["suppress_tokens"])
+assert {-1, 23, 901, 20, 1495}.issubset(sup)
+assert 50364 not in sup and 50260 not in sup and 3001 not in sup
+
+# 2) 负例：数量/小数单位（8.5元、3.5%、8.5公里、8.5小时）不触发二次解码，原样保留
+res2, calls2 = run_case(
+    6,
+    [
+        dict(word="单", start=0.0, end=0.10, probability=0.9),
+        dict(word="价", start=0.10, end=0.36, probability=0.9),
+        dict(word="8.", start=0.36, end=0.60, probability=0.95),
+        dict(word="5", start=0.78, end=1.04, probability=0.99),
+        dict(word="元", start=1.04, end=1.38, probability=0.92),
+        dict(word="3.", start=2.00, end=2.20, probability=0.95),
+        dict(word="5", start=2.30, end=2.50, probability=0.99),
+        dict(word="%", start=2.50, end=2.70, probability=0.90),
+        dict(word="8.", start=3.20, end=3.40, probability=0.95),
+        dict(word="5", start=3.50, end=3.70, probability=0.99),
+        dict(word="公", start=3.70, end=3.90, probability=0.95),
+        dict(word="里", start=3.90, end=4.10, probability=0.95),
+    ],
+    [],
+)
+assert [w["text"] for w in res2["words"]] == ["单", "价", "8.", "5", "元", "3.", "5", "%", "8.", "5", "公", "里"]
+assert not any(c[1].get("suppress_tokens") is not None for c in calls2), "明确数量/小数单位不应触发二次解码"
+
+# 3) 负例：无单位但二次解码证实为口语小数“八点五” -> 保留 8.5 且不误标疑点
+res3, calls3 = run_case(
+    4,
+    [
+        dict(word="这", start=0.40, end=0.60, probability=0.95),
+        dict(word="个", start=0.60, end=0.80, probability=0.95),
+        dict(word="8.", start=0.80, end=1.00, probability=0.90),
+        dict(word="5", start=1.10, end=1.30, probability=0.95),
+        dict(word="吧", start=1.30, end=1.50, probability=0.95),
+    ],
+    [
+        dict(word="个", start=0.40, end=0.60, probability=0.95),
+        dict(word="八", start=0.60, end=0.80, probability=0.80),
+        dict(word="点", start=0.80, end=0.95, probability=0.95),
+        dict(word="五", start=0.95, end=1.10, probability=0.98),
+        dict(word="吧", start=1.10, end=1.30, probability=0.95),
+    ],
+)
+assert [w["text"] for w in res3["words"]] == ["这", "个", "8.", "5", "吧"]
+assert 800 not in res3["uncertainMs"], res3["uncertainMs"]
+
+# 4) 负例：二次解码失锚或与原数不符（如错听为“九点半”/低概率）-> 保留原声 8.5 并标 uncertainMs
+res4, _ = run_case(
+    4,
+    [
+        dict(word="车", start=0.50, end=0.76, probability=0.90),
+        dict(word="8.", start=0.76, end=0.96, probability=0.84),
+        dict(word="5", start=1.22, end=1.40, probability=0.70),
+        dict(word="发", start=1.40, end=1.70, probability=0.90),
+    ],
+    [
+        dict(word="车", start=0.34, end=0.60, probability=0.90),
+        dict(word="九", start=0.60, end=0.80, probability=0.90),
+        dict(word="点", start=0.80, end=1.04, probability=0.90),
+        dict(word="半", start=1.04, end=1.24, probability=0.90),
+        dict(word="发", start=1.24, end=1.54, probability=0.90),
+    ],
+)
+assert [w["text"] for w in res4["words"]] == ["车", "8.", "5", "发"]
+assert 760 in res4["uncertainMs"], res4["uncertainMs"]
+
+# 5) 负例：前后均无可用相邻锚点（孤立 8.5）即使二次解码高置信输出“八点半”，也只标疑点、绝不自动改为时刻
+res_iso, calls_iso = run_case(
+    3,
+    [
+        dict(word="8.", start=0.76, end=0.96, probability=0.88),
+        dict(word="5", start=1.18, end=1.40, probability=0.85),
+    ],
+    [
+        dict(word="八", start=0.60, end=0.80, probability=0.95),
+        dict(word="点", start=0.80, end=1.04, probability=0.98),
+        dict(word="半", start=1.04, end=1.24, probability=0.99),
+    ],
+)
+assert [w["text"] for w in res_iso["words"]] == ["8.", "5"], res_iso["words"]
+assert 760 in res_iso["uncertainMs"], res_iso["uncertainMs"]
+assert any(c[1].get("suppress_tokens") is not None for c in calls_iso)
+
+# 6) 负例：单侧锚点且位于段末（无后词）时，替换词仍严格不越出原段 [span_start, span_end] 边界
+res_tail, _ = run_case(
+    3,
+    [
+        dict(word="车", start=0.50, end=0.76, probability=0.95),
+        dict(word="8.", start=0.76, end=0.96, probability=0.84),
+        dict(word="5。", start=1.20, end=1.40, probability=0.82),
+    ],
+    [
+        dict(word="车", start=0.34, end=0.60, probability=0.95),
+        dict(word="八", start=0.54, end=0.78, probability=0.60),
+        dict(word="点", start=0.78, end=1.02, probability=0.95),
+        dict(word="半", start=1.02, end=1.34, probability=0.97),
+    ],
+)
+assert [w["text"] for w in res_tail["words"]] == ["车", "八", "点", "半。"], res_tail["words"]
+assert res_tail["words"][1]["offsetMs"] >= 760, res_tail["words"]
+assert res_tail["words"][3]["offsetMs"] + res_tail["words"][3]["durationMs"] <= 1400, res_tail["words"]
+
+# 7) 负例：非中文语种绝不触发中文歧义数字复查
+res5, calls5 = run_case(
+    3,
+    [
+        dict(word="at", start=0.40, end=0.60, probability=0.95),
+        dict(word="8.5", start=0.60, end=1.00, probability=0.95),
+        dict(word="sharp", start=1.00, end=1.40, probability=0.95),
+    ],
+    [],
+    lang="en",
+)
+assert [w["text"] for w in res5["words"]] == ["at", "8.5", "sharp"]
+assert not any(c[1].get("suppress_tokens") is not None for c in calls5)
+`, program]);
 });

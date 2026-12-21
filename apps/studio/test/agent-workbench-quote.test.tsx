@@ -4,6 +4,14 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import {
+  EMPTY_DRAFT_TARGET,
+  evaluateComposerBind,
+  isConflictSnapshotCurrent,
+  proposalReplyBind,
+  stageComposeBind,
+  stageTargetBind,
+} from "../src/client/agent/composer-bind.js";
+import {
   applyPausedAnchorQuoteToDraft,
   resolvePausedAnchorChipState,
   resolvePausedAnchorOnSend,
@@ -11,7 +19,7 @@ import {
   upsertPausedReferenceInText,
   type PlaybackAnchor,
 } from "../src/client/agent/work-workbench-model.js";
-import { saveReadingView } from "../src/client/agent/workspace-state.js";
+import { saveComposerDraft, saveReadingView } from "../src/client/agent/workspace-state.js";
 import type {
   ArtifactHead,
   ArtifactRevision,
@@ -19,6 +27,7 @@ import type {
   Conversation,
   Message,
   MessageInput,
+  Proposal,
   Run,
   RunSegment,
   Snapshot,
@@ -147,8 +156,11 @@ function installWorkbench(options: {
   runs?: Run[];
   revisions?: Record<string, ArtifactRevision>;
   messages?: Message[];
+  proposals?: Proposal[];
+  skills?: Bootstrap["skills"];
 } = {}) {
   const conversation: Conversation = { id: "conv-quote", title: "暂停引用回归", revision: 1, updatedAt: "2026-01-01T00:00:00.000Z" };
+  const bootstrap: Bootstrap = { ...BOOTSTRAP, skills: options.skills ?? BOOTSTRAP.skills };
   const snapshot: Snapshot = {
     conversation,
     eventCursor: "cursor-quote",
@@ -156,7 +168,7 @@ function installWorkbench(options: {
     artifacts: { items: options.artifacts ?? [], nextCursor: null, watermark: "wm-1" },
     runs: { items: options.runs ?? [], nextCursor: null, watermark: "wm-1" },
     activeRequestId: null,
-    proposals: { items: [], nextCursor: null, watermark: "wm-1" },
+    proposals: { items: options.proposals ?? [], nextCursor: null, watermark: "wm-1" },
     works: options.works ?? [],
     worksNextCursor: null,
     materialBatches: [],
@@ -172,7 +184,7 @@ function installWorkbench(options: {
       if (!result) throw new Error(`未模拟请求：${call.method} ${url}`);
       return new Response(JSON.stringify(result.body), { status: result.status, headers: { "content-type": "application/json" } });
     };
-    if (call.method === "GET" && url.endsWith("/api/agent/v1/bootstrap")) return respond({ status: 200, body: BOOTSTRAP });
+    if (call.method === "GET" && url.endsWith("/api/agent/v1/bootstrap")) return respond({ status: 200, body: bootstrap });
     if (call.method === "GET" && url.endsWith("/api/agent/v1/settings/model-connections")) return respond({ status: 200, body: { revision: 0, connections: [], modelStatuses: [] } });
     if (call.method === "GET" && url.endsWith("/api/agent/v1/profile")) return respond({ status: 200, body: { revision: 1, displayName: "本地用户", bio: "" } });
     if (call.method === "GET" && url.endsWith("/api/agent/v1/conversations")) return respond({ status: 200, body: { items: [conversation], nextCursor: null, watermark: "wm-1" } });
@@ -186,6 +198,11 @@ function installWorkbench(options: {
     if (call.method === "GET" && runMatch) {
       const found = snapshot.runs.items.find(item => item.id === runMatch[1]);
       return respond(found ? { status: 200, body: found } : { status: 404, body: { code: "NOT_FOUND", message: "无此制作" } });
+    }
+    const propMatch = /\/api\/agent\/v1\/proposals\/([^/]+)$/.exec(url);
+    if (call.method === "GET" && propMatch) {
+      const found = snapshot.proposals.items.find(item => item.id === propMatch[1]);
+      return respond(found ? { status: 200, body: found } : { status: 404, body: { code: "NOT_FOUND", message: "无此提案" } });
     }
     const revMatch = /\/api\/agent\/v1\/artifacts\/([^/]+)\/revisions\/([^/]+)$/.exec(url);
     if (call.method === "GET" && revMatch) {
@@ -790,5 +807,498 @@ describe("播放暂停引用与目标绑定规则", () => {
     await waitFor(() => expect(sentMessages(harness.calls)).toHaveLength(3));
     expect(sentMessages(harness.calls)[2]!.target).toBeNull();
     expect(sentMessages(harness.calls)[2]!.text).toContain("v2 · 00:06.600，历史版本");
+  });
+
+  it("真实工作台：跨目标切换有草稿时不暗换/不丢提案与Skill与作品库选材，可恢复；空草稿可切换，不显示重复局部修改或当前空闲", async () => {
+    const planRef = { kind: "artifact_revision" as const, artifactId: "art-a", revisionId: "art-a-r1", digest: "sha256:a1" };
+    const boardRef = { kind: "artifact_revision" as const, artifactId: "art-b", revisionId: "art-b-r1", digest: "sha256:b1" };
+    const revA: ArtifactRevision = {
+      artifactId: "art-a", revisionId: "art-a-r1", revisionNumber: 1, baseRevisionId: null, requestId: "req-a", runId: null,
+      digest: "sha256:a1", createdAt: "2026-01-01T00:00:00.000Z",
+      content: { format: "markdown", text: "# A方案\n开场慢镜头。", sections: [{ id: "sec-a", title: "A方案", text: "开场慢镜头。" }] },
+    };
+    const revB: ArtifactRevision = {
+      artifactId: "art-b", revisionId: "art-b-r1", revisionNumber: 1, baseRevisionId: null, requestId: "req-b", runId: null,
+      digest: "sha256:b1", createdAt: "2026-01-01T00:01:00.000Z",
+      content: { format: "markdown", text: "# B分镜\n第一镜特写。", sections: [{ id: "sec-b", title: "B分镜", text: "第一镜特写。" }] },
+    };
+    const work: Work = {
+      id: "work-1", title: "新品发布", revision: 1, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:01:00.000Z",
+      reviewGroups: [{
+        id: "grp-1", title: "方案与分镜", revision: 1, nextIntent: null,
+        items: [
+          { id: "item-a", label: "A方案", role: "content", required: true, draft: planRef, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+          { id: "item-b", label: "B分镜", role: "plan", required: true, draft: boardRef, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+        ],
+      }],
+    };
+    const proposal: Proposal = {
+      id: "prop-1",
+      conversationId: "conv-quote",
+      digest: "d".repeat(64),
+      state: "ready",
+      priceDisclosure: "预计 0.00 元（离线验证，不产生真实支出）",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+      acceptedRunId: null,
+      revision: 1,
+      acceptanceBlocker: null,
+      spec: {
+        workId: "work-1",
+        title: "制作分镜视频",
+        inputRevisions: [{ artifactId: "art-b", revisionId: "art-b-r1" }],
+        operations: [{
+          operationId: "op-1",
+          outputSlot: "voice",
+          inputs: [boardRef],
+          maxCreateAttempts: 1,
+          quotePerAttempt: { currency: "CNY", amountMinor: 0 },
+          priceKind: "bounded",
+          kind: "speech",
+          model: { providerId: "pi-faux", modelId: "faux-speech-1", connectionId: "conn-v", configurationRevisionId: "cfg-v" },
+          parameters: { voiceId: "voice-1", format: "mp3" },
+        }],
+        finalOutput: { operationId: "op-1", outputSlot: "voice" },
+        maxSpend: { currency: "CNY", amountMinor: 0 },
+      },
+    };
+    saveReadingView("conv-quote", { entry: "work", workId: "work-1", artifactId: null, revisionId: null, runId: null, batchId: null });
+    saveComposerDraft("conv-quote", {
+      text: "",
+      targetArtifactId: null,
+      targetRevisionId: null,
+      librarySelections: [{
+        label: "参考样片",
+        selection: {
+          sourceVideo: { artifactId: "ref-v", revisionId: "ref-v-r1" },
+          source: { kind: "artifact_revision", artifactId: "ref-v", revisionId: "ref-v-r1" },
+        },
+      }],
+    });
+    const harness = installWorkbench({
+      works: [work],
+      artifacts: [
+        { id: "art-a", title: "A方案", kind: "script", revisionId: "art-a-r1", revisionNumber: 1, workId: "work-1", updatedAt: "2026-01-01T00:00:00.000Z" },
+        { id: "art-b", title: "B分镜", kind: "script", revisionId: "art-b-r1", revisionNumber: 1, workId: "work-1", updatedAt: "2026-01-01T00:01:00.000Z" },
+      ],
+      proposals: [proposal],
+      skills: [{ id: "short-drama", name: "短剧节奏", description: "短剧结构" }],
+      revisions: { "art-a:art-a-r1": revA, "art-b:art-b-r1": revB },
+    });
+    renderWorkbench();
+
+    await waitFor(() => expect(document.querySelector(".agent-stage-body")).toHaveTextContent("开场慢镜头"));
+    // 无任务时不占位展示“当前空闲”，当前文稿不重复渲染无时点“局部修改”按钮
+    expect(screen.queryByText("当前空闲")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "局部修改" })).not.toBeInTheDocument();
+
+    // 1. 空草稿正常切换 A -> B -> A，无冲突拦截
+    await userEvent.click(screen.getByRole("button", { name: "↗ 在对话中改这版" }));
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("针对：新品发布 · A方案");
+    await userEvent.click(screen.getByRole("button", { name: /B分镜/ }));
+    await waitFor(() => expect(document.querySelector(".agent-stage-body")).toHaveTextContent("第一镜特写"));
+    await userEvent.click(screen.getByRole("button", { name: "↗ 在对话中改这版" }));
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("针对：新品发布 · B分镜");
+    expect(screen.queryByTestId("draft-target-conflict")).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /A方案/ }));
+    await waitFor(() => expect(document.querySelector(".agent-stage-body")).toHaveTextContent("开场慢镜头"));
+    await userEvent.click(screen.getByRole("button", { name: "↗ 在对话中改这版" }));
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("针对：新品发布 · A方案");
+
+    // 2. 在 A 方案写好聊天要求并选中 Skill，切 B 分镜再点「在对话中改这版」：绝不把 A 文字静默挂到 B
+    const skillSelect = screen.getByRole<HTMLSelectElement>("combobox", { name: "指定 Skill" });
+    await userEvent.selectOptions(skillSelect, "short-drama");
+    const composer = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "消息输入" });
+    await userEvent.type(composer, "A方案开场节奏加快两秒");
+
+    await userEvent.click(screen.getByRole("button", { name: /B分镜/ }));
+    await waitFor(() => expect(document.querySelector(".agent-stage-body")).toHaveTextContent("第一镜特写"));
+    await userEvent.click(screen.getByRole("button", { name: "↗ 在对话中改这版" }));
+
+    const conflict = await screen.findByTestId("draft-target-conflict");
+    expect(conflict).toHaveTextContent("新品发布 · A方案");
+    expect(conflict).toHaveTextContent("新品发布 · B分镜");
+    // 冲突提示只有两个明确按钮，不放同义关闭按钮
+    expect(within(conflict).getAllByRole("button")).toHaveLength(2);
+    expect(composer.value).toBe("A方案开场节奏加快两秒");
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("针对：新品发布 · A方案");
+    expect(skillSelect.value).toBe("short-drama");
+    expect(screen.getByText(/作品库 · 参考样片/)).toBeInTheDocument();
+
+    // 用户继续编辑草稿后，过期冲突提示立刻失效收起，旧替换动作不能覆盖新编辑内容
+    await userEvent.type(composer, "再补镜头");
+    expect(screen.queryByTestId("draft-target-conflict")).not.toBeInTheDocument();
+    expect(composer.value).toBe("A方案开场节奏加快两秒再补镜头");
+    await userEvent.click(screen.getByRole("button", { name: "↗ 在对话中改这版" }));
+    const conflictAgain = await screen.findByTestId("draft-target-conflict");
+
+    // 保留当前草稿：恢复干净，原草稿/目标/Skill/选材毫发无损
+    await userEvent.click(within(conflictAgain).getByRole("button", { name: "保留当前草稿" }));
+    expect(screen.queryByTestId("draft-target-conflict")).not.toBeInTheDocument();
+    expect(composer.value).toBe("A方案开场节奏加快两秒再补镜头");
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("针对：新品发布 · A方案");
+    expect(skillSelect.value).toBe("short-drama");
+
+    // 3. 此时点提案「回复这份提案」：同样拦下冲突，不误清 A 草稿和 Skill
+    await userEvent.click(document.querySelector<HTMLElement>(".agent-proposals-list > summary")!);
+    await userEvent.click(screen.getByRole("button", { name: "回复这份提案" }));
+    expect(await screen.findByTestId("draft-target-conflict")).toHaveTextContent("提案《制作分镜视频》");
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("针对：新品发布 · A方案");
+    expect(skillSelect.value).toBe("short-drama");
+
+    // 4. 在 B 分镜确认「切换并替换草稿」：清空 A 的文字并切到 B，保留 Skill 与作品库选材且零 POST
+    await userEvent.click(screen.getByRole("button", { name: "↗ 在对话中改这版" }));
+    await userEvent.click(within(await screen.findByTestId("draft-target-conflict")).getByRole("button", { name: "切换并替换草稿" }));
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("针对：新品发布 · B分镜");
+    expect(composer.value).toBe("");
+    expect(skillSelect.value).toBe("short-drama");
+    expect(screen.getByText(/作品库 · 参考样片/)).toBeInTheDocument();
+
+    // 5. 桌面折叠对话（聚焦审片）时点「回复这份提案」：展开对话并聚焦输入框；写「确认制作」后同提案 id 换 digest（新报价）再点回复必须冲突
+    await userEvent.click(screen.getByRole("button", { name: "展开作品区" }));
+    expect(document.querySelector(".agent-root")).toHaveClass("review-focused");
+    await userEvent.click(screen.getByRole("button", { name: "回复这份提案" }));
+    expect(document.querySelector(".agent-root")).not.toHaveClass("review-focused");
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("回复《制作分镜视频》");
+    await waitFor(() => expect(composer).toHaveFocus());
+    await userEvent.type(composer, "确认制作");
+    const updatedProposal: Proposal = { ...proposal, digest: "e".repeat(64) };
+    harness.snapshot.proposals.items = [updatedProposal];
+    FakeEventSource.instances[FakeEventSource.instances.length - 1]!.emit("business", {
+      kind: "proposal.changed",
+      entityId: proposal.id,
+      cursor: "cursor-prop-rebound",
+    });
+    await waitFor(() => expect(harness.calls.some(call => call.url.endsWith(`/proposals/${proposal.id}`))).toBe(true));
+    await userEvent.click(screen.getByRole("button", { name: "回复这份提案" }));
+    expect(await screen.findByTestId("draft-target-conflict")).toHaveTextContent("提案《制作分镜视频》");
+    expect(composer.value).toBe("确认制作");
+    // 纯函数与草稿快照校验：同提案换 digest 必冲突、用户亲手写「请恢复…」不被当成预填模板、编辑后快照失效
+    expect(evaluateComposerBind({
+      draft: { ...EMPTY_DRAFT_TARGET, text: "确认制作", proposalId: proposal.id, proposalDigest: proposal.digest },
+      draftId: "conv-quote",
+      bind: proposalReplyBind(updatedProposal),
+      prefillFact: null,
+    })).toEqual({ outcome: "conflict" });
+    expect(evaluateComposerBind({
+      draft: { ...EMPTY_DRAFT_TARGET, text: "请恢复「新品发布 · 主成片」v1 作为新草稿。", targetArtifactId: "art-a", targetRevisionId: "art-a-r1", targetWorkId: "work-1" },
+      draftId: "conv-quote",
+      bind: stageTargetBind({ artifactId: "art-b", revisionId: "art-b-r1", workId: "work-1" }),
+      prefillFact: null,
+    })).toEqual({ outcome: "conflict" });
+    expect(evaluateComposerBind({
+      draft: { ...EMPTY_DRAFT_TARGET, text: "局部修改「A」：", targetArtifactId: "art-a", targetRevisionId: "art-a-r1", targetWorkId: "work-1", targetLabel: "A" },
+      draftId: "conv-quote",
+      bind: stageComposeBind({ text: "局部修改「B」：", target: { artifactId: "art-b", revisionId: "art-b-r1", workId: "work-1" }, targetLabel: "B", targetTimeSec: null }),
+      prefillFact: { draftId: "conv-quote", text: "局部修改「A」：" },
+    }).outcome).toBe("apply");
+    expect(isConflictSnapshotCurrent(
+      { draftId: "conv-quote", text: "原草稿", draftSendId: "cmd-1" },
+      "conv-quote",
+      { text: "新编辑草稿", draftSendId: "cmd-2" },
+    )).toBe(false);
+    // 点 B 分镜改这版也不误清提案引用
+    await userEvent.click(screen.getByRole("button", { name: "↗ 在对话中改这版" }));
+    expect(await screen.findByTestId("draft-target-conflict")).toHaveTextContent("提案《制作分镜视频》");
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("回复《制作分镜视频》");
+    expect(composer.value).toBe("确认制作");
+    expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(0);
+  });
+
+  it("真实工作台：单产物入口沿用 artifact.workId 与带意见到对话，同作品跨入口不误报冲突，独立产物保持 workId 为 null", async () => {
+    const workArtRev: ArtifactRevision = {
+      artifactId: "art-w", revisionId: "art-w-r1", revisionNumber: 1, baseRevisionId: null, requestId: "req-w", runId: null,
+      digest: "sha256:w1", createdAt: "2026-01-01T00:00:00.000Z",
+      content: { format: "markdown", text: "# 作品提示词\n画面偏暖。", sections: [{ id: "sec-w", title: "作品提示词", text: "画面偏暖。" }] },
+    };
+    const standaloneRev: ArtifactRevision = {
+      artifactId: "art-ind", revisionId: "art-ind-r1", revisionNumber: 1, baseRevisionId: null, requestId: "req-i", runId: null,
+      digest: "sha256:i1", createdAt: "2026-01-01T00:01:00.000Z",
+      content: { format: "markdown", text: "# 独立脚本\n轻松口吻。", sections: [{ id: "sec-i", title: "独立脚本", text: "轻松口吻。" }] },
+    };
+    const work: Work = {
+      id: "work-1", title: "新品发布", revision: 1, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:01:00.000Z",
+      reviewGroups: [],
+    };
+    const refMsg: Message = {
+      id: "msg-ref",
+      requestId: "req-i",
+      role: "assistant",
+      text: "已生成两份文稿。",
+      state: "completed",
+      revision: 1,
+      target: null,
+      createdAt: "2026-01-01T00:01:00.000Z",
+      createdSequence: 1,
+      references: {
+        artifacts: [
+          { artifactId: "art-w", revisionId: "art-w-r1" },
+          { artifactId: "art-ind", revisionId: "art-ind-r1" },
+        ],
+        proposalIds: [],
+        runIds: [],
+        materialBatchIds: [],
+      },
+      kind: "chat",
+      feedback: null,
+      librarySelections: [],
+    };
+    saveReadingView("conv-quote", { entry: "artifact", workId: null, artifactId: "art-w", revisionId: "art-w-r1", runId: null, batchId: null });
+    // 模拟从舞台已绑定同一作品产物（带真实 workId: "work-1"）并写好草稿
+    saveComposerDraft("conv-quote", {
+      text: "先把开头改短",
+      targetArtifactId: "art-w",
+      targetRevisionId: "art-w-r1",
+      targetWorkId: "work-1",
+    });
+    const harness = installWorkbench({
+      works: [work],
+      artifacts: [
+        { id: "art-w", title: "作品提示词", kind: "prompt", revisionId: "art-w-r1", revisionNumber: 1, workId: "work-1", updatedAt: "2026-01-01T00:00:00.000Z" },
+        { id: "art-ind", title: "独立脚本", kind: "script", revisionId: "art-ind-r1", revisionNumber: 1, workId: null, updatedAt: "2026-01-01T00:01:00.000Z" },
+      ],
+      messages: [refMsg],
+      revisions: { "art-w:art-w-r1": workArtRev, "art-ind:art-ind-r1": standaloneRev },
+    });
+    renderWorkbench();
+
+    await userEvent.click(await screen.findByRole("button", { name: "作品提示词" }));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2, name: "作品提示词" })).toBeVisible());
+    const composer = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "消息输入" });
+    expect(composer.value).toBe("先把开头改短");
+
+    // 1. 同一作品产物从单产物页点「提意见」：workId 对齐 work-1，不误报冲突、不丢原草稿
+    await userEvent.click(screen.getByRole("button", { name: "提意见" }));
+    expect(screen.queryByTestId("draft-target-conflict")).not.toBeInTheDocument();
+    expect(composer.value).toBe("先把开头改短");
+    expect(composer).toHaveFocus();
+
+    // 2. 在底部只记录区写意见后，顶部入口显式切换为「带意见到对话」，带入同稿意见且保留原意见、幂等不重复、不自动发
+    await userEvent.click(screen.getByRole("button", { name: "只记录意见" }));
+    const opinionBox = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "意见" });
+    await userEvent.type(opinionBox, "补一句结尾金句");
+    expect(screen.getByText(/仅记录，不会改稿/)).toBeInTheDocument();
+    const carryBtn = screen.getByRole("button", { name: "带意见到对话" });
+    await userEvent.click(carryBtn);
+    expect(screen.queryByTestId("draft-target-conflict")).not.toBeInTheDocument();
+    expect(composer.value).toBe("先把开头改短\n补一句结尾金句");
+    expect(opinionBox.value).toBe("补一句结尾金句");
+    expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(0);
+    await userEvent.click(carryBtn);
+    expect(composer.value).toBe("先把开头改短\n补一句结尾金句");
+
+    await userEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(sentMessages(harness.calls)).toHaveLength(1));
+    expect(sentMessages(harness.calls)[0]!.target).toEqual({
+      artifactId: "art-w",
+      revisionId: "art-w-r1",
+      workId: "work-1",
+    });
+
+    // 3. 切到独立无作品产物：沿用同一入口带意见到对话，target.workId 仍为 null
+    await userEvent.click(screen.getAllByRole("button", { name: /独立脚本/ })[0]!);
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2, name: "独立脚本" })).toBeVisible());
+    const standaloneOpinion = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "意见" });
+    await userEvent.type(standaloneOpinion, "口吻再轻松些");
+    await userEvent.click(screen.getByRole("button", { name: "带意见到对话" }));
+    expect(composer.value).toBe("口吻再轻松些");
+    expect(standaloneOpinion.value).toBe("口吻再轻松些");
+    await userEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(sentMessages(harness.calls)).toHaveLength(2));
+    expect(sentMessages(harness.calls)[1]!.target).toEqual({
+      artifactId: "art-ind",
+      revisionId: "art-ind-r1",
+      workId: null,
+    });
+  });
+
+  it("真实工作台：意见区区分仅记录与要修改，带意见到对话携带修订片段并保留意见、不重抄/不覆盖/不自动发，旧稿只读与忙碌受控", async () => {
+    const rev1Ref = { kind: "artifact_revision" as const, artifactId: "m1", revisionId: "m1-r1", digest: "sha256:r1" };
+    const rev2Ref = { kind: "artifact_revision" as const, artifactId: "m1", revisionId: "m1-r2", digest: "sha256:r2" };
+    const scriptRef = { kind: "artifact_revision" as const, artifactId: "s1", revisionId: "s1-r1", digest: "sha256:s1" };
+    const rev1: ArtifactRevision = {
+      artifactId: "m1", revisionId: "m1-r1", revisionNumber: 1, baseRevisionId: null, requestId: "req-1", runId: null,
+      digest: "sha256:r1", createdAt: "2026-01-01T00:00:00.000Z",
+      content: { format: "media", blobId: "blob-v1", mimeType: "video/mp4", durationMs: 14000 },
+    };
+    const rev2: ArtifactRevision = {
+      artifactId: "m1", revisionId: "m1-r2", revisionNumber: 2, baseRevisionId: "m1-r1", requestId: "req-2", runId: "run-v2",
+      digest: "sha256:r2", createdAt: "2026-01-01T00:01:00.000Z",
+      content: { format: "media", blobId: "blob-v2", mimeType: "video/mp4", durationMs: 15000 },
+    };
+    const scriptRev: ArtifactRevision = {
+      artifactId: "s1", revisionId: "s1-r1", revisionNumber: 1, baseRevisionId: null, requestId: "req-s", runId: null,
+      digest: "sha256:s1", createdAt: "2026-01-01T00:00:00.000Z",
+      content: { format: "markdown", text: "# 忙碌脚本\n待制作中。", sections: [{ id: "sec-1", title: "忙碌脚本", text: "待制作中。" }] },
+    };
+    const busyRun = makeRun({
+      id: "run-busy",
+      state: "running",
+      inputRevisions: [{ artifactId: "s1", revisionId: "s1-r1" }],
+      outputRevisions: [],
+      segments: [],
+    });
+    const work: Work = {
+      id: "work-1", title: "新品发布", revision: 2, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:01:00.000Z",
+      reviewGroups: [{
+        id: "grp-1", title: "成片审阅", revision: 1, nextIntent: null,
+        items: [
+          { id: "item-v", label: "主成片", role: "video", required: true, draft: rev2Ref, approved: rev1Ref, finalizedSource: null, confirmationId: null, approvedAt: null },
+          { id: "item-s", label: "忙碌脚本", role: "content", required: true, draft: scriptRef, approved: null, finalizedSource: null, confirmationId: null, approvedAt: null },
+        ],
+      }],
+    };
+    saveReadingView("conv-quote", { entry: "work", workId: "work-1", artifactId: null, revisionId: null, runId: null, batchId: null });
+    const harness = installWorkbench({
+      works: [work],
+      artifacts: [
+        { id: "m1", title: "主成片", kind: "video", revisionId: "m1-r2", revisionNumber: 2, workId: "work-1", updatedAt: "2026-01-01T00:01:00.000Z" },
+        { id: "s1", title: "忙碌脚本", kind: "script", revisionId: "s1-r1", revisionNumber: 1, workId: "work-1", updatedAt: "2026-01-01T00:00:00.000Z" },
+      ],
+      runs: [makeRun(), busyRun],
+      revisions: { "m1:m1-r1": rev1, "m1:m1-r2": rev2, "s1:s1-r1": scriptRev },
+    });
+    renderWorkbench();
+
+    await screen.findByLabelText<HTMLVideoElement>("视频预览", {}, { timeout: 5000 });
+    expect(screen.getByText(/「记录意见」仅留备忘/)).toBeInTheDocument();
+
+    // 选中片段 seg-2 并在意见区填写意见：原按钮明确为「带意见到对话」，带入修订+片段+意见且保留原意见、不自动发
+    await userEvent.click(screen.getByText(/声音与片段/));
+    await userEvent.click(await screen.findByRole("button", { name: /产品特写/ }));
+    const opinionBox = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "意见" });
+    await userEvent.type(opinionBox, "特写镜头亮度偏暗");
+    const carryBtn = screen.getByRole("button", { name: "↗ 带意见到对话" });
+    await userEvent.click(carryBtn);
+
+    const composer = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "消息输入" });
+    expect(composer.value).toBe("特写镜头亮度偏暗");
+    expect(opinionBox.value).toBe("特写镜头亮度偏暗");
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("针对：新品发布 · 主成片 · 片段「产品特写」");
+    expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(0);
+
+    // 再次点击同目标「带意见到对话」：绝不重抄重复
+    await userEvent.click(carryBtn);
+    expect(composer.value).toBe("特写镜头亮度偏暗");
+
+    // 聊天里补充内容后，再改意见并带入：不覆盖已有聊天内容；子串（如“开头不要加字幕，留环境声”与“加字幕”）绝不被误判重复吞掉
+    await userEvent.clear(composer);
+    await userEvent.type(composer, "开头不要加字幕，留环境声");
+    await userEvent.clear(opinionBox);
+    await userEvent.type(opinionBox, "加字幕");
+    await userEvent.click(screen.getByRole("button", { name: "↗ 带意见到对话" }));
+    expect(composer.value).toBe("开头不要加字幕，留环境声\n加字幕");
+    // 完整行已存在后再次点击同意见：保持幂等不重复追加
+    await userEvent.click(screen.getByRole("button", { name: "↗ 带意见到对话" }));
+    expect(composer.value).toBe("开头不要加字幕，留环境声\n加字幕");
+    // 多行意见同样按完整块幂等去重且保留原话
+    await userEvent.clear(opinionBox);
+    await userEvent.type(opinionBox, "第一行调整{enter}第二行补光");
+    await userEvent.click(screen.getByRole("button", { name: "↗ 带意见到对话" }));
+    expect(composer.value).toBe("开头不要加字幕，留环境声\n加字幕\n第一行调整\n第二行补光");
+    await userEvent.click(screen.getByRole("button", { name: "↗ 带意见到对话" }));
+    expect(composer.value).toBe("开头不要加字幕，留环境声\n加字幕\n第一行调整\n第二行补光");
+
+    // 手动发送才提交，且携带正确修订与片段
+    await userEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(sentMessages(harness.calls)).toHaveLength(1));
+    expect(sentMessages(harness.calls)[0]!.target).toEqual({
+      artifactId: "m1",
+      revisionId: "m1-r2",
+      workId: "work-1",
+      segment: { runId: "run-v2", segmentId: "seg-2" },
+    });
+
+    // 切旧稿只读：取消片段后意见只读、改这版禁用且历史恢复入口保留
+    await userEvent.click(screen.getByRole("button", { name: "取消针对该片段" }));
+    await userEvent.click(document.querySelector<HTMLElement>(".agent-review-more > summary")!);
+    await userEvent.click(screen.getByRole("button", { name: "看上一版" }));
+    await waitFor(() => expect(screen.getByText("旧稿意见仅供查看，可以复制后继续讨论。")).toBeInTheDocument());
+    expect(screen.getByRole("textbox", { name: "意见" })).toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: "↗ 在对话中改这版" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "恢复 v1" })).toBeEnabled();
+
+    // 切到制作中（忙碌）脚本：可写下一版意见，但改这版禁用
+    await userEvent.click(screen.getByRole("button", { name: /忙碌脚本/ }));
+    await waitFor(() => expect(document.querySelector(".agent-stage-body")).toHaveTextContent("待制作中"));
+    await userEvent.type(screen.getByRole("textbox", { name: "意见" }), "下版把结尾改短");
+    expect(screen.getByRole("button", { name: "记录意见" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "↗ 在对话中改这版" })).toBeDisabled();
+  });
+
+  it("真实工作台：锁定时点后 composeFromStage 与在对话中改这版不暗换/不拼错，未绑定用户草稿也不被拼到旧版", async () => {
+    const rev1Ref = { kind: "artifact_revision" as const, artifactId: "m1", revisionId: "m1-r1", digest: "sha256:r1" };
+    const rev2Ref = { kind: "artifact_revision" as const, artifactId: "m1", revisionId: "m1-r2", digest: "sha256:r2" };
+    const rev1: ArtifactRevision = {
+      artifactId: "m1", revisionId: "m1-r1", revisionNumber: 1, baseRevisionId: null, requestId: "req-1", runId: null,
+      digest: "sha256:r1", createdAt: "2026-01-01T00:00:00.000Z",
+      content: { format: "media", blobId: "blob-v1", mimeType: "video/mp4", durationMs: 14000 },
+    };
+    const rev2: ArtifactRevision = {
+      artifactId: "m1", revisionId: "m1-r2", revisionNumber: 2, baseRevisionId: "m1-r1", requestId: "req-2", runId: "run-v2",
+      digest: "sha256:r2", createdAt: "2026-01-01T00:01:00.000Z",
+      content: { format: "media", blobId: "blob-v2", mimeType: "video/mp4", durationMs: 15000 },
+    };
+    const work: Work = {
+      id: "work-1", title: "新品发布", revision: 2, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:01:00.000Z",
+      reviewGroups: [{
+        id: "grp-1", title: "成片审阅", revision: 1, nextIntent: null,
+        items: [{ id: "item-v", label: "主成片", role: "video", required: true, draft: rev2Ref, approved: rev1Ref, finalizedSource: null, confirmationId: null, approvedAt: null }],
+      }],
+    };
+    saveReadingView("conv-quote", { entry: "work", workId: "work-1", artifactId: null, revisionId: null, runId: null, batchId: null });
+    const harness = installWorkbench({
+      works: [work],
+      artifacts: [{ id: "m1", title: "主成片", kind: "video", revisionId: "m1-r2", revisionNumber: 2, workId: "work-1", updatedAt: "2026-01-01T00:01:00.000Z" }],
+      runs: [makeRun()],
+      revisions: { "m1:m1-r1": rev1, "m1:m1-r2": rev2 },
+    });
+    renderWorkbench();
+
+    const video = await screen.findByLabelText<HTMLVideoElement>("视频预览", {}, { timeout: 5000 });
+    // 1. 停在 2.4s 点局部修改并补充用户文字：锁定 00:02.400
+    pauseMedia(video, 2.4, 15);
+    await userEvent.click(await screen.findByRole("button", { name: "局部修改 · 00:02.400" }));
+    const composer = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "消息输入" });
+    await userEvent.type(composer, "人物肤色调自然一点");
+    const lockedText = composer.value;
+
+    // 2. 停到 7.5s 点局部修改：绝不把已有草稿拼到 00:07.500，也不暗换锁定目标
+    pauseMedia(video, 7.5, 15);
+    await userEvent.click(await screen.findByRole("button", { name: "局部修改 · 00:07.500" }));
+    expect(await screen.findByTestId("draft-target-conflict")).toHaveTextContent("00:02.400");
+    expect(composer.value).toBe(lockedText);
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("00:02.400");
+
+    // 3. 此时点整稿「在对话中改这版」：绝不静默清掉已锁定的 00:02.400
+    await userEvent.click(screen.getByRole("button", { name: "↗ 在对话中改这版" }));
+    expect(await screen.findByTestId("draft-target-conflict")).toHaveTextContent("00:02.400");
+    expect(composer.value).toBe(lockedText);
+    expect(document.querySelector(".agent-target-chip")).toHaveTextContent("00:02.400");
+
+    // 4. 清除目标并写未绑定聊天草稿，切到历史版 v1 点「恢复 v1」：绝不把已有草稿拼到旧版，确认替换后才切换
+    await userEvent.click(screen.getByRole("button", { name: "清除修改目标" }));
+    await userEvent.clear(composer);
+    await userEvent.type(composer, "帮我构思一条夏日露营短片");
+    await userEvent.click(document.querySelector<HTMLElement>(".agent-review-more > summary")!);
+    await userEvent.click(screen.getByRole("button", { name: "看上一版" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "恢复 v1" })).toBeVisible());
+    await userEvent.click(screen.getByRole("button", { name: "恢复 v1" }));
+    const restoreConflict = await screen.findByTestId("draft-target-conflict");
+    expect(restoreConflict).toHaveTextContent("恢复 新品发布 · 主成片 v1");
+    expect(composer.value).toBe("帮我构思一条夏日露营短片");
+
+    await userEvent.click(within(restoreConflict).getByRole("button", { name: "切换并替换草稿" }));
+    expect(composer.value).toContain("请恢复「新品发布 · 主成片」v1 作为新草稿");
+    expect(composer.value).not.toContain("夏日露营短片");
+
+    // 5. 用户亲手输入形似模板的「请恢复…」，绝不被当成未编辑模板吞掉
+    await userEvent.click(screen.getByRole("button", { name: "清除修改目标" }));
+    await userEvent.clear(composer);
+    await userEvent.type(composer, "请恢复「新品发布 · 主成片」v1 作为新草稿。");
+    await userEvent.click(screen.getByRole("button", { name: "恢复 v1" }));
+    expect(await screen.findByTestId("draft-target-conflict")).toBeVisible();
+    expect(composer.value).toBe("请恢复「新品发布 · 主成片」v1 作为新草稿。");
+    expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(0);
   });
 });

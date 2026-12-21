@@ -515,6 +515,53 @@
   color: var(--frame-ink);
 }
 .agent-workspace-scroll[data-proposals-open] .agent-work-center { min-height: 0; flex-shrink: 1; }
+.agent-proposal-stage-item {
+  border-radius: var(--radius-md);
+  outline: none;
+  scroll-margin-top: 38px;
+}
+.agent-proposal-stage-item + .agent-proposal-stage-item { margin-top: 10px; }
+.agent-proposal-stage-item[data-proposal-targeted="true"] {
+  padding: 6px;
+  background: var(--frame-accent-soft, color-mix(in srgb, var(--frame-accent) 8%, transparent));
+  box-shadow: 0 0 0 1.5px var(--frame-accent);
+}
+.agent-proposal-stage-item:focus-visible {
+  box-shadow: 0 0 0 2px var(--frame-accent);
+}
+.agent-proposal-stage-work {
+  margin: 0 0 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--frame-muted);
+}
+.agent-root .agent-target-chip[data-has-actions] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 5px 8px;
+}
+.agent-root .agent-target-chip[data-has-actions] > span {
+  min-width: 0;
+  line-height: 1.45;
+}
+.agent-root .agent-target-chip[data-has-actions] > button {
+  flex-shrink: 0;
+}
+.agent-root .agent-target-chip-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.agent-root .agent-target-chip-actions > button.agent-text-link {
+  padding: 1px 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  white-space: nowrap;
+  color: var(--frame-accent);
+}
 
 .agent-work {
   flex: 1;

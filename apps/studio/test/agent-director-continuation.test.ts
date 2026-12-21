@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type FauxResponseStep, type TranscriptContext } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt, getCurrentTools, getSystemMessageText, type FauxResponseStep, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
 import { RealMediaGateway } from "../src/server/agent/ark-media.js";
 import {
@@ -760,6 +760,7 @@ test("接续资产白名单实控：阻断同作品未授权私有草稿串入�
   let workId = "";
   let unapprovedDraftRef: { artifactId: string; revisionId: string } | null = null;
   let capturedPromptText = "";
+  let capturedContinuationSystemLead = "";
   let unapprovedBlocked = false;
 
   const tailConstraint = "尾部强约束：严格保留海浪原声、禁止加任何背景音乐、输出精确20秒。";
@@ -791,9 +792,10 @@ test("接续资产白名单实控：阻断同作品未授权私有草稿串入�
       }))]);
     },
     () => fauxAssistantMessage("提案已就绪。"),
-    // 接续唤醒：检查尾部强约束完整保留，故意把同作品未授权私有视频草稿塞进 direct 应被白名单硬拦
+    // 接续唤醒：检查尾部强约束完整保留，且首条系统提示按续剪域精简无停用工具指引；故意把同作品未授权私有视频草稿塞进 direct 应被白名单硬拦
     ctx => {
       capturedPromptText = JSON.stringify(ctx.messages);
+      capturedContinuationSystemLead = ctx.messages[0]?.role === "system" ? getSystemMessageText(ctx.messages[0]) : "";
       const cont = parseFrameState(ctx)!.activeContinuation as { triggerRunId: string };
       return fauxAssistantMessage([fauxToolCall("read_run", { runId: cont.triggerRunId })]);
     },
@@ -863,6 +865,10 @@ test("接续资产白名单实控：阻断同作品未授权私有草稿串入�
   await waitIdle(runtime, conv.id);
 
   assert.ok(capturedPromptText.includes(tailConstraint), "超长原委托的尾部强约束必须完整传入接续回合，不得截断");
+  assert.ok(capturedContinuationSystemLead.length > 0 && capturedContinuationSystemLead.length < 1100, `续剪首条系统提示应按执行域最小化投影，实际=${capturedContinuationSystemLead.length}`);
+  for (const disabled of ["start_work", "deliver_artifacts", "update_work_memory", "inspect_shot_candidates", "search_materials", "review_media", "read_skill_file", "<available_skills>"]) {
+    assert.equal(capturedContinuationSystemLead.includes(disabled), false, `续剪系统提示不得引导停用能力 ${disabled}`);
+  }
   assert.equal(unapprovedBlocked, true, "同作品未授权私有草稿必须被资产白名单拦截");
 
   // 跑完接续的本地成片，再测试后续显式 patch（把第2镜换画保声，parent 记原成片 runId）
@@ -872,24 +878,49 @@ test("接续资产白名单实控：阻断同作品未授权私有草稿串入�
   const cutRun = runtime.service.getRun(ownerId, cont.delivery_run_id!);
   assert.equal(cutRun.state, "succeeded");
 
-  // 后续显式 patch 指令放行，并记录 remix_of_run_id = cutRun.id
+  // 后续显式 patch 指令放行，并记录 remix_of_run_id = cutRun.id。
+  // 受限续剪切回完整普通域时，Pi faux 计量会将未命中缓存前缀的 cacheWrite 与 input 重复计入 totalTokens；
+  // 若因此触发真实 Pi threshold 切分回合摘要（至多 2 次 system,user 摘要请求），仅放行真实摘要并继续校验 edit_video(patch) 回执。
+  const isRealCompactionSummary = (ctx: TranscriptContext) =>
+    ctx.messages.length === 2
+    && ctx.messages[0]?.role === "system"
+    && getCurrentSystemPrompt(ctx.messages).startsWith("You are a context summarization assistant")
+    && ctx.messages[1]?.role === "user";
   let patchedRunId = "";
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
-      action: "patch",
-      runId: cutRun.id,
-      baseRevisionId: cutRun.outputRevisions[0]!.revisionId,
-      pictureReplacements: [{ shotIndex: 2, source: unapprovedDraftRef!, preserveOriginalAudio: true }],
-    }))]),
-    ctx => {
-      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(res.isError, false, (res.content[0] as { text: string }).text);
-      patchedRunId = (JSON.parse((res.content[0] as { text: string }).text) as { runId: string }).runId;
-      return fauxAssistantMessage("已按你的要求替换第 2 镜画面并保留原声。");
-    },
-  ]);
+  let patchStep = 0;
+  let patchSummaries = 0;
+  let recoveredNormalLead = "";
+  const onPatchStep: FauxResponseStep = ctx => {
+    if (isRealCompactionSummary(ctx)) {
+      patchSummaries += 1;
+      assert.ok(patchSummaries <= 2, "至多允许两次真实 Pi 切分摘要请求，不得陷入重复压缩");
+      runtime.host.faux!.appendResponses([onPatchStep]);
+      return fauxAssistantMessage("已整理先前长委托与续剪过程；以当前业务状态和最新 edit_video 回执为准。");
+    }
+    patchStep += 1;
+    if (patchStep === 1) {
+      recoveredNormalLead = ctx.messages[0]?.role === "system" ? getSystemMessageText(ctx.messages[0]) : "";
+      runtime.host.faux!.appendResponses([onPatchStep]);
+      return fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
+        action: "patch",
+        runId: cutRun.id,
+        baseRevisionId: cutRun.outputRevisions[0]!.revisionId,
+        pictureReplacements: [{ shotIndex: 2, source: unapprovedDraftRef!, preserveOriginalAudio: true }],
+      }))]);
+    }
+    assert.equal(patchStep, 2, "patch 续轮不得出现额外未预期模型调用");
+    const res = ctx.messages.filter(m => m.role === "toolResult").filter(m => m.toolName === "edit_video").at(-1);
+    assert.ok(res, "patch 续轮必须收到真实 edit_video toolResult");
+    assert.equal(res.isError, false, (res.content[0] as { text: string }).text);
+    patchedRunId = (JSON.parse((res.content[0] as { text: string }).text) as { runId: string }).runId;
+    return fauxAssistantMessage("已按你的要求替换第 2 镜画面并保留原声。");
+  };
+  runtime.host.faux!.setResponses([onPatchStep]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("把第2镜画面换成这段绿色素材，保留原声"));
   await waitIdle(runtime, conv.id);
+  assert.equal(patchStep, 2, "patch 回合必须完整经过工具调用与回执检查两步");
+  assert.match(recoveredNormalLead, /start_work.*deliver_artifacts.*inspect_shot_candidates/s, "续剪后的普通回合必须恢复完整创作指引");
+  assert.match(recoveredNormalLead, /<available_skills>/, "续剪后的普通回合必须恢复技能目录");
   assert.ok(patchedRunId);
   const remixParent = runtime.database.prepare("SELECT remix_of_run_id FROM production_runs WHERE id = ?").pluck().get(patchedRunId);
   assert.equal(remixParent, cutRun.id, "patch 必须记录 parent=input.runId 到 remix_of_run_id");

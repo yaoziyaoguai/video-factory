@@ -17,6 +17,17 @@ import {
 } from "./work-workbench-model.js";
 import { runEnded } from "./workspace-state.js";
 import { blobUrl } from "./review-content.js";
+import {
+  isRetryableRebindError,
+  proposalDraftKey,
+  proposalRuntimeMeta,
+  useProposalClock,
+  type ProposalCardData,
+  type ProposalRebindBlockKind,
+  type ProposalUiDraft,
+  type ProposalUiDraftStore,
+} from "./proposal-state.js";
+export type { ProposalCardData, ProposalUiDraft, ProposalUiDraftStore };
 import { RevisionExports } from "./RevisionExports.js";
 import { MarkdownBody } from "./markdown.js";
 
@@ -27,10 +38,6 @@ const SubtitleTrackPanel = lazy(() => import("./SubtitleTrackPanel.js").then(mod
 
 const money = (amount: number) => `¥${(amount / 100).toFixed(2)}`;
 const COLAB_CU_BASIS = "按显卡与实际运行时长核算，暂无实测范围";
-
-const PROPOSAL_STATE_LABEL = {
-  ready: "待确认", stale: "需重新准备", expired: "已过期", accepted: "已受理",
-} as const;
 
 const RUN_STATE_LABEL = {
   queued: "等待制作", running: "后台制作中", unknown: "结果待核实", cancel_requested: "正在确认取消",
@@ -663,6 +670,8 @@ function ProposalScope({
   rebinding = false,
   poolModels = [],
   onRebindOperation,
+  initialScopeOpen = false,
+  onScopeOpenChange,
 }: ScopeProps & {
   spec: Proposal["spec"];
   simulated: boolean;
@@ -671,11 +680,13 @@ function ProposalScope({
   rebinding?: boolean;
   poolModels?: readonly PoolModelEntry[];
   onRebindOperation?: ((op: MediaOperationSpec, model: ModelBinding, voiceId?: string) => void) | undefined;
+  initialScopeOpen?: boolean;
+  onScopeOpenChange?: ((open: boolean) => void) | undefined;
 }) {
   const final = spec.operations.find(item => item.operationId === spec.finalOutput.operationId);
   const originals = isFlowOriginalPlan(spec);
   const candidatePlan = singleShotCandidatePlan(spec);
-  const [scopeOpen, setScopeOpen] = useState(false);
+  const [scopeOpen, setScopeOpen] = useState(initialScopeOpen);
   const reuses = specReusesMedia(spec);
   const targetLine = outputTargetLabel(spec, works);
   const defaultsMap = "defaultsAtPrepare" in spec ? spec.defaultsAtPrepare : undefined;
@@ -721,7 +732,12 @@ function ProposalScope({
         ? <>画面顺序：{op.parameters.videoInputSlots.map(slot => inputLabel(op.inputs[slot]!, spec, artifacts, revisions) + slotFitLabel(op.parameters, slot)).join(" → ")} · 旁白：{inputLabel(op.inputs[op.parameters.narrationInputSlot]!, spec, artifacts, revisions)}</>
         : <>拼接顺序：{op.inputs.map((ref, slot) => inputLabel(ref, spec, artifacts, revisions) + slotFitLabel(op.parameters, slot)).join(" → ")}</>}
     </p>)}
-    <details className="agent-scope-details" onToggle={event => setScopeOpen(event.currentTarget.open)}><summary>查看制作范围 · {spec.operations.length} 项操作</summary>
+    <details className="agent-scope-details" open={scopeOpen} onToggle={event => {
+      if (event.target !== event.currentTarget) return;
+      const open = event.currentTarget.open;
+      setScopeOpen(open);
+      onScopeOpenChange?.(open);
+    }}><summary>查看制作范围 · {spec.operations.length} 项操作</summary>
       <ul className="agent-proposal-operations">{spec.operations.map((op, index) => {
         const opTitle = candidatePlan && op.kind === "video"
           ? `候选 ${index + 1}`
@@ -884,8 +900,6 @@ function ProposalPrice({ proposal }: { proposal: Proposal }) {
   </>;
 }
 
-export type ProposalCardData = Proposal & { blockingRun?: Pick<Run, "id" | "title" | "state"> };
-
 export const ProposalCard = memo(function ProposalCard({
   proposal,
   budgetRemaining,
@@ -900,7 +914,10 @@ export const ProposalCard = memo(function ProposalCard({
   onOpenRun,
   poolModels = [],
   onRebind,
+  onClearRebindError,
+  onReconcileRebind,
   onOpenModelsSettings,
+  draftStore,
 }: ScopeProps & {
   proposal: ProposalCardData;
   onAccept?: ((proposal: Proposal) => void) | undefined;
@@ -911,46 +928,60 @@ export const ProposalCard = memo(function ProposalCard({
   onOpenRun?: ((runId: string) => void) | undefined;
   poolModels?: readonly PoolModelEntry[] | undefined;
   onRebind?: ((proposal: Proposal, changes: RebindProposal["changes"]) => Promise<Proposal>) | undefined;
+  onClearRebindError?: ((proposalId: string) => void) | undefined;
+  onReconcileRebind?: ((proposal: Proposal) => Promise<boolean>) | undefined;
   onOpenModelsSettings?: (() => void) | undefined;
+  draftStore?: ProposalUiDraftStore | undefined;
 }) {
-  const [now, setNow] = useState(Date.now);
-  const [editingModels, setEditingModels] = useState(false);
+  const draftKey = proposalDraftKey(proposal);
+  const initialDraft = draftStore?.get(draftKey);
+  const initialDraftMatchesDigest = initialDraft?.digest === proposal.digest;
+  const now = useProposalClock(proposal);
+  const [editingModels, setEditingModels] = useState(() => initialDraft?.editingModels ?? false);
+  const [scopeOpenDraft, setScopeOpenDraft] = useState(() => initialDraft?.scopeOpen ?? false);
   const [localRebinding, setLocalRebinding] = useState(false);
-  const [rebindError, setRebindError] = useState("");
-  const [failedChanges, setFailedChanges] = useState<RebindProposal["changes"] | null>(null);
-  const rebinding = Boolean(externalRebinding || localRebinding);
+  const [reconcilingRebind, setReconcilingRebind] = useState(false);
+  const [rebindError, setRebindError] = useState(() => initialDraftMatchesDigest ? initialDraft.rebindError : "");
+  const [rebindKind, setRebindKind] = useState<ProposalRebindBlockKind | null>(() => initialDraftMatchesDigest ? initialDraft.rebindKind : null);
+  const [failedChanges, setFailedChanges] = useState<RebindProposal["changes"] | null>(() => initialDraftMatchesDigest ? initialDraft.failedChanges : null);
+  const rebinding = Boolean(externalRebinding || localRebinding || reconcilingRebind);
 
   const flowOpsInSpec = proposal.spec.operations.filter(
     (op): op is Extract<OperationSpec, { kind: "video" | "music" }> =>
       (op.kind === "video" || op.kind === "music") && op.model.providerId === "flow-browser",
   );
-  const quoteExpiries = flowOpsInSpec
-    .map(op => op.externalQuote?.expiresAt ? Date.parse(op.externalQuote.expiresAt) : Number.NaN)
-    .filter(Number.isFinite);
-  const earliestQuoteExpiry = quoteExpiries.length ? Math.min(...quoteExpiries) : null;
+  const { expired, quoteExpired, ready, blockingRun, statusLabel, recordId } = proposalRuntimeMeta(proposal, now);
 
-  // 同时监控提案总有效期与 Flow 实时报价最早过期时间，先到期先刷新状态。
   useEffect(() => {
-    const currentNow = Date.now();
-    const deadlines = [Date.parse(proposal.expiresAt), ...(earliestQuoteExpiry !== null ? [earliestQuoteExpiry] : [])]
-      .filter(Number.isFinite);
-    const nextDeadline = deadlines.filter(ts => ts > currentNow).sort((a, b) => a - b)[0];
-    if (nextDeadline === undefined) {
-      if (deadlines.some(ts => ts <= currentNow && ts > now)) setNow(currentNow);
+    const cached = draftStore?.get(draftKey);
+    if (cached && cached.digest !== proposal.digest) {
+      draftStore?.set(draftKey, { ...cached, digest: proposal.digest, rebindError: "", rebindKind: null, failedChanges: null });
+    }
+    setRebindError(cached && cached.digest === proposal.digest ? cached.rebindError : "");
+    setRebindKind(cached && cached.digest === proposal.digest ? cached.rebindKind : null);
+    setFailedChanges(cached && cached.digest === proposal.digest ? cached.failedChanges : null);
+  }, [proposal.digest, draftKey, draftStore]);
+
+  // 跨对话/右栏唯一卡片切换时按「会话+提案」保留换模型展开态与同版重试草稿，不跨会话或旧版串用。
+  useEffect(() => {
+    if (!draftStore) return;
+    if (!editingModels && !scopeOpenDraft && !rebindError && !failedChanges) {
+      draftStore.delete(draftKey);
       return;
     }
-    const timer = window.setTimeout(() => setNow(Date.now()), Math.min(nextDeadline - currentNow + 50, 2_147_483_647));
-    return () => window.clearTimeout(timer);
-  }, [proposal.expiresAt, earliestQuoteExpiry, now]);
+    draftStore.set(draftKey, { digest: proposal.digest, editingModels, scopeOpen: scopeOpenDraft, rebindError, rebindKind, failedChanges });
+  }, [draftStore, draftKey, proposal.digest, editingModels, scopeOpenDraft, rebindError, rebindKind, failedChanges]);
 
+  // 在途换模若在旧卡卸载后失败，新挂卡在 externalRebinding 结束时同步补读同版错误与重试载荷。
   useEffect(() => {
-    setRebindError("");
-    setFailedChanges(null);
-  }, [proposal.digest]);
-
-  const expired = Date.parse(proposal.expiresAt) <= now && proposal.state !== "accepted";
-  const quoteExpired = earliestQuoteExpiry !== null && earliestQuoteExpiry <= now && !expired && proposal.state !== "accepted";
-  const ready = proposal.state === "ready" && !expired;
+    if (!draftStore || externalRebinding || localRebinding) return;
+    const cached = draftStore.get(draftKey);
+    if (cached && cached.digest === proposal.digest && cached.rebindError && !rebindError) {
+      setRebindError(cached.rebindError);
+      setRebindKind(cached.rebindKind);
+      setFailedChanges(cached.failedChanges);
+    }
+  }, [draftStore, externalRebinding, localRebinding, draftKey, proposal.digest, rebindError]);
   const mediaOps = proposal.spec.operations.filter((op): op is MediaOperationSpec => op.kind !== "render");
   const involvedKinds = MEDIA_KIND_ORDER.filter(kind => mediaOps.some(op => op.kind === kind));
   const emptyPoolKinds = involvedKinds.filter(kind => poolModels.filter(m => m.kind === kind && m.availability === "configured").length === 0);
@@ -1012,14 +1043,70 @@ export const ProposalCard = memo(function ProposalCard({
     if (!onRebind || rebinding || !changes.length) return;
     setLocalRebinding(true);
     setRebindError("");
-    setFailedChanges(changes);
+    setRebindKind(null);
+    setFailedChanges(null);
     try {
       await onRebind(proposal, changes);
       setFailedChanges(null);
+      setRebindKind(null);
+      if (draftStore) {
+        const cached = draftStore.get(draftKey);
+        if (cached) draftStore.set(draftKey, { ...cached, rebindError: "", rebindKind: null, failedChanges: null });
+      }
     } catch (error) {
-      setRebindError(error instanceof Error ? error.message : "报价更新失败，原选择已保留，请重试。");
+      const retryable = isRetryableRebindError(error);
+      const nextKind: ProposalRebindBlockKind = retryable ? "unknown" : "rejected";
+      const rawMsg = error instanceof Error ? error.message : "报价更新结果未确认，请重试更新报价。";
+      const msg = retryable
+        ? (rawMsg.includes("未确认") ? rawMsg : `${rawMsg}（结果未确认，请重试更新报价或刷新核对）`)
+        : (rawMsg.includes("保留原模型") ? rawMsg : `未能切换模型，当前仍保留原模型：${rawMsg}`);
+      const nextFailedChanges = retryable ? changes : null;
+      setFailedChanges(nextFailedChanges);
+      setRebindKind(nextKind);
+      if (draftStore) {
+        const cached = draftStore.get(draftKey);
+        draftStore.set(draftKey, {
+          digest: proposal.digest,
+          editingModels: cached?.editingModels ?? editingModels,
+          scopeOpen: cached?.scopeOpen ?? scopeOpenDraft,
+          rebindError: msg,
+          rebindKind: nextKind,
+          failedChanges: nextFailedChanges,
+        });
+      }
+      setRebindError(msg);
     } finally {
       setLocalRebinding(false);
+    }
+  };
+
+  const keepOriginalModel = () => {
+    setRebindError("");
+    setRebindKind(null);
+    setFailedChanges(null);
+    if (draftStore) {
+      const cached = draftStore.get(draftKey);
+      if (cached) draftStore.set(draftKey, { ...cached, rebindError: "", rebindKind: null, failedChanges: null });
+    }
+    onClearRebindError?.(proposal.id);
+  };
+
+  const reconcileUnknownRebind = async () => {
+    if (!onReconcileRebind || rebinding) return;
+    setReconcilingRebind(true);
+    try {
+      const ok = await onReconcileRebind(proposal);
+      if (ok) {
+        setRebindError("");
+        setRebindKind(null);
+        setFailedChanges(null);
+        if (draftStore) {
+          const cached = draftStore.get(draftKey);
+          if (cached) draftStore.set(draftKey, { ...cached, rebindError: "", rebindKind: null, failedChanges: null });
+        }
+      }
+    } finally {
+      setReconcilingRebind(false);
     }
   };
 
@@ -1051,10 +1138,8 @@ export const ProposalCard = memo(function ProposalCard({
   const proposalAutoEdit = getProposalAutoEdit(proposal);
   const proposalAutoEditReason = getProposalAutoEditReason(proposal);
   const hasPlannedAutoEdit = proposalAutoEdit === "planned" || proposalAutoEdit === "waiting" || proposalAutoEdit === "processing";
-  const blockingRun = ready ? proposal.blockingRun : undefined;
-  const recordId = proposal.acceptedRunId ?? blockingRun?.id;
   const offerReady = ready && !quoteExpired && proposal.acceptanceBlocker === null && !rebinding;
-  const startable = offerReady && !blockingRun;
+  const startable = offerReady && !blockingRun && !rebindError;
   const confirmButtonLabel = proposal.state === "accepted"
     ? (proposalAutoEdit === "waiting"
       ? "已受理 · 等待自动剪合"
@@ -1106,7 +1191,7 @@ export const ProposalCard = memo(function ProposalCard({
   );
 
   return <div className="frame-production-proposal" data-state={proposal.state}>
-    <header><strong>{proposal.spec.title}</strong><span>{expired ? "已过期" : quoteExpired ? "报价已过期" : blockingRun ? "暂不可确认" : PROPOSAL_STATE_LABEL[proposal.state]}</span></header>
+    <header><strong>{proposal.spec.title}</strong><span>{statusLabel}</span></header>
     {(() => {
       if (candidatePlan) {
         return <FlowOriginalSummary
@@ -1151,6 +1236,8 @@ export const ProposalCard = memo(function ProposalCard({
       canEditModels={canEditModels}
       rebinding={rebinding}
       poolModels={poolModels}
+      initialScopeOpen={scopeOpenDraft}
+      onScopeOpenChange={setScopeOpenDraft}
       onRebindOperation={(op, model, defaultVoiceId) => {
         const voiceId = op.kind === "speech"
           ? (sameBinding(op.model, model) ? op.parameters.voiceId : defaultVoiceId)
@@ -1432,6 +1519,16 @@ export const ProposalCard = memo(function ProposalCard({
             {failedChanges ? (
               <button type="button" className="agent-text-link" disabled={rebinding} onClick={() => void submitRebind(failedChanges)}>
                 重试更新报价
+              </button>
+            ) : null}
+            {rebindKind === "unknown" && onReconcileRebind ? (
+              <button type="button" className="agent-text-link" disabled={rebinding} onClick={() => void reconcileUnknownRebind()}>
+                {reconcilingRebind ? "正在核对…" : "刷新核对状态"}
+              </button>
+            ) : null}
+            {rebindKind === "rejected" && offerReady && !blockingRun ? (
+              <button type="button" className="agent-text-link" disabled={rebinding} onClick={keepOriginalModel}>
+                继续使用原模型
               </button>
             ) : null}
           </div>

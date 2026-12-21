@@ -51,6 +51,8 @@ interface TextWindow {
 }
 const emptyWindow = (): TextWindow => ({ textChunks: 0, lastTextOffsetMs: null, longestGapMs: null, gapBeforeChunk: null });
 
+export type UpstreamContentKind = "text" | "thinking" | "toolcall";
+
 export interface UpstreamCallDiagnostic extends Partial<TextWindow> {
   ordinal: number;
   purpose: "assistant" | "compaction";
@@ -58,7 +60,11 @@ export interface UpstreamCallDiagnostic extends Partial<TextWindow> {
   startedAt: string;
   startOffsetMs: number;
   responseStatus: number | null;
+  responseOffsetMs: number | null;
+  responseLatencyMs: number | null;
   streamStartOffsetMs: number | null;
+  firstContentOffsetMs: number | null;
+  firstContentKind: UpstreamContentKind | null;
   firstTextOffsetMs: number | null;
   endOffsetMs: number;
   durationMs: number;
@@ -154,7 +160,11 @@ interface OpenUpstreamCall {
   startPerfMs: number;
   startOffsetMs: number;
   responseStatus: number | null;
+  responseOffsetMs: number | null;
+  responseLatencyMs: number | null;
   streamStartOffsetMs: number | null;
+  firstContentOffsetMs: number | null;
+  firstContentKind: UpstreamContentKind | null;
   firstTextOffsetMs: number | null;
 }
 
@@ -262,7 +272,11 @@ export class NativeTurnTiming {
       startPerfMs: now,
       startOffsetMs: this.offsetAt(now),
       responseStatus: null,
+      responseOffsetMs: null,
+      responseLatencyMs: null,
       streamStartOffsetMs: null,
+      firstContentOffsetMs: null,
+      firstContentKind: null,
       firstTextOffsetMs: null,
     };
   }
@@ -270,6 +284,11 @@ export class NativeTurnTiming {
   onProviderResponse(status: number): void {
     if (this.openUpstream !== null) {
       this.openUpstream.responseStatus = status;
+      if (this.openUpstream.responseOffsetMs === null) {
+        const now = performance.now();
+        this.openUpstream.responseOffsetMs = this.offsetAt(now);
+        this.openUpstream.responseLatencyMs = Math.max(0, Math.round(now - this.openUpstream.startPerfMs));
+      }
       if (this.openUpstream.purpose === "assistant") {
         this.lastAssistantResponseStatus = status;
       }
@@ -384,7 +403,11 @@ export class NativeTurnTiming {
             startedAt: fallbackStart.startedAt,
             startOffsetMs: fallbackStart.startOffsetMs,
             responseStatus: null,
+            responseOffsetMs: null,
+            responseLatencyMs: null,
             streamStartOffsetMs: null,
+            firstContentOffsetMs: null,
+            firstContentKind: null,
             firstTextOffsetMs: null,
             endOffsetMs: offsetMs,
             durationMs: Math.max(0, Math.round(now - fallbackStart.startPerfMs)),
@@ -415,7 +438,11 @@ export class NativeTurnTiming {
               startPerfMs: startPerf,
               startOffsetMs: this.offsetAt(startPerf),
               responseStatus: null,
+              responseOffsetMs: null,
+              responseLatencyMs: null,
               streamStartOffsetMs: offsetMs,
+              firstContentOffsetMs: null,
+              firstContentKind: null,
               firstTextOffsetMs: null,
             };
           } else if (this.openUpstream.streamStartOffsetMs === null) {
@@ -423,8 +450,14 @@ export class NativeTurnTiming {
           }
         }
         break;
-      case "message_update":
-        if (event.assistantMessageEvent.type === "text_delta" && event.assistantMessageEvent.delta.trim()) {
+      case "message_update": {
+        const sub = event.assistantMessageEvent;
+        if (sub.type === "thinking_start" || (sub.type === "thinking_delta" && sub.delta.length > 0)) {
+          this.noteFirstContent(offsetMs, "thinking");
+        } else if (sub.type === "toolcall_start" || sub.type === "toolcall_delta" || sub.type === "toolcall_end") {
+          this.noteFirstContent(offsetMs, "toolcall");
+        } else if (sub.type === "text_delta" && sub.delta.trim()) {
+          this.noteFirstContent(offsetMs, "text");
           const stream = this.textWindow;
           stream.textChunks++;
           if (stream.lastTextOffsetMs !== null && offsetMs - stream.lastTextOffsetMs > (stream.longestGapMs ?? -1)) {
@@ -438,6 +471,7 @@ export class NativeTurnTiming {
           this.noteFirstText(offsetMs);
         }
         break;
+      }
       case "message_end":
         if (event.message.role === "assistant") {
           const sdkDurationMs = event.message.durationMs ?? null;
@@ -469,9 +503,29 @@ export class NativeTurnTiming {
               startPerfMs: startPerf,
               startOffsetMs: this.offsetAt(startPerf),
               responseStatus: null,
+              responseOffsetMs: null,
+              responseLatencyMs: null,
               streamStartOffsetMs: null,
+              firstContentOffsetMs: null,
+              firstContentKind: null,
               firstTextOffsetMs: null,
             };
+          }
+          if (this.openUpstream.firstContentOffsetMs === null) {
+            for (const block of event.message.content) {
+              if (block.type === "text" && block.text.trim().length > 0) {
+                this.noteFirstContent(offsetMs, "text");
+                break;
+              }
+              if (block.type === "thinking") {
+                this.noteFirstContent(offsetMs, "thinking");
+                break;
+              }
+              if (block.type === "toolCall") {
+                this.noteFirstContent(offsetMs, "toolcall");
+                break;
+              }
+            }
           }
           if (!this.textObserved && event.message.content.some(block => block.type === "text" && block.text.trim().length > 0)) {
             this.noteFirstText(offsetMs);
@@ -631,7 +685,15 @@ export class NativeTurnTiming {
     return classified ?? "unknown_error";
   }
 
+  private noteFirstContent(offsetMs: number, kind: UpstreamContentKind): void {
+    if (this.openUpstream && this.openUpstream.firstContentOffsetMs === null) {
+      this.openUpstream.firstContentOffsetMs = offsetMs;
+      this.openUpstream.firstContentKind = kind;
+    }
+  }
+
   private noteFirstText(offsetMs: number): void {
+    this.noteFirstContent(offsetMs, "text");
     if (this.openUpstream) this.openUpstream.firstTextOffsetMs ??= offsetMs;
     if (this.firstTextOffsetMs === null) {
       this.firstTextOffsetMs = offsetMs;
@@ -660,7 +722,11 @@ export class NativeTurnTiming {
       startedAt: open.startedAt,
       startOffsetMs: open.startOffsetMs,
       responseStatus: open.responseStatus,
+      responseOffsetMs: open.responseOffsetMs,
+      responseLatencyMs: open.responseLatencyMs,
       streamStartOffsetMs: open.streamStartOffsetMs,
+      firstContentOffsetMs: open.firstContentOffsetMs,
+      firstContentKind: open.firstContentKind,
       firstTextOffsetMs: open.firstTextOffsetMs,
       ...(open.purpose === "assistant" ? this.textWindow : {}),
       endOffsetMs: this.offsetAt(endPerfMs),
@@ -748,8 +814,17 @@ interface TurnDiagnosticRow {
 function mergeRow(row: TurnDiagnosticRow): TurnDiagnostic | null {
   if (!row.server_json) return null;
   const server = JSON.parse(row.server_json) as TurnDiagnostic;
+  const upstreamCalls = Array.isArray(server.upstreamCalls)
+    ? server.upstreamCalls.map(call => ({
+        ...call,
+        responseOffsetMs: call.responseOffsetMs ?? null,
+        responseLatencyMs: call.responseLatencyMs ?? null,
+        firstContentOffsetMs: call.firstContentOffsetMs ?? null,
+        firstContentKind: call.firstContentKind ?? null,
+      }))
+    : [];
   const client = row.client_json ? (JSON.parse(row.client_json) as ClientFirstDisplayTiming) : null;
-  return { ...server, client };
+  return { ...server, upstreamCalls, client };
 }
 
 export function saveServerTurnDiagnostic(
@@ -829,11 +904,17 @@ export function formatTurnDiagnostic(diag: TurnDiagnostic): string {
     + `submit_to_ack=${ms(client.submitToAckMs)},ack_to_first=${ms(client.ackToFirstDeltaMs)},`
     + `stream_open_to_first=${ms(client.streamOpenToFirstDeltaMs)},first_to_raf=${ms(client.deltaToPaintMs)},src=${client.source})`;
   const upstreamItems = diag.upstreamCalls.map(call => {
-    const firstText = call.firstTextOffsetMs !== null ? ` 1st_text=+${call.firstTextOffsetMs}ms` : "";
+    const resp = call.responseOffsetMs != null && call.responseLatencyMs != null
+      ? ` resp=+${call.responseOffsetMs}ms(${call.responseLatencyMs}ms)`
+      : "";
+    const firstContent = call.firstContentOffsetMs != null && call.firstContentKind != null
+      ? ` 1st_content=${call.firstContentKind}@+${call.firstContentOffsetMs}ms`
+      : "";
+    const firstText = call.firstTextOffsetMs != null ? ` 1st_text=+${call.firstTextOffsetMs}ms` : "";
     const status = call.responseStatus !== null ? String(call.responseStatus) : "na";
     const err = call.failureCategory ? ` err=${call.failureCategory}` : "";
     const tok = call.tokens ? ` in=${call.tokens.input} out=${call.tokens.output}` : "";
-    return `[#${call.ordinal} ${call.purpose}#${call.attempt} @+${call.startOffsetMs}ms..${call.endOffsetMs}ms dur=${call.durationMs}ms${firstText} status=${status} stop=${cleanToken(call.stopReason)}${err}${tok}]`;
+    return `[#${call.ordinal} ${call.purpose}#${call.attempt} @+${call.startOffsetMs}ms..${call.endOffsetMs}ms dur=${call.durationMs}ms${resp}${firstContent}${firstText} status=${status} stop=${cleanToken(call.stopReason)}${err}${tok}]`;
   }).join(",");
   const toolItems = diag.tools.map(tool =>
     `[#${tool.ordinal} ${cleanToken(tool.label)} @+${tool.startOffsetMs}ms..${tool.endOffsetMs}ms dur=${tool.durationMs}ms ${tool.failed ? "fail" : "ok"}]`,

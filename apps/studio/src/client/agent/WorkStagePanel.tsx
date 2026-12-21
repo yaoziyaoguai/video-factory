@@ -11,6 +11,7 @@ export { sameSource, useStageRevision } from "./review-content.js";
 import { MATERIAL_DEFAULT_TITLES, MATERIAL_PROVIDER_LABELS, MATERIAL_UNITS } from "./material-labels.js";
 import { MarkdownText } from "./markdown.js";
 import { RevisionBody, type MediaPlaybackState } from "./ProductionCards.js";
+import { proposalRuntimeMeta, useProposalClock } from "./proposal-state.js";
 import { AudioSummaryView, MediaSourceDetails } from "./AudioSummaryView.js";
 import { WorkRunProgressStrip } from "./WorkRunProgressStrip.js";
 import {
@@ -53,6 +54,15 @@ import type {
 
 import type { ReviewBuffers } from "./review-edits.js";
 const ReviewMediaTools = lazy(() => import("./ReviewMediaTools.js").then(module => ({ default: module.ReviewMediaTools })));
+
+export interface StageChatTarget {
+  artifactId: string;
+  revisionId: string;
+  workId: string;
+  segment?: { runId: string; segmentId: string } | null;
+  /** 意见区已有可编辑文字时一并带入聊天草稿；仅预填不自动发、保留原意见。 */
+  feedbackText?: string | null;
+}
 
 export interface ReviewNavigation { workId: string; groupId: string; itemId: string; artifactId?: string; revisionId?: string; messageSource?: Extract<ContentSource, { kind: "message_text" }>; editSubtitle?: boolean; }
 
@@ -213,6 +223,7 @@ interface WorkExecutionBlockers {
   activeRun: Run | null;
   autoEditActive: boolean;
   readyProposal: Proposal | null;
+  readyProposalQuoteExpired?: boolean;
   runningEdit: EditJob | null;
   readyEdit: EditJob | null;
   requestState: "queued" | "running" | null;
@@ -411,7 +422,7 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   onPlayEditFinished?: ((job: EditJob) => void) | undefined;
   onDeriveEditJob?: ((job: EditJob, baseVideo: RevisionRef) => Promise<EditJob | null>) | undefined;
   onAdoptMaterial?: AdoptMaterial | undefined; adoptDisabled?: boolean | undefined; onAdoptPreview: AdoptPreview;
-  onBindChatTarget: (target: { artifactId: string; revisionId: string; workId: string; segment?: { runId: string; segmentId: string } | null }) => void;
+  onBindChatTarget: (target: StageChatTarget) => void;
   onComposeAction?: ((action: StageComposeAction) => void) | undefined;
   onPlaybackAnchorChange?: ((anchor: PlaybackAnchor | null) => void) | undefined;
   onConfirmReview: (work: Work, group: ReviewGroup, action: ReviewAction, entries: readonly ReviewEntry[], label: string) => Promise<boolean>;
@@ -431,7 +442,7 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   canContinueText: boolean; queueHint?: string | undefined;
   activeRequestId?: string | null | undefined; requestProgress?: RequestProgress | null | undefined; activeWorkId?: string | null | undefined;
   onOpenRun: (runId: string) => void; onEnsureRun: (runId: string) => void; onOpenArtifact?: ((artifactId: string, revisionId?: string) => void) | undefined;
-  onOpenProposals?: (() => void) | undefined;
+  onOpenProposals?: ((target: { workId: string; proposalId: string }) => void) | undefined;
   referenceErrors: Record<string, string>; feedback: FeedbackDrafts; simulated: boolean; openBatchId: string | null;
   onRevisionLoaded?: ((revision: ArtifactRevision) => void) | undefined;
 }) {
@@ -445,6 +456,12 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   const [expandedBatch, setExpandedBatch] = useState<string | null>(storedReading.batchId);
   const [materialsOpen, setMaterialsOpen] = useState(() => Boolean(storedReading.batchId));
   const [feedbackSegments, setFeedbackSegments] = useState<Record<string, { runId: string; segmentId: string } | null>>({});
+  const workReadyCandidates = work
+    ? proposals.filter(proposal => proposal.spec.workId === work.id && proposal.state === "ready")
+    : [];
+  const proposalNow = useProposalClock(workReadyCandidates);
+  const activeWorkReadyProposal = workReadyCandidates.find(proposal => proposalRuntimeMeta(proposal, proposalNow).ready) ?? null;
+  const activeWorkReadyProposalMeta = activeWorkReadyProposal ? proposalRuntimeMeta(activeWorkReadyProposal, proposalNow) : null;
   const workStatus = useMemo(
     () => work ? summarizeWorkStageStatus({
       work,
@@ -608,7 +625,8 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   const workExecution: WorkExecutionBlockers = {
     activeRun: workStatus.primaryRun && !runEnded(workStatus.primaryRun.state) ? workStatus.primaryRun : null,
     autoEditActive: workStatus.autoEdit === "waiting" || workStatus.autoEdit === "processing",
-    readyProposal: proposals.find(proposal => proposal.spec.workId === work.id && proposal.state === "ready") ?? null,
+    readyProposal: activeWorkReadyProposal,
+    readyProposalQuoteExpired: Boolean(activeWorkReadyProposalMeta?.quoteExpired),
     runningEdit: editJobs.find(job => job.workId === work.id && (job.state === "queued" || job.state === "running")) ?? null,
     readyEdit: editJobs.find(job => job.workId === work.id && job.state === "ready") ?? null,
     requestState: sameWorkRequestState,
@@ -772,12 +790,12 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
   continueStorageVersion?: number | undefined;
   onReconcilePendingContinue?: ((workId: string, groupId: string, stored: StoredContinueCommand, force?: boolean) => void) | undefined;
   onViewContinueProgress?: ((messageId: string, requestId: string) => void) | undefined;
-  canContinueText: boolean; workExecution: WorkExecutionBlockers; onOpenProposals?: (() => void) | undefined;
+  canContinueText: boolean; workExecution: WorkExecutionBlockers; onOpenProposals?: ((target: { workId: string; proposalId: string }) => void) | undefined;
   queueHint: string | undefined;
   groupComplete: boolean; workFinalized: boolean; nextPendingEntry: { group: ReviewGroup; item: ReviewItem } | null; onOpenItem: (item: ReviewItem) => void;
   onOpenGroupItem?: (targetGroup: ReviewGroup, targetItem: ReviewItem, source: ContentSource | null) => void;
   groupUnread: string[]; hasGroupEntries: boolean; groupExcludedEditCount?: number; onApproveGroup: () => Promise<boolean>;
-  onBindChatTarget: (target: { artifactId: string; revisionId: string; workId: string; segment?: { runId: string; segmentId: string } | null }) => void;
+  onBindChatTarget: (target: StageChatTarget) => void;
   onComposeAction?: ((action: StageComposeAction) => void) | undefined;
   onPlaybackAnchorChange?: ((anchor: PlaybackAnchor | null) => void) | undefined;
   onAdoptPreview: AdoptPreview;
@@ -1499,7 +1517,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
     footerStatusText = draftApproved ? "已认可，待确认剪辑" : "请在选段页确认剪辑；认可草稿不会开始渲染。";
     footerAction = <button type="button" className="agent-stage-primary" onClick={() => onOpenEditJob(pendingEditJob.id, { workId: work.id, focusConfirm: true })}>查看并确认剪辑</button>;
   } else if (!draftApproved) {
-    footerStatusText = group.nextIntent ?? "只认可这版，不会自动开始制作。";
+    footerStatusText = group.nextIntent ?? "仅认可，不自动制作";
     footerAction = <button type="button" className="agent-stage-approve" disabled={groupBusy || approvalSettling || !currentRead}
       aria-label={revision
         ? (videoPrefix ? `认可 ${videoPrefix} v${revision.revisionNumber} · ${item.label}` : `认可 v${revision.revisionNumber} · ${item.label}`)
@@ -1543,9 +1561,10 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
       ? <button type="button" className="agent-stage-secondary" onClick={() => onOpenEditJob(workExecution.runningEdit!.id, { workId: work.id })}>查看剪辑进度</button>
       : null;
   } else if (workExecution.readyProposal) {
-    footerStatusText = "有制作提案待确认";
+    const readyProposal = workExecution.readyProposal;
+    footerStatusText = workExecution.readyProposalQuoteExpired ? "制作提案报价已过期" : "有制作提案待确认";
     footerAction = onOpenProposals
-      ? <button type="button" className="agent-stage-secondary" onClick={onOpenProposals}>查看制作提案</button>
+      ? <button type="button" className="agent-stage-secondary" onClick={() => onOpenProposals({ workId: work.id, proposalId: readyProposal.id })}>查看制作提案</button>
       : null;
   } else if (workExecution.requestState) {
     footerStatusText = workExecution.requestState === "queued"
@@ -1615,6 +1634,29 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
     footerStatusText = "本作品已定稿并入库";
   }
 
+  const hasActiveTimestamp = activeTimeSec !== null && activeTimeSec > 0;
+  // 当前稿已有底部「在对话中改这版 / 带意见到对话」入口，顶部不再重复占一行放无时点「局部修改」；
+  // 仅当媒体停在具体时点（局部修改 · 00:xx.xxx）或查看只读历史版本时保留顶部入口。
+  const showTopLocalEdit = Boolean(
+    onComposeAction
+    && shown
+    && !shown.archivedAt
+    && (hasActiveTimestamp || !shownIsCurrentDraft || !draftRef),
+  );
+  const hasDeliveryFacts = Boolean(
+    deliveryFacts?.source
+    || deliveryFacts?.frameDurationLabel
+    || (viewingOld && latestDraftRevision),
+  );
+  const hasDeliveryActions = Boolean(
+    (canTopDirectDownload && shownMedia)
+    || showTopLocalEdit
+    || canReplaceMaterial
+    || canCutToGoalFromItem
+    || (restoreTargetRevision && (restoreTargetRevision.content.format === "subtitles" || onComposeAction)),
+  );
+  const canCarryFeedbackToChat = Boolean(!feedbackReadOnly && !viewingOld && !reviseTargetLocked && draftRef && feedbackText.trim());
+
   return <article className="agent-review-item" id={`review-item-${work.id}-${group.id}-${item.id}`} tabIndex={-1} data-compact-feedback={feedbackOpen || undefined} data-approved={draftApproved || undefined} data-pending={!draftApproved && draft != null || undefined} data-settling={approvalSettling || undefined}>
     <header>
       {videoPrefix
@@ -1642,14 +1684,14 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
         </div></details>
       </div>
     </header>
-    {shown && (deliveryFacts?.source || deliveryFacts?.frameDurationLabel || canTopDirectDownload || onComposeAction || restoreTargetRevision) ? (
+    {shown && (hasDeliveryFacts || hasDeliveryActions || restoreError) ? (
       <div className="agent-delivery-meta-bar" aria-label="当前交付信息与快捷调整">
-        <div className="agent-delivery-facts">
+        {hasDeliveryFacts ? <div className="agent-delivery-facts">
           {deliveryFacts?.source ? <span className="agent-source-pill" data-mixed={deliveryFacts.source.mixed || undefined}>来源：{deliveryFacts.source.label}</span> : null}
           {deliveryFacts?.frameDurationLabel ? <span className="agent-delivery-spec">{deliveryFacts.frameDurationLabel}</span> : null}
           {viewingOld && latestDraftRevision ? <span className="agent-delivery-newer">当前最新 v{latestDraftRevision.revisionNumber}</span> : null}
-        </div>
-        <div className="agent-delivery-natural-actions">
+        </div> : null}
+        {hasDeliveryActions ? <div className="agent-delivery-natural-actions">
           {canTopDirectDownload && shownMedia ? (
             <a
               className="agent-inline-action-btn agent-delivery-download"
@@ -1659,13 +1701,13 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
               <Download aria-hidden="true" />{topDirectDownloadLabel}
             </a>
           ) : null}
-          {onComposeAction && !shown.archivedAt ? (
+          {showTopLocalEdit ? (
             <button
               type="button"
               className="agent-inline-action-btn"
               disabled={shownIsCurrentDraft && reviseTargetLocked}
               title="将准确版本与当前时点带入可编辑对话，不直接发起制作或扣费"
-              onClick={() => onComposeAction(buildNaturalChatAction({
+              onClick={() => onComposeAction?.(buildNaturalChatAction({
                 kind: "local_edit",
                 workTitle: work.title,
                 workId: work.id,
@@ -1677,7 +1719,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
                 segment: feedbackSegment ?? null,
               }))}
             >
-              <Pencil aria-hidden="true" />{activeTimeSec !== null && activeTimeSec > 0 ? `局部修改 · ${formatPlaybackTimestamp(activeTimeSec).clock}` : "局部修改"}
+              <Pencil aria-hidden="true" />{hasActiveTimestamp ? `局部修改 · ${formatPlaybackTimestamp(activeTimeSec!).clock}` : "局部修改"}
             </button>
           ) : null}
           {canReplaceMaterial ? (
@@ -1724,7 +1766,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
               <History aria-hidden="true" />{restoreBusy ? "正在恢复…" : `恢复 v${restoreTargetRevision.revisionNumber}`}
             </button>
           ) : null}
-        </div>
+        </div> : null}
         {restoreError ? <p className="agent-field-error" role="alert">{restoreError}</p> : null}
       </div>
     ) : null}
@@ -2010,7 +2052,10 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
           : `给「${work.title}」${itemDisplayLabel}${feedbackVersionTag} 提意见`}
           <textarea ref={feedbackInput} readOnly={feedbackReadOnly} value={feedbackText} onChange={event => { if (feedbackSubmitTarget && !feedbackReadOnly) feedback.edit(feedbackSubmitTarget, event.target.value); }} placeholder="写下这版需要调整的地方…" aria-label="意见" />
         </label>
-        {feedbackReadOnly ? <p>旧稿意见仅供查看，可以复制后继续讨论。</p> : feedbackText.trim() ? <p>意见尚未发送；认可和继续不会提交这份草稿。</p> : null}
+        {feedbackReadOnly ? <p>旧稿意见仅供查看，可以复制后继续讨论。</p>
+          : reviseTargetLocked ? <p>制作中暂不可改稿；可先记录给下一版。</p>
+          : canCarryFeedbackToChat ? <p>「记录意见」仅留备忘；要改稿请点「带意见到对话」（不自动发）。</p>
+          : <p>「记录意见」仅留备忘；要改稿请点「在对话中改这版」。</p>}
         <div className="agent-feedback-tools">
           {isVideo && revision?.content.format === "media" && !revision.archivedAt && !viewingOld && feedbackTarget ? <button type="button" className="agent-time-feedback" onClick={() => {
         const player = cutPlayer(hearingPrevious);
@@ -2022,8 +2067,17 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
         if (!feedbackOpen) onToggleFeedback(); else feedbackInput.current?.focus();
       }}><Pencil />对此时刻提意见</button> : null}
         {draftRef ? <button type="button" className="agent-chat-revise-trigger" disabled={viewingOld || reviseTargetLocked}
-          title="把这版绑定到对话输入框，由你输入修改要求后发送"
-          onClick={() => onBindChatTarget({ artifactId: draftRef.artifactId, revisionId: draftRef.revisionId, workId: work.id, segment: feedbackSegment ?? null })}>↗ 在对话中改这版</button> : null}
+          title={viewingOld ? "历史版本仅查看，回到最新稿后可在对话中修改"
+            : reviseTargetLocked ? "制作中，完成后可在对话中修改"
+            : canCarryFeedbackToChat ? "把这版可编辑意见和目标带到对话输入框，保留原意见，由你确认后发送"
+            : "把这版绑定到对话输入框，由你输入修改要求后发送"}
+          onClick={() => onBindChatTarget({
+            artifactId: draftRef.artifactId,
+            revisionId: draftRef.revisionId,
+            workId: work.id,
+            segment: feedbackSegment ?? null,
+            ...(canCarryFeedbackToChat ? { feedbackText: feedbackText.trim() } : {}),
+          })}>{canCarryFeedbackToChat ? "↗ 带意见到对话" : "↗ 在对话中改这版"}</button> : null}
         {feedbackTarget ? <button type="button" className="agent-stage-secondary" title="意见只记录，不会自动改稿" onClick={() => { if (feedbackSubmitTarget && !feedbackReadOnly) void feedback.submit(feedbackSubmitTarget); }} disabled={feedbackReadOnly || !feedbackText.trim() || feedbackBusy || (feedbackSegment != null && !segmentLive)}>{feedbackBusy ? "正在保存…" : "记录意见"}</button> : null}</div>
       </div> : null}
       <div className="agent-review-actions">

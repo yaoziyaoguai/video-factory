@@ -288,6 +288,7 @@ export async function decodeScanFrames(
       if (code !== 0 && rawFrames.length === 0) return [];
     } catch (error) {
       if (options.signal?.aborted) throw createAbortError(options.signal);
+      if (execScope.timedOut()) throw execScope.signal.reason;
       throw error;
     } finally {
       execScope.cleanup();

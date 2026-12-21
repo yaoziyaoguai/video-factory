@@ -942,7 +942,7 @@ class TestFlowQuoteFrontstage(unittest.TestCase):
         self.assertIn("stage=quote_summary channel=flow_video", diag_out)
         self.assertIn("skipped_tiles=50", diag_out)
 
-        # submit 与 query 必须恢复全量扫描，完整采集全部 50 张历史卡片作为绑定基线
+        # 纯文本 flow_video submit 仅早期设参复用前台轻量扫描，点击前基线与点击后认领强制恢复全量扫描并完整采集 50 张历史卡；query 全程全量
         rig.atspi_invocations.clear()
         rig.reset_stats()
         sub_req = UiSubmitRequest(
@@ -961,7 +961,10 @@ class TestFlowQuoteFrontstage(unittest.TestCase):
         with self._wire_driver(rig), mock.patch.object(ui.time, "monotonic", side_effect=[float(i) for i in range(1, 40)]):
             sub_res = self.driver.submit(sub_req)
         self.assertEqual((sub_res.state, sub_res.not_submitted), ("submitted", False))
-        self.assertTrue(all(inv == ("snapshot",) for inv in rig.atspi_invocations if inv[0] == "snapshot"))
+        sub_snaps = [inv for inv in rig.atspi_invocations if inv[0] == "snapshot"]
+        self.assertIn(("snapshot", "quote"), sub_snaps)
+        self.assertIn(("snapshot",), sub_snaps)
+        self.assertEqual(sub_snaps[-1], ("snapshot",))
         self.assertGreater(rig.stats.get("in_card_descendant", {}).get("total", 0), 0)
         saved_meta = self.driver._load_attempt_meta("att-50card-full-submit")
         self.assertIsNotNone(saved_meta)

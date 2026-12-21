@@ -1226,3 +1226,214 @@ test("真实 HTTP 重复歧义校验头拦截、高分块速率进度节流（�
   assert.equal((underlyingSignal as AbortSignal | null)?.aborted, true, "200 原地单流期间外部停止必须断开底层请求信号");
   assert.equal(getActiveRangeConnectionCount(), 0);
 });
+
+test("B1 慢下载单块瞬断仅在强 ETag + 明确瞬态网络错误 + 未交付 sink 时按原范围恢复一次，绝不重试校验/非强 ETag/取消错误且无进度重计", async () => {
+  const data = Buffer.alloc(64 * 1024);
+  for (let i = 0; i < data.length; i++) data[i] = (i * 29 + 7) & 0xff;
+  const pixabayUrl = "https://cdn.pixabay.com/video/2021/08/04/83880-585600454_large.mp4";
+  const pixabayRules = { mediaHosts: STOCK_PROVIDERS.pixabay.mediaHosts, isImmutableMediaPath: STOCK_PROVIDERS.pixabay.isImmutableMediaPath };
+  const strongEtag = '"strong-etag-b1"';
+  const baseTuning: StockRangeTuning = {
+    firstChunkBytes: 16 * 1024,
+    overlapBytes: 128,
+    minAccelTotalBytes: 32 * 1024,
+    fastSingleStreamBytesPerSec: 100 * 1024 * 1024,
+    chunkBytes: 16 * 1024,
+    perDownloadConcurrency: 3,
+    idleTimeoutMs: 120,
+  };
+
+  const makeTransientErr = (code: string, wrapped = false) => {
+    const inner = Object.assign(new Error(`socket error ${code}`), { code });
+    return wrapped ? new TypeError("fetch failed", { cause: inner }) : inner;
+  };
+
+  // 1) 强 ETag 下第 2 块（bytes=16256-32767）在响应体读到一半时遭遇 ECONNRESET -> 仅按完全相同 Range + If-Range 单次恢复，字节与进度无重计
+  {
+    const chunk2Hits: Array<{ range: string | null; ifRange: string | null }> = [];
+    const baseMock = makeMockRangeFetch(data, { headers: { etag: strongEtag } });
+    const fetchImpl: HttpFetch = async (url, init) => {
+      const headers = new Headers(init?.headers);
+      const range = headers.get("range");
+      const ifRange = headers.get("if-range");
+      if (range === "bytes=16256-32767") {
+        chunk2Hits.push({ range, ifRange });
+        if (chunk2Hits.length === 1) {
+          const slice = data.subarray(16256, 32768);
+          let sentHalf = false;
+          const body = new ReadableStream<Uint8Array>({
+            pull(ctrl) {
+              if (!sentHalf) {
+                sentHalf = true;
+                ctrl.enqueue(slice.subarray(0, 4096));
+                return;
+              }
+              ctrl.error(makeTransientErr("ECONNRESET"));
+            },
+          });
+          return new Response(body, {
+            status: 206,
+            headers: {
+              "content-range": `bytes 16256-32767/${data.length}`,
+              "content-length": String(slice.byteLength),
+              etag: strongEtag,
+            },
+          });
+        }
+      }
+      return baseMock.fetchImpl(url, init);
+    };
+
+    const out: Buffer[] = [];
+    const progressEvents: Array<[number, number | undefined]> = [];
+    const limiter = new ProcessRangeLimiter(4);
+    await downloadVideoWithRange(
+      {
+        url: pixabayUrl,
+        rules: pixabayRules,
+        maxBytes: 1024 * 1024,
+        fetchImpl,
+        tuning: { ...baseTuning, processLimiter: limiter },
+        onProgress: (r, total) => progressEvents.push([r, total]),
+      },
+      async stream => { for await (const c of stream) out.push(Buffer.from(c)); },
+    );
+
+    assert.equal(chunk2Hits.length, 2, "第 2 块半途 ECONNRESET 应严格恢复一次");
+    assert.deepEqual(chunk2Hits[0], { range: "bytes=16256-32767", ifRange: strongEtag });
+    assert.deepEqual(chunk2Hits[1], { range: "bytes=16256-32767", ifRange: strongEtag });
+    assert.equal(sha256(Buffer.concat(out)), sha256(data), "恢复后整片 SHA-256 必须逐字节一致");
+    assert.equal(progressEvents.at(-1)?.[0], data.length);
+    for (let i = 1; i < progressEvents.length; i++) {
+      assert.ok(progressEvents[i]![0] > progressEvents[i - 1]![0], "单块恢复不得导致进度回退或重复计字节");
+    }
+    assert.equal(limiter.activeCount, 0);
+  }
+
+  // 2) 强 ETag 下同一块连续两次瞬断（fetch 包装 ECONNRESET）-> 最多只重试 1 次（总请求 2 次），随后立即 failAll 并释放配额
+  {
+    let chunk2Attempts = 0;
+    const baseMock = makeMockRangeFetch(data, { headers: { etag: strongEtag } });
+    const fetchImpl: HttpFetch = async (url, init) => {
+      if (new Headers(init?.headers).get("range") === "bytes=16256-32767") {
+        chunk2Attempts++;
+        throw makeTransientErr("ECONNRESET", true);
+      }
+      return baseMock.fetchImpl(url, init);
+    };
+    const limiter = new ProcessRangeLimiter(4);
+    await assert.rejects(
+      downloadVideoWithRange(
+        { url: pixabayUrl, rules: pixabayRules, maxBytes: 1024 * 1024, fetchImpl, tuning: { ...baseTuning, processLimiter: limiter } },
+        async stream => { for await (const _c of stream) { /* drain */ } },
+      ),
+      err => err instanceof StockUnavailableError,
+    );
+    assert.equal(chunk2Attempts, 2, "同块连续瞬断最多只允许 1 次恢复（共 2 次请求）");
+    assert.equal(limiter.activeCount, 0);
+  }
+
+  // 3) 负例：非强 ETag（Last-Modified / 固定路径）遇 ECONNRESET、以及强 ETag 遇校验/HTTP/短读/停滞错误均严格 0 重试
+  const noRetryCases: Array<{
+    label: string;
+    headers: Record<string, string>;
+    failChunk2: (slice: Uint8Array, signal?: AbortSignal | null) => Promise<Response> | Response;
+  }> = [
+    {
+      label: "Last-Modified 标识遇 ECONNRESET",
+      headers: { "last-modified": "Wed, 21 Oct 2025 07:28:00 GMT" },
+      failChunk2: () => { throw makeTransientErr("ECONNRESET", true); },
+    },
+    {
+      label: "无 ETag 固定版本路径遇 ECONNRESET",
+      headers: { "cache-control": "public, max-age=31536000" },
+      failChunk2: () => { throw makeTransientErr("ECONNRESET", true); },
+    },
+    {
+      label: "强 ETag 遇 HTTP 500",
+      headers: { etag: strongEtag },
+      failChunk2: () => new Response(null, { status: 500 }),
+    },
+    {
+      label: "强 ETag 遇次片 ETag 漂移",
+      headers: { etag: strongEtag },
+      failChunk2: slice => new Response(Buffer.from(slice), {
+        status: 206,
+        headers: { "content-range": `bytes 16256-32767/${data.length}`, "content-length": String(slice.byteLength), etag: '"drifted-etag"' },
+      }),
+    },
+    {
+      label: "强 ETag 遇干净 EOF 短读",
+      headers: { etag: strongEtag },
+      failChunk2: slice => new Response(Buffer.from(slice.subarray(0, 1024)), {
+        status: 206,
+        headers: { "content-range": `bytes 16256-32767/${data.length}`, "content-length": String(slice.byteLength), etag: strongEtag },
+      }),
+    },
+    {
+      label: "强 ETag 遇真正无进展停滞超时",
+      headers: { etag: strongEtag },
+      failChunk2: (slice, signal) => new Response(
+        new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            signal?.addEventListener("abort", () => ctrl.error(signal.reason), { once: true });
+          },
+        }),
+        {
+          status: 206,
+          headers: { "content-range": `bytes 16256-32767/${data.length}`, "content-length": String(slice.byteLength), etag: strongEtag },
+        },
+      ),
+    },
+  ];
+
+  for (const item of noRetryCases) {
+    let chunk2Attempts = 0;
+    const baseMock = makeMockRangeFetch(data, { headers: item.headers });
+    const fetchImpl: HttpFetch = async (url, init) => {
+      if (new Headers(init?.headers).get("range") === "bytes=16256-32767") {
+        chunk2Attempts++;
+        return await item.failChunk2(data.subarray(16256, 32768), init?.signal);
+      }
+      return baseMock.fetchImpl(url, init);
+    };
+    const limiter = new ProcessRangeLimiter(4);
+    await assert.rejects(
+      downloadVideoWithRange(
+        { url: pixabayUrl, rules: pixabayRules, maxBytes: 1024 * 1024, fetchImpl, tuning: { ...baseTuning, processLimiter: limiter } },
+        async stream => { for await (const _c of stream) { /* drain */ } },
+      ),
+      err => err instanceof StockUnavailableError,
+      `${item.label} 必须拒绝`,
+    );
+    assert.equal(chunk2Attempts, 1, `${item.label} 绝不允许重试`);
+    assert.equal(limiter.activeCount, 0);
+  }
+
+  // 4) 外部 AbortSignal 在瞬断前已触发 -> 立刻传播取消且绝不重试
+  {
+    const ext = new AbortController();
+    let chunk2Attempts = 0;
+    const baseMock = makeMockRangeFetch(data, { headers: { etag: strongEtag } });
+    const fetchImpl: HttpFetch = async (url, init) => {
+      if (new Headers(init?.headers).get("range") === "bytes=16256-32767") {
+        chunk2Attempts++;
+        ext.abort(new DOMException("external cancel", "AbortError"));
+        throw makeTransientErr("ECONNRESET", true);
+      }
+      return baseMock.fetchImpl(url, init);
+    };
+    const limiter = new ProcessRangeLimiter(4);
+    await assert.rejects(
+      downloadVideoWithRange(
+        { url: pixabayUrl, rules: pixabayRules, maxBytes: 1024 * 1024, fetchImpl, signal: ext.signal, tuning: { ...baseTuning, processLimiter: limiter } },
+        async stream => { for await (const _c of stream) { /* drain */ } },
+      ),
+      { name: "AbortError" },
+    );
+    assert.equal(chunk2Attempts, 1, "外部取消后绝不得触发单块恢复重试");
+    assert.equal(limiter.activeCount, 0);
+  }
+
+  assert.equal(getActiveRangeConnectionCount(), 0);
+});

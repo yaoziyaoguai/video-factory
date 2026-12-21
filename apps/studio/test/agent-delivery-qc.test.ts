@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type FauxResponseStep, type TranscriptContext } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, getCurrentTools, getSystemMessageText, type FauxResponseStep, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
 import { RealMediaGateway } from "../src/server/agent/ark-media.js";
 import {
@@ -19,6 +19,7 @@ import {
   getContinuationForProposal,
   getContinuationForRun,
   reconcileDirectorContinuations,
+  recordContinuationQcFramesInspected,
   type ContinuationDelegationPayload,
 } from "../src/server/agent/director/continuation.js";
 import {
@@ -41,11 +42,15 @@ import { probeVideoFile } from "../src/server/agent/media-probe.js";
 import { defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
 import { attemptOutput, attemptsFor, operationsFor, runRow } from "../src/server/agent/production-store.js";
 import {
+  MAX_QC_INSPECT_FRAMES,
   computeDeliveryQcDefectSignature,
+  evaluateDeliveryQcFrameVerification,
   extractCanonicalNumbers,
   inspectDecodedFinalCut,
+  planDeliveryQcInspectTimes,
   resolveDeliveryQcConstraints,
   validateQcPatchRequest,
+  type DeliveryQcConstraints,
   type DeliveryQcReport,
 } from "../src/server/agent/qc/delivery-qc.js";
 import { inspectAuthorizedQcArtifactAndRecord } from "../src/server/agent/qc/frame-inspection.js";
@@ -1479,4 +1484,652 @@ test("复核回归：subject_identity_review 不误触发同因停止、10镜取
     hasAudio: true, faststart: true, blackCount: 0, silentRatio: 0.05, warningCodes: [], blockingCodes: [], warnings: [],
   }, blockingReport))!;
   assert.equal(downgradedFromOkBase.ok, false, "既有 base.ok=true 合并新 blocking 缺陷后必须降级为 ok=false");
+});
+
+test("W3 联合帧核验与有界补采回归：多镜身份/稀疏尾镜/<40ms尾镜/精确授权窗/防跨镜冒领/旧记录兼容/Pi补采与无新增有界停", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "delivery-qc-w3-"));
+  let nowMs = Date.parse("2026-12-21T10:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  const baseConstraints = (overrides: Partial<DeliveryQcConstraints> = {}): DeliveryQcConstraints => ({
+    visualFramesAllowed: true,
+    transcriptAllowed: false,
+    outboundRestricted: false,
+    explicitVisualReviewRequested: true,
+    ambiguousVisualTime: false,
+    allowedFrameTimesMs: [],
+    allowedFrameRangesMs: [],
+    forbidsLocalCheck: false,
+    watchOnly: false,
+    confirmFirst: false,
+    preserveOriginalAudio: false,
+    lockedShotIndices: [],
+    lockedRangesMs: [],
+    lockedSegmentIds: [],
+    reason: "test",
+    ...overrides,
+  });
+
+  const makeIdentityReport = (
+    runId: string,
+    durationMs: number,
+    targets?: DeliveryQcReport["identityReviewTargets"],
+    suggestedInspectTimesMs: number[] = [],
+  ): DeliveryQcReport => ({
+    version: 1,
+    checkedAt: clock(),
+    runId,
+    durationMs,
+    defects: [{
+      code: "subject_identity_review",
+      severity: "warning",
+      confidence: "low",
+      fixability: "visual_review_needed",
+      startMs: 0,
+      endMs: Math.min(durationMs, 3000),
+      message: "需跨镜核对人物与服装一致性",
+      evidence: "authorized_visual_identity_review_required",
+    }],
+    actionableDefects: [{
+      code: "subject_identity_review",
+      severity: "warning",
+      confidence: "low",
+      fixability: "visual_review_needed",
+      startMs: 0,
+      endMs: Math.min(durationMs, 3000),
+      message: "需跨镜核对人物与服装一致性",
+      evidence: "authorized_visual_identity_review_required",
+    }],
+    blockedDefects: [],
+    defectSignature: "",
+    unverifiedChecks: [{ item: "audio_phoneme_audit", reason: "未听审音频" }],
+    verificationBoundary: {
+      decodedLocally: true, framesSentToModel: false, inspectedFrameTimesMs: [],
+      audioAuditedByModel: false, lipSyncCertified: false, canClaimFullyVerified: false, note: "n",
+    },
+    suggestedInspectTimesMs,
+    ...(targets ? { identityReviewTargets: targets } : {}),
+    summary: "待跨镜核验",
+  });
+
+  const fullVisual = baseConstraints();
+
+  // (1) 仅 1 镜：1 张合法帧可通过
+  const oneShotReport = makeIdentityReport("run-1shot", 4000, [
+    { shotIndex: 1, segmentId: "seg-1", startMs: 0, endMs: 4000, representativeTimeMs: 2000, isLast: true },
+  ], [2000]);
+  assert.equal(evaluateDeliveryQcFrameVerification({
+    report: oneShotReport,
+    currentRunId: "run-1shot",
+    visualInspectedRunIds: ["run-1shot"],
+    inspectedFrameTimesMs: [1500],
+    constraints: fullVisual,
+  }).verified, true, "仅 1 镜时 1 张合法帧应通过");
+
+  // (2) 多镜全片授权视觉复查 + 稀疏尾镜：单帧与缺尾镜均不可通过，补足尾镜后通过
+  const sparseTailReport = makeIdentityReport("run-sparse", 10_000, [
+    { shotIndex: 1, segmentId: "seg-1", startMs: 0, endMs: 4000, representativeTimeMs: 2000 },
+    { shotIndex: 2, segmentId: "seg-2", startMs: 4000, endMs: 9700, representativeTimeMs: 6850 },
+    { shotIndex: 3, segmentId: "seg-3", startMs: 9700, endMs: 10_000, representativeTimeMs: 9850, isLast: true },
+  ], [2000, 6850, 9850]);
+  const singleFrameMulti = evaluateDeliveryQcFrameVerification({
+    report: sparseTailReport,
+    currentRunId: "run-sparse",
+    visualInspectedRunIds: ["run-sparse"],
+    inspectedFrameTimesMs: [500],
+    constraints: fullVisual,
+  });
+  assert.equal(singleFrameMulti.verified, false, "授权整片多镜复查不得仅靠任一单帧通过");
+  assert.equal(singleFrameMulti.reason, "identity_frame_coverage_incomplete");
+  assert.deepEqual(singleFrameMulti.missingIdentityShots, [2, 3]);
+  assert.deepEqual(singleFrameMulti.suggestedMissingTimesMs, [6850, 9850]);
+
+  const missingSparseTail = evaluateDeliveryQcFrameVerification({
+    report: sparseTailReport,
+    currentRunId: "run-sparse",
+    visualInspectedRunIds: ["run-sparse"],
+    inspectedFrameTimesMs: [1000, 6500, 9500],
+    constraints: fullVisual,
+  });
+  assert.equal(missingSparseTail.verified, false, "稀疏尾镜 [9700,10000] 缺失时不得被 9500ms 冒领");
+  assert.deepEqual(missingSparseTail.missingIdentityShots, [3]);
+  assert.deepEqual(missingSparseTail.suggestedMissingTimesMs, [9850]);
+
+  const coveredSparseTail = evaluateDeliveryQcFrameVerification({
+    report: sparseTailReport,
+    currentRunId: "run-sparse",
+    visualInspectedRunIds: ["run-sparse"],
+    inspectedFrameTimesMs: [1000, 6500, 9850],
+    constraints: fullVisual,
+  });
+  assert.equal(coveredSparseTail.verified, true, "覆盖首/中/稀疏尾镜后应通过");
+
+  // (3) 最后镜头短于 40ms（[9970,10000]，maxMs=9960）：绝不可把上一镜末帧 9960 同时算最后一镜
+  const ultraShortTailReport = makeIdentityReport("run-short-tail", 10_000, [
+    { shotIndex: 1, segmentId: "seg-1", startMs: 0, endMs: 9970, representativeTimeMs: 4985 },
+    { shotIndex: 2, segmentId: "seg-2", startMs: 9970, endMs: 10_000, representativeTimeMs: 9985, isLast: true, blockedByFrameWindow: true },
+  ], [4985]);
+  const shortTailEval = evaluateDeliveryQcFrameVerification({
+    report: ultraShortTailReport,
+    currentRunId: "run-short-tail",
+    visualInspectedRunIds: ["run-short-tail"],
+    inspectedFrameTimesMs: [1000, 9960],
+    constraints: fullVisual,
+  });
+  assert.equal(shortTailEval.verified, false, "<40ms 尾镜不可由上一镜末帧 9960ms 双重冒领");
+  assert.equal(shortTailEval.reason, "identity_blocked_by_frame_window");
+  assert.deepEqual(shortTailEval.blockedRanges, [{ startMs: 9970, endMs: 10_000 }]);
+
+  // (4) 相邻镜边界帧与上次返修区防宽容差跨镜冒领
+  const twoShotReport = makeIdentityReport("run-2shot", 8000, [
+    { shotIndex: 1, segmentId: "seg-1", startMs: 0, endMs: 4000, representativeTimeMs: 2000 },
+    { shotIndex: 2, segmentId: "seg-2", startMs: 4000, endMs: 8000, representativeTimeMs: 6000, isLast: true },
+  ], [2000, 6000]);
+  const cutBoundaryEval = evaluateDeliveryQcFrameVerification({
+    report: twoShotReport,
+    currentRunId: "run-2shot",
+    visualInspectedRunIds: ["run-2shot"],
+    inspectedFrameTimesMs: [4000],
+    constraints: fullVisual,
+  });
+  assert.equal(cutBoundaryEval.verified, false, "切点单帧 4000ms 不得同时满足第 1 镜与第 2 镜");
+  assert.deepEqual(cutBoundaryEval.missingIdentityShots, [1]);
+
+  const crossShotPatchEval = evaluateDeliveryQcFrameVerification({
+    report: twoShotReport,
+    currentRunId: "run-2shot",
+    visualInspectedRunIds: ["run-2shot"],
+    inspectedFrameTimesMs: [3600, 7500],
+    constraints: fullVisual,
+    priorPatchedDefectRanges: [{ startMs: 4000, endMs: 5000 }],
+  });
+  assert.equal(crossShotPatchEval.verified, false, "第 1 镜 3600ms 不得凭宽容差冒领第 2 镜 [4000,5000] 返修区");
+  assert.equal(crossShotPatchEval.reason, "patched_defect_frame_coverage_incomplete");
+
+  // (5) 精确允许点/区间契约：超片长授权点绝不映射到片尾、禁止 ±50ms 越权放宽、不同版/未授权均拒绝
+  const outOfDurPointAuth = baseConstraints({ allowedFrameTimesMs: [8000] });
+  assert.deepEqual(
+    planDeliveryQcInspectTimes({ report: oneShotReport, constraints: outOfDurPointAuth }).recommendedTimesMs,
+    [],
+    "超片长授权单点 8000ms 不得映射到 4s 片尾 3960ms",
+  );
+  assert.equal(evaluateDeliveryQcFrameVerification({
+    report: oneShotReport,
+    currentRunId: "run-1shot",
+    visualInspectedRunIds: ["run-1shot"],
+    inspectedFrameTimesMs: [3960],
+    constraints: outOfDurPointAuth,
+  }).reason, "frame_outside_allowed_window", "超片长授权点不得接受片尾 3960ms");
+
+  const exactPointAuth = baseConstraints({ allowedFrameTimesMs: [2000] });
+  assert.equal(evaluateDeliveryQcFrameVerification({
+    report: oneShotReport,
+    currentRunId: "run-1shot",
+    visualInspectedRunIds: ["run-1shot"],
+    inspectedFrameTimesMs: [2030],
+    constraints: exactPointAuth,
+  }).reason, "frame_outside_allowed_window", "精确允许单点 2000ms 不得放宽接受 2030ms");
+  assert.equal(evaluateDeliveryQcFrameVerification({
+    report: oneShotReport,
+    currentRunId: "run-1shot",
+    visualInspectedRunIds: ["run-1shot"],
+    inspectedFrameTimesMs: [2000],
+    constraints: exactPointAuth,
+  }).verified, true, "精确命中允许单点 2000ms 应通过");
+
+  const rangedAuth = baseConstraints({ allowedFrameRangesMs: [{ startMs: 2000, endMs: 4000 }] });
+  assert.equal(evaluateDeliveryQcFrameVerification({
+    report: sparseTailReport,
+    currentRunId: "run-sparse",
+    visualInspectedRunIds: ["run-sparse"],
+    inspectedFrameTimesMs: [1970, 8000],
+    constraints: rangedAuth,
+  }).reason, "frame_outside_allowed_window", "落在 [2000,4000] 外的越权帧一律不计入回执");
+  const rangedPlan = planDeliveryQcInspectTimes({
+    report: sparseTailReport,
+    constraints: rangedAuth,
+    priorPatchedDefectRanges: [{ startMs: 7000, endMs: 9000 }],
+  });
+  assert.ok(rangedPlan.recommendedTimesMs.every(ms => ms >= 2000 && ms <= 4000), "限时段规划绝不越过 [2000,4000]");
+  assert.ok(rangedPlan.blockedByWindowRanges.length >= 2, "窗外返修区与窗外身份镜必须如实标受限");
+  assert.equal(evaluateDeliveryQcFrameVerification({
+    report: sparseTailReport,
+    currentRunId: "run-sparse",
+    visualInspectedRunIds: ["run-sparse"],
+    inspectedFrameTimesMs: [3000],
+    constraints: rangedAuth,
+    priorPatchedDefectRanges: [{ startMs: 7000, endMs: 9000 }],
+  }).reason, "patched_defect_blocked_by_frame_window", "窗外上次返修区不得静默跳过");
+
+  // 不同版帧 & 审核无权/禁外发
+  assert.equal(evaluateDeliveryQcFrameVerification({
+    report: oneShotReport,
+    currentRunId: "run-1shot",
+    visualInspectedRunIds: ["run-old"],
+    inspectedFrameTimesMs: [1500],
+    constraints: fullVisual,
+  }).reason, "missing_frame_receipt", "旧版帧回执不得算作当前版");
+  assert.equal(evaluateDeliveryQcFrameVerification({
+    report: oneShotReport,
+    currentRunId: "run-1shot",
+    visualInspectedRunIds: ["run-1shot"],
+    inspectedFrameTimesMs: [1500],
+    constraints: baseConstraints({ visualFramesAllowed: false }),
+  }).reason, "outbound_or_visual_not_allowed", "未授权看帧不得标 verified");
+  assert.deepEqual(
+    planDeliveryQcInspectTimes({ report: sparseTailReport, constraints: baseConstraints({ outboundRestricted: true }) }).recommendedTimesMs,
+    [],
+    "禁外发规划不得建议任何抽帧",
+  );
+
+  // (6) 兼容旧持久化报告（无 identityReviewTargets，不编造 shotIndex）
+  const legacyMultiReport = makeIdentityReport("run-legacy-multi", 10_000, undefined, [500, 5000, 9500]);
+  const legacySingleFrame = evaluateDeliveryQcFrameVerification({
+    report: legacyMultiReport,
+    currentRunId: "run-legacy-multi",
+    visualInspectedRunIds: ["run-legacy-multi"],
+    inspectedFrameTimesMs: [500],
+    constraints: fullVisual,
+  });
+  assert.equal(legacySingleFrame.verified, false, "旧多镜报告仅看 1 帧不得通过");
+  assert.equal(legacySingleFrame.reason, "identity_frame_coverage_incomplete");
+  assert.equal(legacySingleFrame.missingIdentityShots, undefined, "旧报告无镜头元数据时绝不编造 shotIndex");
+  assert.equal(evaluateDeliveryQcFrameVerification({
+    report: legacyMultiReport,
+    currentRunId: "run-legacy-multi",
+    visualInspectedRunIds: ["run-legacy-multi"],
+    inspectedFrameTimesMs: [500, 5000, 9500],
+    constraints: fullVisual,
+  }).verified, true, "旧多镜报告覆盖首中尾后通过");
+
+  const legacyOneShot = makeIdentityReport("run-legacy-1shot", 4000, undefined, [1500]);
+  assert.equal(evaluateDeliveryQcFrameVerification({
+    report: legacyOneShot,
+    currentRunId: "run-legacy-1shot",
+    visualInspectedRunIds: ["run-legacy-1shot"],
+    inspectedFrameTimesMs: [1500],
+    constraints: fullVisual,
+  }).verified, true, "旧单镜报告 1 帧通过");
+
+  // (7) 端到端真实链路：Pi 同版渐进补采（无人工轮次上限，>2 次真实进展可完成）、同一采样无新增立停、审核无权不空唤醒
+  const { client } = createQcMockFlowClient(dir, {});
+  const runtime = await openQcRuntime(dir, client, clock);
+  t.after(async () => { await runtime.close(); });
+
+  const clipPaths = [0, 1, 2].map(i => path.join(dir, `w3-shot-${i + 1}.mp4`));
+  await Promise.all(clipPaths.map((outPath, i) => exec("ffmpeg", [
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=3.5",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3.5",
+    "-vf", `hue=h=${i * 90}`,
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-ar", "48000", "-ac", "2",
+    "-movflags", "+faststart",
+    outPath,
+  ])));
+
+  const seedLocalDirectThreeShot = async (title: string, userPrompt: string) => {
+    const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title }).conversation;
+    const refs: Array<{ artifactId: string; revisionId: string }> = [];
+    for (let i = 0; i < clipPaths.length; i++) {
+      const blob = await runtime.production!.blobs.persistFromFileAsync(ownerId, conv.id, clipPaths[i]!, "video/mp4", 3500);
+      const artId = `art-${cmd()}`;
+      const revId = `rev-${cmd()}`;
+      const ts = clock();
+      const content = JSON.stringify({ format: "media", blobId: blob.id, mimeType: "video/mp4", durationMs: 3500, width: 320, height: 180, hasAudio: true });
+      runtime.database.prepare(
+        "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,NULL,?,1,?,?,?)",
+      ).run(artId, conv.id, ownerId, `shot-${i + 1}.mp4`, "video", revId, i + 1, ts, ts);
+      runtime.database.prepare(
+        "INSERT INTO artifact_revisions(id,artifact_id,revision_number,run_id,origin_kind,digest,content_json,creation_binding_json,created_at) VALUES(?,?,1,NULL,'user_upload',?,?,NULL,?)",
+      ).run(revId, artId, blob.digest, content, ts);
+      runtime.database.prepare("INSERT INTO revision_blob_links(revision_id,blob_id) VALUES(?,?)").run(revId, blob.id);
+      refs.push({ artifactId: artId, revisionId: revId });
+    }
+
+    let workId = "";
+    let editErr = "";
+    const needsVisualPreflight = !userPrompt.includes("不要外发");
+    runtime.host.faux!.setResponses([
+      () => fauxAssistantMessage([fauxToolCall("start_work", { title })]),
+      ...(needsVisualPreflight
+        ? [(ctx: TranscriptContext) => {
+            workId = (parseFrameState(ctx)!.works as { id: string }[])[0]!.id;
+            return fauxAssistantMessage(refs.map(r => fauxToolCall("read_artifact", { artifactId: r.artifactId, revisionId: r.revisionId, frameTimesMs: [1000] })));
+          }]
+        : []),
+      (ctx: TranscriptContext) => {
+        if (!workId) workId = (parseFrameState(ctx)!.works as { id: string }[])[0]!.id;
+        return fauxAssistantMessage([fauxToolCall("edit_video", {
+          action: "direct",
+          workId,
+          clips: refs.map(source => ({ source, startMs: 0, endMs: 3500 })),
+        })]);
+      },
+      (ctx: TranscriptContext) => {
+        const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+        const txt = res.content.map(b => (b.type === "text" ? b.text : "")).join("");
+        if (res.isError) editErr = txt;
+        return fauxAssistantMessage("三镜初剪已提交。");
+      },
+    ]);
+    await runtime.service.sendMessage(ownerId, conv.id, msgInput(userPrompt));
+    await waitIdle(runtime, conv.id);
+    assert.equal(editErr, "", `edit_video direct failed: ${editErr}`);
+    const localRun = runtime.database.prepare(
+      "SELECT id FROM production_runs WHERE conversation_id = ? ORDER BY created_seq DESC LIMIT 1",
+    ).get(conv.id) as { id: string };
+    return { conv, runId: localRun.id };
+  };
+
+  // (7a) 同一采样无新增立停：首轮仅看第 1 镜 -> 自动排同版补采 -> 补采重复看第 1 镜无新增 -> 立即有界停
+  const stopCase = await seedLocalDirectThreeShot(
+    "W3无新增立停",
+    "全权委托剪成完整成片，交付前自己回看画面检查错人与服装一致，有问题就修",
+  );
+  const stopSeenBatches: number[][] = [];
+  runtime.host.faux!.setResponses([
+    (ctx: TranscriptContext) => {
+      const ac = (parseFrameState(ctx)!.activeContinuation as { deliveryQc?: { currentArtifactId: string; currentRevisionId: string; nextInspectTimesMs?: number[] } } | undefined)?.deliveryQc;
+      const batch = ac?.nextInspectTimesMs ?? [];
+      stopSeenBatches.push(batch);
+      return fauxAssistantMessage([fauxToolCall("read_artifact", {
+        artifactId: ac!.currentArtifactId,
+        revisionId: ac!.currentRevisionId,
+        frameTimesMs: [batch[0] ?? 1750],
+      })]);
+    },
+    () => fauxAssistantMessage("首轮先看了第 1 镜。"),
+    (ctx: TranscriptContext) => {
+      const ac = (parseFrameState(ctx)!.activeContinuation as { deliveryQc?: { currentArtifactId: string; currentRevisionId: string; nextInspectTimesMs?: number[] } } | undefined)?.deliveryQc;
+      stopSeenBatches.push(ac?.nextInspectTimesMs ?? []);
+      // 故意重复采同一帧（无新增合法帧）
+      return fauxAssistantMessage([fauxToolCall("read_artifact", {
+        artifactId: ac!.currentArtifactId,
+        revisionId: ac!.currentRevisionId,
+        frameTimesMs: [stopSeenBatches[0]?.[0] ?? 1750],
+      })]);
+    },
+    () => fauxAssistantMessage("重复看了第 1 镜，未补采其余镜头。"),
+  ]);
+  await runtime.worker!.pollOnce();
+  await waitIdle(runtime, stopCase.conv.id);
+  const stopCont = findDeliveryQcContinuationForRun(runtime.database, stopCase.runId)!;
+  const stopQc = (JSON.parse(stopCont.delegation_json) as ContinuationDelegationPayload).deliveryQc!;
+  assert.equal(stopSeenBatches.length, 2, `首轮+1次补采无新增应立刻有界停，实际批次=${JSON.stringify(stopSeenBatches)}, status=${stopQc.status}, reason=${stopQc.stopReason}`);
+  assert.equal(stopSeenBatches[0]!.length, 3, `首轮建议应覆盖三镜代表点，实际=${JSON.stringify(stopSeenBatches[0])}`);
+  assert.equal(stopSeenBatches[1]!.length, 2, `补采建议应仅含剩余 2 镜缺口，实际=${JSON.stringify(stopSeenBatches[1])}`);
+  assert.equal(stopQc.phase, "done");
+  assert.equal(stopQc.status, "delivered_with_disclosures");
+  assert.equal(stopQc.stopReason, "identity_frame_coverage_incomplete");
+
+  // (7b) 真实渐进补采成功 + 验证 >2 次真实缺口递减补采无人工上限
+  const progCase = await seedLocalDirectThreeShot(
+    "W3渐进补采成功",
+    "全权委托剪成完整成片，交付前自己回看画面检查错人与服装一致，有问题就修",
+  );
+  const progSeenBatches: number[][] = [];
+  const progSeenSystemLeads: string[] = [];
+  const stepPickFirst = (ctx: TranscriptContext) => {
+    progSeenSystemLeads.push(ctx.messages[0]?.role === "system" ? getSystemMessageText(ctx.messages[0]) : "");
+    const ac = (parseFrameState(ctx)!.activeContinuation as { deliveryQc: { currentArtifactId: string; currentRevisionId: string; nextInspectTimesMs?: number[] } }).deliveryQc;
+    const batch = ac.nextInspectTimesMs ?? [];
+    progSeenBatches.push(batch);
+    return fauxAssistantMessage([fauxToolCall("read_artifact", {
+      artifactId: ac.currentArtifactId,
+      revisionId: ac.currentRevisionId,
+      frameTimesMs: [batch[0]!],
+    })]);
+  };
+  runtime.host.faux!.setResponses([
+    stepPickFirst,
+    () => fauxAssistantMessage("已看第 1 镜。"),
+    stepPickFirst,
+    () => fauxAssistantMessage("已补采第 2 镜。"),
+    stepPickFirst,
+    () => fauxAssistantMessage("已补采第 3 镜，全片三镜均已核对无误（未听审音频、未做口型认证）。"),
+  ]);
+  await runtime.worker!.pollOnce();
+  await waitIdle(runtime, progCase.conv.id);
+  const progCont = findDeliveryQcContinuationForRun(runtime.database, progCase.runId)!;
+  const progQc = (JSON.parse(progCont.delegation_json) as ContinuationDelegationPayload).deliveryQc!;
+  assert.equal(progSeenBatches.length, 3, "每轮缺口递减时可连续补采完成三镜覆盖");
+  for (const lead of progSeenSystemLeads) {
+    assert.ok(lead.length > 0 && lead.length < 1100, `QC 复查/同版补帧系统提示应精简，实际=${lead.length}`);
+    assert.equal(/先(?:调|用|走)?\s*read_run/.test(lead), false, "QC 同版补帧系统提示不得强迫重走 read_run");
+    assert.match(lead, /同版补帧.*read_artifact.*不强迫重走 read_run/);
+    for (const disabled of ["start_work", "deliver_artifacts", "update_work_memory", "inspect_shot_candidates", "search_materials", "read_skill_file", "<available_skills>"]) {
+      assert.equal(lead.includes(disabled), false, `QC 回合系统提示不得引导停用动作 ${disabled}`);
+    }
+  }
+  assert.equal(progQc.status, "verified_with_frames", "同版累计补采覆盖全部代表镜后应标 verified_with_frames");
+  assert.equal(progQc.inspectedFrameTimesByRun?.[progCase.runId]?.length, 3);
+
+  // 4 个缺口做 3 次渐进补采（>2 验证无人工上限）
+  const del4 = JSON.parse(progCont.delegation_json) as ContinuationDelegationPayload;
+  del4.deliveryQc = {
+    ...del4.deliveryQc!,
+    active: true,
+    phase: "reviewing",
+    mode: "reverify_clean",
+    supplementRoundsOnRun: 0,
+    lastPatchedDefectRanges: [
+      { startMs: 1000, endMs: 1500 },
+      { startMs: 4000, endMs: 4500 },
+      { startMs: 6000, endMs: 6500 },
+      { startMs: 8000, endMs: 8500 },
+    ],
+    visualInspectedRunIds: [progCase.runId],
+    inspectedFrameTimesByRun: { [progCase.runId]: [1250] },
+    nextInspectTimesMs: [1250, 4250, 6250, 8250],
+  };
+  delete del4.deliveryQc.lastSupplementInspectedKey;
+  delete del4.deliveryQc.lastSupplementMissingCount;
+  delete del4.deliveryQc.status;
+  delete del4.deliveryQc.stopReason;
+  const attProg = attemptsFor(runtime.database, progCase.runId).filter(a => a.state === "succeeded").at(-1)!;
+  const progDetail = JSON.parse(attemptOutput(runtime.database, attProg.id)!.detail!) as { localQcContinuation: Record<string, unknown> };
+  progDetail.localQcContinuation = { ...progDetail.localQcContinuation, state: "running", delegation_json: JSON.stringify(del4) };
+  runtime.database.prepare("UPDATE production_attempt_outputs SET detail = ? WHERE attempt_id = ?").run(JSON.stringify(progDetail), attProg.id);
+  for (const [stepIdx, addTime] of [[1, 4250], [2, 6250], [3, 8250]] as const) {
+    finishContinuationTurn(runtime.database, clock(), findDeliveryQcContinuationForRun(runtime.database, progCase.runId)!.continuation_request_id!, "completed");
+    const afterStep = findDeliveryQcContinuationForRun(runtime.database, progCase.runId)!;
+    assert.equal(afterStep.state, "enqueued", `第 ${stepIdx} 次渐进补采不应被人工轮次上限截断`);
+    const det = JSON.parse(attemptOutput(runtime.database, attProg.id)!.detail!) as { localQcContinuation: Record<string, unknown> };
+    det.localQcContinuation = { ...det.localQcContinuation, state: "running" };
+    runtime.database.prepare("UPDATE production_attempt_outputs SET detail = ? WHERE attempt_id = ?").run(JSON.stringify(det), attProg.id);
+    recordContinuationQcFramesInspected(runtime.database, clock(), findDeliveryQcContinuationForRun(runtime.database, progCase.runId)!, progCase.runId, [addTime]);
+  }
+  finishContinuationTurn(runtime.database, clock(), findDeliveryQcContinuationForRun(runtime.database, progCase.runId)!.continuation_request_id!, "completed");
+  const finalStepQc = (JSON.parse(findDeliveryQcContinuationForRun(runtime.database, progCase.runId)!.delegation_json) as ContinuationDelegationPayload).deliveryQc!;
+  assert.equal(finalStepQc.status, "verified_with_frames", "3 次真实进展补采（>2）后全部覆盖应顺利通过");
+  assert.equal(finalStepQc.supplementRoundsOnRun, 3);
+
+  // (7c) 审核无权/禁外发：不空唤醒 Pi 且不标 verified_with_frames
+  const noAuthCase = await seedLocalDirectThreeShot(
+    "W3禁外发不空唤醒",
+    "全权委托剪成完整成片，仅本地处理不要外发画面",
+  );
+  let noAuthWoken = false;
+  runtime.host.faux!.setResponses([
+    () => { noAuthWoken = true; return fauxAssistantMessage("不应被唤醒"); },
+  ]);
+  await runtime.worker!.pollOnce();
+  await waitIdle(runtime, noAuthCase.conv.id);
+  assert.equal(noAuthWoken, false, "禁外发干净成片不得空唤醒 Pi 视觉复查");
+  assert.equal(MAX_QC_INSPECT_FRAMES, 6, "单次抽帧上限保持 6 帧不盲加");
+});
+
+test("B3 QC 数字与时刻/单位归一回归：八点半=08:30≠8.5元、八点三十分≠83分、10x=十倍，拦截单位错与有可靠锚点的数字互换", async (t: TestContext) => {
+  // 1) extractCanonicalNumbers 时刻/倍数/中文小数/正负号/单位归一核验（与 speech-subtitle-calibration 共用解析）
+  assert.deepEqual(extractCanonicalNumbers("八点半").map(x => `${x.canonical}:${x.unit}`), ["08:30:time"]);
+  assert.deepEqual(extractCanonicalNumbers("08:30").map(x => `${x.canonical}:${x.unit}`), ["08:30:time"]);
+  assert.deepEqual(extractCanonicalNumbers("八点三十分").map(x => `${x.canonical}:${x.unit}`), ["08:30:time"]);
+  assert.deepEqual(extractCanonicalNumbers("8点30分").map(x => `${x.canonical}:${x.unit}`), ["08:30:time"]);
+  assert.deepEqual(extractCanonicalNumbers("8.5元").map(x => `${x.canonical}:${x.unit}`), ["8.5元:元"]);
+  assert.deepEqual(extractCanonicalNumbers("八点五元").map(x => `${x.canonical}:${x.unit}`), ["8.5元:元"]);
+  assert.deepEqual(extractCanonicalNumbers("零点五元").map(x => `${x.canonical}:${x.unit}`), ["0.5元:元"]);
+  assert.deepEqual(extractCanonicalNumbers("负三点五度").map(x => `${x.canonical}:${x.unit}`), ["-3.5度:度"]);
+  assert.deepEqual(extractCanonicalNumbers("-3.5%").map(x => `${x.canonical}:${x.unit}`), ["-3.5%:%"]);
+  assert.deepEqual(extractCanonicalNumbers("负百分之三点五").map(x => `${x.canonical}:${x.unit}`), ["-3.5%:%"]);
+  assert.deepEqual(extractCanonicalNumbers("83分").map(x => `${x.canonical}:${x.unit}`), ["83:"]);
+  assert.deepEqual(extractCanonicalNumbers("10x").map(x => `${x.canonical}:${x.unit}`), ["10倍:倍"]);
+  assert.deepEqual(extractCanonicalNumbers("十倍").map(x => `${x.canonical}:${x.unit}`), ["10倍:倍"]);
+  assert.deepEqual(extractCanonicalNumbers("10倍").map(x => `${x.canonical}:${x.unit}`), ["10倍:倍"]);
+  assert.deepEqual(extractCanonicalNumbers("分辨率1920x1080").map(x => `${x.canonical}:${x.unit}`), ["1920:", "1080:"]);
+  assert.deepEqual(extractCanonicalNumbers("全长5米，重5吨，税率5%，售价5元").map(x => `${x.canonical}:${x.unit}`), [
+    "5米:米", "5吨:吨", "5%:%", "5元:元",
+  ]);
+  // F3 审计 P1 回归：零点零五毫米/八点零五元/一点零五倍/三点零五%/负三点零五/零点零零一/三点零五六等必须解析为小数且不截断尾数
+  assert.deepEqual(extractCanonicalNumbers("误差零点零五毫米").map(x => `${x.canonical}:${x.unit}`), ["0.05毫米:毫米"]);
+  assert.deepEqual(extractCanonicalNumbers("单价八点零五元").map(x => `${x.canonical}:${x.unit}`), ["8.05元:元"]);
+  assert.deepEqual(extractCanonicalNumbers("提升一点零五倍").map(x => `${x.canonical}:${x.unit}`), ["1.05倍:倍"]);
+  assert.deepEqual(extractCanonicalNumbers("利率三点零五%").map(x => `${x.canonical}:${x.unit}`), ["3.05%:%"]);
+  assert.deepEqual(extractCanonicalNumbers("负三点零五").map(x => `${x.canonical}:${x.unit}`), ["-3.05:"]);
+  assert.deepEqual(extractCanonicalNumbers("零点零零一").map(x => `${x.canonical}:${x.unit}`), ["0.001:"]);
+  assert.deepEqual(extractCanonicalNumbers("三点零五六").map(x => `${x.canonical}:${x.unit}`), ["3.056:"]);
+  assert.deepEqual(extractCanonicalNumbers("八点零五").map(x => `${x.canonical}:${x.unit}`), ["8.05:"]);
+  assert.deepEqual(extractCanonicalNumbers("八点零五分").map(x => `${x.canonical}:${x.unit}`), ["08:05:time"]);
+  assert.deepEqual(extractCanonicalNumbers("8点05分").map(x => `${x.canonical}:${x.unit}`), ["08:05:time"]);
+  assert.deepEqual(extractCanonicalNumbers("八点一刻到八点三刻").map(x => `${x.canonical}:${x.unit}`), ["08:15:time", "08:45:time"]);
+  assert.deepEqual(extractCanonicalNumbers("6点整").map(x => `${x.canonical}:${x.unit}`), ["06:00:time"]);
+  assert.deepEqual(extractCanonicalNumbers("八点半公司开会，八点半人员到齐，八点半天气预报").map(x => `${x.canonical}:${x.unit}`), [
+    "08:30:time", "08:30:time", "08:30:time",
+  ], "半/整/刻后接正常汉字（公司/人员/天气）绝不得被误拦丢时刻");
+  // G3 回归：无“分”纯中文 11..59 与上游 ASR 一致识别为时刻；无“分”单独十及后接单位/金额/百分比/倍/分钟不误作时刻
+  assert.deepEqual(extractCanonicalNumbers("第一趟车八点三十发车，我们九点二十五出发，八点十五见").map(x => `${x.canonical}:${x.unit}`), [
+    "08:30:time", "09:25:time", "08:15:time",
+  ]);
+  assert.equal(extractCanonicalNumbers("八点十").some(x => x.unit === "time"), false, "八点十无分不强认时刻");
+  assert.equal(extractCanonicalNumbers("三点二十五元，三点二十五%，三点二十五倍，三点十二毫米，八点三十分钟").some(x => x.unit === "time"), false, "后接金额/百分比/倍/毫米/分钟不误作时刻");
+  assert.deepEqual(extractCanonicalNumbers("一个普通样本一半时间"), [], "孤立无单位汉字数量与口语虚词须保守过滤");
+
+  // 2) 真实解码 QC：移除全局 numericValue 兜底放过单位错（米/吨/%/元/时间）并拦截有可靠锚点的数字互换
+  const dir = await mkdtemp(path.join(tmpdir(), "delivery-qc-b3-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const clipPath = path.join(dir, "clean-4s.mp4");
+  await exec("ffmpeg", [
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=4",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-ar", "48000", "-ac", "2",
+    "-movflags", "+faststart",
+    clipPath,
+  ]);
+  const facts = await probeVideoFile(clipPath);
+  const localConstraints: DeliveryQcConstraints = {
+    visualFramesAllowed: false,
+    transcriptAllowed: false,
+    outboundRestricted: false,
+    explicitVisualReviewRequested: false,
+    ambiguousVisualTime: false,
+    allowedFrameTimesMs: [],
+    allowedFrameRangesMs: [],
+    forbidsLocalCheck: false,
+    watchOnly: false,
+    confirmFirst: false,
+    preserveOriginalAudio: false,
+    lockedShotIndices: [],
+    lockedRangesMs: [],
+    lockedSegmentIds: [],
+    reason: "local_numeric_qc",
+  };
+
+  const runNumQc = async (
+    expectedText: string,
+    cues: Array<{ id: string; startMs: number; endMs: number; text: string }>,
+    dataCards?: Array<{ id: string; startMs: number; endMs: number; label: string; value: string; unit?: string }>,
+  ) => inspectDecodedFinalCut({
+    filePath: clipPath,
+    runId: "run-b3-qc",
+    facts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    subtitles: { mode: "soft", cues, approvedOrManual: false },
+    ...(dataCards ? { dataCards } : {}),
+    expectedTexts: [{ kind: "dub_text", text: expectedText }],
+    constraints: localConstraints,
+  });
+
+  // (2a) 等价写法应零误报（八点半↔08:30、八点五元↔8.5元、零点五元↔0.5元、负三点五度↔-3.5度、十倍↔10x、无单位字卡兼容有单位非百分比数值）
+  const okEquiv = await runNumQc(
+    "第一趟车八点半发车，单价八点五元，找零零点五元，冷库负三点五度，速度提升十倍，累计达到350万元。",
+    [
+      { id: "c1", startMs: 0, endMs: 1800, text: "第一趟车08:30发车，单价8.5元，找零0.5元" },
+      { id: "c2", startMs: 1900, endMs: 3800, text: "冷库-3.5度，速度提升10x，累计350万元" },
+    ],
+    [{ id: "d1", startMs: 500, endMs: 1500, label: "累计营收", value: "350万" }],
+  );
+  assert.equal(okEquiv.defects.some(d => d.code === "subtitle_number_mismatch" || d.code === "data_card_number_mismatch"), false, "等价时刻/口语小数/负数/倍数与合理无单位字卡不应误报");
+
+  // (2b) 单位错与正负相反（米/吨/%/元/时间/倍/-3.5% vs 3.5%/负三点五度 vs 3.5度）全部拦截
+  for (const [label, expected, wrongCue] of [
+    ["米误作吨", "桥体全长5米", "桥体全长5吨"],
+    ["米误作百分比", "桥体全长5米", "桥体全长5%"],
+    ["元误作米", "单价5元", "单价5米"],
+    ["百分比缺百分号", "增长5%", "增长5"],
+    ["正负相反百分比", "同比变化-3.5%", "同比变化3.5%"],
+    ["正负相反中文温度", "冷库负三点五度", "冷库3.5度"],
+    ["正负相反阿拉伯温度", "冷库3.5度", "冷库-3.5度"],
+    ["时刻误作元", "第一趟车八点半发车", "第一趟车8.5元发车"],
+    ["时刻误作分钟数510", "第一趟车八点半发车", "第一趟车510发车"],
+    ["八点三十分误拆83分", "第一趟车八点三十分发车", "第一趟车83分发车"],
+    ["十倍误作10元", "速度提升十倍", "速度提升10元"],
+  ] as const) {
+    const rep = await runNumQc(expected, [{ id: "c1", startMs: 0, endMs: 3500, text: wrongCue }]);
+    assert.ok(rep.defects.some(d => d.code === "subtitle_number_mismatch"), `单位/正负/时刻错必须拦截: ${label} (${expected} vs ${wrongCue})`);
+  }
+
+  // (2c) 有可靠锚点的数字互换（同单位互换 & 字卡互换）必须拦截；无唯一锚点的共享动词短句不误报
+  const swapSub = await runNumQc(
+    "甲仓存粮100吨，乙仓存粮200吨。",
+    [{ id: "c1", startMs: 0, endMs: 3500, text: "甲仓存粮200吨，乙仓存粮100吨。" }],
+  );
+  assert.ok(swapSub.defects.some(d => d.code === "subtitle_number_mismatch"), "同单位可靠锚点数字互换（甲仓/乙仓）必须拦截");
+
+  const swapCard = await runNumQc(
+    "甲仓存粮100吨，乙仓存粮200吨。",
+    [{ id: "c1", startMs: 0, endMs: 3500, text: "甲仓存粮100吨，乙仓存粮200吨。" }],
+    [{ id: "d1", startMs: 500, endMs: 2000, label: "甲仓存粮", value: "200", unit: "吨" }],
+  );
+  assert.ok(swapCard.defects.some(d => d.code === "data_card_number_mismatch"), "字卡可靠锚点数字互换必须拦截");
+
+  const nonUniqueAnchor = await runNumQc(
+    "第一年达到100吨，第二年达到200吨。",
+    [{ id: "c1", startMs: 0, endMs: 3500, text: "达到200吨" }],
+  );
+  assert.equal(nonUniqueAnchor.defects.some(d => d.code === "subtitle_number_mismatch"), false, "共享非唯一动词“达到”省略前缀时不得误报");
+
+  // (2d) F3 QC 假阻断回归：中文小数（零点零五毫米/八点零五元/一点零五倍/三点零五%/负三点零五/零点零零一/三点零五六）对照阿拉伯小数零假阻断；明确时刻仍拦截错值
+  const okChineseDecimals = await runNumQc(
+    "误差零点零五毫米，单价八点零五元，提升一点零五倍，利率三点零五%，温差负三点零五度，基准零点零零一，系数三点零五六，发车八点零五分。",
+    [
+      { id: "c1", startMs: 0, endMs: 1800, text: "误差0.05毫米，单价8.05元，提升1.05倍，利率3.05%" },
+      { id: "c2", startMs: 1900, endMs: 3800, text: "温差-3.05度，基准0.001，系数3.056，发车08:05" },
+    ],
+  );
+  assert.equal(okChineseDecimals.defects.some(d => d.code === "subtitle_number_mismatch"), false, "中文小数对照阿拉伯小数与明确八点零五分↔08:05 不得触发 QC 假阻断");
+  const badTruncatedDecimal = await runNumQc(
+    "系数三点零五六",
+    [{ id: "c1", startMs: 0, endMs: 3500, text: "系数3.05" }],
+  );
+  assert.ok(badTruncatedDecimal.defects.some(d => d.code === "subtitle_number_mismatch"), "三点零五六 与 3.05 差异必须检出，不可截断尾数");
+
+  // (2e) G3 QC 回归：无“分”纯中文 11..59 时刻与 HH:MM 等价零误报，且错误时刻必检出
+  const okG3Times = await runNumQc(
+    "第一趟车八点三十发车，我们九点二十五出发，八点十五见。",
+    [{ id: "c1", startMs: 0, endMs: 3500, text: "第一趟车08:30发车，我们09:25出发，08:15见。" }],
+  );
+  assert.equal(okG3Times.defects.some(d => d.code === "subtitle_number_mismatch"), false, "八点三十↔08:30、九点二十五↔09:25、八点十五↔08:15 应通过 QC");
+
+  const badG3Time = await runNumQc(
+    "第一趟车八点三十发车，我们九点二十五出发，八点十五见。",
+    [{ id: "c1", startMs: 0, endMs: 3500, text: "第一趟车08:30发车，我们09:35出发，08:15见。" }],
+  );
+  assert.ok(badG3Time.defects.some(d => d.code === "subtitle_number_mismatch"), "错误时刻 09:35 对 九点二十五 必须被 QC 拦截");
 });

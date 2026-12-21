@@ -67,18 +67,58 @@ const ZH_PLACES = new Map<string, number>([
 ]);
 const ZH_NUMERAL_CLASS = "[零〇一二两三四五六七八九十百千万亿]";
 const ZH_DIGIT_CLASS = "[零〇一二两三四五六七八九]";
+const CLOCK_HOUR_EXPR = "(?:2[0-3]|[01]?\\d|二十[一二三]?|十[一二三四五六七八九]?|[零〇一二两三四五六七八九])";
+const CLOCK_ZH_NO_FEN_BLOCK =
+  "(?:[\\d零〇一二两三四五六七八九十百千万亿]|小时|分钟|分钱|份|%|％|元|块|毛|角|倍|x|×|平方米|平方公里|公里|千米|厘米|毫米|米|公斤|千克|吨|斤|克|毫升|升|度|秒|台|套|件|个)";
+// 仅以下三类判为时刻，并与上游 ASR 保持一致：
+// 1) 明确时刻词（半/整/一刻/三刻，仅排除整词金额/比例/时长单位，不拆字符黑名单误拦正常汉字）；
+// 2) 显式带“分”（非分钟/分钱）的规范分位；
+// 3) 无“分”的纯中文 11..59（含“十”且非单独“十”，如 十一/十五/二十/三十/二十五），且后不接连续数字/数量/金额/百分比/倍/单位。
+// 歧义无“分”的 点零Y（八点零五/零点零五毫米等）、8点30、八点十 仍不强认作时刻。
+const CLOCK_MIN_EXPR =
+  "(?:(?:半|整|一刻|三刻)(?!\\s*(?:小时|分钟|%|％|元|块|倍|万|亿))" +
+  "|(?:(?:零|〇)[一二两三四五六七八九]|0\\d|(?:[一二三四五]?十[一二三四五六七八九]?|[1-5]\\d))\\s*分(?!钟|钱)" +
+  `|(?:一?十[一二三四五六七八九]|[二三四五]十[一二三四五六七八九]?)(?!\\s*${CLOCK_ZH_NO_FEN_BLOCK}))`;
 
 const UNIFIED_NUMBER_RE = new RegExp(
-  `(?<sign>(?:(?<![a-z0-9])[-−+]|负)\\s*)?` +
-  `(?<zhPct>百分之\\s*)?` +
+  `(?<clockColon>(?<![:\\d])(?:[01]?\\d|2[0-3]):[0-5]\\d(?![:\\d.]))` +
+  `|(?<clockZh>(?<![\\d零〇一二两三四五六七八九十百千万亿])(?<![\\-−+负]\\s*)(?<!百分之\\s*)(?<clockH>${CLOCK_HOUR_EXPR})\\s*点\\s*(?<clockM>${CLOCK_MIN_EXPR}))` +
+  `|(?<sign>(?:(?<![a-z0-9])[-−+]|负)\\s*)?` +
+  `(?<zhPct>百分之\\s*(?<zhPctSign>(?:[-−+]|负)\\s*)?)?` +
   `(?:` +
     `(?<arabic>\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)(?<arabicUnit>[十百千万亿]+)?` +
-    `|(?<zhDecInt>${ZH_NUMERAL_CLASS}+)点(?<zhDecFrac>${ZH_DIGIT_CLASS}+)(?<zhDecUnit>[十百千万亿]?)` +
+    `|(?<zhDecInt>${ZH_NUMERAL_CLASS}+)点(?<zhDecFrac>${ZH_DIGIT_CLASS}+)(?<zhDecUnit>[百千万亿]?)` +
     `|(?<zhInt>${ZH_NUMERAL_CLASS}+)` +
   `)` +
-  `(?<pctSign>%)?`,
+  `(?:(?<pctSign>%)|(?<multSign>倍|\\s*[x×](?![a-z0-9])))?`,
   "gu",
 );
+
+const CALIBRATION_UNIT_HEAD_RE = /^\s*(平方米|平方公里|公里|千米|厘米|毫米|公斤|千克|毫升|分钟|小时|元|块|米|吨|斤|克|升|秒|天|年|次|度|台|套|件|人|个|%|kg(?![a-z0-9])|km(?![a-z0-9])|cm(?![a-z0-9])|mm(?![a-z0-9])|ml(?![a-z0-9])|ms(?![a-z0-9])|m(?![a-z0-9])|t(?![a-z0-9])|g(?![a-z0-9]))/iu;
+const UNIT_ALIAS_MAP: Record<string, string> = {
+  m: "米", km: "公里", 千米: "公里", cm: "厘米", mm: "毫米",
+  t: "吨", kg: "公斤", 千克: "公斤", g: "克", ml: "毫升",
+};
+
+function normalizeCalibrationUnit(rawUnit: string): string {
+  const key = rawUnit.trim().toLowerCase();
+  return UNIT_ALIAS_MAP[key] ?? key;
+}
+
+function parseClockHourMinute(hourRaw: string, minRaw: string): string | null {
+  const h = /^\d+$/.test(hourRaw) ? Number(hourRaw) : Number(parseChineseInteger(hourRaw));
+  if (!Number.isInteger(h) || h < 0 || h > 23) return null;
+  const mText = minRaw.replace(/\s*分$/u, "").trim();
+  let m: number;
+  if (mText === "半") m = 30;
+  else if (mText === "整") m = 0;
+  else if (mText === "一刻") m = 15;
+  else if (mText === "三刻") m = 45;
+  else if (/^\d+$/.test(mText)) m = Number(mText);
+  else m = Number(parseChineseInteger(mText.replace(/^[零〇]/u, "")));
+  if (!Number.isInteger(m) || m < 0 || m > 59) return null;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
 
 const NEGATION_MARKER_RE = /(?:[不没别勿非未无否禁]|(?<![a-z])(?:no|not|never|cannot)(?![a-z])|(?<![a-z])[a-z]+n't(?![a-z]))/gu;
 const OPENING_ATTACH_RE = /^[（(【「『《“‘"\[]$/u;
@@ -158,9 +198,11 @@ function parseChineseInteger(run: string): string {
 
 interface NumberOccurrence {
   canonical: string;
+  unit: string;
   rawText: string;
   rawStart: number;
   rawEnd: number;
+  unitRawEnd: number;
 }
 
 interface CanonicalTokenStream {
@@ -214,15 +256,31 @@ export function canonicalizeSpeechForCalibration(raw: string): CanonicalTokenStr
   const numberOccurrences: NumberOccurrence[] = [];
   let nextGroupId = 1;
 
-  const numSpans: Array<{ start: number; end: number; token: string }> = [];
+  const numSpans: Array<{ start: number; end: number; token: string; unit: string; unitRawEnd: number }> = [];
   UNIFIED_NUMBER_RE.lastIndex = 0;
   for (const match of normStr.matchAll(UNIFIED_NUMBER_RE)) {
     const groups = match.groups ?? {};
     const mStart = match.index!;
     const mEnd = mStart + match[0].length;
-    const rawSign = (groups.sign ?? "").trim();
+    if (groups.clockColon !== undefined) {
+      const [hStr, mStr] = groups.clockColon.split(":");
+      const formatted = parseClockHourMinute(hStr!, mStr!);
+      if (formatted) {
+        numSpans.push({ start: mStart, end: mEnd, token: formatted, unit: "time", unitRawEnd: mEnd });
+      }
+      continue;
+    }
+    if (groups.clockZh !== undefined && groups.clockH !== undefined && groups.clockM !== undefined) {
+      const formatted = parseClockHourMinute(groups.clockH, groups.clockM);
+      if (formatted) {
+        numSpans.push({ start: mStart, end: mEnd, token: formatted, unit: "time", unitRawEnd: mEnd });
+      }
+      continue;
+    }
+    const rawSign = ((groups.sign ?? "") || (groups.zhPctSign ?? "")).trim();
     const sign = rawSign === "+" ? "+" : rawSign ? "-" : "";
     const isPercent = Boolean(groups.zhPct || groups.pctSign);
+    const isMultiplier = !isPercent && Boolean(groups.multSign);
     let core: string;
     if (groups.arabic !== undefined) {
       const clean = groups.arabic.replaceAll(",", "");
@@ -239,7 +297,22 @@ export function canonicalizeSpeechForCalibration(raw: string): CanonicalTokenStr
     } else {
       continue;
     }
-    numSpans.push({ start: mStart, end: mEnd, token: `${sign}${core}${isPercent ? "%" : ""}` });
+    let unit = isPercent ? "%" : isMultiplier ? "倍" : "";
+    let unitRawEnd = mEnd;
+    if (!unit) {
+      const tailMatch = CALIBRATION_UNIT_HEAD_RE.exec(normStr.slice(mEnd));
+      if (tailMatch?.[1]) {
+        unit = normalizeCalibrationUnit(tailMatch[1]);
+        unitRawEnd = mEnd + tailMatch[0].length;
+      }
+    }
+    numSpans.push({
+      start: mStart,
+      end: mEnd,
+      token: `${sign}${core}${isPercent ? "%" : isMultiplier ? "倍" : ""}`,
+      unit,
+      unitRawEnd,
+    });
   }
 
   let spanCursor = 0;
@@ -249,9 +322,10 @@ export function canonicalizeSpeechForCalibration(raw: string): CanonicalTokenStr
     if (span && pos === span.start) {
       const rStart = utf16RawStart[span.start]!;
       const rEnd = utf16RawEnd[span.end - 1]!;
+      const uEnd = utf16RawEnd[Math.min(normStr.length - 1, Math.max(span.end - 1, span.unitRawEnd - 1))]!;
       const gid = nextGroupId++;
       numbers.push(span.token);
-      numberOccurrences.push({ canonical: span.token, rawText: raw.slice(rStart, rEnd).trim(), rawStart: rStart, rawEnd: rEnd });
+      numberOccurrences.push({ canonical: span.token, unit: span.unit, rawText: raw.slice(rStart, rEnd).trim(), rawStart: rStart, rawEnd: rEnd, unitRawEnd: uEnd });
       for (const ch of span.token) {
         chars.push(ch);
         rawStarts.push(rStart);
@@ -378,7 +452,7 @@ type AlignOp =
   | { kind: "del"; fi: number }
   | { kind: "ins"; ai: number };
 
-const IS_NUM_CHAR_RE = /^[\d%+\-.]$/;
+const IS_NUM_CHAR_RE = /^[\d%+\-.:倍]$/;
 const subCost = (a: string, b: string) => (a === b ? 0 : IS_NUM_CHAR_RE.test(a) !== IS_NUM_CHAR_RE.test(b) ? 18 : 10);
 
 function alignCanonicalStreams(frozen: readonly string[], asr: readonly string[]): AlignOp[] | null {
@@ -549,6 +623,13 @@ function clipShortToken(text: string, maxLen = 24): string {
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
 }
 
+function isNumberOccCompatible(a: NumberOccurrence, b: NumberOccurrence): boolean {
+  if (a.canonical !== b.canonical) return false;
+  if (a.unit === b.unit) return true;
+  if (a.unit === "time" || b.unit === "time" || a.unit === "%" || b.unit === "%") return false;
+  return !a.unit || !b.unit;
+}
+
 function summarizeNumericConflict(
   frozenText: string,
   asrText: string,
@@ -556,24 +637,30 @@ function summarizeNumericConflict(
   asrOcc: readonly NumberOccurrence[],
 ): string {
   let prefix = 0;
-  while (prefix < frozenOcc.length && prefix < asrOcc.length && frozenOcc[prefix]!.canonical === asrOcc[prefix]!.canonical) {
+  while (prefix < frozenOcc.length && prefix < asrOcc.length && isNumberOccCompatible(frozenOcc[prefix]!, asrOcc[prefix]!)) {
     prefix += 1;
   }
   let fEnd = frozenOcc.length;
   let aEnd = asrOcc.length;
-  while (fEnd > prefix && aEnd > prefix && frozenOcc[fEnd - 1]!.canonical === asrOcc[aEnd - 1]!.canonical) {
+  while (fEnd > prefix && aEnd > prefix && isNumberOccCompatible(frozenOcc[fEnd - 1]!, asrOcc[aEnd - 1]!)) {
     fEnd -= 1;
     aEnd -= 1;
   }
+  const fSlice = frozenOcc.slice(prefix, fEnd);
+  const aSlice = asrOcc.slice(prefix, aEnd);
+  const includeUnit =
+    fSlice.length === aSlice.length &&
+    fSlice.length > 0 &&
+    fSlice.every((f, idx) => f.canonical === aSlice[idx]!.canonical);
   const extractRawRange = (raw: string, list: readonly NumberOccurrence[]) => {
     if (!list.length) return "无";
     const start = list[0]!.rawStart;
-    let end = list[list.length - 1]!.rawEnd;
-    if (end < raw.length && raw[end] === "." && (end + 1 >= raw.length || !/\d/.test(raw[end + 1]!))) end += 1;
+    let end = includeUnit ? list[list.length - 1]!.unitRawEnd : list[list.length - 1]!.rawEnd;
+    if (!includeUnit && end < raw.length && raw[end] === "." && (end + 1 >= raw.length || !/\d/.test(raw[end + 1]!))) end += 1;
     const span = raw.slice(start, end).trim();
     return clipShortToken(span.length <= 24 ? span : list.map((item) => item.rawText).join(" "));
   };
-  return `转写「${extractRawRange(asrText, asrOcc.slice(prefix, aEnd))}」↔ 原稿「${extractRawRange(frozenText, frozenOcc.slice(prefix, fEnd))}」`;
+  return `转写「${extractRawRange(asrText, aSlice)}」↔ 原稿「${extractRawRange(frozenText, fSlice)}」`;
 }
 
 function summarizeNegationConflict(frozenNegations: readonly string[], asrNegations: readonly string[]): string {
@@ -615,8 +702,8 @@ function verifySegmentForCalibration(
   }
 
   const numbersMatch =
-    frozenTok.numbers.length === asrTok.numbers.length &&
-    frozenTok.numbers.every((val, idx) => val === asrTok.numbers[idx]);
+    frozenTok.numberOccurrences.length === asrTok.numberOccurrences.length &&
+    frozenTok.numberOccurrences.every((val, idx) => isNumberOccCompatible(val, asrTok.numberOccurrences[idx]!));
 
   const fLen = frozenTok.chars.length;
   const aLen = asrTok.chars.length;

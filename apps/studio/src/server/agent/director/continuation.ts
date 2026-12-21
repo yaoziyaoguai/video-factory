@@ -36,6 +36,7 @@ import { resolveRealUserLipAuthorization } from "../lip-contract.js";
 import {
   evaluateDeliveryQcFrameVerification,
   MAX_QC_INSPECT_FRAMES,
+  planDeliveryQcInspectTimes,
   resolveDeliveryQcConstraints,
   type DeliveryQcConstraints,
   type DeliveryQcReport,
@@ -112,6 +113,10 @@ export interface ContinuationDeliveryQcState {
   visualInspectedRunIds?: string[];
   inspectedFrameTimesByRun?: Record<string, number[]>;
   lastPatchedDefectRanges?: TimeRangeMs[];
+  nextInspectTimesMs?: number[];
+  supplementRoundsOnRun?: number;
+  lastSupplementInspectedKey?: string;
+  lastSupplementMissingCount?: number;
   latestReport?: DeliveryQcReport | null;
   status?:
     | "verified_local_clean"
@@ -1878,22 +1883,12 @@ export function finishContinuationTurn(
   if (del?.deliveryQc && !awaitingReverify && del.deliveryQc.phase === "reviewing") {
     const curRunId = del.deliveryQc.currentRunId;
     let frameEval: ReturnType<typeof evaluateDeliveryQcFrameVerification> | null = null;
+    let frameAuth: ContinuationQcFrameAuth | null = null;
     let constraintErrorReason: string | undefined;
-    if (outcome === "completed" && del.deliveryQc.mode === "reverify_clean") {
+    if (outcome === "completed" && (del.deliveryQc.mode === "reverify_clean" || del.deliveryQc.mode === "visual_review")) {
       try {
-        const frameAuth = resolveContinuationQcFrameAuth(db, row);
-        const curRunRow = curRunId
-          ? (stmt(db, "SELECT owner_id, conversation_id, source_request_id FROM production_runs WHERE id = ?")
-              .get(curRunId) as Pick<RunRow, "owner_id" | "conversation_id" | "source_request_id"> | undefined)
-          : undefined;
-        const lipAuth = curRunRow ? resolveRealUserLipAuthorization(db, curRunRow) : null;
-        const effectiveConstraints: DeliveryQcConstraints = lipAuth
-          ? {
-              ...frameAuth.constraints,
-              explicitLipSyncRequested: !frameAuth.constraints.forbidsLocalCheck && lipAuth.authorized,
-              ...(lipAuth.blockedReason ? { lipSyncBlockedReason: lipAuth.blockedReason } : {}),
-            }
-          : frameAuth.constraints;
+        frameAuth = resolveContinuationQcFrameAuth(db, row);
+        const effectiveConstraints = resolveEffectiveQcConstraintsForRun(db, curRunId, frameAuth.constraints);
         frameEval = evaluateDeliveryQcFrameVerification({
           report: del.deliveryQc.latestReport,
           currentRunId: curRunId,
@@ -1908,6 +1903,16 @@ export function finishContinuationTurn(
         // 坏锁/损坏约束记录在终态绝不抛错卡死 running 状态，严格失败关闭：不得标 verified、不得放宽授权。
         constraintErrorReason = "constraint_verification_failed";
       }
+    }
+    if (
+      outcome === "completed"
+      && nextState === "completed"
+      && frameAuth?.visualAllowed
+      && frameEval
+      && !frameEval.verified
+      && tryEnqueueQcSupplementTurn(db, now, row, del as ContinuationDelegationPayload, frameAuth, frameEval)
+    ) {
+      return;
     }
     const nextStatus: ContinuationDeliveryQcState["status"] = outcome === "stopped"
       ? "stopped_by_user"
@@ -3150,6 +3155,43 @@ function formatPreservedVersionHint(ver: ContinuationDeliveryQcVersion | null): 
   return `已保留此前可用版本（修订 #${ver.revisionNumber}，运行 ${ver.runId}）。`;
 }
 
+function resolveEffectiveQcConstraintsForRun(
+  db: AgentDatabase,
+  runId: string | null | undefined,
+  baseConstraints: DeliveryQcConstraints,
+): DeliveryQcConstraints {
+  const runRow = runId
+    ? (stmt(db, "SELECT owner_id, conversation_id, source_request_id FROM production_runs WHERE id = ?")
+        .get(runId) as Pick<RunRow, "owner_id" | "conversation_id" | "source_request_id"> | undefined)
+    : undefined;
+  const lipAuth = runRow ? resolveRealUserLipAuthorization(db, runRow) : null;
+  if (!lipAuth) return baseConstraints;
+  return {
+    ...baseConstraints,
+    explicitLipSyncRequested: !baseConstraints.forbidsLocalCheck && lipAuth.authorized,
+    ...(lipAuth.blockedReason ? { lipSyncBlockedReason: lipAuth.blockedReason } : {}),
+  };
+}
+
+function formatQcRangesList(ranges: readonly TimeRangeMs[]): string {
+  return ranges
+    .slice(0, 4)
+    .map(r => `${(r.startMs / 1000).toFixed(2)}–${(r.endMs / 1000).toFixed(2)}s`)
+    .join("、");
+}
+
+function formatQcLockGuidance(constraints: DeliveryQcConstraints): string[] {
+  const parts: string[] = [];
+  if (constraints.lockedShotIndices.length > 0) {
+    parts.push(`第 ${constraints.lockedShotIndices.join("、")} 镜`);
+  }
+  if (constraints.lockedRangesMs.length > 0) {
+    parts.push(formatQcRangesList(constraints.lockedRangesMs));
+  }
+  if (parts.length === 0) return [];
+  return [`手工锁点边界：${parts.join("、")}（严禁改动或扩改已锁定镜段）。`];
+}
+
 function formatUnverifiedDisclosure(report: DeliveryQcReport | null | undefined): string {
   if (!report || report.unverifiedChecks.length === 0) return "";
   const items = report.unverifiedChecks.map(u => u.reason.replace(/[。；;]+$/u, "")).slice(0, 5);
@@ -3368,10 +3410,44 @@ export function enqueueDeliveryQcOnRunTerminal(
   qc.currentRevisionNumber = ver.revisionNumber;
   qc.latestReport = report;
   qc.pendingPatchRunId = null;
+  qc.supplementRoundsOnRun = 0;
+  delete qc.lastSupplementInspectedKey;
+  delete qc.lastSupplementMissingCount;
+  delete qc.nextInspectTimesMs;
 
   if (ver.usable && (!qc.lastUsableVersion || ver.blockingCount <= qc.lastUsableVersion.blockingCount)) {
     qc.lastUsableVersion = ver;
   }
+
+  const effectiveConstraints = resolveEffectiveQcConstraintsForRun(db, run.id, frameAuth.constraints);
+  const currentRunInspectedTimes = qc.inspectedFrameTimesByRun?.[run.id] ?? [];
+  const currentFrameEval = evaluateDeliveryQcFrameVerification({
+    report,
+    currentRunId: run.id,
+    visualInspectedRunIds: qc.visualInspectedRunIds,
+    inspectedFrameTimesMs: currentRunInspectedTimes,
+    constraints: effectiveConstraints,
+    ...(qc.lastPatchedDefectRanges?.length ? { priorPatchedDefectRanges: qc.lastPatchedDefectRanges } : {}),
+  });
+  const inspectPlan = planDeliveryQcInspectTimes({
+    report,
+    constraints: effectiveConstraints,
+    ...(qc.lastPatchedDefectRanges?.length ? { priorPatchedDefectRanges: qc.lastPatchedDefectRanges } : {}),
+    alreadyInspectedTimesMs: currentRunInspectedTimes,
+  });
+  const lockGuidanceLines = formatQcLockGuidance(effectiveConstraints);
+  const planDisclosureLines: string[] = [
+    ...(inspectPlan.remainingGapSummary.length > 0
+      ? [`本轮视觉复核须覆盖以下真实缺口：${inspectPlan.remainingGapSummary.slice(0, 6).join("；")}。`]
+      : []),
+    ...(inspectPlan.blockedByWindowRanges.length > 0
+      ? [`以下目标时段落在用户允许看帧时窗之外（${formatQcRangesList(inspectPlan.blockedByWindowRanges)}），严禁越界抽帧，交付时须如实披露该时段未作视觉复核。`]
+      : []),
+    ...(inspectPlan.uncoveredAfterBudget
+      ? [`单次抽帧上限保持 ${MAX_QC_INSPECT_FRAMES} 帧（不盲目加总上限）；完成本批后如仍有未覆盖缺口，可对同一修订再补采一次 read_artifact，勿无故重渲染。`]
+      : []),
+    ...lockGuidanceLines,
+  ];
 
   // 1) 无可操作缺陷
   if (report.actionableDefects.length === 0) {
@@ -3389,25 +3465,48 @@ export function enqueueDeliveryQcOnRunTerminal(
       };
     }
 
-    // 1b) 局改后的复校通过：若此前涉及视觉缺陷且获看帧授权且本版尚未抽帧复核 -> 唤醒 Pi 真实看帧复查后再宣称合格
+    // 1b) 局改后的复校通过：若此前涉及视觉缺陷且获看帧授权 -> 按联合帧核验结果判断是否仍需抽帧；
+    //     补采已够直接标 verified_with_frames（避免无效多轮），缺口全受限时段阻断则不扩范围直接如实披露。
     const priorHadVisualDefect = qc.round >= 1 && qc.runHistory.slice(0, -1).some(h => h.actionableCount > 0);
-    const alreadyVisuallyChecked = (qc.visualInspectedRunIds ?? []).includes(run.id);
     if (
       priorHadVisualDefect
       && frameAuth.visualAllowed
-      && !alreadyVisuallyChecked
       && (!report.lipSyncAudit?.active || report.lipSyncAudit.canVerifyWithFrames)
     ) {
+      if (currentFrameEval.verified) {
+        qc.active = false;
+        qc.phase = "done";
+        qc.status = "verified_with_frames";
+        persistQc("completed");
+        const prevUsable = qc.runHistory.find(h => h.runId !== run.id && h.usable) ?? null;
+        return {
+          enqueued: null,
+          deliveryNotice: `“${run.title}”局部修复版本已完成交付前真实解码与有权帧核验（修订 #${ver.revisionNumber ?? 2} 可交付）。${prevUsable ? `此前版本（修订 #${prevUsable.revisionNumber ?? 1}）完整保留。` : ""}${formatUnverifiedDisclosure(report)}`,
+        };
+      }
+      if (inspectPlan.recommendedTimesMs.length === 0) {
+        qc.active = false;
+        qc.phase = "done";
+        qc.status = "delivered_with_disclosures";
+        qc.stopReason = currentFrameEval.reason ?? "blocked_by_frame_window";
+        persistQc("completed");
+        return {
+          enqueued: null,
+          deliveryNotice: `“${run.title}”局部修复版本已完成本机解码复校；${currentFrameEval.detail ?? "受用户允许看帧时窗限制未能抽取全部复核帧，已严守范围不越界抽帧。"} ${formatPreservedVersionHint(qc.lastUsableVersion)}${formatUnverifiedDisclosure(report)}`,
+        };
+      }
       qc.round += 1;
       qc.phase = "reviewing";
       qc.mode = "reverify_clean";
+      qc.nextInspectTimesMs = inspectPlan.recommendedTimesMs;
       const enq = enqueueQcTurnRequest(db, now, cont, delegation, qc, sourceRequest, source.sourceMessage.text, run, outputRevisions, frameAuth, {
         noticeText: `“${run.title}”局部修复版本已渲染且本机解码校验通过，正在按原授权抽取关键帧复查确认后正式交付（保留此前可用版本，不新增付费生成）。`,
         promptHeader: `[frame-system-continuation] 交付前局部修复成片的最终有权帧复查（非用户新发言，不代表新的付费、隐私或内容认可）。`,
         extraLines: [
           `本机解码核验已无技术或可局改缺陷（runId=${run.id}，artifactId=${ver.artifactId ?? "未知"}，revisionId=${ver.revisionId ?? "未知"}）。`,
-          `请先调用 read_artifact(artifactId="${ver.artifactId ?? ""}", revisionId="${ver.revisionId ?? ""}", frameTimesMs=${JSON.stringify(report.suggestedInspectTimesMs)}) 复查真实画面帧：`,
-          `1) 若真实帧确认缺陷已消除且无错人/异常，直接向用户交付，明确说明已核对的时段与真实帧证据、保留的历史版本以及未核项目（如未听审音频/未做唇音认证）；`,
+          ...planDisclosureLines,
+          `请先调用 read_artifact(artifactId="${ver.artifactId ?? ""}", revisionId="${ver.revisionId ?? ""}", frameTimesMs=${JSON.stringify(inspectPlan.recommendedTimesMs)}) 复查真实画面帧：`,
+          `1) 若真实帧确认缺陷已消除且无错人/服装漂移/异常，直接向用户交付，明确说明已核对的时段与真实帧证据、保留的历史版本以及未核项目（如未听审音频、未做唇音/音素认证）；`,
           `2) 若真实帧仍存在视觉缺陷，仅对问题段执行一次 edit_video(patch) 并在不触碰锁点/原声前提下继续复校。`,
         ],
       });
@@ -3472,12 +3571,41 @@ export function enqueueDeliveryQcOnRunTerminal(
   }
 
   // 3) 有真实新缺陷或首次检出缺陷 -> 唤醒现有 Pi 自主回看与局部修复（不设正常总轮次上限）
-  if (sig !== "") qc.seenDefectSignatures.push(sig);
-  qc.round += 1;
-  qc.phase = "reviewing";
   const onlyVisualReview = report.actionableDefects.every(
     d => d.code === "subject_identity_review" || d.code === "lip_sync_visual_review",
   );
+  if (onlyVisualReview) {
+    // 补采已够：当前版已完成全部必需真帧核验，直接交付不再触发无效多轮。
+    if (currentFrameEval.verified) {
+      qc.active = false;
+      qc.phase = "done";
+      qc.status = "verified_with_frames";
+      persistQc("completed");
+      return {
+        enqueued: null,
+        deliveryNotice: `“${run.title}”成片已完成交付前真实解码与全部必需有权帧复核（修订 #${ver.revisionNumber ?? 1} 可交付，未承诺口型/音素认证）。${formatPreservedVersionHint(qc.lastUsableVersion)}${formatUnverifiedDisclosure(report)}`,
+      };
+    }
+    // 审核无权 / 禁外发 / 全部视觉目标落在允许时窗外：不扩范围、不空唤醒无效轮次，直接如实披露。
+    if (!frameAuth.visualAllowed || inspectPlan.recommendedTimesMs.length === 0) {
+      qc.active = false;
+      qc.phase = "done";
+      qc.status = "delivered_with_disclosures";
+      qc.stopReason = !frameAuth.visualAllowed
+        ? "outbound_or_visual_not_allowed"
+        : (currentFrameEval.reason ?? "blocked_by_frame_window");
+      persistQc("completed");
+      return {
+        enqueued: null,
+        deliveryNotice: `“${run.title}”成片已完成本机解码回看；${!frameAuth.visualAllowed ? frameAuth.reason : (currentFrameEval.detail ?? "待复查帧超出允许看帧范围，已严守约束不越界抽帧。")} ${formatPreservedVersionHint(qc.lastUsableVersion)}${formatUnverifiedDisclosure(report)}`,
+      };
+    }
+  }
+
+  if (sig !== "") qc.seenDefectSignatures.push(sig);
+  qc.round += 1;
+  qc.phase = "reviewing";
+  if (inspectPlan.recommendedTimesMs.length > 0) qc.nextInspectTimesMs = inspectPlan.recommendedTimesMs;
   const hasLipVisualReviewOnly = onlyVisualReview
     && report.actionableDefects.some(d => d.code === "lip_sync_visual_review");
   qc.mode = onlyVisualReview
@@ -3494,11 +3622,26 @@ export function enqueueDeliveryQcOnRunTerminal(
   const lipAuditLines = report.lipSyncAudit?.active
     ? [
         `口型执行回执与本机解码嘴部摘要（status=${report.lipSyncAudit.status}，applied=${report.lipSyncAudit.appliedSegments}/${report.lipSyncAudit.totalSegments}）：${report.lipSyncAudit.disclosureNote}`,
-        `口型核验铁律：禁止仅凭元数据或模型自称宣称口型通过；回退/未启用/缺覆盖/未解决缺陷必须如实披露具体时段；绝不承诺音素级认证。`,
+        `口型核验铁律：禁止仅凭元数据或模型自称宣称口型已认证或通过；回退/未启用/缺覆盖/未解决缺陷必须如实披露具体时段；绝不承诺音素级认证。`,
       ]
     : [];
 
   const briefIssues = report.actionableDefects.slice(0, 2).map(d => d.message.replace(/[。；;]+$/u, "")).join("；");
+  const visualPromptLines = frameAuth.visualAllowed
+    ? (inspectPlan.recommendedTimesMs.length > 0
+        ? [
+            ...planDisclosureLines,
+            `当前已获画面核查授权：请调用 read_artifact(artifactId="${ver.artifactId ?? ""}", revisionId="${ver.revisionId ?? ""}", frameTimesMs=${JSON.stringify(inspectPlan.recommendedTimesMs)}) 查看真实缺口对应帧（及允许清单内的参考图/备选素材帧），判断是否存在错人、服装漂移、损坏画面或口型异常。`,
+          ]
+        : [
+            ...planDisclosureLines,
+            `当前允许看帧范围内无更多可抽取目标帧：严禁越界抽帧，仅依据本机解码证据处理，并在交付时如实披露未视觉核验时段。`,
+          ])
+    : [
+        ...lockGuidanceLines,
+        `当前未获向模型外发画面帧授权（${frameAuth.reason}）：严禁假装已看画面，必须以本机解码证据与未核项披露为准。`,
+      ];
+
   const enq = enqueueQcTurnRequest(db, now, cont, delegation, qc, sourceRequest, source.sourceMessage.text, run, outputRevisions, frameAuth, {
     noticeText: `“${run.title}”成片交付前自动回看检测到需核查/修复的疑点（${briefIssues}），正在按原委托自动复查并仅局部修复问题段（保留既有版本，不新增付费生成）。`,
     promptHeader: `[frame-system-continuation] 交付前基于真实解码成片的自主回看、局部修复与复校（非用户新发言，不代表新的付费、隐私或内容认可）。`,
@@ -3508,10 +3651,8 @@ export function enqueueDeliveryQcOnRunTerminal(
       ...defectLines,
       ...lipAuditLines,
       ...(blockedLines.length ? ["受用户约束/已认可轨限制、禁止自动改动的项目：", ...blockedLines] : []),
-      ...(frameAuth.visualAllowed
-        ? [`当前已获画面核查授权：可调用 read_artifact(artifactId="${ver.artifactId ?? ""}", revisionId="${ver.revisionId ?? ""}", frameTimesMs=${JSON.stringify(report.suggestedInspectTimesMs)}) 查看疑点及代表发声/停顿真实帧（及允许清单内的参考图/备选素材帧），判断是否存在错人、损坏画面或口型异常。`]
-        : [`当前未获向模型外发画面帧授权（${frameAuth.reason}）：严禁假装已看画面，必须以本机解码证据与未核项披露为准。`]),
-      ...(unverifiedLines.length ? ["未核范围（交付汇报必须如实披露，不得宣称已全面核验）：", ...unverifiedLines] : []),
+      ...visualPromptLines,
+      ...(unverifiedLines.length ? ["未核范围（交付汇报必须如实披露，不得宣称已全面核验或口型已认证）：", ...unverifiedLines] : []),
       `执行要求：`,
       `1) 先调 read_run(runId="${run.id}") 读取可编辑时间线 continuity.editableTimeline（必要时调 review_media 或有权 read_artifact）；`,
       `2) 若能在既有免费本地编辑能力内修复问题段，且完全遵守原声保护、手工锁点、不改已认可字幕与允许清单边界，仅对问题段调用一次 edit_video(action="patch", runId="${run.id}", baseRevisionId="${ver.revisionId ?? ""}", ...) 生成续版（自动保留此前版本），渲染完成后系统会自动复校；`,
@@ -3522,6 +3663,80 @@ export function enqueueDeliveryQcOnRunTerminal(
     enqueued: enq,
     deliveryNotice: `“${run.title}”成片渲染完成，交付前自动回看检测到疑点（${briefIssues}），正在自动复查并仅局部修复问题段（保留既有版本，不新增付费生成）。`,
   };
+}
+
+/**
+ * 视觉复查回合结束但当前版仍有可采缺口时，为 Pi 排一次同版补采回合（不重渲染、不盲加单次 6 帧上限、不设人为轮次上限）：
+ * - 任一缺口受窗阻断、未获看帧授权或用户停手/发新指令时立刻停止；
+ * - 严格要求同一版真实未覆盖项数量递减且较上一批采样有新增合法帧（首轮须命中本批建议或满 6 帧），无新增或无收敛立停，天然有限收敛。
+ */
+function tryEnqueueQcSupplementTurn(
+  db: AgentDatabase,
+  now: string,
+  cont: ContinuationRow,
+  delegation: ContinuationDelegationPayload,
+  frameAuth: ContinuationQcFrameAuth,
+  frameEval: ReturnType<typeof evaluateDeliveryQcFrameVerification>,
+): boolean {
+  const qc = delegation.deliveryQc;
+  if (!qc || !frameAuth.visualAllowed || frameEval.blockedRanges?.length) return false;
+  const missingTimes = frameEval.suggestedMissingTimesMs ?? [];
+  const validFrames = frameEval.validInspectedTimesMs ?? [];
+  const missingCount = frameEval.missingRanges?.length ?? missingTimes.length;
+  if (missingTimes.length === 0 || validFrames.length === 0 || missingCount <= 0) return false;
+
+  const prevAttempts = qc.supplementRoundsOnRun ?? 0;
+  const inspectedKey = validFrames.join(",");
+  if (qc.lastSupplementInspectedKey === inspectedKey) return false;
+  if (qc.lastSupplementMissingCount !== undefined && missingCount >= qc.lastSupplementMissingCount) {
+    return false;
+  }
+  if (prevAttempts === 0) {
+    const prevRec = qc.nextInspectTimesMs ?? [];
+    const matchedRec = validFrames.some(t => prevRec.some(r => Math.abs(t - r) <= 100));
+    if (!matchedRec && validFrames.length < MAX_QC_INSPECT_FRAMES) return false;
+  }
+
+  const conv = getConversation(db, cont.owner_id, cont.conversation_id);
+  const sourceRequest = getRequestRow(db, cont.owner_id, cont.source_request_id);
+  const source = readSourceMessageFacts(db, cont);
+  if (!conv || conv.archived_at || !sourceRequest || sourceRequest.stop_requested || !sourceRequest.model_binding_json || !source?.facts?.delegated) {
+    return false;
+  }
+  const contSeq = continuationRequestQueueSeq(db, cont);
+  const laterEval = evaluateLaterUserMessages(db, cont, contSeq !== undefined ? { ignoreQueuedAfterSeq: contSeq } : undefined);
+  if (laterEval.effect !== "preserve") return false;
+  const pendingEditJob = stmt(db, "SELECT 1 FROM edit_jobs WHERE work_id = ? AND state IN ('queued','running','ready') LIMIT 1").get(cont.work_id);
+  if (pendingEditJob) return false;
+
+  const curRun = stmt(db, "SELECT * FROM production_runs WHERE id = ?").get(qc.currentRunId) as RunRow | undefined;
+  if (!curRun) return false;
+  const outputs: RevisionRef[] = qc.currentArtifactId && qc.currentRevisionId
+    ? [{ artifactId: qc.currentArtifactId, revisionId: qc.currentRevisionId }]
+    : [];
+
+  const nextAttempt = prevAttempts + 1;
+  const nextQc: ContinuationDeliveryQcState = {
+    ...qc,
+    active: true,
+    phase: "reviewing",
+    mode: "reverify_clean",
+    supplementRoundsOnRun: nextAttempt,
+    lastSupplementInspectedKey: inspectedKey,
+    lastSupplementMissingCount: missingCount,
+    nextInspectTimesMs: missingTimes,
+  };
+  enqueueQcTurnRequest(db, now, cont, delegation, nextQc, sourceRequest, source.sourceMessage.text, curRun, outputs, frameAuth, {
+    commandSuffix: `:sup:${nextAttempt}`,
+    noticeText: `“${curRun.title}”当前修订仍有未覆盖的视觉核验缺口，正在同一版本补采缺失帧后完成交付（不重渲染、不新增付费）。`,
+    promptHeader: `[frame-system-continuation] 交付前同一修订版本的同版补采核验（第 ${nextAttempt} 次补采，不重渲染、不代表新的付费或隐私授权）。`,
+    extraLines: [
+      `当前修订（runId=${curRun.id}，artifactId=${qc.currentArtifactId ?? "未知"}，revisionId=${qc.currentRevisionId ?? "未知"}）已核对帧：${JSON.stringify(validFrames)}。`,
+      `剩余缺口：${frameEval.detail ?? "仍有未覆盖的必需视觉代表帧。"}`,
+      `请直接调用 read_artifact(artifactId="${qc.currentArtifactId ?? ""}", revisionId="${qc.currentRevisionId ?? ""}", frameTimesMs=${JSON.stringify(missingTimes)}) 补采缺失真帧（不盲加单次 ${MAX_QC_INSPECT_FRAMES} 帧上限，不越过允许看帧窗口），确认无误后如实披露并交付；切勿重复采样已核对帧。`,
+    ],
+  });
+  return true;
 }
 
 function enqueueQcTurnRequest(
@@ -3539,15 +3754,17 @@ function enqueueQcTurnRequest(
     noticeText: string;
     promptHeader: string;
     extraLines: string[];
+    commandSuffix?: string;
   },
 ): EnqueuedContinuation {
   const requestId = newAgentId("req");
   const noticeMessageId = newAgentId("msg");
   const isLocal = isLocalQcContinuationId(cont.id);
   const rootRunId = delegation.localQcRootRunId ?? cont.run_id ?? run.id;
+  const suffix = texts.commandSuffix ?? "";
   const commandId = isLocal
-    ? `${LOCAL_QC_CMD_PREFIX}${rootRunId}:${run.id}`
-    : `cont-qc:${cont.id}:${run.id}`;
+    ? `${LOCAL_QC_CMD_PREFIX}${rootRunId}:${run.id}${suffix}`
+    : `cont-qc:${cont.id}:${run.id}${suffix}`;
 
   const promptText = [
     texts.promptHeader,

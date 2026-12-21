@@ -39,7 +39,7 @@ import {
   validateTimeAnchors,
   validateVisualPatches,
 } from "./finishing-transforms.js";
-import { prepareTrackedImagePatchOverlay } from "./region-tracker.js";
+import { prepareTrackedImagePatchOverlay, summarizePartialTrackLoss } from "./region-tracker.js";
 import {
   enrichFinishingQcReceiptJson,
   planMixedConcatLipDirectives,
@@ -1354,6 +1354,10 @@ export class LocalRenderPort implements MediaExecutionPort {
               roiX: prepared.roiX,
               roiY: prepared.roiY,
             });
+            const partialLoss = summarizePartialTrackLoss(prepared.trackResult, parameters.fps, patchIdx + 1);
+            if (partialLoss.warning) {
+              trackedWarnings.push(partialLoss.warning);
+            }
           } else {
             trackedImageOverlays.set(patchIdx, null);
             trackedWarnings.push(

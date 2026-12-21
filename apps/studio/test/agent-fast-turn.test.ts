@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { fauxAssistantMessage, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, getCurrentTools, getSystemMessageText } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { AgentService } from "../src/server/agent/agent-service.js";
 import { getArtifactRow, insertRevision } from "../src/server/agent/artifact-store.js";
@@ -856,8 +856,10 @@ describe("Pi 原生工具收窄、下载进度与渲染快收尾受控集成回�
 
     let turn1Tools: string[] = [];
     let turn1System = "";
+    let turn1Lead = "";
     let turn2Tools: string[] = [];
     let turn2System = "";
+    let turn2Lead = "";
     let modelCalls = 0;
 
     harness.host.faux!.setResponses([
@@ -865,12 +867,14 @@ describe("Pi 原生工具收窄、下载进度与渲染快收尾受控集成回�
         modelCalls += 1;
         turn1Tools = getCurrentTools(ctx.messages).map(tool => tool.name).sort();
         turn1System = systemGuidanceOf(ctx);
+        turn1Lead = ctx.messages[0]?.role === "system" ? getSystemMessageText(ctx.messages[0]) : "";
         return fauxAssistantMessage([fauxToolCall(SUBTITLE_FROM_UPLOAD_TOOL_NAME, { stylePreset: "clean_bottom" })]);
       },
       ctx => {
         modelCalls += 1;
         turn2Tools = getCurrentTools(ctx.messages).map(tool => tool.name).sort();
         turn2System = systemGuidanceOf(ctx);
+        turn2Lead = ctx.messages[0]?.role === "system" ? getSystemMessageText(ctx.messages[0]) : "";
         return fauxAssistantMessage("第二轮普通对话已恢复完整能力。");
       },
     ]);
@@ -891,6 +895,10 @@ describe("Pi 原生工具收窄、下载进度与渲染快收尾受控集成回�
       assert.equal(modelCalls, 1, "单上传纯字幕捷径必须在 1 次模型请求内经 Pi terminate 收尾");
       assert.ok(shortcutOrLocalRenderQueryExecutions > 0, "正控校验：上传快捷路径确实执行了捷径核验查询");
       assert.deepEqual(turn1Tools, [SUBTITLE_FROM_UPLOAD_TOOL_NAME], "首轮活动工具集必须收窄为仅 subtitle_from_upload，避免 read/bash/start_work");
+      assert.ok(turn1Lead.length > 0 && turn1Lead.length < 700, `上传捷径系统指引应精简，实际=${turn1Lead.length}`);
+      for (const disabled of ["start_work", "deliver_artifacts", "update_work_memory", "inspect_shot_candidates", "search_materials", "read_skill_file", "<available_skills>"]) {
+        assert.equal(turn1Lead.includes(disabled), false, `上传捷径系统指引不得引导停用动作 ${disabled}`);
+      }
       assert.match(turn1System, /\[frame-turn-guidance\]/, "hint 必须通过 system 消息注入");
       assert.match(turn1System, /subtitle_from_upload/);
 
@@ -920,6 +928,7 @@ describe("Pi 原生工具收窄、下载进度与渲染快收尾受控集成回�
     assert.ok(turn2Tools.includes("read_work") && turn2Tools.includes("render_project"), "下轮必须恢复普通工具");
     assert.equal(turn2Tools.includes(SUBTITLE_FROM_UPLOAD_TOOL_NAME), false, "普通回合绝不能暴露 subtitle_from_upload");
     assert.equal(turn2Tools.includes(COMPOSE_SUBTITLED_AUDIO_TOOL_NAME), false, "普通回合绝不能暴露 compose_subtitled_audio");
+    assert.match(turn2Lead, /start_work.*deliver_artifacts.*<available_skills>/s, "捷径后的普通回合必须恢复完整系统指引与技能目录");
     assert.doesNotMatch(turn2System, /\[frame-turn-guidance\]/, "下轮不得残留上轮捷径 hint");
   });
 
@@ -1259,16 +1268,20 @@ describe("Pi 原生工具收窄、下载进度与渲染快收尾受控集成回�
     const convSteer = harnessSteer.service.createConversation(OWNER_ID, { commandId: "cmd-st-c", title: "中途插话" }).conversation.id;
     const seededSteer = await seedApprovedSubtitleContinueState(harnessSteer, root, convSteer, durationMs, mp4Path);
     let step1Tools: string[] = [];
+    let step1Lead = "";
     let step2Tools: string[] = [];
     let step2System = "";
+    let step2Lead = "";
     harnessSteer.host.faux!.setResponses([
       ctx => {
         step1Tools = getCurrentTools(ctx.messages).map(tool => tool.name).sort();
+        step1Lead = ctx.messages[0]?.role === "system" ? getSystemMessageText(ctx.messages[0]) : "";
         return fauxAssistantMessage([fauxToolCall("search_materials", { query: "tea", kind: "video", limit: 3, workId: seededSteer.workId })]);
       },
       ctx => {
         step2Tools = getCurrentTools(ctx.messages).map(tool => tool.name).sort();
         step2System = systemGuidanceOf(ctx);
+        step2Lead = ctx.messages[0]?.role === "system" ? getSystemMessageText(ctx.messages[0]) : "";
         return fauxAssistantMessage("已收到你的插话要求，先改为讨论方案，暂不合成。");
       },
     ]);
@@ -1287,8 +1300,13 @@ describe("Pi 原生工具收窄、下载进度与渲染快收尾受控集成回�
     await waitIdle(harnessSteer.db, convSteer);
 
     assert.deepEqual(step1Tools, [COMPOSE_SUBTITLED_AUDIO_TOOL_NAME, "search_materials"]);
+    assert.ok(step1Lead.length > 0 && step1Lead.length < 900, `续作捷径首步系统指引应精简，实际=${step1Lead.length}`);
+    for (const disabled of ["start_work", "deliver_artifacts", "read_material_batch", "import_material", "render_project", "read_skill_file", "<available_skills>"]) {
+      assert.equal(step1Lead.includes(disabled), false, `续作捷径首步不得引导停用动作 ${disabled}`);
+    }
     assert.ok(step2Tools.includes("deliver_artifacts") && step2Tools.includes("read_work"), "插话后必须恢复完整普通工具集");
     assert.equal(step2Tools.includes(COMPOSE_SUBTITLED_AUDIO_TOOL_NAME), false, "插话恢复后不得残留捷径工具");
+    assert.match(step2Lead, /start_work.*deliver_artifacts.*<available_skills>/s, "中途 steer 恢复普通后必须立即恢复完整系统指引");
     assert.doesNotMatch(step2System, /\[frame-turn-guidance\]/, "插话后不得残留旧捷径 hint");
     assert.equal(
       harnessSteer.progressEvents.some(ev => ev.label.includes("50%") || ev.label.includes("下载素材")),

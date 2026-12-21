@@ -25,7 +25,16 @@ import type { RenderFileProbe } from "./artifact-store.js";
 import { getArtifactRow, getRevisionRow, rowToArtifactRevision } from "./artifact-store.js";
 import { requireWork } from "./creative-work.js";
 import { cutClock } from "./cut-clock.js";
-import { computeVisualDelta, decodeScanFrames } from "./director/cut-boundaries.js";
+import {
+  computeVisualDelta,
+  decodeScanFrames,
+  detectHardCuts,
+  grayFrameMad,
+  grayMeanLuma,
+  type CutBoundaryDetail,
+  type DecodedScanFrame,
+} from "./director/cut-boundaries.js";
+import { readWorkDirectorMemoryRow } from "./director/work-memory.js";
 import { AgentToolError } from "./errors.js";
 import {
   MAX_VISUAL_TIME_ANCHORS,
@@ -101,6 +110,20 @@ const TARGET_BORROWED_TAIL_MS = 1500;
 // 识别并拦阻模型把全片配音字幕拆成多条底部 text_patch 叠加
 const BULK_SUBTITLE_TEXT_PATCH_MIN_COUNT = 6;
 const BULK_SUBTITLE_TEXT_PATCH_MIN_COVERAGE = 0.4;
+
+// 静音空镜非零有效窗选点阈值（纯本机 32×18 低清时序测量，无把握绝不移动正常静景或有意慢镜）
+const MIN_BROLL_HEADROOM_MS = 400;
+const BROLL_MIN_SHIFT_MS = 200;
+const BROLL_BLACK_MEAN_LUMA_MAX = 8;
+const BROLL_BLACK_MAX_LUMA_MAX = 18;
+const BROLL_FREEZE_LUMA_MAD_MAX = 0.35;
+const BROLL_FREEZE_RGB_MAD_MAX = 0.5;
+const BROLL_FREEZE_MIN_MS = 400;
+const BROLL_ACTIVE_MOTION_P75_MIN = 2.0;
+const BROLL_ACTIVE_SPAN_MIN_MS = 1000;
+const BROLL_ACTIVE_SPAN_MEAN_MAD_MIN = 1.8;
+const BROLL_CUT_EDGE_MARGIN_MS = 120;
+const MAX_BROLL_PROFILE_CACHE = 64;
 
 export type SpeechConfidence = "high" | "medium" | "low" | "silent";
 
@@ -204,6 +227,42 @@ export interface SubtitlePlanReport {
   note: string;
 }
 
+export interface SilentBrollVisualInterval {
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+}
+
+export interface SilentBrollVisualProfile {
+  evidenceStatus: "available" | "unavailable";
+  unavailableReason?: string;
+  durationMs: number;
+  scannedEndMs: number;
+  frameStepMs: number;
+  activeMotionP75: number;
+  blackIntervals: SilentBrollVisualInterval[];
+  frozenIntervals: SilentBrollVisualInterval[];
+  hardCuts: CutBoundaryDetail[];
+}
+
+export interface SilentBrollWindowReport {
+  segmentIndex: number;
+  inputSlot: number;
+  status:
+    | "shifted"
+    | "kept_zero_clean"
+    | "kept_weak_evidence"
+    | "evidence_unavailable"
+    | "preserved_constraint"
+    | "insufficient_headroom";
+  originalStartMs: number;
+  appliedStartMs: number;
+  durationMs: number;
+  sourceDurationMs: number;
+  reason: string;
+  defectsAvoided?: string[];
+}
+
 export interface PlanMixedCutInput {
   workId: string;
   inputs: InputRef[];
@@ -262,6 +321,7 @@ export interface PlanMixedCutResult {
   tailShot: TailShotReport;
   subtitlePlan: SubtitlePlanReport;
   musicPlan?: MusicArrangementPlan;
+  brollWindows?: SilentBrollWindowReport[];
   evidenceSummary: {
     alignedTalkingSegments: number;
     insufficientEvidenceSegments: number;
@@ -294,23 +354,32 @@ export function hasUserExplicitCutPoints(text: string | undefined): boolean {
   return false;
 }
 
+const NO_AUTO_EDIT_DIRECTIVE_RE =
+  /(?:原样(?:直接)?(?:拼接|合并)|直接(?:按顺序)?(?:拼接|合并)|按顺序(?:直接)?(?:拼接|合并)|保留(?:原|原有|原来|当前)?(?:切点|入点|时长|节奏|片头|开头)|(?:不要|不用|别|勿)(?:再)?(?:自动)?(?:调整|改动?|修剪|移动|重定时|跳过)(?:切点|入点|口型|节奏|尾镜|片头|开头|空镜|窗口)?|(?:不要|不用|别|勿)自动(?:精剪|对齐|修剪|剪辑|改)?|仅(?:做)?(?:机械|简单)?拼接)/u;
+
+const READ_ONLY_OR_ZERO_START_RE =
+  /(?:(?:仅检查|只检查|只看|仅看|仅诊断|只诊断|只分析|仅分析|仅审片|只审片|仅查看|只查看)|(?:^|[，,。！？!?\s])(?:先别改|先别剪|不要改|别改|不要动|别动)(?:画面|视频|原片|切点|入点|空镜|片头)?(?:[，,。！？!?\s]|$)|(?:必须|一定|严格)?从\s*(?:0+(?:\.0+)?\s*(?:秒|s|ms|毫秒)|第\s*0+\s*秒|片头|开头)(?:开始|起|切))/iu;
+
 /**
  * 识别当前回合是否属于明确委托精剪/口播对口型/旁白成片改片（而非普通机械拼接）。
- * 普通拼接（如“把这两段拼起来”“直接合并”）返回 false，确保不干扰无关路径、零额外音频解码开销。
+ * 普通拼接（如“把这两段拼起来”“直接合并”）或仅检查/禁改请求返回 false，确保不干扰无关路径、零额外音频解码开销。
  */
 export function wantsNarratedAutoPolish(text: string | undefined): boolean {
   if (!text?.trim()) return false;
   const normalized = text.normalize("NFKC");
-  if (
-    /(?:原样(?:直接)?(?:拼接|合并)|直接(?:按顺序)?(?:拼接|合并)|按顺序(?:直接)?(?:拼接|合并)|保留(?:原|原有|原来|当前)?(?:切点|入点|时长|节奏)|(?:不要|不用|别|勿)(?:再)?(?:自动)?(?:调整|改动?|修剪|移动|重定时)(?:切点|入点|口型|节奏|尾镜)?|(?:不要|不用|别|勿)自动(?:精剪|对齐|修剪|剪辑|改)?|仅(?:做)?(?:机械|简单)?拼接)/u.test(
-      normalized,
-    )
-  ) {
+  if (NO_AUTO_EDIT_DIRECTIVE_RE.test(normalized) || READ_ONLY_OR_ZERO_START_RE.test(normalized)) {
     return false;
   }
   return /(?:对口型|口型(?:对齐|同步)?|声画对齐|精剪|自动(?:混剪|剪辑|剪成|合片|对齐)|智能(?:混剪|剪辑)|混剪(?:成片|出片|完整)|配音(?:成片|合片|改片|重剪)|换(?:新)?配音|口播(?:成片|改片|重剪|压缩)|压缩到.{0,8}(?:一分钟|\d+\s*秒)|完整[^。！？!?\n]{0,10}(?:成片|导览|影片)|全权委托|同步配音|lip[\s-]?sync|auto[\s-]?edit)/iu.test(
     normalized,
   );
+}
+
+/** 复用原自动编辑门禁并叠加仅检查/禁改/零点锁定拦截，防止误动静音空镜窗口。 */
+export function userForbidsAutoWindowAdjust(text: string | undefined): boolean {
+  if (!text?.trim()) return false;
+  const normalized = text.normalize("NFKC");
+  return NO_AUTO_EDIT_DIRECTIVE_RE.test(normalized) || READ_ONLY_OR_ZERO_START_RE.test(normalized);
 }
 
 /** 识别用户是否明确禁止字幕（防止自动绑定已有字幕违背用户意愿）。 */
@@ -1408,6 +1477,445 @@ async function measureJumpCutVisualDelta(
   }
 }
 
+const brollVisualProfileCache = new Map<string, SilentBrollVisualProfile>();
+
+function overlapIntervalsMs(
+  intervals: ReadonlyArray<{ startMs: number; endMs: number }>,
+  startMs: number,
+  endMs: number,
+): number {
+  let sum = 0;
+  for (const iv of intervals) {
+    const ov = Math.min(endMs, iv.endMs) - Math.max(startMs, iv.startMs);
+    if (ov > 0) sum += ov;
+  }
+  return sum;
+}
+
+function overlapTuplesMs(
+  ranges: ReadonlyArray<readonly [number, number]>,
+  startMs: number,
+  endMs: number,
+): number {
+  let sum = 0;
+  for (const [a, b] of ranges) {
+    const ov = Math.min(endMs, b) - Math.max(startMs, a);
+    if (ov > 0) sum += ov;
+  }
+  return sum;
+}
+
+function percentileOf(values: readonly number[], p: number): number {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
+  return sorted[idx]!;
+}
+
+/**
+ * 基于本机 32×18 低清解码帧序列提取静音空镜时序证据（黑帧、有效对照下的静止/冻结段、窗内硬切突跳）。
+ * 纯函数便于精确单测；
+ * - 解码帧不足或首帧缺失时明确标为 unavailable（绝不伪装成无瑕画像）；
+ * - 长源受 maxFrames 截断时准确记录 scannedEndMs，严禁把未解码后半段当有效区；
+ * - 整段属于正常静景或柔和慢镜（无显著活跃运动对比）时绝不把静态帧误判为冻结缺陷。
+ */
+export function analyzeSilentBrollFrames(
+  frames: readonly DecodedScanFrame[],
+  durationMs: number,
+): SilentBrollVisualProfile {
+  if (frames.length < 3 || durationMs <= 0) {
+    return {
+      evidenceStatus: "unavailable",
+      unavailableReason: "低清时序扫描解码帧不足（< 3 帧），视觉证据不可用，保持原起点。",
+      durationMs,
+      scannedEndMs: 0,
+      frameStepMs: 200,
+      activeMotionP75: 0,
+      blackIntervals: [],
+      frozenIntervals: [],
+      hardCuts: [],
+    };
+  }
+
+  const steps: number[] = [];
+  for (let i = 1; i < frames.length; i++) {
+    const dt = frames[i]!.timeMs - frames[i - 1]!.timeMs;
+    if (dt > 0 && dt <= 2000) steps.push(dt);
+  }
+  const frameStepMs = steps.length ? Math.round(percentileOf(steps, 0.5)) : 200;
+  const firstFrameMs = frames[0]!.timeMs;
+  const lastFrameMs = frames[frames.length - 1]!.timeMs;
+  if (firstFrameMs > Math.max(1000, frameStepMs * 3)) {
+    return {
+      evidenceStatus: "unavailable",
+      unavailableReason: `低清时序扫描首帧滞后至 ${firstFrameMs}ms，片头视觉证据缺失，保持原起点。`,
+      durationMs,
+      scannedEndMs: 0,
+      frameStepMs,
+      activeMotionP75: 0,
+      blackIntervals: [],
+      frozenIntervals: [],
+      hardCuts: [],
+    };
+  }
+  const scannedEndMs = lastFrameMs + frameStepMs * 2 >= durationMs
+    ? durationMs
+    : Math.min(durationMs, lastFrameMs);
+
+  const isBlack = frames.map(f => {
+    const mean = grayMeanLuma(f.luma);
+    if (mean > BROLL_BLACK_MEAN_LUMA_MAX) return false;
+    let maxLuma = 0;
+    for (let p = 0; p < f.luma.length; p++) {
+      const v = f.luma[p]!;
+      if (v > maxLuma) maxLuma = v;
+    }
+    return maxLuma <= BROLL_BLACK_MAX_LUMA_MAX;
+  });
+
+  const blackIntervals: SilentBrollVisualInterval[] = [];
+  for (let i = 0; i < frames.length; ) {
+    if (!isBlack[i]) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < frames.length && isBlack[j + 1]) j++;
+    const startMs = Math.max(0, frames[i]!.timeMs);
+    const endMs = Math.min(scannedEndMs, frames[j + 1]?.timeMs ?? Math.min(scannedEndMs, frames[j]!.timeMs + frameStepMs));
+    if (endMs - startMs >= Math.min(200, frameStepMs)) {
+      blackIntervals.push({ startMs, endMs, durationMs: endMs - startMs });
+    }
+    i = j + 1;
+  }
+
+  const lumaMads = new Float64Array(frames.length);
+  const isStaticPair = new Uint8Array(frames.length);
+  const nonBlackMads: number[] = [];
+  for (let i = 1; i < frames.length; i++) {
+    const mad = grayFrameMad(frames[i - 1]!.luma, frames[i]!.luma);
+    lumaMads[i] = mad;
+    if (!isBlack[i - 1] && !isBlack[i]) {
+      nonBlackMads.push(mad);
+      if (mad <= BROLL_FREEZE_LUMA_MAD_MAX) {
+        const delta = computeVisualDelta(frames[i - 1]!.rgb, frames[i]!.rgb);
+        if (delta.pixelMad <= BROLL_FREEZE_RGB_MAD_MAX) {
+          isStaticPair[i] = 1;
+        }
+      }
+    }
+  }
+
+  const activeMotionP75 = Number(percentileOf(nonBlackMads, 0.75).toFixed(2));
+  const rawFrozen: SilentBrollVisualInterval[] = [];
+  for (let i = 1; i < frames.length; ) {
+    if (!isStaticPair[i]) {
+      i++;
+      continue;
+    }
+    const runStartFrame = i - 1;
+    let j = i;
+    while (j + 1 < frames.length && isStaticPair[j + 1]) j++;
+    const startMs = Math.max(0, frames[runStartFrame]!.timeMs);
+    // 以实际测得的连续静止帧跨度判定是否达到冻结时长阈值，避免单步短停顿被相邻帧步长放大误报。
+    const verifiedStaticSpanMs = frames[j]!.timeMs - frames[runStartFrame]!.timeMs;
+    const endMs = Math.min(scannedEndMs, frames[j + 1]?.timeMs ?? scannedEndMs);
+    if (verifiedStaticSpanMs >= BROLL_FREEZE_MIN_MS && endMs > startMs) {
+      rawFrozen.push({ startMs, endMs, durationMs: endMs - startMs });
+    }
+    i = j + 1;
+  }
+
+  // 严格保护正常静景与有意慢镜：仅当片内其余区间存在明确连续动态（p75 >= 2.0 且至少有一段 >= 1s 的有效运动区间），
+  // 且静态总占比 < 80% 时，才把静止段认定为片头/片尾冻结缺陷。
+  let hasClearActiveSpan = false;
+  if (activeMotionP75 >= BROLL_ACTIVE_MOTION_P75_MIN && rawFrozen.length > 0) {
+    let spanStart = -1;
+    let madSum = 0;
+    let madCnt = 0;
+    const flushSpan = (endIdx: number) => {
+      if (spanStart >= 0 && madCnt > 0) {
+        const spanMs = (frames[endIdx]?.timeMs ?? scannedEndMs) - frames[spanStart]!.timeMs;
+        if (spanMs >= BROLL_ACTIVE_SPAN_MIN_MS && madSum / madCnt >= BROLL_ACTIVE_SPAN_MEAN_MAD_MIN) {
+          hasClearActiveSpan = true;
+        }
+      }
+      spanStart = -1;
+      madSum = 0;
+      madCnt = 0;
+    };
+    for (let i = 1; i < frames.length; i++) {
+      if (!isBlack[i - 1] && !isBlack[i] && !isStaticPair[i]) {
+        if (spanStart < 0) spanStart = i - 1;
+        madSum += lumaMads[i]!;
+        madCnt++;
+      } else {
+        flushSpan(i - 1);
+      }
+    }
+    flushSpan(frames.length - 1);
+  }
+
+  const totalFrozenMs = rawFrozen.reduce((sum, iv) => sum + iv.durationMs, 0);
+  const frozenIntervals = hasClearActiveSpan && totalFrozenMs < scannedEndMs * 0.8 ? rawFrozen : [];
+  const hardCuts = detectHardCuts(frames, { startMs: 0, endMs: scannedEndMs }, "coarse_scan");
+
+  return {
+    evidenceStatus: "available",
+    durationMs,
+    scannedEndMs,
+    frameStepMs,
+    activeMotionP75,
+    blackIntervals,
+    frozenIntervals,
+    hardCuts,
+  };
+}
+
+/**
+ * 仅识别本机媒体扫描内部超时（createExecutionSignal 产出的 TimeoutError，或 Node spawn 包装的 AbortError.cause=TimeoutError）。
+ * 外部 AbortSignal 已取消时一律返回 false 以确保外部取消原样上抛；其余异常一律返回 false 不吞错。
+ */
+export function isInternalMediaScanTimeoutError(
+  error: unknown,
+  externalSignal?: AbortSignal,
+): boolean {
+  if (externalSignal?.aborted) return false;
+  if (!(error instanceof Error)) return false;
+  if (error.name === "TimeoutError") return true;
+  if (error.name === "AbortError") {
+    const cause = (error as { cause?: unknown }).cause;
+    if (cause instanceof Error && cause.name === "TimeoutError") return true;
+  }
+  return false;
+}
+
+/** 单遍低清本机 FFmpeg 扫描静音空镜的视觉时序轮廓（仅对确证内部超时降级 unavailable 且不缓存；外部取消与其他异常原样上抛）。 */
+export async function scanSilentBrollVisualProfile(
+  media: { filePath: string; digest: string; durationMs: number },
+  options: {
+    signal?: AbortSignal;
+    decodeFrames?: typeof decodeScanFrames;
+  } = {},
+): Promise<SilentBrollVisualProfile> {
+  const { signal, decodeFrames = decodeScanFrames } = options;
+  const key = `${media.digest}:${media.durationMs}`;
+  const cached = brollVisualProfileCache.get(key);
+  if (cached) {
+    brollVisualProfileCache.delete(key);
+    brollVisualProfileCache.set(key, cached);
+    return cached;
+  }
+  const durationSec = Math.max(1, media.durationMs / 1000);
+  const fps = durationSec <= 45 ? 5 : Math.max(1, Math.min(5, Math.floor(240 / durationSec)));
+  let frames: DecodedScanFrame[];
+  try {
+    frames = await decodeFrames(
+      media.filePath,
+      { startMs: 0, endMs: media.durationMs },
+      {
+        mode: "coarse",
+        fps,
+        maxFrames: 260,
+        ...(signal ? { signal } : {}),
+      },
+    );
+  } catch (error) {
+    if (isInternalMediaScanTimeoutError(error, signal)) {
+      return {
+        evidenceStatus: "unavailable",
+        unavailableReason: `低清时序扫描内部超时（${error instanceof Error ? error.message : "TimeoutError"}），视觉证据不可用，已保守保留原切点。`,
+        durationMs: media.durationMs,
+        scannedEndMs: 0,
+        frameStepMs: Math.round(1000 / fps),
+        activeMotionP75: 0,
+        blackIntervals: [],
+        frozenIntervals: [],
+        hardCuts: [],
+      };
+    }
+    throw error;
+  }
+  const profile = analyzeSilentBrollFrames(frames, media.durationMs);
+  if (profile.evidenceStatus === "available") {
+    brollVisualProfileCache.set(key, profile);
+    while (brollVisualProfileCache.size > MAX_BROLL_PROFILE_CACHE) {
+      const oldest = brollVisualProfileCache.keys().next().value;
+      if (!oldest) break;
+      brollVisualProfileCache.delete(oldest);
+    }
+  }
+  return profile;
+}
+
+/**
+ * 根据静音空镜的低清时序证据选择更干净的起始点：
+ * - 证据不可用或未覆盖完整候选窗（含长源 maxFrames 截断后半段）时返回 null，严禁把未解码区当有效区；
+ * - 当前窗无明确黑帧/冻结/窗内突跳缺陷时返回 null（绝不无故移动）；
+ * - 严格保留已审点（requiredCheckedTimesMs）且不越出已授权抽帧包络（inspectedTimesMs）；
+ * - 仅在候选窗显著消除/大幅降低真实缺陷时才返回新起点，保留总时长与原有语义不变。
+ */
+export function chooseSilentBrollStartMs(options: {
+  sourceDurationMs: number;
+  requestedDurationMs: number;
+  profile: SilentBrollVisualProfile;
+  currentStartMs?: number;
+  usedRanges?: ReadonlyArray<readonly [number, number]>;
+  requiredCheckedTimesMs?: readonly number[];
+  inspectedTimesMs?: readonly number[];
+}): {
+  startMs: number;
+  defectsAvoided: string[];
+  beforeScore: number;
+  afterScore: number;
+} | null {
+  const {
+    sourceDurationMs,
+    requestedDurationMs,
+    profile,
+    currentStartMs = 0,
+    usedRanges = [],
+    requiredCheckedTimesMs = [],
+    inspectedTimesMs = [],
+  } = options;
+  if (profile.evidenceStatus !== "available" || requestedDurationMs <= 0) return null;
+  const effectiveEndMs = Math.min(sourceDurationMs, profile.scannedEndMs);
+  const maxStartMs = effectiveEndMs - requestedDurationMs;
+  if (maxStartMs < MIN_BROLL_HEADROOM_MS) return null;
+  if (currentStartMs < 0 || currentStartMs + requestedDurationMs > effectiveEndMs) return null;
+
+  const evalWindow = (startMs: number) => {
+    const endMs = startMs + requestedDurationMs;
+    const blackMs = overlapIntervalsMs(profile.blackIntervals, startMs, endMs);
+    const frozenMs = overlapIntervalsMs(profile.frozenIntervals, startMs, endMs);
+    let interiorCuts = 0;
+    let edgeFlashCuts = 0;
+    for (const cut of profile.hardCuts) {
+      if (cut.atMs > startMs + BROLL_CUT_EDGE_MARGIN_MS && cut.atMs < endMs - BROLL_CUT_EDGE_MARGIN_MS) {
+        interiorCuts++;
+      } else if (
+        (cut.atMs > startMs && cut.atMs <= startMs + BROLL_CUT_EDGE_MARGIN_MS)
+        || (cut.atMs >= endMs - BROLL_CUT_EDGE_MARGIN_MS && cut.atMs < endMs)
+      ) {
+        edgeFlashCuts++;
+      }
+    }
+    const defectScore = blackMs * 10 + interiorCuts * 6000 + edgeFlashCuts * 3000 + frozenMs * 3;
+    let clearance = Math.min(200, profile.frameStepMs);
+    for (const iv of [...profile.blackIntervals, ...profile.frozenIntervals]) {
+      if (iv.endMs <= startMs) clearance = Math.min(clearance, startMs - iv.endMs);
+      if (iv.startMs >= endMs) clearance = Math.min(clearance, iv.startMs - endMs);
+    }
+    for (const cut of profile.hardCuts) {
+      if (cut.atMs <= startMs) clearance = Math.min(clearance, startMs - cut.atMs);
+      if (cut.atMs >= endMs) clearance = Math.min(clearance, cut.atMs - endMs);
+    }
+    const usedOverlapMs = usedRanges.length ? overlapTuplesMs(usedRanges, startMs, endMs) : 0;
+    return { startMs, endMs, blackMs, frozenMs, interiorCuts, edgeFlashCuts, defectScore, clearance, usedOverlapMs };
+  };
+
+  const base = evalWindow(currentStartMs);
+  const hasConcreteDefect =
+    base.blackMs >= 200
+    || base.frozenMs >= BROLL_FREEZE_MIN_MS
+    || base.interiorCuts >= 1
+    || base.edgeFlashCuts >= 1;
+  if (!hasConcreteDefect || base.defectScore <= 0) return null;
+
+  const pad = Math.min(200, Math.max(100, profile.frameStepMs));
+  const rawStarts = new Set<number>([0, maxStartMs]);
+  const push = (t: number) => {
+    const clamped = Math.round(Math.max(0, Math.min(maxStartMs, t)));
+    rawStarts.add(clamped);
+  };
+  for (const iv of [...profile.blackIntervals, ...profile.frozenIntervals]) {
+    push(iv.endMs);
+    push(iv.endMs + pad);
+    push(iv.startMs - requestedDurationMs);
+    push(iv.startMs - requestedDurationMs - pad);
+  }
+  for (const cut of profile.hardCuts) {
+    push(cut.atMs);
+    push(cut.atMs + pad);
+    push(cut.beforeMs - requestedDurationMs);
+    push(cut.atMs - requestedDurationMs - pad);
+  }
+  const gridStep = Math.max(200, Math.floor(maxStartMs / 24));
+  for (let t = gridStep; t < maxStartMs; t += gridStep) push(t);
+
+  // 已审选镜点保护：原窗内已审点绝不能因滑窗被丢弃。
+  const baseRequiredChecked = requiredCheckedTimesMs.filter(t => t >= base.startMs && t <= base.endMs);
+  const sortedInspected = [...inspectedTimesMs].sort((a, b) => a - b);
+  let inspectedEnvelopeMin = 0;
+  let inspectedEnvelopeMax = effectiveEndMs;
+  if (sortedInspected.length > 0) {
+    let maxGap = 1000;
+    for (let i = 1; i < sortedInspected.length; i++) {
+      maxGap = Math.max(maxGap, sortedInspected[i]! - sortedInspected[i - 1]!);
+    }
+    const margin = Math.max(1000, maxGap);
+    inspectedEnvelopeMin = Math.max(0, sortedInspected[0]! - margin);
+    inspectedEnvelopeMax = Math.min(effectiveEndMs, sortedInspected[sortedInspected.length - 1]! + margin);
+  }
+
+  let best: ReturnType<typeof evalWindow> | null = null;
+  for (const candStart of [...rawStarts].sort((a, b) => a - b)) {
+    if (Math.abs(candStart - base.startMs) < BROLL_MIN_SHIFT_MS) continue;
+    const candEnd = candStart + requestedDurationMs;
+    if (candEnd > effectiveEndMs) continue;
+    if (baseRequiredChecked.length > 0 && baseRequiredChecked.some(t => t < candStart || t > candEnd)) {
+      continue;
+    }
+    if (sortedInspected.length > 0) {
+      const coversInspected = sortedInspected.some(t => t >= candStart && t <= candEnd);
+      if (!coversInspected || candStart < inspectedEnvelopeMin || candEnd > inspectedEnvelopeMax) {
+        continue;
+      }
+    }
+    const ev = evalWindow(candStart);
+    const reducesBlack = base.blackMs >= 200 && ev.blackMs + 200 <= base.blackMs
+      && ev.interiorCuts + ev.edgeFlashCuts <= base.interiorCuts + base.edgeFlashCuts;
+    const reducesCuts = (base.interiorCuts + base.edgeFlashCuts) >= 1
+      && (ev.interiorCuts + ev.edgeFlashCuts) < (base.interiorCuts + base.edgeFlashCuts)
+      && ev.blackMs <= base.blackMs;
+    const reducesFrozen = base.frozenMs >= BROLL_FREEZE_MIN_MS && ev.frozenMs + BROLL_FREEZE_MIN_MS <= base.frozenMs
+      && ev.blackMs <= base.blackMs
+      && ev.interiorCuts + ev.edgeFlashCuts <= base.interiorCuts + base.edgeFlashCuts;
+    if (!reducesBlack && !reducesCuts && !reducesFrozen) continue;
+    if (!(ev.defectScore === 0 || (ev.defectScore <= base.defectScore * 0.5 && ev.defectScore + 1000 <= base.defectScore))) {
+      continue;
+    }
+
+    if (
+      best === null
+      || ev.defectScore < best.defectScore
+      || (ev.defectScore === best.defectScore && (
+        ev.usedOverlapMs < best.usedOverlapMs
+        || (ev.usedOverlapMs === best.usedOverlapMs && (
+          ev.clearance > best.clearance
+          || (ev.clearance === best.clearance && ev.startMs < best.startMs)
+        ))
+      ))
+    ) {
+      best = ev;
+    }
+  }
+
+  if (!best) return null;
+  const defectsAvoided: string[] = [];
+  if (best.blackMs < base.blackMs) defectsAvoided.push(`黑帧(${base.blackMs}ms→${best.blackMs}ms)`);
+  if (best.frozenMs < base.frozenMs) defectsAvoided.push(`静止/冻结(${base.frozenMs}ms→${best.frozenMs}ms)`);
+  if (best.interiorCuts + best.edgeFlashCuts < base.interiorCuts + base.edgeFlashCuts) {
+    defectsAvoided.push(`窗内突跳(${base.interiorCuts + base.edgeFlashCuts}→${best.interiorCuts + best.edgeFlashCuts})`);
+  }
+  return {
+    startMs: best.startMs,
+    defectsAvoided,
+    beforeScore: base.defectScore,
+    afterScore: best.defectScore,
+  };
+}
+
 /** 从一段视频中找一段尽量未重复使用且长度 >= neededMs 的安全区间起点。 */
 function findUnusedSourceWindow(
   usedRanges: ReadonlyArray<readonly [number, number]>,
@@ -1571,6 +2079,7 @@ interface CorePlanContext {
   fitMode?: "cover_crop" | "contain_pad" | "blur_backdrop";
   probes?: ReadonlyMap<string, RenderFileProbe>;
   allowSegmentOptimization: boolean;
+  allowSilentBrollWindowing?: boolean;
   allowMusicOptimization?: boolean;
   enforceBulkTextPatchGuard: boolean;
   /** 自动续剪阶段传入允许自动绑定的已冻结字幕修订集合；未传表示普通回合不额外受冻结白名单限制。 */
@@ -1592,6 +2101,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
   tailShot: TailShotReport;
   subtitlePlan: SubtitlePlanReport;
   musicPlan?: MusicArrangementPlan;
+  brollWindows: SilentBrollWindowReport[];
   narrationDurationMs: number | null;
   changed: boolean;
 }> {
@@ -1602,12 +2112,80 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
 
   const activityCache = new Map<string, AudioSpeechActivity>();
   const userLockedAll = hasUserExplicitCutPoints(ctx.requestText);
-  const isLockedIndex = (index: number) => userLockedAll || ctx.lockedSegments.has(index);
-  let changed = false;
-
+  const forbidsAutoWindow = userLockedAll || userForbidsAutoWindowAdjust(ctx.requestText);
   const inputs = [...ctx.inputs];
   let segments: MixedSegment[] = ctx.segments.map(seg => structuredClone(seg));
   let segmentIds: string[] = [...ctx.segmentIds];
+  const lockedFlags: boolean[] = segments.map((_, idx) => ctx.lockedSegments.has(idx));
+  const isLockedIndex = (index: number) => userLockedAll || Boolean(lockedFlags[index]);
+  let changed = false;
+
+  // 只读本作品记忆中的选镜决定与已授权取帧收据，保护已有选窗语义、对白镜头与已审点（不外发任何内容）。
+  const workMemory = readWorkDirectorMemoryRow(ctx.db, ctx.scope.ownerId, ctx.scope.conversationId, ctx.workId)?.memory;
+  const resolveClipMemoryConstraints = (slot: number, media: ResolvedSlotMedia): {
+    lockedByDecision: boolean;
+    dialogueVerified: boolean;
+    requiredCheckedTimesMs: number[];
+    inspectedTimesMs: number[];
+  } => {
+    if (!workMemory) {
+      return { lockedByDecision: false, dialogueVerified: false, requiredCheckedTimesMs: [], inspectedTimesMs: [] };
+    }
+    const ref = inputs[slot];
+    const refRevId = ref?.kind === "artifact_revision" ? ref.revisionId : undefined;
+    let lockedByDecision = false;
+    let dialogueVerified = false;
+    const requiredChecked = new Set<number>();
+    const inspected = new Set<number>();
+    for (const d of workMemory.shotDecisions ?? []) {
+      const matched = d.digest === media.digest
+        || (d.blobId !== undefined && d.blobId === media.blobId)
+        || (refRevId !== undefined && d.revisionId === refRevId);
+      if (!matched) continue;
+      if (d.verdict === "selected") {
+        if (d.lockCut === true || d.startMs !== undefined || d.endMs !== undefined) {
+          lockedByDecision = true;
+        }
+        for (const t of d.checkedTimesMs ?? []) {
+          if (Number.isFinite(t) && t >= 0) {
+            requiredChecked.add(t);
+            inspected.add(t);
+          }
+        }
+      } else if (d.visualVerified) {
+        for (const t of d.checkedTimesMs ?? []) {
+          if (Number.isFinite(t) && t >= 0) inspected.add(t);
+        }
+      }
+    }
+    for (const r of workMemory.evidenceReceipts ?? []) {
+      const matched = r.blobDigest === media.digest
+        || r.blobId === media.blobId
+        || (refRevId !== undefined && r.revisionId === refRevId);
+      if (!matched) continue;
+      if (
+        r.dialogueStatus === "verified_match"
+        || r.dialogueStatus === "stale_script_match"
+        || r.dialogueStatus === "mismatch"
+      ) {
+        dialogueVerified = true;
+      }
+      if (!r.visualSentToModel) continue;
+      for (const t of r.sampledTimesMs ?? []) {
+        if (Number.isFinite(t) && t >= 0) inspected.add(t);
+      }
+    }
+    return {
+      lockedByDecision,
+      dialogueVerified,
+      requiredCheckedTimesMs: [...requiredChecked].sort((a, b) => a - b),
+      inspectedTimesMs: [...inspected].sort((a, b) => a - b),
+    };
+  };
+
+  const brollWindows: SilentBrollWindowReport[] = [];
+  const cutawayHandledSegmentIds = new Set<string>();
+
   let narration = ctx.narration ? { ...ctx.narration } : undefined;
   let music = ctx.music ? structuredClone(ctx.music) : undefined;
   let audioMix = ctx.audioMix ? { ...ctx.audioMix } : undefined;
@@ -1941,8 +2519,27 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
         recordAllCurrentUsed();
         recordedInitialUsed = true;
       }
-      const brollStart = findUnusedSourceWindow(usedRangesByBlob.get(brollMedia.blobId) ?? [], brollMedia.durationMs, bridgeMs);
+      const brollUsedRanges = usedRangesByBlob.get(brollMedia.blobId) ?? [];
+      let brollStart = findUnusedSourceWindow(brollUsedRanges, brollMedia.durationMs, bridgeMs);
       if (brollStart === null) continue;
+      if ((ctx.allowSilentBrollWindowing ?? true) && !forbidsAutoWindow && brollMedia.durationMs - bridgeMs >= MIN_BROLL_HEADROOM_MS) {
+        const memConstraint = resolveClipMemoryConstraints(brollSlot, brollMedia);
+        if (!memConstraint.lockedByDecision && !memConstraint.dialogueVerified) {
+          const brollProfile = await scanSilentBrollVisualProfile(brollMedia, {
+            ...(ctx.signal ? { signal: ctx.signal } : {}),
+          });
+          const brollChoice = chooseSilentBrollStartMs({
+            sourceDurationMs: brollMedia.durationMs,
+            requestedDurationMs: bridgeMs,
+            profile: brollProfile,
+            currentStartMs: brollStart,
+            usedRanges: brollUsedRanges,
+            requiredCheckedTimesMs: memConstraint.requiredCheckedTimesMs,
+            inspectedTimesMs: memConstraint.inspectedTimesMs,
+          });
+          if (brollChoice) brollStart = brollChoice.startMs;
+        }
+      }
 
       const trimmedLeft = borrowLeft > 0 ? trimVideoSegmentTail(left, borrowLeft, ctx.fps, leftVisMedia.fps) : left;
       const trimmedRight = borrowRight > 0 ? trimVideoSegmentHead(right, borrowRight, ctx.fps, leftVisMedia.fps) : right;
@@ -2000,6 +2597,8 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
 
       segments.splice(i, 2, trimmedLeft, ...insertedSegments, trimmedRight);
       segmentIds.splice(i, 2, segmentIds[i]!, ...insertedIds, segmentIds[i + 1]!);
+      lockedFlags.splice(i, 2, Boolean(lockedFlags[i]), ...insertedIds.map(() => false), Boolean(lockedFlags[i + 1]));
+      for (const insertedId of insertedIds) cutawayHandledSegmentIds.add(insertedId);
       recordUsed(brollMedia.blobId, brollStart, brollStart + bridgeMs);
       changed = true;
       jumpCuts.push({
@@ -2080,6 +2679,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
         if (absorbed) {
           segments.splice(prevIdx, 2, absorbed);
           segmentIds.splice(prevIdx, 2, segmentIds[prevIdx]!);
+          lockedFlags.splice(prevIdx, 2, Boolean(lockedFlags[prevIdx]));
           changed = true;
           tailShot = {
             detected: true,
@@ -2315,6 +2915,164 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
     }
   }
 
+  // 7b) 统一静音空镜非零有效窗选择（旁白与无旁白精剪共用此唯一入口，位于遮剪/尾镜/伪字幕清理之后，确保段索引与视觉贴片一致）：
+  //     仅处理原生无音轨（!hasAudio）且 0 起点、有余量、无跟踪/视觉贴片、无口播/已审点锁定的可调静音空镜。
+  if (ctx.allowSilentBrollWindowing && !forbidsAutoWindow) {
+    const usedBrollRangesByBlob = new Map<string, Array<[number, number]>>();
+    for (const seg of segments) {
+      if (seg.kind !== "video") continue;
+      const vs = seg.pictureSource?.inputSlot ?? seg.inputSlot;
+      const info = verifiedSlots.get(vs);
+      const vStart = seg.pictureSource?.startMs ?? seg.startMs;
+      if (info && vStart > 0) {
+        const list = usedBrollRangesByBlob.get(info.blobId) ?? [];
+        list.push([vStart, vStart + timeAnchorsSourceSpanMs(seg.timeAnchors, seg.durationMs)]);
+        usedBrollRangesByBlob.set(info.blobId, list);
+      }
+    }
+    let segTimelineCursorMs = 0;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!;
+      const segTimelineStartMs = segTimelineCursorMs;
+      const segTimelineEndMs = segTimelineCursorMs + seg.durationMs;
+      segTimelineCursorMs = segTimelineEndMs;
+
+      if (seg.kind !== "video") continue;
+      if ((seg.originalGain ?? 1) > 0) continue;
+      if (seg.pictureSource || (seg.timeAnchors && seg.timeAnchors.length >= 2)) continue;
+      if (cutawayHandledSegmentIds.has(segmentIds[i] ?? "")) continue;
+      if (seg.startMs !== 0) continue;
+      if (isLockedIndex(i)) {
+        brollWindows.push({
+          segmentIndex: i,
+          inputSlot: seg.inputSlot,
+          status: "preserved_constraint",
+          originalStartMs: 0,
+          appliedStartMs: 0,
+          durationMs: seg.durationMs,
+          sourceDurationMs: seg.durationMs,
+          reason: "用户或参数锁定切点，保留原 0 起点。",
+        });
+        continue;
+      }
+      // 严禁移动承载局部/跟踪视觉贴片（blur/mask/image/text patch）的镜头，避免贴片关键帧错位。
+      const hasOverlappingVisualPatch = Boolean(
+        visualPatches?.some(p => p.startMs < segTimelineEndMs && p.endMs > segTimelineStartMs),
+      );
+      if (hasOverlappingVisualPatch) {
+        brollWindows.push({
+          segmentIndex: i,
+          inputSlot: seg.inputSlot,
+          status: "preserved_constraint",
+          originalStartMs: 0,
+          appliedStartMs: 0,
+          durationMs: seg.durationMs,
+          sourceDurationMs: seg.durationMs,
+          reason: "该段存在画面视觉/跟踪贴片叠加，保留原 0 起点以免贴片错位。",
+        });
+        continue;
+      }
+      const visMedia = await getSlotMedia(seg.inputSlot);
+      if (!visMedia || visMedia.kind !== "video") continue;
+      // 仅静音（originalGain=0）或带静音音轨不等于空镜：常规镜段严格要求原生无音轨真静音证据，绝不误移口播或静音轨源片。
+      if (visMedia.hasAudio) continue;
+      if (visMedia.durationMs - seg.durationMs < MIN_BROLL_HEADROOM_MS) {
+        brollWindows.push({
+          segmentIndex: i,
+          inputSlot: seg.inputSlot,
+          status: "insufficient_headroom",
+          originalStartMs: 0,
+          appliedStartMs: 0,
+          durationMs: seg.durationMs,
+          sourceDurationMs: visMedia.durationMs,
+          reason: `静音空镜可用余量不足 ${MIN_BROLL_HEADROOM_MS}ms（总长 ${visMedia.durationMs}ms，请求 ${seg.durationMs}ms），保持原 0 起点。`,
+        });
+        continue;
+      }
+      const memConstraint = resolveClipMemoryConstraints(seg.inputSlot, visMedia);
+      if (memConstraint.lockedByDecision || memConstraint.dialogueVerified) {
+        brollWindows.push({
+          segmentIndex: i,
+          inputSlot: seg.inputSlot,
+          status: "preserved_constraint",
+          originalStartMs: 0,
+          appliedStartMs: 0,
+          durationMs: seg.durationMs,
+          sourceDurationMs: visMedia.durationMs,
+          reason: memConstraint.dialogueVerified
+            ? "该素材存在对白核验记录，不视作静音空镜，保留原 0 起点。"
+            : "已存在明确的选镜窗口或锁点记录，保留原 0 起点。",
+        });
+        continue;
+      }
+      const profile = await scanSilentBrollVisualProfile(visMedia, {
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
+      if (profile.evidenceStatus !== "available" || profile.scannedEndMs - seg.durationMs < MIN_BROLL_HEADROOM_MS) {
+        brollWindows.push({
+          segmentIndex: i,
+          inputSlot: seg.inputSlot,
+          status: "evidence_unavailable",
+          originalStartMs: 0,
+          appliedStartMs: 0,
+          durationMs: seg.durationMs,
+          sourceDurationMs: visMedia.durationMs,
+          reason: profile.unavailableReason
+            ?? `低清时序扫描有效覆盖至 ${profile.scannedEndMs}ms，不足以安全评估滑窗（请求 ${seg.durationMs}ms），保守保留原 0 起点。`,
+        });
+        continue;
+      }
+      const choice = chooseSilentBrollStartMs({
+        sourceDurationMs: visMedia.durationMs,
+        requestedDurationMs: seg.durationMs,
+        profile,
+        currentStartMs: 0,
+        usedRanges: usedBrollRangesByBlob.get(visMedia.blobId) ?? [],
+        requiredCheckedTimesMs: memConstraint.requiredCheckedTimesMs,
+        inspectedTimesMs: memConstraint.inspectedTimesMs,
+      });
+      if (!choice) {
+        const hadAnyDefectSignal =
+          profile.blackIntervals.length > 0 || profile.frozenIntervals.length > 0 || profile.hardCuts.length > 0;
+        brollWindows.push({
+          segmentIndex: i,
+          inputSlot: seg.inputSlot,
+          status: hadAnyDefectSignal ? "kept_weak_evidence" : "kept_zero_clean",
+          originalStartMs: 0,
+          appliedStartMs: 0,
+          durationMs: seg.durationMs,
+          sourceDurationMs: visMedia.durationMs,
+          reason: hadAnyDefectSignal
+            ? "静音空镜现有 0 起点已避开明显缺陷，或受已审点/授权帧范围/扫描边界限制未找到显著更优窗口，保守保留 0 起点。"
+            : "静音空镜 0 起点画面连续正常（含静景/慢镜保守保护），保留 0 起点。",
+        });
+        continue;
+      }
+      segments[i] = { ...seg, startMs: choice.startMs };
+      changed = true;
+      const usedList = usedBrollRangesByBlob.get(visMedia.blobId) ?? [];
+      usedList.push([choice.startMs, choice.startMs + seg.durationMs]);
+      usedBrollRangesByBlob.set(visMedia.blobId, usedList);
+
+      const alignReport = segmentAlignments.find(r => r.segmentIndex === i && r.status === "silent_source");
+      if (alignReport) {
+        alignReport.appliedStartMs = choice.startMs;
+        alignReport.reason = `静音空镜已依据本机低清时序证据将入点由 0ms 移至 ${choice.startMs}ms（避开${choice.defectsAvoided.join("、")}），保持 1x 节奏与总时长不变。`;
+      }
+      brollWindows.push({
+        segmentIndex: i,
+        inputSlot: seg.inputSlot,
+        status: "shifted",
+        originalStartMs: 0,
+        appliedStartMs: choice.startMs,
+        durationMs: seg.durationMs,
+        sourceDurationMs: visMedia.durationMs,
+        defectsAvoided: choice.defectsAvoided,
+        reason: `依据本机低清时序证据避开${choice.defectsAvoided.join("、")}，入点由 0ms 移至 ${choice.startMs}ms（总时长与配音不变）。`,
+      });
+    }
+  }
+
   // 6) 纯本地自动配乐编剪（保首尾、中段乐句缩编、等功率交叉淡化）与真实对白避让
   if (
     ctx.allowMusicOptimization
@@ -2464,6 +3222,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
     tailShot,
     subtitlePlan,
     ...(musicPlan ? { musicPlan } : {}),
+    brollWindows,
     narrationDurationMs,
     changed,
   };
@@ -2638,6 +3397,7 @@ export async function planMixedCut(
     height,
     ...(input.fitMode ? { fitMode: input.fitMode } : {}),
     allowSegmentOptimization: true,
+    allowSilentBrollWindowing: !hasUserExplicitCutPoints(options.requestText) && !userForbidsAutoWindowAdjust(options.requestText),
     allowMusicOptimization: true,
     enforceBulkTextPatchGuard: false,
     ...(options.signal ? { signal: options.signal } : {}),
@@ -2691,6 +3451,7 @@ export async function planMixedCut(
     tailShot: result.tailShot,
     subtitlePlan: result.subtitlePlan,
     ...(result.musicPlan ? { musicPlan: result.musicPlan } : {}),
+    ...(result.brollWindows.length ? { brollWindows: result.brollWindows } : {}),
     evidenceSummary: {
       alignedTalkingSegments: result.segmentAlignments.filter(r => r.status === "aligned_with_anchors" || r.status === "aligned_inpoint").length,
       insufficientEvidenceSegments: result.segmentAlignments.filter(r => r.status === "insufficient_evidence").length,
@@ -2755,12 +3516,16 @@ export async function refineMixedConcatForRender(
 
     const hasAudibleNarration = Boolean(params.narration && params.narration.gain > 0);
     const hasMutedVideo = params.segments.some(s => s.kind === "video" && (s.originalGain ?? 1) === 0);
-    const allowSegmentOptimization =
+    const hasZeroStartMutedVideo = params.segments.some(
+      s => s.kind === "video" && (s.originalGain ?? 1) === 0 && s.startMs === 0 && !s.pictureSource && !s.timeAnchors,
+    );
+    const autoPolishAuthorized =
       !alreadyPlanned
-      && hasAudibleNarration
-      && hasMutedVideo
       && wantsNarratedAutoPolish(options.requestText)
-      && !hasUserExplicitCutPoints(options.requestText);
+      && !hasUserExplicitCutPoints(options.requestText)
+      && !userForbidsAutoWindowAdjust(options.requestText);
+    const allowSegmentOptimization = autoPolishAuthorized && hasAudibleNarration && hasMutedVideo;
+    const allowSilentBrollWindowing = autoPolishAuthorized && hasZeroStartMutedVideo;
 
     // 零成本快路径：同时检查段级精修、批量底部 text_patch 与可自动编剪/避让的配乐
     const bottomCandidateCount = hasAudibleNarration && params.visualPatches
@@ -2816,7 +3581,7 @@ export async function refineMixedConcatForRender(
         );
       return canArrangeMusic || canDuckMusic;
     })();
-    if (!allowSegmentOptimization && !allowMusicOptimization && bottomCandidateCount < BULK_SUBTITLE_TEXT_PATCH_MIN_COUNT) {
+    if (!allowSegmentOptimization && !allowSilentBrollWindowing && !allowMusicOptimization && bottomCandidateCount < BULK_SUBTITLE_TEXT_PATCH_MIN_COUNT) {
       nextOps.push(op);
       continue;
     }
@@ -2844,6 +3609,7 @@ export async function refineMixedConcatForRender(
       ...(params.fitMode ? { fitMode: params.fitMode } : {}),
       probes,
       allowSegmentOptimization,
+      allowSilentBrollWindowing,
       allowMusicOptimization,
       enforceBulkTextPatchGuard: true,
       ...(options.allowedSubtitleRevisionIds ? { allowedSubtitleRevisionIds: options.allowedSubtitleRevisionIds } : {}),

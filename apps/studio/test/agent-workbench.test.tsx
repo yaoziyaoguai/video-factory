@@ -3965,29 +3965,33 @@ it("P0-3 回归：rebindProposal 跨双卡片互斥、5xx 复用 commandId 幂�
   });
 
   renderAt(`/agent/${conv.id}`);
-  // 同时展开右侧「制作提案」面板，保证页面上存在同一提案的两个 ProposalCard 实例
+  // 1) 右栏关闭时仅对话流展示 1 张完整卡；展开调整模型并在途发起换绑
+  const chatAdjust = await screen.findByRole("button", { name: "调整模型" }, { timeout: 4000 });
+  expect(screen.getAllByRole("button", { name: "调整模型" })).toHaveLength(1);
+  await userEvent.click(chatAdjust);
+  const chatSelect = screen.getByLabelText("选择本次视频模型");
+  await userEvent.selectOptions(chatSelect, modelB.configurationRevisionId);
+  await waitFor(() => expect(chatSelect).toBeDisabled());
+
+  // 展开右侧「制作提案」面板：同一提案仍只保留 1 张完整卡（转由右栏承载），保留换模型展开态且同样受 rebindingIds 禁用
   await userEvent.click(await screen.findByText("制作提案 · 1"));
-  const adjustButtons = screen.getAllByRole("button", { name: "调整模型" });
-  expect(adjustButtons).toHaveLength(2);
-  await userEvent.click(adjustButtons[0]!);
-  await userEvent.click(adjustButtons[1]!);
+  expect(document.querySelectorAll(".frame-production-proposal")).toHaveLength(1);
+  expect(document.querySelector(`.agent-messages [data-proposal-ref="${proposal.id}"]`)).not.toBeNull();
+  const stageSelect = screen.getByLabelText("选择本次视频模型");
+  expect(stageSelect).toBeDisabled();
 
-  const selects = screen.getAllByLabelText("选择本次视频模型");
-  expect(selects).toHaveLength(2);
-
-  // 1) 左侧卡片发起换绑在途时，右侧卡片也被 rebindingIds 同步禁用
-  await userEvent.selectOptions(selects[0]!, modelB.configurationRevisionId);
-  await waitFor(() => {
-    expect(selects[0]).toBeDisabled();
-    expect(selects[1]).toBeDisabled();
-  });
-  // 返回 503，重试应复用同一 commandId
+  // 返回 503，新挂右栏卡补读同版错误与重试按钮，重试应复用同一 commandId
   await act(async () => releaseHold({ status: 503, body: { code: "TEMPORARILY_UNAVAILABLE", message: "核价服务繁忙", requestId: "r-503", retryAction: "wait", currentRevisionId: null } }));
   const retryBtn = await screen.findByRole("button", { name: "重试更新报价" });
   mode = "503";
   await userEvent.click(retryBtn);
   await waitFor(() => expect(rebindBodies).toHaveLength(2));
   expect(rebindBodies[1]!.commandId).toBe(rebindBodies[0]!.commandId);
+
+  // 关闭右栏「制作提案」：对话流恢复唯一完整卡，且保留换模型展开态与 503 重试草稿
+  await userEvent.click(screen.getByText("制作提案 · 1"));
+  expect(document.querySelectorAll(".frame-production-proposal")).toHaveLength(1);
+  expect(screen.getByLabelText("选择本次视频模型")).toBeVisible();
 
   // 2) 返回 409 时清缓存并刷新快照（新 digest 到达后自动清除旧错误条）
   const readsBefore409 = snapshotReads;
@@ -4000,10 +4004,228 @@ it("P0-3 回归：rebindProposal 跨双卡片互斥、5xx 复用 commandId 幂�
 
   // 3) 刷新到新 digest 后再次选择模型乙，应生成全新 commandId 并携带新 digest
   mode = "ok";
-  await userEvent.selectOptions(screen.getAllByLabelText("选择本次视频模型")[0]!, modelB.configurationRevisionId);
+  await userEvent.selectOptions(screen.getByLabelText("选择本次视频模型"), modelB.configurationRevisionId);
   await waitFor(() => expect(rebindBodies).toHaveLength(4));
   expect(rebindBodies[3]!.expectedDigest).toBe("digest-server-v2");
   expect(rebindBodies[3]!.commandId).not.toBe(rebindBodies[0]!.commandId);
+});
+
+it("S21-2 回归：400 不兼容不展示无效重试且拦误确认；改模成功不代换非空草稿 digest（空草稿同步）；在途/未知状态拦快捷确认", async () => {
+  const conv = conversationFixture("conv-rebind-guard", "改模防误确认");
+  const modelColab = { providerId: "colab", modelId: "ltx-2.5", connectionId: "conn-colab", configurationRevisionId: "cfg-colab" };
+  const modelFlow = { providerId: "flow-browser", modelId: "omni-flash-1.2", connectionId: "conn-flow", configurationRevisionId: "cfg-flow" };
+  const modelSeedance = { providerId: "ark", modelId: "seedance-2.0", connectionId: "conn-ark", configurationRevisionId: "cfg-ark" };
+  const bootstrapWithPool: Bootstrap = {
+    ...BOOTSTRAP,
+    models: [
+      ...BOOTSTRAP.models,
+      { binding: modelColab, name: "Colab LTX", connectionName: "Google Colab", kind: "video", features: [], availability: "configured", verificationNote: "ok", isDefault: true, costSummary: "¥0.00 + Colab CU" },
+      { binding: modelFlow, name: "Omni Flash 1.2", connectionName: "Google Flow", kind: "video", features: [], availability: "configured", verificationNote: "ok", isDefault: false, costSummary: "10 积分" },
+      { binding: modelSeedance, name: "Seedance 2.0", connectionName: "火山方舟", kind: "video", features: [], availability: "configured", verificationNote: "ok", isDefault: false, costSummary: "¥2.00" },
+    ],
+  };
+  let proposal: Proposal = {
+    id: "prop-guard",
+    conversationId: conv.id,
+    revision: 1,
+    state: "ready",
+    digest: "digest-colab-v1",
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    acceptedRunId: null,
+    acceptanceBlocker: null,
+    priceDisclosure: "Colab ¥0.00 + CU",
+    spec: {
+      type: "paid_production",
+      requestSource: { requestId: "req-1", messageId: "msg-g1" },
+      workId: null,
+      title: "防误确认提案",
+      purpose: "production",
+      scope: "生成 1 条 5s 视频",
+      reviewInputs: [],
+      inputSources: [],
+      defaultsAtPrepare: { video: modelColab },
+      selectionSources: [{ operationId: "op-v1", source: "default" }],
+      operations: [{
+        operationId: "op-v1",
+        outputSlot: "video",
+        kind: "video",
+        model: modelColab,
+        inputs: [{ kind: "text", text: "海浪" }],
+        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+        maxCreateAttempts: 1,
+        quotePerAttempt: { currency: "CNY", amountMinor: 0 },
+        priceKind: "estimate",
+      }],
+      finalOutput: { operationId: "op-v1", outputSlot: "video" },
+      maxSpend: { currency: "CNY", amountMinor: 0 },
+    },
+  };
+  const snap = snapshotFixture(conv);
+  snap.messages.items = [messageFixture({ id: "msg-g1", role: "assistant", text: "请核对提案", references: { artifacts: [], proposalIds: [proposal.id], runIds: [], materialBatchIds: [] } })];
+  snap.proposals.items = [proposal];
+
+  let holdSeedance = false;
+  let failSeedance503 = false;
+  let releaseSeedance!: (res: RouteResult) => void;
+  const sentMessages: MessageInput[] = [];
+  installWorkbenchRoutes({
+    conversations: [conv],
+    snapshots: { [conv.id]: snap },
+    onRequest: (url, call) => {
+      if (url.endsWith("/bootstrap")) return { status: 200, body: bootstrapWithPool };
+      if (url.endsWith(`/conversations/${conv.id}/snapshot`)) {
+        return { status: 200, body: { ...snap, proposals: { items: [proposal], nextCursor: null } } };
+      }
+      if (url.endsWith(`/proposals/${proposal.id}/rebind`) && call.method === "POST") {
+        const changes = (call.body as { changes: Array<{ model: { configurationRevisionId: string } }> }).changes;
+        const targetCfg = changes[0]?.model.configurationRevisionId;
+        if (targetCfg === modelFlow.configurationRevisionId) {
+          return { status: 400, body: { code: "INVALID_INPUT", message: "Flow 仅支持 15 秒原片，当前为 5 秒。", requestId: "r-400", retryAction: "none", currentRevisionId: null } };
+        }
+        if (failSeedance503) {
+          return { status: 503, body: { code: "TEMPORARILY_UNAVAILABLE", message: "核价服务繁忙", requestId: "r-503", retryAction: "wait", currentRevisionId: null } };
+        }
+        const nextModel = targetCfg === modelColab.configurationRevisionId ? modelColab : modelSeedance;
+        const nextPrice = nextModel === modelColab ? 0 : 200;
+        const nextProposal: Proposal = {
+          ...proposal,
+          revision: proposal.revision + 1,
+          digest: `digest-${nextModel.modelId}-v${proposal.revision + 1}`,
+          priceDisclosure: nextPrice ? "报价 ¥2.00" : "Colab ¥0.00 + CU",
+          spec: {
+            ...proposal.spec,
+            maxSpend: { currency: "CNY", amountMinor: nextPrice },
+            operations: [{ ...proposal.spec.operations[0]!, model: nextModel, quotePerAttempt: { currency: "CNY", amountMinor: nextPrice } } as never],
+          },
+        };
+        if (holdSeedance) {
+          return new Promise<RouteResult>(resolve => {
+            releaseSeedance = res => {
+              if (res && res.status === 200) proposal = nextProposal;
+              resolve(res);
+            };
+          });
+        }
+        proposal = nextProposal;
+        return { status: 200, body: proposal };
+      }
+      if (url.endsWith(`/conversations/${conv.id}/messages`) && call.method === "POST") {
+        const body = call.body as MessageInput;
+        // 对齐真实服务端 visibleProposal：任何 proposalRef 先严格校验 digest 全等
+        if (body.proposalRef && body.proposalRef.proposalId === proposal.id && body.proposalRef.digest !== proposal.digest) {
+          return { status: 400, body: { code: "INVALID_INPUT", message: "提案摘要不一致，请重新读取提案。", requestId: "r-digest-400", retryAction: "refresh", currentRevisionId: null } };
+        }
+        sentMessages.push(body);
+        return { status: 202, body: { requestId: "req-sent", messageId: "msg-sent", state: "completed", replayed: false, runId: null } };
+      }
+      if (url.endsWith("/messages/msg-sent")) {
+        return { status: 200, body: messageFixture({ id: "msg-sent", role: "user", text: sentMessages.at(-1)?.text ?? "" }) };
+      }
+      return null;
+    },
+  });
+
+  renderAt(`/agent/${conv.id}`);
+  // 回复提案并输入「确认制作」不发送，展开右栏调整模型
+  await userEvent.click(await screen.findByRole("button", { name: "回复这份提案" }, { timeout: 4000 }));
+  const input = screen.getByRole("textbox", { name: "消息输入" });
+  const send = screen.getByRole("button", { name: "发送" });
+  fireEvent.change(input, { target: { value: "确认制作" } });
+  expect(send).toBeEnabled();
+
+  await userEvent.click(await screen.findByText("制作提案 · 1", {}, { timeout: 4000 }));
+  await userEvent.click(screen.getByRole("button", { name: "调整模型" }));
+
+  // 1) 切 Flow 触发 400 INVALID_INPUT：不出现无效「重试更新报价」，说清保留原模型，卡片主按钮与聊天「确认制作」均被拦；点「继续使用原模型」才恢复
+  await userEvent.selectOptions(screen.getByLabelText("选择本次视频模型"), modelFlow.configurationRevisionId);
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(/未能切换模型，当前仍保留原模型.*Flow 仅支持 15 秒/);
+  expect(screen.queryByRole("button", { name: "重试更新报价" })).toBeNull();
+  expect(screen.getByRole("button", { name: "使用默认模型并开始制作" })).toBeDisabled();
+  expect(send).toBeDisabled();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(sentMessages).toHaveLength(0);
+  fireEvent.change(input, { target: { value: "改成 15 秒再用 Flow" } });
+  expect(send).toBeEnabled();
+  fireEvent.change(input, { target: { value: "确认制作" } });
+  expect(send).toBeDisabled();
+  await userEvent.click(screen.getByRole("button", { name: "继续使用原模型" }));
+  expect(screen.getByRole("button", { name: "使用默认模型并开始制作" })).toBeEnabled();
+  expect(send).toBeEnabled();
+
+  // 1.5) 503 结果未知：绝不说确定保留原模型、不展示「继续使用原模型」、保留「重试更新报价」与「刷新核对状态」
+  failSeedance503 = true;
+  await userEvent.selectOptions(screen.getByLabelText("选择本次视频模型"), modelSeedance.configurationRevisionId);
+  const unknownAlert = await screen.findByRole("alert");
+  expect(unknownAlert).toHaveTextContent(/结果未确认/);
+  expect(unknownAlert).not.toHaveTextContent(/仍保留原模型/);
+  expect(screen.getByRole("button", { name: "重试更新报价" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "刷新核对状态" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "继续使用原模型" })).toBeNull();
+  expect(screen.getByRole("button", { name: "使用默认模型并开始制作" })).toBeDisabled();
+  expect(send).toBeDisabled();
+  expect(screen.getByText(/报价更新结果未确认/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "刷新核对状态" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "使用默认模型并开始制作" })).toBeEnabled());
+  failSeedance503 = false;
+
+  // 2) 切 Seedance：报价在途拦聊天确认；成功后非空草稿保留旧 digest，无论确认还是讨论均不可发旧 digest
+  holdSeedance = true;
+  await userEvent.selectOptions(screen.getByLabelText("选择本次视频模型"), modelSeedance.configurationRevisionId);
+  await waitFor(() => expect(send).toBeDisabled());
+  expect(screen.getByText(/报价更新中，暂不可确认/)).toBeVisible();
+  await act(async () => releaseSeedance({ status: 200, body: { ...proposal, revision: 2, digest: "digest-seedance-2.0-v2", priceDisclosure: "报价 ¥2.00", spec: { ...proposal.spec, maxSpend: { currency: "CNY", amountMinor: 200 }, operations: [{ ...proposal.spec.operations[0]!, model: modelSeedance, quotePerAttempt: { currency: "CNY", amountMinor: 200 } } as never] } } }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "按本次选择开始制作" })).toBeEnabled());
+  expect(send).toBeDisabled();
+  expect(screen.getByText(/提案已变更，原草稿绑定旧版/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "核对当前提案" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "改为回复当前版" })).toBeVisible();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(sentMessages).toHaveLength(0);
+
+  // 对齐后端 visibleProposal 契约：已知 digest 变更时，即使改成讨论也不允许发送旧 digest
+  fireEvent.change(input, { target: { value: "先看下这个价格是否合适" } });
+  expect(send).toBeDisabled();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(sentMessages).toHaveLength(0);
+
+  // 显式点击「改为回复当前版」：普通讨论保留原文但不代发；用户主动发送时提交最新 digest
+  await userEvent.click(screen.getByRole("button", { name: "改为回复当前版" }));
+  expect(input).toHaveValue("先看下这个价格是否合适");
+  expect(sentMessages).toHaveLength(0);
+  expect(send).toBeEnabled();
+  await userEvent.click(send);
+  await waitFor(() => expect(sentMessages).toHaveLength(1));
+  expect(sentMessages[0]!.proposalRef).toEqual({ proposalId: proposal.id, digest: proposal.digest });
+  expect(sentMessages[0]!.text).toBe("先看下这个价格是否合适");
+
+  // 旧确认正文点击「改为回复当前版」时必须清空旧「确认制作」正文且不代发，防止套用到新报价
+  await userEvent.click(screen.getByRole("button", { name: "回复这份提案" }));
+  fireEvent.change(input, { target: { value: "确认制作" } });
+  holdSeedance = false;
+  await userEvent.selectOptions(screen.getByLabelText("选择本次视频模型"), modelColab.configurationRevisionId);
+  await waitFor(() => expect(proposal.revision).toBe(3));
+  expect(send).toBeDisabled();
+  await userEvent.click(screen.getByRole("button", { name: "改为回复当前版" }));
+  expect(input).toHaveValue("");
+  expect(sentMessages).toHaveLength(1);
+
+  // 3) 空草稿改模可安全同步新 digest；未加载/未知提案状态按既有契约仅拦明确确认，讨论交服务端核对
+  await userEvent.selectOptions(screen.getByLabelText("选择本次视频模型"), modelSeedance.configurationRevisionId);
+  await waitFor(() => expect(proposal.revision).toBe(4));
+  fireEvent.change(input, { target: { value: "确认制作" } });
+  expect(send).toBeEnabled();
+  await userEvent.click(send);
+  await waitFor(() => expect(sentMessages).toHaveLength(2));
+  expect(sentMessages[1]!.proposalRef).toEqual({ proposalId: proposal.id, digest: proposal.digest });
+
+  saveDraft(conv.id, { text: "确认制作", proposalId: "prop-unloaded", proposalDigest: "digest-unknown", targetArtifactId: null, targetRevisionId: null });
+  cleanup();
+  renderAt(`/agent/${conv.id}`);
+  await screen.findByText(/提案状态待核实，暂不可确认/);
+  expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+  fireEvent.change(screen.getByRole("textbox", { name: "消息输入" }), { target: { value: "这份提案还在吗" } });
+  expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
 });
 
 it("P1-5 / P1-9 回归：requestJson 收到非 JSON 502 抛出规范 AgentApiError；bootError 横幅支持重试与关闭", async () => {

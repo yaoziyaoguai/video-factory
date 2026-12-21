@@ -18,7 +18,7 @@ import { createAbortError, runInMediaLane } from "../local-media-scheduler.js";
 import { extractVideoFrames, InvalidVideoFile, probeVideoFile, type VideoFileFacts } from "../media-probe.js";
 import { hasUserExplicitCutPoints, type PlanMixedCutInput } from "../mixed-cut-planner.js";
 import type { BlobRow, ProductionBlobs } from "../production-blobs.js";
-import { scopedRevision, transcribeSource } from "../subtitle-service.js";
+import { asrCacheKey, scopedRevision, transcribeSource } from "../subtitle-service.js";
 import type { SpeechTiming } from "../subtitle-track.js";
 import { readContinuationAllowedAssets, type ContinuationRow } from "./continuation.js";
 import { computeVisualDelta, SCAN_RGB_BYTES } from "./cut-boundaries.js";
@@ -1193,10 +1193,10 @@ async function extractLowResKeyframesCached(
 }
 
 function readCachedAsrWords(blobs: ProductionBlobs, blobDigest: string, audioLeadMs: number): CachedAsrPayload | null {
-  const key = `${blobDigest}:${audioLeadMs}`;
+  const key = asrCacheKey(blobDigest, audioLeadMs);
   const mem = memoryAsrCache.get(key);
   if (mem) return mem;
-  const disk = readDiskCacheJson<CachedAsrPayload>(path.join(shotCacheDir(blobs), `asr_${sha256Hex(key)}.json`));
+  const disk = readDiskCacheJson<CachedAsrPayload>(path.join(shotCacheDir(blobs), `asr_${key}.json`));
   if (disk && disk.blobDigest === blobDigest && Array.isArray(disk.words)) {
     lruSet(memoryAsrCache, key, disk, MAX_MEM_ASR_CACHE);
     return disk;
@@ -1205,9 +1205,9 @@ function readCachedAsrWords(blobs: ProductionBlobs, blobDigest: string, audioLea
 }
 
 function writeCachedAsrWords(blobs: ProductionBlobs, payload: CachedAsrPayload): void {
-  const key = `${payload.blobDigest}:${payload.audioLeadMs}`;
+  const key = asrCacheKey(payload.blobDigest, payload.audioLeadMs);
   lruSet(memoryAsrCache, key, payload, MAX_MEM_ASR_CACHE);
-  writeDiskCacheJson(path.join(shotCacheDir(blobs), `asr_${sha256Hex(key)}.json`), payload);
+  writeDiskCacheJson(path.join(shotCacheDir(blobs), `asr_${key}.json`), payload);
 }
 
 interface ResolvedCandidateAsset {

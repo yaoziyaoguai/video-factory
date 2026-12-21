@@ -7,6 +7,7 @@ import { clearInMemoryContinueCommands, continueStorageKey } from "../src/client
 import { loadReadingView, saveReadingView } from "../src/client/agent/workspace-state.js";
 import { MarkdownBody, MarkdownText } from "../src/client/agent/markdown.js";
 import { ProposalCard, RunCard } from "../src/client/agent/ProductionCards.js";
+import { describeReplyProposalBlock, matchProposalFocusTarget } from "../src/client/agent/proposal-state.js";
 import type {
   ArtifactHead, ArtifactRevision, AudioSummary, Bootstrap, ContentSource, Conversation, EditJob, InputRef, LibraryVideo, MarkdownContent, MaterialBatch, MaterialBatchIndexItem, Message, MessageInput, Proposal, ReviewItem, Run, RunSegment, Snapshot, Work,
 } from "../src/shared/agent/generated/contracts.js";
@@ -968,23 +969,37 @@ describe("R2 组审阅工作台", () => {
     });
     snapshot.runs.items = [run];
     renderAt("/agent/conv-w");
-    await userEvent.click(await screen.findByText("制作提案 · 4"));
     const cards = (title: string) => screen.getAllByText(title, { selector: ".frame-production-proposal > header > strong" })
       .map(node => within(node.closest<HTMLElement>(".frame-production-proposal")!));
-    await waitFor(() => expect(cards("旁白")).toHaveLength(2));
-    for (const card of cards("旁白")) {
-      expect(card.getByText("暂不可确认")).toBeVisible();
-      expect(card.getByRole("button", { name: "确认制作" })).toBeDisabled();
-      expect(card.getByText(/片头镜头.*结果待核实/)).toBeVisible();
-      expect(card.getByRole("button", { name: "查看制作记录" })).toBeEnabled();
-      expect(card.getByRole("button", { name: "回复这份提案" })).toBeEnabled();
-    }
+    // 右栏关闭时，对话流承载唯一完整卡并具备完整阻塞保护
+    await waitFor(() => expect(cards("旁白")).toHaveLength(1));
+    expect(cards("旁白")[0]!.getByText("暂不可确认")).toBeVisible();
+    expect(cards("旁白")[0]!.getByRole("button", { name: "确认制作" })).toBeDisabled();
+    expect(cards("旁白")[0]!.getByText(/片头镜头.*结果待核实/)).toBeVisible();
+    expect(cards("旁白")[0]!.getByRole("button", { name: "查看制作记录" })).toBeEnabled();
+    expect(cards("旁白")[0]!.getByRole("button", { name: "回复这份提案" })).toBeEnabled();
+
+    // 展开右栏提案面板：同一提案仍只留 1 张完整卡（右栏），对话流收起为状态摘要与定位/记录入口
+    await userEvent.click(await screen.findByText("制作提案 · 4"));
+    await waitFor(() => expect(document.querySelectorAll('.agent-proposals-list .frame-production-proposal')).toHaveLength(4));
+    expect(cards("旁白")).toHaveLength(1);
+    const chatRef = document.querySelector<HTMLElement>('.agent-messages [data-proposal-ref="speech"]')!;
+    expect(chatRef).toHaveTextContent("关联提案：旁白 · 暂不可确认");
+    expect(within(chatRef).getByRole("button", { name: "查看制作记录" })).toBeEnabled();
+    const stageCard = cards("旁白")[0]!;
+    expect(stageCard.getByText("暂不可确认")).toBeVisible();
+    expect(stageCard.getByRole("button", { name: "确认制作" })).toBeDisabled();
+    expect(stageCard.getByText(/片头镜头.*结果待核实/)).toBeVisible();
+    expect(stageCard.getByRole("button", { name: "查看制作记录" })).toBeEnabled();
+    expect(stageCard.getByRole("button", { name: "回复这份提案" })).toBeEnabled();
     for (const title of ["另一作品提案", "独立提案"]) {
+      expect(cards(title)).toHaveLength(1);
       expect(cards(title)[0]!.getByRole("button", { name: "确认制作" })).toBeEnabled();
     }
+    expect(cards("片头提案")).toHaveLength(1);
     expect(cards("片头提案")[0]!.getByRole("button", { name: "已受理" })).toBeDisabled();
     expect(cards("片头提案")[0]!.queryByText(/片头镜头.*结果待核实/)).toBeNull();
-    await userEvent.click(cards("旁白")[0]!.getByRole("button", { name: "回复这份提案" }));
+    await userEvent.click(stageCard.getByRole("button", { name: "回复这份提案" }));
     expect(screen.getByText(/可继续讨论.*片头镜头/)).toBeVisible();
     const input = screen.getByRole("textbox", { name: "消息输入" });
     const send = screen.getByRole("button", { name: "发送" });
@@ -995,7 +1010,7 @@ describe("R2 组审阅工作台", () => {
       expect(send).toBeDisabled();
     }
     fireEvent.keyDown(input, { key: "Enter" });
-    await userEvent.click(cards("旁白")[0]!.getByRole("button", { name: "查看制作记录" }));
+    await userEvent.click(stageCard.getByRole("button", { name: "查看制作记录" }));
     await screen.findByRole("heading", { name: "制作记录" });
     expect(document.querySelector(".agent-run > header")).toHaveTextContent(run.title);
     emitRunState(run, "cancel_requested");
@@ -1003,11 +1018,19 @@ describe("R2 组审阅工作台", () => {
     expect(cards("旁白")[0]!.getByRole("button", { name: "确认制作" })).toBeDisabled();
     emitRunState(run, "cancelled");
     await waitFor(() => expect(cards("旁白")[0]!.getByRole("button", { name: "确认制作" })).toBeEnabled());
-    expect(cards("旁白")).toHaveLength(2);
-    for (const card of cards("旁白")) {
-      expect(card.getByRole("button", { name: "确认制作" })).toBeEnabled();
-      expect(card.queryByRole("button", { name: "查看制作记录" })).toBeNull();
-    }
+    expect(cards("旁白")).toHaveLength(1);
+    expect(cards("旁白")[0]!.queryByRole("button", { name: "查看制作记录" })).toBeNull();
+    expect(chatRef).toHaveTextContent("关联提案：旁白");
+    expect(chatRef).not.toHaveTextContent("暂不可确认");
+    expect(chatRef).not.toHaveTextContent("待确认");
+    expect(within(chatRef).queryByRole("button", { name: "查看制作记录" })).toBeNull();
+
+    // 关闭右栏提案面板：对话流恢复唯一完整卡，确认入口同样已恢复可用
+    await userEvent.click(screen.getByText("制作提案 · 4"));
+    await waitFor(() => expect(document.querySelectorAll(".agent-proposals-list .frame-production-proposal")).toHaveLength(0));
+    expect(cards("旁白")).toHaveLength(1);
+    expect(cards("旁白")[0]!.getByRole("button", { name: "确认制作" })).toBeEnabled();
+    expect(cards("旁白")[0]!.queryByRole("button", { name: "查看制作记录" })).toBeNull();
     expect(input).toHaveValue("确认制作。");
     expect(send).toBeEnabled();
     expect(calls.filter(call => call.method === "POST")).toHaveLength(0);
@@ -4334,5 +4357,402 @@ describe("修复 A：用这版继续的来源绑定、仅存 commandId、跨刷�
     await waitFor(() => expect(harness.calls.some(c => c.method === "GET" && c.url.endsWith(`/messages/commands/${cmdA}`))).toBe(true));
     expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(1);
     expect(await screen.findByText(/未查到上次按「脚本甲」v1 继续的受理记录/)).toBeInTheDocument();
+  });
+
+  it("S21-2 同一提案仅留一处可操作完整卡：展开右栏收起对话卡、定位并关闭恢复且不丢换模型草稿", async () => {
+    const modelA = { providerId: "ark", modelId: "seedance-a", connectionId: "conn-a", configurationRevisionId: "cfg-a" };
+    const modelB = { providerId: "ark", modelId: "seedance-b", connectionId: "conn-b", configurationRevisionId: "cfg-b" };
+    const poolBootstrap: Bootstrap = {
+      ...BOOTSTRAP,
+      models: [
+        ...BOOTSTRAP.models,
+        { binding: modelA, name: "模型甲", connectionName: "火山方舟", kind: "video", features: [], availability: "configured", verificationNote: "ok", isDefault: true, costSummary: "¥1.00" },
+        { binding: modelB, name: "模型乙", connectionName: "火山方舟", kind: "video", features: [], availability: "configured", verificationNote: "ok", isDefault: false, costSummary: "¥2.00" },
+      ],
+    };
+    const proposal: Proposal = {
+      ...proposalFixture("prop-single", "单卡验证提案", "work-single"),
+      spec: {
+        type: "paid_production",
+        requestSource: { requestId: "req-1", messageId: "msg-1" },
+        purpose: "production",
+        workId: "work-single",
+        title: "单卡验证提案",
+        scope: "生成 1 条视频",
+        inputSources: [],
+        reviewInputs: [],
+        defaultsAtPrepare: { video: modelA },
+        selectionSources: [{ operationId: "op-v1", source: "default" }],
+        operations: [{
+          operationId: "op-v1",
+          outputSlot: "video",
+          kind: "video",
+          model: modelA,
+          inputs: [{ kind: "text", text: "海边日出" }],
+          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+          maxCreateAttempts: 1,
+          quotePerAttempt: { currency: "CNY", amountMinor: 100 },
+          priceKind: "estimate",
+        }],
+        finalOutput: { operationId: "op-v1", outputSlot: "video" },
+        maxSpend: { currency: "CNY", amountMinor: 100 },
+      },
+    };
+    const scriptRef: ContentSource = { kind: "artifact_revision", artifactId: "art-single", revisionId: "art-single-rev-1", digest: "sha256:s1" };
+    installStageRoutes({
+      bootstrap: poolBootstrap,
+      works: [workFixture({ id: "work-single", title: "海边短片", stage: "content", content: { draft: scriptRef, approved: scriptRef, confirmationId: "conf-s" } })],
+      artifacts: [artifactFixture("art-single", "海边脚本", "art-single-rev-1", 1, "script", "work-single")],
+      proposals: [proposal],
+      messages: [messageFixture({
+        id: "msg-1",
+        role: "assistant",
+        text: "提案已准备好。",
+        references: { artifacts: [], proposalIds: [proposal.id], runIds: [], materialBatchIds: [] },
+      })],
+    });
+    renderAt("/agent/conv-w");
+
+    // 默认在对话流原地确认，只有 1 个「使用默认模型并开始制作」
+    await screen.findByRole("button", { name: "使用默认模型并开始制作" });
+    expect(screen.getAllByRole("button", { name: "使用默认模型并开始制作" })).toHaveLength(1);
+    expect(document.querySelectorAll(".frame-production-proposal")).toHaveLength(1);
+
+    // 在对话卡展开「调整模型」，再展开右栏「制作提案 · 1」：页面仍仅 1 张完整卡，换模型编辑态完整保留
+    await userEvent.click(screen.getByRole("button", { name: "调整模型" }));
+    expect(screen.getByLabelText("选择本次视频模型")).toBeVisible();
+    await userEvent.click(screen.getByText("制作提案 · 1"));
+    expect(screen.getAllByRole("button", { name: "使用默认模型并开始制作" })).toHaveLength(1);
+    expect(document.querySelectorAll(".frame-production-proposal")).toHaveLength(1);
+    expect(document.querySelectorAll(".agent-proposals-list .frame-production-proposal")).toHaveLength(1);
+    expect(screen.getByLabelText("选择本次视频模型")).toBeVisible();
+
+    // 对话流改为简短摘要与定位入口（不复述会随时间过期的「待确认」），点击后聚焦右栏对应提案卡
+    const chatRef = document.querySelector<HTMLElement>(`.agent-messages [data-proposal-ref="${proposal.id}"]`)!;
+    expect(chatRef).toHaveTextContent("关联提案：单卡验证提案");
+    expect(chatRef).not.toHaveTextContent("待确认");
+    await userEvent.click(within(chatRef).getByRole("button", { name: "查看右侧提案" }));
+    const stageItem = document.querySelector<HTMLElement>(`[data-proposal-item-id="${proposal.id}"]`)!;
+    await waitFor(() => {
+      expect(stageItem).toHaveAttribute("data-proposal-targeted", "true");
+      expect(document.activeElement).toBe(stageItem);
+    });
+
+    // 关闭右栏「制作提案 · 1」：清理定位高亮，对话流恢复唯一完整卡与换模型编辑态
+    await userEvent.click(screen.getByText("制作提案 · 1"));
+    await waitFor(() => expect(document.querySelectorAll(".agent-proposals-list .frame-production-proposal")).toHaveLength(0));
+    expect(screen.getAllByRole("button", { name: "使用默认模型并开始制作" })).toHaveLength(1);
+    expect(document.querySelector(`.agent-messages [data-proposal-primary="${proposal.id}"]`)).not.toBeNull();
+    expect(screen.getByLabelText("选择本次视频模型")).toBeVisible();
+  });
+
+  it("S21-2 多作品从 WorkStagePanel 精确定位 work+proposal.id 并键盘聚焦；切作品/关闭清理，缺失不指到第一张", async () => {
+    const srcA: ContentSource = { kind: "artifact_revision", artifactId: "art-ma", revisionId: "art-ma-rev-1", digest: "sha256:ma1" };
+    const srcB: ContentSource = { kind: "artifact_revision", artifactId: "art-mb", revisionId: "art-mb-rev-1", digest: "sha256:mb1" };
+    const workA = workFixture({ id: "work-a", title: "作品甲", stage: "content", content: { draft: srcA, approved: srcA, confirmationId: "ca" } });
+    const workB = workFixture({ id: "work-b", title: "作品乙", stage: "content", content: { draft: srcB, approved: srcB, confirmationId: "cb" } });
+    // 故意让作品甲提案排第一、作品乙提案排第二，验证不会错指第一张
+    const propA: Proposal = { ...proposalFixture("prop-a", "作品甲提案", workA.id), expiresAt: "2099-01-02T00:00:00.000Z" };
+    const propB: Proposal = { ...proposalFixture("prop-b", "作品乙提案", workB.id), expiresAt: "2099-01-01T00:00:00.000Z" };
+    const otherConvProposal = proposalFixture("prop-c2", "另一会话提案", "work-c2");
+    const conv2: Conversation = { id: "conv-2", title: "第二会话", revision: 1, updatedAt: "2026-01-03T00:00:00.000Z" };
+    const harness = installStageRoutes({
+      works: [workA, workB],
+      artifacts: [
+        artifactFixture("art-ma", "脚本甲", "art-ma-rev-1", 1, "script", workA.id),
+        artifactFixture("art-mb", "脚本乙", "art-mb-rev-1", 1, "script", workB.id),
+      ],
+      proposals: [propA, propB],
+      messages: [messageFixture({
+        id: "msg-multi",
+        role: "assistant",
+        text: "两件作品均有提案。",
+        references: { artifacts: [], proposalIds: [propA.id, propB.id], runIds: [], materialBatchIds: [] },
+      })],
+      onRequest: (url, call) => {
+        if (call.method === "GET" && url.endsWith("/api/agent/v1/conversations")) {
+          return { status: 200, body: { items: [conversationFixture("conv-w", "创作对话"), conv2], nextCursor: null, watermark: "wm-1" } };
+        }
+        if (call.method === "GET" && url.endsWith(`/conversations/${conv2.id}/snapshot`)) {
+          return {
+            status: 200,
+            body: {
+              conversation: conv2,
+              eventCursor: `cursor-${conv2.id}`,
+              activeRequestId: null,
+              messages: { items: [messageFixture({ id: "msg-c2", role: "assistant", text: "新会话提案", references: { artifacts: [], proposalIds: [otherConvProposal.id], runIds: [], materialBatchIds: [] } })], nextCursor: null, watermark: "w2" },
+              artifacts: { items: [], nextCursor: null, watermark: "w2" },
+              proposals: { items: [otherConvProposal], nextCursor: null, watermark: "w2" },
+              runs: { items: [], nextCursor: null, watermark: "w2" },
+              works: [workFixture({ id: "work-c2", title: "第二会话作品" })],
+              worksNextCursor: null,
+              materialBatches: [],
+            },
+          };
+        }
+        if (call.method === "GET" && url.endsWith(`/conversations/${conv2.id}/edits`)) {
+          return { status: 200, body: { items: [] } };
+        }
+        return null;
+      },
+    });
+    renderAt("/agent/conv-w");
+    await findCanvasText("art-ma 正文 art-ma-rev-1");
+
+    // 切到作品乙并点击「查看制作提案」：精确高亮并键盘聚焦作品乙提案（而非排第一的作品甲提案），且滚动到卡片顶部以避开 sticky 顶栏
+    await switchWork("作品乙");
+    await findCanvasText("art-mb 正文 art-mb-rev-1");
+    const scrollIntoViewSpy = vi.fn();
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
+    try {
+      await userEvent.click(within(document.querySelector(".agent-review-actions") as HTMLElement).getByRole("button", { name: "查看制作提案" }));
+      const itemA = document.querySelector<HTMLElement>('[data-proposal-item-id="prop-a"]')!;
+      const itemB = document.querySelector<HTMLElement>('[data-proposal-item-id="prop-b"]')!;
+      await waitFor(() => {
+        expect(itemB).toHaveAttribute("data-proposal-targeted", "true");
+        expect(document.activeElement).toBe(itemB);
+      });
+      expect(scrollIntoViewSpy).toHaveBeenCalledWith(expect.objectContaining({ block: "start" }));
+      expect(itemA).not.toHaveAttribute("data-proposal-targeted");
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+    const itemA = document.querySelector<HTMLElement>('[data-proposal-item-id="prop-a"]')!;
+    const itemB = document.querySelector<HTMLElement>('[data-proposal-item-id="prop-b"]')!;
+    expect(document.querySelectorAll(".frame-production-proposal")).toHaveLength(2);
+
+    // 切回作品甲：自动清理作品乙的定位高亮
+    await switchWork("作品甲");
+    await waitFor(() => expect(itemB).not.toHaveAttribute("data-proposal-targeted"));
+    expect(itemA).not.toHaveAttribute("data-proposal-targeted");
+
+    // 作品甲点击「查看制作提案」后关闭再重开：关闭清理高亮，手动重开不会残留旧目标
+    await userEvent.click(within(document.querySelector(".agent-review-actions") as HTMLElement).getByRole("button", { name: "查看制作提案" }));
+    await waitFor(() => expect(itemA).toHaveAttribute("data-proposal-targeted", "true"));
+    await userEvent.click(screen.getByText("制作提案 · 2"));
+    await userEvent.click(screen.getByText("制作提案 · 2"));
+    expect(document.querySelector("[data-proposal-targeted='true']")).toBeNull();
+
+    // 缺失目标或 workId 不匹配时精确返回 null，绝不回退第一张
+    expect(matchProposalFocusTarget([propA, propB], { workId: workA.id, proposalId: "prop-missing" })).toBeNull();
+    expect(matchProposalFocusTarget([propA, propB], { workId: workB.id, proposalId: propA.id })).toBeNull();
+    expect(matchProposalFocusTarget([propA, propB], { workId: workB.id, proposalId: propB.id })).toBe(propB.id);
+
+    // blockingRun 与到期/报价过期/digestChanged/换模未知同源优先级一致：跨过 expiresAt 后不再提示「等任务结束后再确认」
+    const blockedProposal = {
+      ...propA,
+      expiresAt: "2026-06-01T02:00:00.000Z",
+      blockingRun: { id: "run-1", title: "片头镜头", state: "running" as const },
+    };
+    const beforeExp = Date.parse("2026-06-01T01:00:00.000Z");
+    const afterExp = Date.parse("2026-06-01T02:01:00.000Z");
+    expect(describeReplyProposalBlock({ proposalId: blockedProposal.id, proposalDigest: blockedProposal.digest, proposal: blockedProposal, rebinding: false, rebindBlockKind: null, now: beforeExp }).notice)
+      .toBe("可继续讨论，等「片头镜头」结束后再确认");
+    expect(describeReplyProposalBlock({ proposalId: blockedProposal.id, proposalDigest: blockedProposal.digest, proposal: blockedProposal, rebinding: false, rebindBlockKind: null, now: afterExp }).notice)
+      .toBe("提案已过期，不可确认；可继续讨论");
+    expect(describeReplyProposalBlock({ proposalId: blockedProposal.id, proposalDigest: "old-digest", proposal: blockedProposal, rebinding: false, rebindBlockKind: null, now: afterExp }))
+      .toMatchObject({ digestChanged: true, blocksAllSend: true });
+    expect(describeReplyProposalBlock({ proposalId: blockedProposal.id, proposalDigest: blockedProposal.digest, proposal: blockedProposal, rebinding: false, rebindBlockKind: "unknown", now: afterExp }).notice)
+      .toContain("报价更新结果未确认");
+
+    // 切会话自动清理展开态与定位目标
+    await userEvent.click(within(document.querySelector(".agent-review-actions") as HTMLElement).getByRole("button", { name: "查看制作提案" }));
+    await waitFor(() => expect(document.querySelector('[data-proposal-item-id="prop-a"]')).toHaveAttribute("data-proposal-targeted", "true"));
+    await userEvent.click(screen.getByRole("button", { name: "展开会话列表" }));
+    await userEvent.click(await screen.findByText("第二会话"));
+    await screen.findByText("新会话提案");
+    expect(document.querySelector<HTMLDetailsElement>(".agent-proposals-list")?.open).toBe(false);
+    expect(document.querySelector("[data-proposal-targeted='true']")).toBeNull();
+    expect(document.querySelectorAll(".agent-messages .frame-production-proposal")).toHaveLength(1);
+    expect(harness.calls.filter(c => c.method === "POST")).toHaveLength(0);
+  });
+
+  it("S21-2 窄屏纯对话与抽屉收起/展开不失联；停留跨过到期时刻后完整卡过期且摘要/审阅不误导；普通认可仅发 approve", async () => {
+    const listeners: Array<() => void> = [];
+    let isNarrow = false;
+    const matchSpy = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      get matches() { return query.includes("960px") ? isNarrow : false; },
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: (_type: string, cb: () => void) => { if (query.includes("960px")) listeners.push(cb); },
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    } as unknown as MediaQueryList));
+    try {
+      // 1) 窄屏无作品（#agent-preview 隐藏）：桌面展开右栏后缩为窄屏，对话立即恢复唯一完整卡
+      const chatOnlyProp: Proposal = {
+        ...proposalFixture("prop-narrow-chat", "纯对话提案", null),
+        spec: {
+          workId: null,
+          title: "纯对话提案",
+          inputRevisions: [],
+          operations: [{
+            operationId: "op-nc",
+            outputSlot: "video",
+            inputs: [{ kind: "text", text: "雨夜街景" }],
+            kind: "video",
+            model: BOOTSTRAP.models[0]!.binding,
+            parameters: { durationSeconds: 3, aspectRatio: "16:9", resolution: "640x360", audioMode: "none" },
+            maxCreateAttempts: 1,
+            quotePerAttempt: { currency: "CNY", amountMinor: 1200 },
+            priceKind: "bounded",
+          }],
+          finalOutput: { operationId: "op-nc", outputSlot: "video" },
+          maxSpend: { currency: "CNY", amountMinor: 1200 },
+        },
+      };
+      installStageRoutes({
+        works: [],
+        proposals: [chatOnlyProp],
+        messages: [messageFixture({
+          id: "msg-nc",
+          role: "assistant",
+          text: "无作品纯对话提案",
+          references: { artifacts: [], proposalIds: [chatOnlyProp.id], runIds: [], materialBatchIds: [] },
+        })],
+      });
+      const narrowOnlyView = renderAt("/agent/conv-w");
+      await screen.findByText("无作品纯对话提案");
+      await userEvent.click(screen.getByText("制作提案 · 1"));
+      expect(document.querySelectorAll(".agent-proposals-list .frame-production-proposal")).toHaveLength(1);
+      expect(document.querySelectorAll(".agent-messages .frame-production-proposal")).toHaveLength(0);
+      await act(async () => {
+        isNarrow = true;
+        for (const cb of listeners) cb();
+      });
+      await waitFor(() => expect(document.querySelectorAll(".agent-messages .frame-production-proposal")).toHaveLength(1));
+      expect(document.querySelectorAll(".agent-proposals-list .frame-production-proposal")).toHaveLength(0);
+      expect(screen.getByRole("button", { name: "确认制作" })).toBeEnabled();
+      narrowOnlyView.unmount();
+
+      // 2) 窄屏有作品抽屉收起/展开 + 确定性时钟跨过 Flow 实时报价到期(+10m)与 proposal.expiresAt(+120m)：
+      // 先在右栏验证已过期卡，再显式展开对话抽屉并在抽屉内点「回复这份提案」验证双时点拦截与讨论放行，
+      // 最后关闭抽屉重新查 DOM 核对右栏过期与摘要，兼容单树与自动开抽屉组合树。
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      vi.setSystemTime(new Date("2026-06-01T00:00:00.000Z"));
+      const flush = (ms = 20) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      const srcDraft: ContentSource = { kind: "artifact_revision", artifactId: "art-exp", revisionId: "art-exp-rev-1", digest: "sha256:exp1" };
+      const soonQuoteExpiresAt = "2026-06-01T00:10:00.000Z";
+      const soonExpiresAt = "2026-06-01T02:00:00.000Z";
+      const baseReadyProp = proposalFixture("prop-narrow", "即将过期提案", "work-narrow");
+      const readyProp: Proposal = {
+        ...baseReadyProp,
+        expiresAt: soonExpiresAt,
+        spec: {
+          ...baseReadyProp.spec,
+          operations: [{
+            operationId: "op-flow-1",
+            outputSlot: "video",
+            inputs: [{ kind: "text", text: "海边风车" }],
+            kind: "video",
+            model: { providerId: "flow-browser", modelId: "omni-flash-1.2", connectionId: "flow", configurationRevisionId: "cfg-flow" },
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+            maxCreateAttempts: 1,
+            quotePerAttempt: { currency: "CNY", amountMinor: 0 },
+            externalQuote: {
+              channel: "flow_video",
+              quoteId: "qt-narrow-1",
+              unit: "flow_video_credits",
+              credits: 10,
+              maxCredits: 10,
+              outputCount: 1,
+              inputDigest: "dig-narrow-1",
+              expiresAt: soonQuoteExpiresAt,
+            },
+            priceKind: "bounded",
+          }],
+          finalOutput: { operationId: "op-flow-1", outputSlot: "video" },
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+        },
+      };
+      const expiredProp: Proposal = {
+        ...proposalFixture("prop-expired", "超时过期提案", "work-expired"),
+        state: "ready",
+        expiresAt: "2020-01-01T00:00:00.000Z",
+      };
+      const workNarrow = workFixture({ id: "work-narrow", title: "窄屏作品", stage: "content", content: { draft: srcDraft, approved: srcDraft, confirmationId: "cn" } });
+      const workExpired = workFixture({ id: "work-expired", title: "过期作品", stage: "content", content: { draft: srcDraft } });
+      const harness = installStageRoutes({
+        works: [workNarrow, workExpired],
+        artifacts: [artifactFixture("art-exp", "脚本稿", "art-exp-rev-1", 1, "script", workNarrow.id)],
+        proposals: [readyProp, expiredProp],
+        messages: [messageFixture({
+          id: "msg-narrow",
+          role: "assistant",
+          text: "提案消息。",
+          references: { artifacts: [], proposalIds: [readyProp.id, expiredProp.id], runIds: [], materialBatchIds: [] },
+        })],
+      });
+      renderAt("/agent/conv-w");
+      await flush(30);
+      expect(within(screen.getByRole("region", { name: "草稿与修改" })).getByText("art-exp 正文 art-exp-rev-1")).toBeVisible();
+
+      // 先在右栏验证待确认定位与已过期卡，不依赖点回复是否自动开抽屉
+      const narrowActionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+      expect(within(narrowActionBar).getByText("有制作提案待确认")).toBeVisible();
+      fireEvent.click(within(narrowActionBar).getByRole("button", { name: "查看制作提案" }));
+      await flush(30);
+      expect(document.querySelector('[data-proposal-item-id="prop-narrow"]')).toHaveAttribute("data-proposal-targeted", "true");
+      const expiredStageItem = document.querySelector<HTMLElement>('[data-proposal-item-id="prop-expired"]')!;
+      expect(within(expiredStageItem).getByText("已过期")).toBeVisible();
+      expect(within(expiredStageItem).queryByRole("button", { name: "确认制作" })).toBeNull();
+      expect(document.querySelector('.agent-messages [data-proposal-ref="prop-expired"]')).toHaveTextContent("关联提案：超时过期提案 · 已过期");
+
+      // 显式展开对话抽屉：抽屉接管 2 张完整卡，右栏不保留重复卡；在抽屉内点「回复这份提案」并输入「确认制作」
+      fireEvent.click(screen.getByRole("button", { name: "展开对话" }));
+      await flush(30);
+      expect(document.querySelectorAll(".agent-messages .frame-production-proposal")).toHaveLength(2);
+      expect(document.querySelectorAll(".agent-proposals-list .frame-production-proposal")).toHaveLength(0);
+      const chatPrimaryNarrow = document.querySelector<HTMLElement>('.agent-messages [data-proposal-primary="prop-narrow"]')!;
+      fireEvent.click(within(chatPrimaryNarrow).getByRole("button", { name: "回复这份提案" }));
+      const chatInput = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息输入"]')!;
+      const chatSend = document.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
+      fireEvent.change(chatInput, { target: { value: "确认制作" } });
+      expect(chatSend).toBeEnabled();
+
+      // 推进时钟 +10m1s：跨过更早的 Flow externalQuote.expiresAt，审阅区与抽屉内回复提示即时转为「报价已过期」并禁用确认
+      await flush(10 * 60 * 1000 + 1000);
+      expect(within(narrowActionBar).getByText("制作提案报价已过期")).toBeVisible();
+      expect(document.querySelector(".agent-chat .agent-target-chip")).toHaveTextContent("实时报价已过期");
+      expect(chatSend).toBeDisabled();
+
+      // 再推进 +111m（累计 +121m）：跨过 proposal.expiresAt，回复提示转为「提案已过期」且确认禁用，普通讨论仍放行
+      await flush(111 * 60 * 1000);
+      expect(document.querySelector(".agent-chat .agent-target-chip")).toHaveTextContent("提案已过期，不可确认");
+      expect(chatSend).toBeDisabled();
+      fireEvent.change(chatInput, { target: { value: "重新准备一份" } });
+      expect(chatSend).toBeEnabled();
+      fireEvent.change(chatInput, { target: { value: "" } });
+
+      // 关闭抽屉回到右栏并重新查 DOM：右栏恢复完整卡且标「已过期」无开始按钮，聊天摘要不含过时「待确认」，审阅区清除待确认提示
+      fireEvent.click(screen.getByRole("button", { name: "关闭对话" }));
+      await flush(30);
+      expect(document.querySelectorAll(".agent-proposals-list .frame-production-proposal")).toHaveLength(2);
+      const reopenedNarrowStageItem = document.querySelector<HTMLElement>('[data-proposal-item-id="prop-narrow"]')!;
+      expect(within(reopenedNarrowStageItem).getByText("已过期")).toBeVisible();
+      expect(within(reopenedNarrowStageItem).queryByRole("button", { name: "确认制作" })).toBeNull();
+      expect(document.querySelector('.agent-messages [data-proposal-ref="prop-narrow"]')).not.toHaveTextContent("待确认");
+      expect(within(narrowActionBar).queryByText("有制作提案待确认")).toBeNull();
+      expect(within(narrowActionBar).queryByText("制作提案报价已过期")).toBeNull();
+
+      // 切到过期作品：普通认可说明精简且点击认可仅发 approve
+      const workSelect = screen.getByRole("combobox", { name: "切换作品" });
+      fireEvent.change(workSelect, { target: { value: workExpired.id } });
+      await flush(30);
+      const actionBar = document.querySelector(".agent-review-actions") as HTMLElement;
+      expect(within(actionBar).getByText("仅认可，不自动制作")).toBeVisible();
+      expect(within(actionBar).queryByText("有制作提案待确认")).toBeNull();
+      fireEvent.click(within(actionBar).getByRole("button", { name: /^认可 v1/ }));
+      await flush(30);
+      expect(harness.calls.some(c => c.method === "POST" && c.url.endsWith("/messages"))).toBe(true);
+      const post = harness.calls.find(c => c.method === "POST" && c.url.endsWith("/messages"))!.body as MessageInput;
+      expect(post.reviewConfirmation).toMatchObject({ workId: workExpired.id, action: "approve" });
+    } finally {
+      vi.useRealTimers();
+      matchSpy.mockRestore();
+    }
   });
 });

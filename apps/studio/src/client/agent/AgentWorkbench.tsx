@@ -16,17 +16,33 @@ import {
 } from "./workspace-state.js";
 import {
   applyPausedAnchorQuoteToDraft,
+  formatScopedItemLabel,
   isRevisionCurrentHead,
   resolvePausedAnchorChipState,
   resolvePausedAnchorOnSend,
   type PlaybackAnchor,
   type StageComposeAction,
 } from "./work-workbench-model.js";
+import {
+  EMPTY_DRAFT_TARGET,
+  evaluateComposerBind,
+  extractInlinePausedRef,
+  hasUserDraftContent,
+  isConflictSnapshotCurrent,
+  normalizeTargetTimeClock,
+  proposalReplyBind,
+  stageComposeBind,
+  stageTargetBind,
+  type ComposerBindConflictSnapshot,
+  type ComposerBindPrefillFact,
+  type DraftTargetFields,
+  type NormalizedComposerBind,
+} from "./composer-bind.js";
 import { draftUploads, hasUnclaimedLegacyUploads, isDraftUploadStorageEvent, moveDraftUploads, retireUploadRecords, sealObservedLegacyUploads, storeUploadReceipt, updateUploadIntent, writeUploadBatch, type HashedUploadIntent, type PendingUploadIntent } from "./draft-uploads.js";
 import { createUploadRecoveryManager, type UploadRecoveryStatus } from "./upload-recovery.js";
 import { acceptDraftSend, bindWelcomeConversation, claimDraftSend, draftSendScope, isDraftSendStorageEvent, legacyDraftSendId, pendingDraftSends, readDraftSend, readLegacySend, releaseDraftSend, welcomeConversation, type PendingDraftSend } from "./draft-send.js";
 import type { MessageInput, RequestReceipt, Run, AcceptProposal, CancelRun, SkillPackageMutation, Work, ReviewGroup, ReviewConfirmation, MaterialBatch, MaterialBatchIndexItem, ContentSource, BudgetSummary, UploadAttachment, UploadReceipt, EditJob } from "../../shared/agent/generated/contracts.js";
-import type { AdoptPreview, ContinueReconciliationState, ContinueReviewTarget, ReviewAction, ReviewEntry, ReviewNavigation, StoredContinueCommand } from "./WorkStagePanel.js";
+import type { AdoptPreview, ContinueReconciliationState, ContinueReviewTarget, ReviewAction, ReviewEntry, ReviewNavigation, StageChatTarget, StoredContinueCommand } from "./WorkStagePanel.js";
 import {
   continueStorageKey,
   isContinueStorageEvent,
@@ -48,7 +64,17 @@ import { adminPage, framePageTitle, type FramePage } from "./frame-pages.js";
 import { loadWorkLibrary, preloadFrameSettings, preloadWorkLibrary } from "./settings-loader.js";
 import { invalidateAllSettingsReads } from "./settings-reads.js";
 import { hydrateReferences } from "./references.js";
-import type { ProposalCardData } from "./ProductionCards.js";
+import {
+  describeReplyProposalBlock,
+  isExactProposalConfirmationText,
+  isRetryableRebindError,
+  proposalRuntimeMeta,
+  useProposalClock,
+  type ProposalCardData,
+  type ProposalFocusTarget,
+  type ProposalRebindBlockKind,
+  type ProposalUiDraftStore,
+} from "./proposal-state.js";
 import { ExecutionRecord, TaskProgress } from "./TaskProgress.js";
 import { TurnClientTimingTracker } from "./turn-timing.js";
 import "./agent.css";
@@ -231,6 +257,16 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [inspectedRun, setInspectedRun] = useState<string | null>(null);
   const [runReadAttempt, setRunReadAttempt] = useState(0);
   const [proposalsOpen, setProposalsOpen] = useState(false);
+  const [proposalTarget, setProposalTarget] = useState<ProposalFocusTarget | null>(null);
+  const proposalDraftsRef = useRef<ProposalUiDraftStore>(new Map());
+  const handleProposalsOpenChange = useCallback((open: boolean) => {
+    setProposalsOpen(open);
+    if (!open) setProposalTarget(null);
+  }, []);
+  const openProposalTarget = useCallback((target: ProposalFocusTarget) => {
+    setProposalsOpen(true);
+    setProposalTarget({ workId: target.workId, proposalId: target.proposalId });
+  }, []);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashDismissedText, setSlashDismissedText] = useState<string | null>(null);
   // 部分浏览器/合成按键在 keydown preventDefault 后仍会紧跟触发一次 Enter 换行输入，确认斜杠项后屏蔽该次残留换行。
@@ -297,6 +333,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setRevisionCache(revisionStore.remember(id, revisions));
   }, [revisionStore]);
   const [drafts, setDrafts] = useState<Record<string, DraftState> & { new: DraftState }>(() => ({ new: loadEditableDraft("new", storageOwner) ?? { text: "", targetArtifactId: null, targetRevisionId: null } }));
+  const prefilledDraftRef = useRef<ComposerBindPrefillFact | null>(null);
+  const [pendingBindConflict, setPendingBindConflict] = useState<{
+    snapshot: ComposerBindConflictSnapshot;
+    bind: NormalizedComposerBind;
+    message: string;
+  } | null>(null);
   // 预约按会话隔离。离页或断流后仍可履行预约，null 表示原点击已不能用于本页计时。
   const [autoSendDrafts, setAutoSendDrafts] = useState<Record<string, { timing: UploadSendReservation | null; selectionKeys: string[] }>>({});
   const forgetAutoSendTiming = useCallback((id: string) => {
@@ -498,6 +540,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const [accepting, setAccepting] = useState<string[]>([]);
   const acceptanceInFlight = useRef(new Set<string>());
   const [rebindingIds, setRebindingIds] = useState<string[]>([]);
+  const [rebindBlockedByProposal, setRebindBlockedByProposal] = useState<Record<string, { digest: string; kind: ProposalRebindBlockKind }>>({});
   const rebindInFlight = useRef(new Set<string>());
   const rebindCommands = useRef(new Map<string, string>());
   const cancelCommands = useRef(new Map<string, CancelRun>());
@@ -1042,7 +1085,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     setView(conversationId ? cache.current.get(conversationId) ?? EMPTY_VIEW : EMPTY_VIEW);
     openIntent.current++;
     userArtifactOpens.current = 0;
-    setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setFinishedVideoFeedback(null); setPlaybackAnchor(null); setStreamingRequest(null); setStreamCursor(null);
+    setSelection(null); setReviewNavigation(null); setFeedbackOpen(false); setInspectedRun(null); setProposalsOpen(false); setProposalTarget(null); setRebindBlockedByProposal({}); proposalDraftsRef.current.clear(); setFinishedVideoFeedback(null); setPlaybackAnchor(null); setStreamingRequest(null); setStreamCursor(null);
     disconnectedStream.current = null;
     activeRecoveryStop.current?.();
     setDraftPanels({}); setContextNote(null); setRequestProgress(null); setReferenceErrors({}); setReviewReceipts({}); setConnectionState(""); setStreamDisconnected(false);
@@ -1737,8 +1780,15 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     disarmAutoSend(draftId);
     if (intent.uploadId && conversationId) agentApi.cancelUploadSession(conversationId, intent.uploadId);
   };
-  const updateDraftText = (text: string) => updateDraft({ text }, false);
-  const unbindTarget = () => updateDraft({ targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null, targetLabel: null, targetTimeSec: null });
+  const updateDraftText = (text: string) => {
+    prefilledDraftRef.current = null;
+    if (pendingBindConflict) setPendingBindConflict(null);
+    updateDraft({ text }, false);
+  };
+  const unbindTarget = () => {
+    setPendingBindConflict(null);
+    updateDraft({ ...EMPTY_DRAFT_TARGET, proposalId: currentDraft.proposalId ?? null, proposalDigest: currentDraft.proposalDigest ?? null });
+  };
   const removeLibrarySelection = (index: number) => updateDraft({ librarySelections: currentDraft.librarySelections?.filter((_, i) => i !== index) ?? [] });
   // §11.7 来源9：库选材并入当前会话草稿后回该会话；无当前会话时并入“新对话”草稿
   // （下一条消息发送时沿用现有建会话流程携带），不猜最近会话、不导航到来源对话。
@@ -1747,7 +1797,76 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     updateDraft(draft => ({ librarySelections: mergeLibraryPicks(draft.librarySelections, picks) }));
     setPage("chat");
   };
-  const bindTarget = (artifact: ArtifactHead) => updateDraft({ targetArtifactId: artifact.id, targetRevisionId: selection?.revisionId ?? artifact.revisionId, targetWorkId: null, targetSegment: null, targetLabel: null, targetTimeSec: null, proposalId: null, proposalDigest: null });
+  const formatSegmentSuffix = (segment: { runId: string; segmentId: string } | null | undefined) => {
+    if (!segment) return "";
+    const run = view.runs.find(item => item.id === segment.runId);
+    const segTitle = run?.segments.find(item => item.segmentId === segment.segmentId)?.title?.trim();
+    return segTitle ? ` · 片段「${segTitle}」` : " · 片段";
+  };
+  const describeTargetFields = (fields: DraftTargetFields, fallbackText = ""): string => {
+    if (fields.proposalId) {
+      const proposal = view.proposals.find(item => item.id === fields.proposalId);
+      return proposal ? `提案《${proposal.spec.title}》` : "已选提案";
+    }
+    if (fields.targetLabel) return fields.targetLabel;
+    if (fields.targetArtifactId) {
+      const workTitle = fields.targetWorkId ? view.works.find(work => work.id === fields.targetWorkId)?.title ?? null : null;
+      const artifact = view.artifacts.find(item => item.id === fields.targetArtifactId);
+      const base = formatScopedItemLabel(workTitle, artifact?.title ?? "已选作品");
+      const rev = fields.targetRevisionId ? revisionCache[`${fields.targetArtifactId}:${fields.targetRevisionId}`] : undefined;
+      const ver = rev ? ` v${rev.revisionNumber}` : "";
+      const clock = normalizeTargetTimeClock(fields.targetTimeSec);
+      return `${base}${ver}${clock ? ` · ${clock}` : ""}${formatSegmentSuffix(fields.targetSegment)}`;
+    }
+    return extractInlinePausedRef(fallbackText) ?? "";
+  };
+  // 统一舞台/卡片到聊天草稿的显式引用入口：先转完整目标 patch，走同一范围与 digest 校验；
+  // 冲突时仅提示并绑定当前草稿快照，绝不暗换、拼错或误清附件/提案/Skill。
+  const applyComposerBind = (
+    bind: NormalizedComposerBind,
+    options?: { forceReplace?: boolean; openChat?: boolean; focusComposer?: boolean },
+  ) => {
+    if (!ownsComposer()) return;
+    const activeDraft = draftsRef.current[draftId] ?? currentDraft;
+    const result = evaluateComposerBind({
+      draft: activeDraft,
+      draftId,
+      bind,
+      prefillFact: prefilledDraftRef.current,
+      forceReplace: Boolean(options?.forceReplace),
+    });
+    if (result.outcome === "conflict") {
+      const currentSummary = describeTargetFields(activeDraft, activeDraft.text);
+      const nextSummary = describeTargetFields(bind.target) || bind.incomingText.slice(0, 24);
+      setPendingBindConflict({
+        snapshot: { draftId, text: activeDraft.text, draftSendId: activeDraft.draftSendId },
+        bind,
+        message: currentSummary
+          ? `输入框已有「${currentSummary}」的草稿，未切换到「${nextSummary}」。`
+          : `输入框已有未发送草稿，未切换到「${nextSummary}」。`,
+      });
+      showChat();
+      return;
+    }
+    setPendingBindConflict(null);
+    prefilledDraftRef.current = result.nextPrefillText !== null ? { draftId, text: result.nextPrefillText } : null;
+    if (Object.keys(result.patch).length > 0) updateDraft(result.patch);
+    if (result.clearSkill) setSkillId(null);
+    if (options?.openChat) showChat();
+    if (options?.focusComposer) {
+      if (chatHidden) scheduleComposerFocus();
+      else composerInput.current?.focus();
+    }
+  };
+  const bindTarget = (artifact: ArtifactHead, feedbackText?: string | null) => applyComposerBind(
+    stageTargetBind({
+      artifactId: artifact.id,
+      revisionId: selection?.revisionId ?? artifact.revisionId,
+      workId: artifact.workId ?? null,
+      feedbackText: feedbackText ?? null,
+    }),
+    { openChat: true, focusComposer: !compactWork },
+  );
   const configuredTextModels = useMemo(
     () => (bootstrap?.models ?? []).filter(entry => entry.kind === "text" && entry.availability === "configured"),
     [bootstrap?.models],
@@ -1771,17 +1890,45 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const cardProposals = useMemo(() => {
     const byWork = new Map(activeRuns.map(run => [run.workId, run]));
     return view.proposals.map((proposal): ProposalCardData => {
-      const blockingRun = proposal.state === "ready" && proposal.spec.workId !== null ? byWork.get(proposal.spec.workId) : undefined;
+      const blockingRun = proposalRuntimeMeta(proposal).ready && proposal.spec.workId !== null ? byWork.get(proposal.spec.workId) : undefined;
       return blockingRun ? { ...proposal, blockingRun } : proposal;
     });
   }, [view.proposals, activeRuns]);
   const replyProposal = currentDraft.proposalId ? cardProposals.find(p => p.id === currentDraft.proposalId) : undefined;
-  // 与服务端 isExactConfirmation 对齐，只拦绑定提案的明确确认，保留讨论和改稿。
-  const confirmationBlocked = Boolean(replyProposal?.blockingRun && currentDraft.proposalDigest
-    && ["开始制作", "按这份开始", "确认制作"].includes(currentDraft.text.normalize("NFKC").trim().replace(/[。.]$/, "")));
+  const replyProposalNow = useProposalClock(replyProposal);
+  const replyProposalRebinding = Boolean(currentDraft.proposalId && rebindingIds.includes(currentDraft.proposalId));
+  const replyProposalRebindBlock = replyProposal ? rebindBlockedByProposal[replyProposal.id] : undefined;
+  const replyProposalRebindBlockKind = replyProposal && replyProposalRebindBlock?.digest === replyProposal.digest
+    ? replyProposalRebindBlock.kind
+    : null;
+  const replyProposalBlock = describeReplyProposalBlock({
+    proposalId: currentDraft.proposalId,
+    proposalDigest: currentDraft.proposalDigest,
+    proposal: replyProposal,
+    rebinding: replyProposalRebinding,
+    rebindBlockKind: replyProposalRebindBlockKind,
+    now: replyProposalNow,
+  });
+  // 与服务端 visibleProposal + isExactConfirmation 对齐：已知 digest 变更时所有附带旧 digest 的消息均不可直接发送；
+  // 其余阻断只拦明确确认，保留普通讨论与改稿。
+  const confirmationBlocked = Boolean(
+    currentDraft.proposalId
+    && replyProposalBlock.notice
+    && (replyProposalBlock.blocksAllSend || isExactProposalConfirmationText(currentDraft.text)),
+  );
+  // 显式切到当前版提案引用（绝不代发）：普通讨论保留原文，旧版明确确认清空正文防误发到新报价。
+  const adoptCurrentReplyProposal = (proposal: Proposal) => {
+    updateDraft(draft => {
+      if (draft.proposalId !== proposal.id) return null;
+      return {
+        proposalDigest: proposal.digest,
+        ...(isExactProposalConfirmationText(draft.text) ? { text: "" } : {}),
+      };
+    });
+    composerInput.current?.focus();
+  };
   const replyToProposal = (proposal: Proposal) => {
-    setSkillId(null);
-    updateDraft({ proposalId: proposal.id, proposalDigest: proposal.digest, targetArtifactId: null, targetRevisionId: null, targetWorkId: null, targetSegment: null, targetLabel: null, targetTimeSec: null });
+    applyComposerBind(proposalReplyBind(proposal), { openChat: true, focusComposer: !compactWork });
   };
   const acceptProposal = async (proposal: Proposal) => {
     if (acceptanceInFlight.current.has(proposal.id)) return;
@@ -1825,6 +1972,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     rebindCommands.current.set(cmdKey, commandId);
     rebindInFlight.current.add(proposal.id);
     setRebindingIds([...rebindInFlight.current]);
+    setRebindBlockedByProposal(current => {
+      if (!(proposal.id in current)) return current;
+      const next = { ...current };
+      delete next[proposal.id];
+      return next;
+    });
     try {
       const updated = await agentApi.rebindProposal(proposal.id, {
         commandId,
@@ -1840,14 +1993,19 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         cache.current.set(proposal.conversationId, next);
         if (activeId.current === proposal.conversationId) setView(next);
       }
+      // 非空草稿保留原绑定 digest，避免未发送的「确认制作」被静默套用到新模型与新报价；空草稿可安全同步。
       updateDraftFor(
         proposal.conversationId,
-        draft => (draft.proposalId === proposal.id ? { proposalDigest: updated.digest } : null),
+        draft => (draft.proposalId === proposal.id && !draft.text.trim() ? { proposalDigest: updated.digest } : null),
         true,
       );
       setBudgetAttempt(n => n + 1);
       return updated;
     } catch (error) {
+      if (activeId.current === proposal.conversationId) {
+        const kind: ProposalRebindBlockKind = isRetryableRebindError(error) ? "unknown" : "rejected";
+        setRebindBlockedByProposal(current => ({ ...current, [proposal.id]: { digest: proposal.digest, kind } }));
+      }
       if (error instanceof AgentApiError && error.payload.status < 500) {
         rebindCommands.current.delete(cmdKey);
         void refreshSnapshot(proposal.conversationId);
@@ -1858,6 +2016,19 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       setRebindingIds([...rebindInFlight.current]);
     }
   };
+  const clearProposalRebindError = useCallback((proposalId: string) => {
+    setRebindBlockedByProposal(current => {
+      if (!(proposalId in current)) return current;
+      const next = { ...current };
+      delete next[proposalId];
+      return next;
+    });
+  }, []);
+  const reconcileProposalRebind = useCallback(async (proposal: Proposal): Promise<boolean> => {
+    const ok = await refreshSnapshot(proposal.conversationId);
+    if (ok) clearProposalRebindError(proposal.id);
+    return ok;
+  }, [refreshSnapshot, clearProposalRebindError]);
   const cancelProduction = async (run: Run) => {
     const command = cancelCommands.current.get(run.id) ?? { commandId: agentApi.newCommandId(), expectedRevision: run.revision };
     cancelCommands.current.set(run.id, command);
@@ -1878,7 +2049,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const sameWorkBusyForContinue = continues && "workId" in scope && (
       Boolean(workRequests[scope.workId])
       || activeRuns.some(run => run.workId === scope.workId)
-      || view.proposals.some(proposal => proposal.spec.workId === scope.workId && proposal.state === "ready")
+      || view.proposals.some(proposal => proposal.spec.workId === scope.workId && proposalRuntimeMeta(proposal).ready)
       || editJobsRef.current.some(job => job.workId === scope.workId && (job.state === "queued" || job.state === "running" || job.state === "ready"))
     );
     if (!id || reviewInFlight.current.has(busy) || (continues && reviewRequests[busy]) || sameWorkBusyForContinue) return false;
@@ -2100,7 +2271,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const busy = `${work.id}:${group.id}`;
     const sameWorkBusyForContinue = Boolean(workRequests[work.id])
       || activeRuns.some(run => run.workId === work.id)
-      || view.proposals.some(proposal => proposal.spec.workId === work.id && proposal.state === "ready")
+      || view.proposals.some(proposal => proposal.spec.workId === work.id && proposalRuntimeMeta(proposal).ready)
       || editJobsRef.current.some(job => job.workId === work.id && (job.state === "queued" || job.state === "running" || job.state === "ready"));
     if (!id || reviewInFlight.current.has(busy) || reviewRequests[busy] || sameWorkBusyForContinue) return false;
 
@@ -2267,6 +2438,23 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     let selectedUploads: UploadAttachment[] = [];
     if (!reusing && mode === "new") {
       if (confirmationBlocked) return;
+      // 实际发送前按当前时刻复核绑定提案是否已变更/到期/报价过期/受阻，防止发出必败旧 digest 或过期确认。
+      if (draft.proposalId) {
+        const liveProposal = cardProposals.find(item => item.id === draft.proposalId);
+        const liveRebind = liveProposal ? rebindBlockedByProposal[liveProposal.id] : undefined;
+        const liveBlock = describeReplyProposalBlock({
+          proposalId: draft.proposalId,
+          proposalDigest: draft.proposalDigest,
+          proposal: liveProposal,
+          rebinding: rebindingIds.includes(draft.proposalId),
+          rebindBlockKind: liveProposal && liveRebind?.digest === liveProposal.digest ? liveRebind.kind : null,
+          now: Date.now(),
+        });
+        if (liveBlock.notice && (liveBlock.blocksAllSend || isExactProposalConfirmationText(draft.text))) {
+          setActionError(liveBlock.notice);
+          return;
+        }
+      }
       // storage 通知可晚于点击。发送本身读共享选择，不使用渲染时已过期的附件。
       const latest = readDraftUploads(draftId);
       if (!latest) { setActionError("无法读取附件草稿，请恢复本地存储后重试。"); return; }
@@ -2975,7 +3163,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     void retryReferences();
   }
   const feedback = useFeedbackDrafts(conversationId, async id => { await refreshSnapshot(id); }, setActionError, storageOwner);
-  const feedbackTarget = selection ? { ...selection, workId: null } : null;
+  const feedbackTarget = selection
+    ? { ...selection, workId: view.artifacts.find(item => item.id === selection.artifactId)?.workId ?? null }
+    : null;
   const { text: feedbackDraft, saved: feedbackSaved, busy: savingFeedback } = feedback.forTarget(feedbackTarget);
   const updateFeedback = (text: string) => { if (feedbackTarget) feedback.edit(feedbackTarget, text); };
   const saveFeedback = () => { if (feedbackTarget) return feedback.submit(feedbackTarget); };
@@ -3234,8 +3424,47 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     preloadFrameSettings();
     setPageRef.current("models");
   }, []);
-  const messageCallbacks = useRef({ openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn, reconcilePendingTurnRetry, prefillSwitchTextModel });
-  messageCallbacks.current = { openArtifact, openRun, openBatch, acceptProposal, rebindProposal, replyToProposal, retryReferences, retryFailedTurn, reconcilePendingTurnRetry, prefillSwitchTextModel };
+  // 切作品时清理右栏提案定位高亮，避免沿用上一作品的焦点目标。
+  useEffect(() => { setProposalTarget(null); }, [selectedWorkId]);
+  // 窄屏下任何"单件内容占据工作区"的形态（总览、单产物、制作记录、素材批次、剪辑审片）都收进抽屉式对话，保证右侧内容不与输入框抢高度。
+  const compactWork = narrow && (workMode || Boolean(openArtifactHead) || Boolean(inspectedRun) || Boolean(openBatchId) || Boolean(activeEditJob));
+  const needsWorkStage = conversationId !== null
+    || view.works.length > 0
+    || view.artifacts.length > 0
+    || view.materialBatches.length > 0
+    || view.runs.length > 0
+    || view.proposals.length > 0
+    || Object.keys(draftPanels).length > 0
+    || sendingNow
+    || Boolean(openBatchId)
+    || Boolean(inspectedRun)
+    || Boolean(selection)
+    || Boolean(activeEditJob);
+  // 同一提案只在右栏提案区可见展开时由右栏承载唯一完整卡；窄屏纯对话或抽屉覆盖舞台时交回对话流，绝不两处失联。
+  const stageProposalsActive = page === "chat"
+    && needsWorkStage
+    && proposalsOpen
+    && !(narrow && !compactWork)
+    && !(compactWork && chatDrawer);
+  const stageHostedProposalIds = useMemo(
+    () => stageProposalsActive ? new Set(cardProposals.map(proposal => proposal.id)) : new Set<string>(),
+    [stageProposalsActive, cardProposals],
+  );
+  const locateProposalRef = useRef({ stageProposalsActive, cardProposals });
+  locateProposalRef.current = { stageProposalsActive, cardProposals };
+  const locateProposal = useCallback((proposalId: string) => {
+    const { stageProposalsActive: active, cardProposals: current } = locateProposalRef.current;
+    const matched = active ? current.find(item => item.id === proposalId) : undefined;
+    if (matched) {
+      setProposalTarget({ workId: matched.spec.workId, proposalId: matched.id });
+      return;
+    }
+    const node = document.querySelector<HTMLElement>(`[data-proposal-primary="${CSS.escape(proposalId)}"]`);
+    node?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    node?.focus?.({ preventScroll: true });
+  }, []);
+  const messageCallbacks = useRef({ openArtifact, openRun, openBatch, acceptProposal, rebindProposal, clearProposalRebindError, reconcileProposalRebind, replyToProposal, locateProposal, retryReferences, retryFailedTurn, reconcilePendingTurnRetry, prefillSwitchTextModel });
+  messageCallbacks.current = { openArtifact, openRun, openBatch, acceptProposal, rebindProposal, clearProposalRebindError, reconcileProposalRebind, replyToProposal, locateProposal, retryReferences, retryFailedTurn, reconcilePendingTurnRetry, prefillSwitchTextModel };
   const messageActions = useMemo(() => ({
     onOpenArtifact: (id: string, rev?: string) => messageCallbacks.current.openArtifact(id, rev),
     onOpenRun: (id: string) => void messageCallbacks.current.openRun(id),
@@ -3243,7 +3472,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     onAccept: (proposal: Proposal) => void messageCallbacks.current.acceptProposal(proposal),
     onRebind: (proposal: Proposal, changes: import("../../shared/agent/generated/contracts.js").RebindProposal["changes"]) =>
       messageCallbacks.current.rebindProposal(proposal, changes),
+    onClearRebindError: (proposalId: string) => messageCallbacks.current.clearProposalRebindError(proposalId),
+    onReconcileRebind: (proposal: Proposal) => messageCallbacks.current.reconcileProposalRebind(proposal),
     onReply: (proposal: Proposal) => { messageCallbacks.current.replyToProposal(proposal); composerInput.current?.focus(); },
+    onLocateProposal: (proposalId: string) => messageCallbacks.current.locateProposal(proposalId),
     onRetry: () => void messageCallbacks.current.retryReferences(),
     onRetryTurn: (requestId: string | null) => void messageCallbacks.current.retryFailedTurn(requestId),
     onReconcileTurnRetry: () => void messageCallbacks.current.reconcilePendingTurnRetry(),
@@ -3314,8 +3546,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     return firstByProposal;
   }, [sortedMessages]);
   const historyRows = useMemo(() => sortedMessages.map(message => {
-    const collapsedProposalKey = message.references.proposalIds.length
-      ? [...new Set(message.references.proposalIds)].filter(id => primaryProposalMessageById.get(id) !== message.id).join(",")
+    const uniqueProposalIds = message.references.proposalIds.length ? [...new Set(message.references.proposalIds)] : [];
+    const collapsedProposalKey = uniqueProposalIds.length
+      ? uniqueProposalIds.filter(id => stageHostedProposalIds.has(id) || primaryProposalMessageById.get(id) !== message.id).join(",")
+      : "";
+    const stageProposalKey = uniqueProposalIds.length && stageHostedProposalIds.size
+      ? uniqueProposalIds.filter(id => stageHostedProposalIds.has(id)).join(",")
       : "";
     const requestEnded = Boolean(
       message.role === "user"
@@ -3325,17 +3561,15 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     );
     const providerRecoveryHint = providerRecoveryHintsByMessageId.get(message.id);
     const requestRecovery = requestRecoveryByMessageId.get(message.id);
-    return <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} providerRecoveryHint={providerRecoveryHint} requestRecovery={requestRecovery} canManage={canManage} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} collapsedProposalKey={collapsedProposalKey} requestEnded={requestEnded} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>;
+    return <Fragment key={message.id}><MessageRow budgetRemaining={budgetRemaining} poolModels={mediaPoolModels} onOpenModelsSettings={canManage ? openModelsSettings : undefined} providerRecoveryHint={providerRecoveryHint} requestRecovery={requestRecovery} canManage={canManage} canRetryTurn={canRetryTurn} works={view.works} message={message} anchored={view.windowAnchor?.messageId === message.id} collapsedProposalKey={collapsedProposalKey} stageProposalKey={stageProposalKey} proposalDrafts={proposalDraftsRef.current} requestEnded={requestEnded} {...messageActions} artifacts={view.artifacts} proposals={cardProposals} runs={view.runs} materialBatches={view.materialBatches} accepting={accepting} rebindingIds={rebindingIds} revisions={revisionCache} originalLabels={originalLabels} errors={referenceErrors} /><ExecutionRecord message={message} works={view.works} /></Fragment>;
   }),
-    [sortedMessages, primaryProposalMessageById, terminalRequestIds, providerRecoveryHintsByMessageId, requestRecoveryByMessageId, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, originalLabels, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
+    [sortedMessages, primaryProposalMessageById, stageHostedProposalIds, terminalRequestIds, providerRecoveryHintsByMessageId, requestRecoveryByMessageId, view.works, view.windowAnchor, messageActions, view.artifacts, cardProposals, view.runs, view.materialBatches, accepting, rebindingIds, revisionCache, originalLabels, referenceErrors, budgetRemaining, mediaPoolModels, canManage, openModelsSettings, canRetryTurn]);
   const cacheRevision = useCallback((revision: ArtifactRevision) => {
     const key = `${revision.artifactId}:${revision.revisionId}`;
     if (!conversationId) return;
     if (revisionStore.values[key]) revisionStore.touch(key);
     else rememberRevisions(conversationId, { [key]: revision });
   }, [conversationId, rememberRevisions, revisionStore]);
-  // 窄屏下任何"单件内容占据工作区"的形态（总览、单产物、制作记录、素材批次、剪辑审片）都收进抽屉式对话，保证右侧内容不与输入框抢高度。
-  const compactWork = narrow && (workMode || Boolean(openArtifactHead) || Boolean(inspectedRun) || Boolean(openBatchId) || Boolean(activeEditJob));
   const chatHidden = compactWork ? !chatDrawer : focusPreview;
   const chatVisible = page === "chat" && !chatHidden;
   chatHiddenRef.current = chatHidden;
@@ -3450,7 +3684,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     : reviewBusyKeys.some(key => (selectedWorkId && key.startsWith(`${selectedWorkId}:`)) || (openArtifactHead && key === `standalone:${openArtifactHead.id}`))
       ? "正在提交审阅操作" : null;
   const progressCard = (compact = false) => <TaskProgress submission={submission} activeRequestId={view.activeRequestId} messages={view.requestMessages} progress={requestProgress} runs={activeRuns} editStatus={editSession.statusLabel} editEntries={editSession.taskEntries}
-    contextStatus={contextNote} works={view.works} artifacts={view.artifacts} revisions={revisionCache} disconnected={streamDisconnected} compact={compact} showIdle={workMode && !!view.conversation.id} onStop={stopActive} onOpenRun={runId => void openRun(runId)} onOpenWork={selectWork} onOpenArtifact={openArtifact}
+    contextStatus={contextNote} works={view.works} artifacts={view.artifacts} revisions={revisionCache} disconnected={streamDisconnected} compact={compact} onStop={stopActive} onOpenRun={runId => void openRun(runId)} onOpenWork={selectWork} onOpenArtifact={openArtifact}
     onOpenEdit={target => {
       const targetJob = target?.jobId
         ? editSession.jobs.find(item => item.id === target.jobId)
@@ -3471,47 +3705,49 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const listedTitle = conversationId ? conversations.find(item => item.id === conversationId)?.title ?? "" : "";
   const title = view.conversation.title || listedTitle || (conversationId ? "…" : "新的对话");
   const discussArtifact = () => {
-    if (!openArtifactHead) return;
-    bindTarget(openArtifactHead);
-    composerInput.current?.focus();
+    if (!openArtifactHead || previewReadOnly || lockedArtifacts.has(openArtifactHead.id)) return;
+    bindTarget(openArtifactHead, feedbackDraft.trim() ? feedbackDraft.trim() : null);
   };
-  // DECISION-01：舞台「在对话中改这版」把当前稿绑进聊天草稿（含作品与片段上下文）。
-  // 只预填目标、绝不代发：舞台备忘草稿与聊天文字都留给用户自己决定是否发送。
-  const bindStageTarget = (target: { artifactId: string; revisionId: string; workId: string; segment?: { runId: string; segmentId: string } | null }) => {
-    updateDraft({ targetArtifactId: target.artifactId, targetRevisionId: target.revisionId, targetWorkId: target.workId, targetSegment: target.segment ?? null, targetLabel: null, targetTimeSec: null, proposalId: null, proposalDigest: null });
-    showChat();
-    if (!compactWork) composerInput.current?.focus();
+  // DECISION-01：舞台「在对话中改这版 / 带意见到对话」把当前稿（及可编辑意见与片段）绑进聊天草稿。
+  // 只预填目标与草稿、绝不代发：舞台意见与聊天文字都留给用户自己决定是否发送。
+  const bindStageTarget = (target: StageChatTarget) => {
+    applyComposerBind(stageTargetBind(target), { openChat: true, focusComposer: !compactWork });
   };
   // 舞台与作品总览自然操作（换/补一镜、换素材、按原目标剪合、局部修改、恢复旧版）：
   // 仅写入可编辑聊天草稿（带准确引用与时点），绝不自动发送、绝不触发任何扣费。
   const composeFromStage = (action: StageComposeAction) => {
-    updateDraft(draft => {
-      const existing = draft.text.trim();
-      const isPreviousAutoStub = Boolean(
-        draft.targetLabel
-        && /^(?:修改|局部修改|基于)「[^」]+」[^：]*：$/.test(existing),
-      );
-      const nextText = !existing || isPreviousAutoStub
-        ? action.text
-        : existing.includes(action.text)
-          ? draft.text
-          : `${draft.text}\n${action.text}`;
-      return {
-        text: nextText,
-        targetArtifactId: action.target?.artifactId ?? null,
-        targetRevisionId: action.target?.revisionId ?? null,
-        targetWorkId: action.target?.workId ?? null,
-        targetSegment: action.target?.segment ?? null,
-        targetLabel: action.targetLabel ?? null,
-        targetTimeSec: action.targetTimeSec ?? null,
-        proposalId: null,
-        proposalDigest: null,
-      };
-    });
-    showChat();
-    if (!compactWork) composerInput.current?.focus();
+    applyComposerBind(stageComposeBind(action), { openChat: true, focusComposer: !compactWork });
   };
+  const visibleBindConflict = pendingBindConflict
+    && isConflictSnapshotCurrent(pendingBindConflict.snapshot, draftId, currentDraft)
+    && hasUserDraftContent(currentDraft, draftId, prefilledDraftRef.current)
+    ? pendingBindConflict
+    : null;
+  useEffect(() => {
+    setPendingBindConflict(null);
+    if (prefilledDraftRef.current && prefilledDraftRef.current.draftId !== draftId) {
+      prefilledDraftRef.current = null;
+    }
+  }, [draftId]);
+  useEffect(() => {
+    if (pendingBindConflict && !isConflictSnapshotCurrent(pendingBindConflict.snapshot, draftId, currentDraft)) {
+      setPendingBindConflict(null);
+    }
+  }, [pendingBindConflict, draftId, currentDraft]);
+  const confirmPendingBind = () => {
+    if (!pendingBindConflict) return;
+    const liveDraft = draftsRef.current[draftId] ?? currentDraft;
+    if (!isConflictSnapshotCurrent(pendingBindConflict.snapshot, draftId, liveDraft)) {
+      setPendingBindConflict(null);
+      return;
+    }
+    const { bind } = pendingBindConflict;
+    setPendingBindConflict(null);
+    applyComposerBind(bind, { forceReplace: true, openChat: true, focusComposer: !compactWork });
+  };
+  const dismissPendingBind = () => setPendingBindConflict(null);
   const targetWorkTitle = currentDraft.targetWorkId ? view.works.find(work => work.id === currentDraft.targetWorkId)?.title ?? null : null;
+  const targetSegmentLabel = formatSegmentSuffix(currentDraft.targetSegment);
   // 暂态事件只在本回合仍在进行时展示；回合结束即让位于正式事实。
   const turnLive = (requestId: string | null) => requestId !== null && (view.activeRequestId === requestId || streamingRequestId === requestId);
   const visibleDrafts = Object.values(draftPanels).filter(draft => draft.state === "streaming" && turnLive(draft.requestId));
@@ -3523,21 +3759,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     cancelled: "上下文压缩已取消。",
   } as const)[visibleContextNote.phase] : null;
 
-  const needsWorkStage = conversationId !== null
-    || view.works.length > 0
-    || view.artifacts.length > 0
-    || view.materialBatches.length > 0
-    || view.runs.length > 0
-    || view.proposals.length > 0
-    || Object.keys(draftPanels).length > 0
-    || sendingNow
-    || Boolean(openBatchId)
-    || Boolean(inspectedRun)
-    || Boolean(selection)
-    || Boolean(activeEditJob);
   const prepareSimulatedProposal = (artifact: ArtifactHead, revisionId: string) => {
     if (currentDraft.text.trim()) { setActionError("输入框还有草稿，请先处理这条消息，再准备制作提案。"); return; }
-    updateDraft({ text: "按这份准备制作提案，先不要开始", targetArtifactId: artifact.id, targetRevisionId: revisionId, proposalId: null, proposalDigest: null });
+    setPendingBindConflict(null);
+    prefilledDraftRef.current = null;
+    updateDraft({ ...EMPTY_DRAFT_TARGET, text: "按这份准备制作提案，先不要开始", targetArtifactId: artifact.id, targetRevisionId: revisionId });
     composerInput.current?.focus();
   };
 
@@ -3724,15 +3950,30 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               {skillNotice ? <p className="agent-config-note" role="status">{skillNotice}</p> : null}
               {skillMutation && canManage ? <p className="agent-config-note" role="status">Skill 目录正在更新，聊天草稿已保留。<button type="button" className="agent-text-link" onClick={() => setPage("skills")}>查看进度</button></p> : null}
               {!transition && <>
-              {currentDraft.proposalId ? <div className="agent-target-chip"><span>回复《{replyProposal?.spec.title ?? "已选提案"}》 · {replyProposal?.blockingRun ? `可继续讨论，等「${replyProposal.blockingRun.title}」结束后再确认` : "制作请发送「确认制作」，也可继续讨论"}</span><button type="button" onClick={() => updateDraft({ proposalId: null, proposalDigest: null })} aria-label="清除提案引用"><X /></button></div> : null}
-              {currentDraft.targetArtifactId || currentDraft.targetLabel ? <div className="agent-target-chip"><span>针对：{currentDraft.targetLabel ?? `${targetWorkTitle ? `${targetWorkTitle} · ` : ""}${view.artifacts.find(item => item.id === currentDraft.targetArtifactId)?.title ?? "已选作品"}${currentDraft.targetSegment ? " · 片段" : ""}`}</span><button type="button" onClick={unbindTarget} aria-label="清除修改目标"><X /></button></div> : null}
+              {currentDraft.proposalId ? <div className="agent-target-chip" data-has-actions={Boolean(replyProposal && replyProposalBlock.needsReview) || undefined}><span>回复《{replyProposal?.spec.title ?? "已选提案"}》 · {replyProposalBlock.notice ?? "制作请发送「确认制作」，也可继续讨论"}</span><button type="button" onClick={() => { setPendingBindConflict(null); updateDraft({ proposalId: null, proposalDigest: null }); }} aria-label="清除提案引用"><X /></button>{replyProposal && replyProposalBlock.needsReview ? <div className="agent-target-chip-actions"><button type="button" className="agent-text-link" onClick={() => locateProposal(replyProposal.id)}>核对当前提案</button>{replyProposalBlock.digestChanged ? <button type="button" className="agent-text-link" onClick={() => adoptCurrentReplyProposal(replyProposal)}>改为回复当前版</button> : null}</div> : null}</div> : null}
+              {currentDraft.targetArtifactId || currentDraft.targetLabel ? <div className="agent-target-chip"><span>针对：{currentDraft.targetLabel ?? `${targetWorkTitle ? `${targetWorkTitle} · ` : ""}${view.artifacts.find(item => item.id === currentDraft.targetArtifactId)?.title ?? "已选作品"}${targetSegmentLabel}`}</span><button type="button" onClick={unbindTarget} aria-label="清除修改目标"><X /></button></div> : null}
+              {visibleBindConflict ? <div className="agent-paused-anchor-chip" role="status" data-testid="draft-target-conflict">
+                <span>{visibleBindConflict.message}</span>
+                <button type="button" onClick={confirmPendingBind}>切换并替换草稿</button>
+                <button type="button" onClick={dismissPendingBind}>保留当前草稿</button>
+              </div> : null}
               {(() => {
                 const anchorContext = { artifacts: view.artifacts, works: view.works, runs: view.runs };
                 const chip = resolvePausedAnchorChipState(currentDraft, playbackAnchor, anchorContext);
                 if (!chip?.visible) return null;
                 return <div className="agent-paused-anchor-chip" data-testid="paused-anchor-chip">
                   <span>暂停位置：{chip.resolved.summary}{chip.autoAttachOnSend ? " · 发送自动附带" : ""}</span>
-                  <button type="button" onClick={() => updateDraft(draft => applyPausedAnchorQuoteToDraft(draft, playbackAnchor, anchorContext))}>引用</button>
+                  <button type="button" onClick={() => {
+                    setPendingBindConflict(null);
+                    const before = draftsRef.current[draftId] ?? currentDraft;
+                    const wasEmptyOrPrefill = !hasUserDraftContent(before, draftId, prefilledDraftRef.current);
+                    const patch = applyPausedAnchorQuoteToDraft(before, playbackAnchor, anchorContext);
+                    if (!patch) return;
+                    prefilledDraftRef.current = wasEmptyOrPrefill && typeof patch.text === "string"
+                      ? { draftId, text: patch.text }
+                      : null;
+                    updateDraft(patch);
+                  }}>引用</button>
                   <button type="button" onClick={() => setPlaybackAnchor(null)} aria-label="清除暂停定位"><X /></button>
                 </div>;
               })()}
@@ -3915,7 +4156,11 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               referenceErrors={referenceErrors}
               unreadArtifactIds={notices.byConversation.get(conversationId ?? "")}
               proposalsOpen={proposalsOpen}
-              onProposalsOpenChange={setProposalsOpen}
+              proposalsActive={stageProposalsActive}
+              proposalTarget={proposalTarget}
+              proposalDrafts={proposalDraftsRef.current}
+              onProposalsOpenChange={handleProposalsOpenChange}
+              onOpenProposalTarget={openProposalTarget}
               budgetRemaining={budgetRemaining}
               mediaPoolModels={mediaPoolModels}
               accepting={accepting}
@@ -3964,6 +4209,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               onRetryReferences={() => void retryReferences()}
               onAcceptProposal={p => void acceptProposal(p)}
               onRebindProposal={rebindProposal}
+              onClearRebindError={clearProposalRebindError}
+              onReconcileRebind={reconcileProposalRebind}
               onReplyProposal={replyToProposal}
               onOpenModelsSettings={canManage ? openModelsSettings : undefined}
               editSession={editSession}
@@ -4169,11 +4416,13 @@ function resolveNoticeRecoveryHint(
 
 type MessageRowProps = {
   originalLabels?: ReadonlyMap<string, string>;
-  works: Work[]; message: Message; anchored?: boolean; collapsedProposalKey?: string; requestEnded?: boolean; onOpenArtifact: (artifactId: string, revisionId: string) => void; artifacts: ArtifactHead[];
-  proposals: Proposal[]; runs: Run[]; onOpenRun: (runId: string) => void; onOpenBatch: (batchId: string) => void; materialBatches: MaterialBatchIndexItem[];
+  works: Work[]; message: Message; anchored?: boolean; collapsedProposalKey?: string; stageProposalKey?: string; proposalDrafts?: ProposalUiDraftStore | undefined; requestEnded?: boolean; onOpenArtifact: (artifactId: string, revisionId: string) => void; artifacts: ArtifactHead[];
+  proposals: ProposalCardData[]; runs: Run[]; onOpenRun: (runId: string) => void; onOpenBatch: (batchId: string) => void; materialBatches: MaterialBatchIndexItem[];
   budgetRemaining?: number | null | undefined;
   poolModels?: Bootstrap["models"] | undefined;
   onRebind?: ((proposal: Proposal, changes: import("../../shared/agent/generated/contracts.js").RebindProposal["changes"]) => Promise<Proposal>) | undefined;
+  onClearRebindError?: ((proposalId: string) => void) | undefined;
+  onReconcileRebind?: ((proposal: Proposal) => Promise<boolean>) | undefined;
   onOpenModelsSettings?: (() => void) | undefined;
   providerRecoveryHint?: ProviderRecoveryHint | undefined;
   requestRecovery?: RequestProgressRecovery | undefined;
@@ -4182,7 +4431,7 @@ type MessageRowProps = {
   canRetryTurn?: boolean | undefined;
   onRetryTurn?: ((requestId: string | null) => void) | undefined;
   onReconcileTurnRetry?: (() => void) | undefined;
-  onAccept?: ((proposal: Proposal) => void) | undefined; onReply: (proposal: Proposal) => void; accepting: string[];
+  onAccept?: ((proposal: Proposal) => void) | undefined; onReply: (proposal: Proposal) => void; onLocateProposal?: ((proposalId: string) => void) | undefined; accepting: string[];
   rebindingIds?: readonly string[] | undefined;
   revisions: Record<string, ArtifactRevision>; errors: Record<string, string>; onRetry: () => void;
 };
@@ -4215,12 +4464,12 @@ function messageRowSignature({ works, message, artifacts, runs, materialBatches,
 }
 
 function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): boolean {
-  if (prev.message !== next.message || prev.anchored !== next.anchored || prev.collapsedProposalKey !== next.collapsedProposalKey || prev.requestEnded !== next.requestEnded || prev.canRetryTurn !== next.canRetryTurn || prev.canManage !== next.canManage || prev.providerRecoveryHint !== next.providerRecoveryHint || prev.requestRecovery !== next.requestRecovery) return false;
+  if (prev.message !== next.message || prev.anchored !== next.anchored || prev.collapsedProposalKey !== next.collapsedProposalKey || prev.stageProposalKey !== next.stageProposalKey || prev.requestEnded !== next.requestEnded || prev.canRetryTurn !== next.canRetryTurn || prev.canManage !== next.canManage || prev.providerRecoveryHint !== next.providerRecoveryHint || prev.requestRecovery !== next.requestRecovery) return false;
   // 回调经 messageActions 的 ref 转发是稳定引用，出现新引用即视为行为变化。
   if (prev.onOpenArtifact !== next.onOpenArtifact || prev.onOpenRun !== next.onOpenRun || prev.onOpenBatch !== next.onOpenBatch
-    || prev.onAccept !== next.onAccept || prev.onRebind !== next.onRebind || prev.onOpenModelsSettings !== next.onOpenModelsSettings
+    || prev.onAccept !== next.onAccept || prev.onRebind !== next.onRebind || prev.onClearRebindError !== next.onClearRebindError || prev.onReconcileRebind !== next.onReconcileRebind || prev.onOpenModelsSettings !== next.onOpenModelsSettings
     || prev.onPrefillSwitchModel !== next.onPrefillSwitchModel
-    || prev.onReply !== next.onReply || prev.onRetry !== next.onRetry || prev.onRetryTurn !== next.onRetryTurn || prev.onReconcileTurnRetry !== next.onReconcileTurnRetry) return false;
+    || prev.onReply !== next.onReply || prev.onLocateProposal !== next.onLocateProposal || prev.onRetry !== next.onRetry || prev.onRetryTurn !== next.onRetryTurn || prev.onReconcileTurnRetry !== next.onReconcileTurnRetry) return false;
   if (next.message.references.proposalIds.length) {
     for (const key of ["works", "artifacts", "proposals", "runs", "materialBatches", "revisions", "errors", "accepting", "rebindingIds", "budgetRemaining", "poolModels"] as const) if (prev[key] !== next[key]) return false;
     return true;
@@ -4228,9 +4477,19 @@ function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): 
   return messageRowSignature(prev) === messageRowSignature(next);
 }
 
-export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onOpenModelsSettings, providerRecoveryHint, requestRecovery, canManage, onPrefillSwitchModel, canRetryTurn, onRetryTurn, onReconcileTurnRetry, anchored, collapsedProposalKey = "", requestEnded = false, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, accepting, rebindingIds, revisions, originalLabels, errors, onRetry }: MessageRowProps) {
+export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onClearRebindError, onReconcileRebind, onOpenModelsSettings, providerRecoveryHint, requestRecovery, canManage, onPrefillSwitchModel, canRetryTurn, onRetryTurn, onReconcileTurnRetry, anchored, collapsedProposalKey = "", stageProposalKey = "", proposalDrafts, requestEnded = false, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, onLocateProposal, accepting, rebindingIds, revisions, originalLabels, errors, onRetry }: MessageRowProps) {
   const isUser = message.role === "user", notice = message.role === "system_notice";
   const collapsedProposals = collapsedProposalKey ? new Set(collapsedProposalKey.split(",")) : null;
+  const stageProposals = stageProposalKey ? new Set(stageProposalKey.split(",")) : null;
+  const locatePrimaryProposal = (id: string) => {
+    if (onLocateProposal) {
+      onLocateProposal(id);
+      return;
+    }
+    const node = document.querySelector<HTMLElement>(`[data-proposal-primary="${CSS.escape(id)}"]`);
+    node?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    node?.focus?.({ preventScroll: true });
+  };
   const isTurnFailureNotice = notice && TURN_FAILURE_NOTICE_PREFIX(message.text);
   const isProviderBalanceExhausted = providerRecoveryHint?.kind === "balance_exhausted";
   const recommendedModel = providerRecoveryHint?.recommended ?? null;
@@ -4255,9 +4514,7 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
         <p className="agent-config-note" role="status">{requestRecovery.label}</p>
         {(requestRecovery.runId || requestRecovery.proposalId || requestRecovery.artifact || requestRecovery.pendingRetryStatus) ? <div className="agent-notice-actions">
           {requestRecovery.runId ? <button type="button" onClick={() => onOpenRun(requestRecovery.runId!)}>查看制作记录</button> : null}
-          {!requestRecovery.runId && requestRecovery.proposalId ? <button type="button" onClick={() => {
-            document.querySelector<HTMLElement>(`[data-proposal-primary="${CSS.escape(requestRecovery.proposalId!)}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-          }}>定位原提案</button> : null}
+          {!requestRecovery.runId && requestRecovery.proposalId ? <button type="button" onClick={() => locatePrimaryProposal(requestRecovery.proposalId!)}>定位原提案</button> : null}
           {!requestRecovery.runId && !requestRecovery.proposalId && requestRecovery.artifact ? (
             <button type="button" onClick={() => onOpenArtifact(requestRecovery.artifact!.artifactId, requestRecovery.artifact!.revisionId)}>查看已有产出</button>
           ) : null}
@@ -4319,18 +4576,17 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
         const proposal = proposals.find(item => item.id === id);
         if (collapsedProposals?.has(id)) {
           if (!proposal) return null;
-          const stateText = { ready: "待确认", accepted: "已受理", stale: "需重新准备", expired: "已过期" }[proposal.state];
-          return <div className="agent-proposal-ref-pill" key={id} data-proposal-ref={id}>
-            <span>关联提案：<strong>{proposal.spec.title}</strong> · {stateText}</span>
-            <button type="button" onClick={() => {
-              document.querySelector<HTMLElement>(`[data-proposal-primary="${CSS.escape(id)}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-            }}>定位原提案</button>
-            {proposal.acceptedRunId && !message.references.runIds.includes(proposal.acceptedRunId)
-              ? <button type="button" onClick={() => onOpenRun(proposal.acceptedRunId!)}>查看制作记录</button>
+          const { summaryStatusLabel, recordId } = proposalRuntimeMeta(proposal);
+          const inStage = Boolean(stageProposals?.has(id));
+          return <div className="agent-proposal-ref-pill" key={id} data-proposal-ref={id} data-proposal-host={inStage ? "stage" : "chat"}>
+            <span>关联提案：<strong>{proposal.spec.title}</strong>{summaryStatusLabel ? ` · ${summaryStatusLabel}` : ""}</span>
+            <button type="button" onClick={() => locatePrimaryProposal(id)}>{inStage ? "查看右侧提案" : "定位原提案"}</button>
+            {recordId && !message.references.runIds.includes(recordId)
+              ? <button type="button" onClick={() => onOpenRun(recordId)}>查看制作记录</button>
               : null}
           </div>;
         }
-        return proposal ? <div key={id} data-proposal-primary={id}><Suspense fallback={<span role="status">{proposal.acceptanceBlocker ? proposal.acceptanceBlocker.message : "正在加载制作提案…"}</span>}><ProposalCard budgetRemaining={budgetRemaining} poolModels={poolModels} onRebind={onRebind} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAccept} onReply={onReply} busy={accepting.includes(id)} rebinding={rebindingIds?.includes(id) ?? false} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} /></Suspense></div> : unavailable(`proposal:${id}`, "制作提案");
+        return proposal ? <div key={id} data-proposal-primary={id} tabIndex={-1}><Suspense fallback={<span role="status">{proposal.acceptanceBlocker ? proposal.acceptanceBlocker.message : "正在加载制作提案…"}</span>}><ProposalCard budgetRemaining={budgetRemaining} poolModels={poolModels} onRebind={onRebind} onClearRebindError={onClearRebindError} onReconcileRebind={onReconcileRebind} onOpenModelsSettings={onOpenModelsSettings} proposal={proposal} onAccept={onAccept} onReply={onReply} busy={accepting.includes(id)} rebinding={rebindingIds?.includes(id) ?? false} artifacts={artifacts} revisions={revisions} works={works} onOpen={onOpenArtifact} onOpenRun={onOpenRun} draftStore={proposalDrafts} /></Suspense></div> : unavailable(`proposal:${id}`, "制作提案");
       })}
     </div>
   </div>;

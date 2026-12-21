@@ -19,7 +19,7 @@ export function ActivityIndicator({ label }: { label: string }) {
   </span>;
 }
 
-export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, activeRequestId, messages, progress, contextStatus, runs, works = [], artifacts = [], revisions = {}, disconnected = false, compact = false, showIdle = false, onStop, onOpenRun, onOpenWork, onOpenArtifact, onOpenChat }: {
+export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, activeRequestId, messages, progress, contextStatus, runs, works = [], artifacts = [], revisions = {}, disconnected = false, compact = false, showIdle: _showIdle = false, onStop, onOpenRun, onOpenWork, onOpenArtifact, onOpenChat }: {
   editStatus?: string;
   editEntries?: readonly EditTaskEntry[];
   onOpenEdit?: (target?: { jobId: string; workId: string; state?: EditJob["state"] }) => void;
@@ -82,7 +82,7 @@ export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, 
     const latest = messages.filter(message => message.role === "user" && message.requestId).at(-1);
     return latest && (latest.state === "failed" || latest.state === "stopped")
       ? <section className={`agent-task-progress${compact ? " compact" : ""}`} aria-label="本轮结果"><span role="status">{latest.state === "failed" ? "本轮未完成，消息已保留。" : "本轮已停止，已完成的内容保留。"}</span>{onOpenChat ? <button type="button" onClick={onOpenChat}>查看对话</button> : null}</section>
-      : showIdle ? <span className="agent-quiet-state" role="status"><span />当前空闲</span> : null;
+      : null;
   }
   const current = progress?.requestId === activeRequestId ? progress : active?.execution?.progress ?? null;
   const workId = current?.workId ?? active?.reviewContext?.workId;

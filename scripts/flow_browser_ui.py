@@ -98,6 +98,11 @@ FLOW_VIDEO_HD_MENU_WAIT_S = 18.0
 FLOW_VIDEO_HD_MENU_MIN_SNAPSHOT_S = 8.0
 FLOW_VIDEO_DETAIL_LOAD_WAIT_S = 16.0
 FLOW_GENERATE_BUTTON_WAIT_S = 12.0
+# 提交点击后常规首绑窗口为 3s；若 50 卡历史页单次完整快照即耗时 >=1.5s 且首扫未见新卡/故障/歧义，仅最多追加 1 次有界完整观测。
+FLOW_SUBMIT_POST_BIND_WAIT_S = 3.0
+FLOW_SUBMIT_SLOW_BIND_MIN_SNAP_S = 1.5
+FLOW_SUBMIT_SLOW_BIND_MAX_EXTRA_POLLS = 1
+FLOW_SUBMIT_SLOW_BIND_MAX_WAIT_S = 12.0
 CAPABILITY_HINT_FIRST_FRAME_UNAVAILABLE = "first_frame_slot_unavailable"
 
 _SETTINGS_TRIGGER_DURATION_RE = re.compile(r"(?<!\d)(\d{1,2})\s*(?:秒|s)\b", re.IGNORECASE)
@@ -5761,6 +5766,26 @@ def _detect_post_click_page_failure(
     return _classify_failure_code(new_texts, exclude_unreachable_banner=True)
 
 
+def _has_post_click_bind_ambiguity(snap: Mapping[str, Any], meta_record: Mapping[str, Any]) -> bool:
+    """判断点击后快照是否存在多张新卡或同前缀冲突歧义，存在歧义时禁止追加慢页补扫。"""
+    before = meta_record.get("pre_click_card_ids")
+    if not isinstance(before, list) or not all(
+        isinstance(cid, str) and OPAQUE_ID_RE.fullmatch(cid) for cid in before
+    ):
+        return False
+    pre_ids = set(before)
+    cards = [c for c in snap.get("cards", []) if isinstance(c, Mapping) and isinstance(c.get("card_id"), str)]
+    expected = meta_record.get("expected_tile_id")
+    if expected and meta_record.get("project_id") and any(c.get("is_grid_tile") for c in cards):
+        prefix = expected[:-1]
+        if any(cid.startswith(prefix) for cid in pre_ids):
+            return True
+        matches = [c for c in cards if c.get("is_grid_tile") and c["card_id"].startswith(prefix)]
+        return len(matches) > 1 or (len(matches) == 1 and matches[0]["card_id"] != expected)
+    new_cards = [c for c in cards if OPAQUE_ID_RE.fullmatch(c["card_id"]) and c["card_id"] not in pre_ids]
+    return len(new_cards) > 1
+
+
 def inspect_card_status(
     card: Mapping[str, Any],
     all_controls: list[Mapping[str, Any]],
@@ -7509,10 +7534,10 @@ class OfficialFlowUiDriver:
         return data
 
     @contextlib.contextmanager
-    def _quote_snapshot_scope(self, *, enabled: bool, channel: str):
+    def _quote_snapshot_scope(self, *, enabled: bool, channel: str, emit_summary: bool = True):
         prev_skip = self._quote_skip_grid_tiles
         prev_diag = self._quote_diag
-        started = time.monotonic()
+        started = time.monotonic() if emit_summary else time.perf_counter()
         diag: dict[str, int] = {
             "quote_snaps": 0,
             "full_snaps": 0,
@@ -7525,17 +7550,18 @@ class OfficialFlowUiDriver:
         try:
             yield diag
         finally:
-            elapsed_ms = int(round((time.monotonic() - started) * 1000.0))
-            _emit_stage_diag(
-                "quote_summary",
-                channel=channel,
-                quote_snaps=diag["quote_snaps"],
-                full_snaps=diag["full_snaps"],
-                fallbacks=diag["fallbacks"],
-                skipped_tiles=diag["skipped_tiles"],
-                walk_nodes=diag["walk_nodes"],
-                duration_ms=elapsed_ms,
-            )
+            if emit_summary:
+                elapsed_ms = int(round((time.monotonic() - started) * 1000.0))
+                _emit_stage_diag(
+                    "quote_summary",
+                    channel=channel,
+                    quote_snaps=diag["quote_snaps"],
+                    full_snaps=diag["full_snaps"],
+                    fallbacks=diag["fallbacks"],
+                    skipped_tiles=diag["skipped_tiles"],
+                    walk_nodes=diag["walk_nodes"],
+                    duration_ms=elapsed_ms,
+                )
             self._quote_skip_grid_tiles = prev_skip
             self._quote_diag = prev_diag
 
@@ -8246,6 +8272,17 @@ class OfficialFlowUiDriver:
             )
 
         acct_btn = _find_acct_btn(snap)
+        if (
+            acct_btn is None
+            and not_submitted
+            and snap.get("snapshot_mode") == "quote"
+            and int(snap.get("skipped_grid_tiles") or 0) > 0
+        ):
+            snap = self._snapshot_full(not_submitted=True, reason="missing_account_button")
+            direct_bal = _extract_observed_balance(snap)
+            if direct_bal is not None:
+                return direct_bal, snap
+            acct_btn = _find_acct_btn(snap)
         if acct_btn is None and not (refresh_before_click and _is_flow_music_snap(snap)):
             return None, snap
         if refresh_before_click:
@@ -9284,7 +9321,11 @@ class OfficialFlowUiDriver:
                 if _is_settings_popover_open(cur_snap) or time.monotonic() >= deadline:
                     break
             if not _is_settings_popover_open(cur_snap):
-                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                if cur_snap.get("snapshot_mode") == "quote" and int(cur_snap.get("skipped_grid_tiles") or 0) > 0:
+                    cur_snap = self._snapshot_full(not_submitted=True, reason="missing_settings_popover")
+                    check_auth_and_region_gates(cur_snap, not_submitted=True)
+                if not _is_settings_popover_open(cur_snap):
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
             return cur_snap
 
         is_popover = _is_settings_popover_open(snap)
@@ -9390,13 +9431,15 @@ class OfficialFlowUiDriver:
                     aspect_low = aspect.strip().lower()
                     cur_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
                     has_aspect_group = any(
-                        c.get("role") in ("radio button", "toggle button")
+                        not c.get("in_grid")
+                        and c.get("role") in ("radio button", "toggle button")
                         and str(c.get("name", "")).strip() in ("16:9", "9:16")
                         for c in cur_controls
                     )
                     snap, matched_aspect = self._click_radio_and_wait_checked(
                         snap,
-                        lambda c: c.get("role") in ("radio button", "toggle button")
+                        lambda c: not c.get("in_grid")
+                        and c.get("role") in ("radio button", "toggle button")
                         and "enabled" in c.get("states", [])
                         and str(c.get("name", "")).strip().lower() == aspect_low,
                     )
@@ -9409,7 +9452,8 @@ class OfficialFlowUiDriver:
                     res_low = res_val.strip().lower()
                     cur_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
                     has_res_group = any(
-                        c.get("role") in ("radio button", "toggle button")
+                        not c.get("in_grid")
+                        and c.get("role") in ("radio button", "toggle button")
                         and any(
                             str(c.get("name", "")).strip().lower() == r
                             or str(c.get("name", "")).strip().lower().startswith(f"{r} ")
@@ -9419,7 +9463,8 @@ class OfficialFlowUiDriver:
                     )
                     snap, matched_res = self._click_radio_and_wait_checked(
                         snap,
-                        lambda c: c.get("role") in ("radio button", "toggle button")
+                        lambda c: not c.get("in_grid")
+                        and c.get("role") in ("radio button", "toggle button")
                         and "enabled" in c.get("states", [])
                         and (
                             str(c.get("name", "")).strip().lower() == res_low
@@ -9433,13 +9478,14 @@ class OfficialFlowUiDriver:
             # 输出份数：仅在 radio/toggle 上精确匹配 ^x([1-8])$，绝不命中「设置触发器」摘要
             cur_controls = [c for c in snap.get("controls", []) if isinstance(c, Mapping)]
             has_x_group = any(
-                c.get("role") in ("radio button", "toggle button")
+                not c.get("in_grid")
+                and c.get("role") in ("radio button", "toggle button")
                 and _EXACT_OUTPUT_X_RE.match(str(c.get("name", "")).strip()) is not None
                 for c in cur_controls
             )
             if has_x_group:
                 def _match_output_x(ctrl: Mapping[str, Any]) -> bool:
-                    if ctrl.get("role") not in ("radio button", "toggle button") or "enabled" not in ctrl.get("states", []):
+                    if ctrl.get("in_grid") or ctrl.get("role") not in ("radio button", "toggle button") or "enabled" not in ctrl.get("states", []):
                         return False
                     m = _EXACT_OUTPUT_X_RE.match(str(ctrl.get("name", "")).strip())
                     return m is not None and int(m.group(1)) == output_count
@@ -10374,60 +10420,78 @@ class OfficialFlowUiDriver:
     ) -> dict[str, Any]:
         """复用空白输入框的 `require_blank` 聚焦、bbox 点击与刷新防漂移校验。"""
         cur_snap: Mapping[str, Any] = snap
-        for attempt in range(3):
-            check_auth_and_region_gates(cur_snap, not_submitted=True)
-            entry = resolve_entry(cur_snap)
-            if not _is_editable_entry_verified_blank(entry) or _has_non_empty_user_draft(
-                cur_snap, allow_music_title=allow_music_title
-            ):
-                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-            expected_name = str(entry.get("name", "")).strip()
-            focus_extra: tuple[str, ...] = ("--skip-grid-tiles",) if entry.get("snapshot_mode") == "quote" else ()
-            focus_res = self._run_atspi(
-                "act", str(int(entry["index"])), "focus", "require_blank", *focus_extra, not_submitted=True
-            )
-            if focus_res.get("has_draft") is True or focus_res.get("reason") == "DRAFT_NOT_EMPTY":
-                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-            if focus_res.get("reason") == "ROLE_MISMATCH" or (
-                "name" in focus_res and str(focus_res.get("name", "")).strip() != expected_name
-            ):
-                if attempt < 2:
-                    cur_snap = self._snapshot(not_submitted=True)
-                    continue
-                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-            bbox = focus_res.get("bbox") if isinstance(focus_res.get("bbox"), list) else entry.get("bbox")
-            valid_bbox = _valid_bbox(bbox)
-            if not focus_res.get("focused", False) and not valid_bbox:
-                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-            if valid_bbox:
-                self._click_bbox(bbox, not_submitted=True)
-            refreshed = self._snapshot(not_submitted=True)
-            check_auth_and_region_gates(refreshed, not_submitted=True)
-            refreshed_entry = resolve_entry(refreshed)
-            if not _is_editable_entry_verified_blank(refreshed_entry) or _has_non_empty_user_draft(
-                refreshed, allow_music_title=allow_music_title
-            ):
-                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-            if int(refreshed_entry["index"]) != int(entry["index"]) or str(refreshed_entry.get("name", "")).strip() != expected_name:
-                if attempt < 2:
-                    cur_snap = refreshed
-                    continue
-                raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-            if require_focus_check:
-                other_focused = any(
-                    isinstance(c, Mapping)
-                    and int(c.get("index", -1)) != int(refreshed_entry["index"])
-                    and "focused" in c.get("states", [])
-                    for c in refreshed.get("controls", [])
-                )
-                if other_focused or (
-                    not focus_res.get("focused", False) and "focused" not in set(refreshed_entry.get("states", []))
+        prev_skip = self._quote_skip_grid_tiles
+        try:
+            for attempt in range(3):
+                check_auth_and_region_gates(cur_snap, not_submitted=True)
+                try:
+                    entry = resolve_entry(cur_snap)
+                except UiDriverError as entry_err:
+                    if (
+                        entry_err.code == "CAPABILITY_UNAVAILABLE"
+                        and cur_snap.get("snapshot_mode") == "quote"
+                        and int(cur_snap.get("skipped_grid_tiles") or 0) > 0
+                    ):
+                        cur_snap = self._snapshot_full(not_submitted=True, reason="missing_prompt_entry")
+                        # 本次聚焦已回退全量：后续刷新复核须保持同一全量索引空间，避免重回轻量态造成缺控件或索引失配。
+                        self._quote_skip_grid_tiles = False
+                        check_auth_and_region_gates(cur_snap, not_submitted=True)
+                        entry = resolve_entry(cur_snap)
+                    else:
+                        raise
+                if not _is_editable_entry_verified_blank(entry) or _has_non_empty_user_draft(
+                    cur_snap, allow_music_title=allow_music_title
                 ):
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                expected_name = str(entry.get("name", "")).strip()
+                focus_extra: tuple[str, ...] = ("--skip-grid-tiles",) if entry.get("snapshot_mode") == "quote" else ()
+                focus_res = self._run_atspi(
+                    "act", str(int(entry["index"])), "focus", "require_blank", *focus_extra, not_submitted=True
+                )
+                if focus_res.get("has_draft") is True or focus_res.get("reason") == "DRAFT_NOT_EMPTY":
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                if focus_res.get("reason") == "ROLE_MISMATCH" or (
+                    "name" in focus_res and str(focus_res.get("name", "")).strip() != expected_name
+                ):
+                    if attempt < 2:
+                        cur_snap = self._snapshot(not_submitted=True)
+                        continue
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                bbox = focus_res.get("bbox") if isinstance(focus_res.get("bbox"), list) else entry.get("bbox")
+                valid_bbox = _valid_bbox(bbox)
+                if not focus_res.get("focused", False) and not valid_bbox:
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                if valid_bbox:
+                    self._click_bbox(bbox, not_submitted=True)
+                refreshed = self._snapshot(not_submitted=True)
+                check_auth_and_region_gates(refreshed, not_submitted=True)
+                refreshed_entry = resolve_entry(refreshed)
+                if not _is_editable_entry_verified_blank(refreshed_entry) or _has_non_empty_user_draft(
+                    refreshed, allow_music_title=allow_music_title
+                ):
+                    raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                if int(refreshed_entry["index"]) != int(entry["index"]) or str(refreshed_entry.get("name", "")).strip() != expected_name:
                     if attempt < 2:
                         cur_snap = refreshed
                         continue
                     raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
-            return refreshed
+                if require_focus_check:
+                    other_focused = any(
+                        isinstance(c, Mapping)
+                        and int(c.get("index", -1)) != int(refreshed_entry["index"])
+                        and "focused" in c.get("states", [])
+                        for c in refreshed.get("controls", [])
+                    )
+                    if other_focused or (
+                        not focus_res.get("focused", False) and "focused" not in set(refreshed_entry.get("states", []))
+                    ):
+                        if attempt < 2:
+                            cur_snap = refreshed
+                            continue
+                        raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+                return refreshed
+        finally:
+            self._quote_skip_grid_tiles = prev_skip
         raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
 
     def _verify_entered_prompt_matches(
@@ -10529,6 +10593,8 @@ class OfficialFlowUiDriver:
         self._focus_blank_entry(snap, entry_resolver, allow_music_title=allow_music_title)
         self._paste_text(prompt, not_submitted=True)
         time.sleep(0.15)
+        # 填词完成后强制切回全量快照，确保后续点击前基线（全部历史卡片与提示框）与点击后认领绝不跳过网格。
+        self._quote_skip_grid_tiles = False
         post_paste = self._snapshot(not_submitted=True)
         check_auth_and_region_gates(post_paste, not_submitted=True)
         return post_paste
@@ -13778,6 +13844,76 @@ class OfficialFlowUiDriver:
         elif req.source_video_path is not None:
             raise UiDriverError("INVALID_INPUT", not_submitted=True)
 
+        pure_text_fast_path = (
+            req.channel == "flow_video"
+            and image_inputs is None
+            and video_mode is None
+            and source_video_sha256 is None
+            and not req.image_paths
+            and req.source_video_path is None
+        )
+        submit_started = time.perf_counter()
+        submit_metrics: dict[str, Any] = {
+            "fast_path": pure_text_fast_path,
+            "setup_ms": None,
+            "pre_click_ms": None,
+            "post_bind_ms": None,
+            "post_bind_polls": 0,
+            "post_bind_extra_polls": 0,
+            "bound": False,
+            "flow_stage": None,
+            "result_state": None,
+        }
+        # 先保持全量完成导航与完整旧卡冲突检查，再在纯文本早期设参阶段开启前台剪枝（不新加轮次、不盲清空草稿）。
+        with self._quote_snapshot_scope(enabled=False, channel=req.channel, emit_summary=False) as submit_diag:
+            try:
+                res = self._submit_validated_browser_phase(
+                    req=req,
+                    image_inputs=image_inputs,
+                    video_mode=video_mode,
+                    source_video_sha256=source_video_sha256,
+                    source_duration_ms=source_duration_ms,
+                    pure_text_fast_path=pure_text_fast_path,
+                    submit_started=submit_started,
+                    submit_metrics=submit_metrics,
+                )
+                submit_metrics["result_state"] = res.state
+                submit_metrics["bound"] = bool(res.task_id)
+                submit_metrics["flow_stage"] = res.flow_video_stage
+                return res
+            finally:
+                _emit_stage_diag(
+                    "submit_summary",
+                    channel=req.channel,
+                    fast_path=submit_metrics["fast_path"],
+                    quote_snaps=submit_diag["quote_snaps"],
+                    full_snaps=submit_diag["full_snaps"],
+                    fallbacks=submit_diag["fallbacks"],
+                    skipped_tiles=submit_diag["skipped_tiles"],
+                    walk_nodes=submit_diag["walk_nodes"],
+                    setup_ms=submit_metrics["setup_ms"],
+                    pre_click_ms=submit_metrics["pre_click_ms"],
+                    post_bind_ms=submit_metrics["post_bind_ms"],
+                    post_bind_polls=submit_metrics["post_bind_polls"],
+                    post_bind_extra_polls=submit_metrics["post_bind_extra_polls"],
+                    bound=submit_metrics["bound"],
+                    flow_stage=submit_metrics["flow_stage"],
+                    result_state=submit_metrics["result_state"],
+                    duration_ms=int(round((time.perf_counter() - submit_started) * 1000.0)),
+                )
+
+    def _submit_validated_browser_phase(
+        self,
+        *,
+        req: UiSubmitRequest,
+        image_inputs: list[dict[str, str]] | None,
+        video_mode: str | None,
+        source_video_sha256: str | None,
+        source_duration_ms: int | None,
+        pure_text_fast_path: bool,
+        submit_started: float,
+        submit_metrics: dict[str, Any],
+    ) -> UiTaskResult:
         snap = self._navigate_to_channel(
             req.channel,
             preserve_if_same_origin=True,
@@ -13918,6 +14054,8 @@ class OfficialFlowUiDriver:
         # --- 分支 B：纯文本 / 带实名槽位图片（1-3 参考图或首帧/首尾帧）视频 & 音乐 ---
         if expected_tile_id and _project_route(snap):
             _checked_pre_click_card_ids(snap, expected_tile_id, req.prompt)
+        if pure_text_fast_path:
+            self._quote_skip_grid_tiles = True
 
         attached_image_evidence: list[dict[str, Any]] = []
         if req.channel == "flow_video" and image_inputs is not None:
@@ -13951,12 +14089,29 @@ class OfficialFlowUiDriver:
         enter_kwargs = {"allow_music_title": music_title} if music_title else {}
         if is_popover:
             try:
-                live_quote = extract_verifiable_quote(
-                    snap,
-                    channel=req.channel,
-                    model_id=req.model_id,
-                    verified_model_label=verified_model_label,
-                )
+                try:
+                    live_quote = extract_verifiable_quote(
+                        snap,
+                        channel=req.channel,
+                        model_id=req.model_id,
+                        verified_model_label=verified_model_label,
+                    )
+                except UiDriverError as quote_err:
+                    if (
+                        quote_err.code == "QUOTE_UNAVAILABLE"
+                        and snap.get("snapshot_mode") == "quote"
+                        and int(snap.get("skipped_grid_tiles") or 0) > 0
+                    ):
+                        full_snap = self._snapshot_full(not_submitted=True, reason="quote_unavailable")
+                        live_quote = extract_verifiable_quote(
+                            full_snap,
+                            channel=req.channel,
+                            model_id=req.model_id,
+                            verified_model_label=verified_model_label,
+                        )
+                        snap = full_snap
+                    else:
+                        raise
             finally:
                 snap = self._close_settings_popover(snap, not_submitted=True)
             live_credits = live_quote["credits"]
@@ -13981,14 +14136,18 @@ class OfficialFlowUiDriver:
                     self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
                 elif _inspect_composer_media_slots(snap)["prompt_box_asset_chips"]:
                     raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            submit_metrics["setup_ms"] = int(round((time.perf_counter() - submit_started) * 1000.0))
             snap = self._enter_prompt(snap, req.prompt, **enter_kwargs)
+            self._quote_skip_grid_tiles = False
         else:
             if req.channel == "flow_video":
                 if image_inputs is not None:
                     self._verify_attached_images_ready(snap, image_inputs, expected_evidence=attached_image_evidence)
                 elif _inspect_composer_media_slots(snap)["prompt_box_asset_chips"]:
                     raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=True)
+            submit_metrics["setup_ms"] = int(round((time.perf_counter() - submit_started) * 1000.0))
             snap = self._enter_prompt(snap, req.prompt, **enter_kwargs)
+            self._quote_skip_grid_tiles = False
             live_quote = extract_verifiable_quote(
                 snap,
                 channel=req.channel,
@@ -14012,6 +14171,11 @@ class OfficialFlowUiDriver:
                 obs_before, snap = self._read_balance_from_account_panel(snap, not_submitted=True)
             if live_credits is not None and obs_before is not None and obs_before < live_credits:
                 raise UiDriverError("INSUFFICIENT_CREDITS", not_submitted=True)
+
+        # 点击前基线强制为完整快照（含全部历史卡片与提示框控件索引），严禁沿用任何轻量快照。
+        if snap.get("snapshot_mode") == "quote":
+            snap = self._snapshot_full(not_submitted=True, reason="pre_click_baseline")
+        pre_click_started = time.perf_counter()
 
         # 点击生成前最终复核已挂图片槽位与文件对应证据，防止切换设置或填词导致附件丢失/替换/混入。
         if req.channel == "flow_video" and image_inputs is not None:
@@ -14106,6 +14270,7 @@ class OfficialFlowUiDriver:
         if project and project[1] is None:
             meta_record["project_id"] = project[0]
         check_auth_and_region_gates(snap, not_submitted=True)
+        submit_metrics["pre_click_ms"] = int(round((time.perf_counter() - pre_click_started) * 1000.0))
         # 点击前先持久化尝试状态：一旦发出点击，任何异常都绝不再返回 not_submitted=True
         self._save_attempt_meta(req.attempt_id, meta_record)
         self._click_control(gen_btn, not_submitted=False, submitting=True)
@@ -14114,13 +14279,41 @@ class OfficialFlowUiDriver:
         target_card: Mapping[str, Any] | None = None
         post_snap: dict[str, Any] | None = None
         observed_page_fail: str | None = None
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
+        post_wall_started = time.perf_counter()
+        post_started = time.monotonic()
+        base_deadline = post_started + FLOW_SUBMIT_POST_BIND_WAIT_S
+        max_deadline = post_started + FLOW_SUBMIT_SLOW_BIND_MAX_WAIT_S
+        post_polls = 0
+        extra_polls = 0
+        last_snap_elapsed = 0.0
+        ambiguous_observed = False
+        project_drift_observed = False
+        now = post_started
+        while True:
+            if post_polls > 0 and now >= base_deadline:
+                can_extra_poll = (
+                    req.channel == "flow_video"
+                    and post_polls == 1
+                    and extra_polls < FLOW_SUBMIT_SLOW_BIND_MAX_EXTRA_POLLS
+                    and last_snap_elapsed >= FLOW_SUBMIT_SLOW_BIND_MIN_SNAP_S
+                    and not ambiguous_observed
+                    and not project_drift_observed
+                    and now < max_deadline
+                )
+                if not can_extra_poll:
+                    break
+                extra_polls += 1
             time.sleep(0.3)
+            # 仅统计 _snapshot 本身的真实单调耗时，排除 sleep、进程调度与上一轮处理时间。
+            snap_started = time.monotonic()
             post_snap = self._snapshot(not_submitted=False)
+            now = time.monotonic()
+            last_snap_elapsed = max(0.0, now - snap_started)
+            post_polls += 1
             if req.channel == "flow_video":
                 post_project = _project_route(post_snap)
                 if meta_record.get("project_id") and post_project != (meta_record["project_id"], None):
+                    project_drift_observed = True
                     continue
                 if post_project and not meta_record.get("project_id"):
                     meta_record["project_id"] = post_project[0]
@@ -14138,6 +14331,12 @@ class OfficialFlowUiDriver:
             if page_fail is not None:
                 observed_page_fail = page_fail
                 break
+            if _has_post_click_bind_ambiguity(post_snap, meta_record):
+                ambiguous_observed = True
+                break
+        submit_metrics["post_bind_polls"] = post_polls
+        submit_metrics["post_bind_extra_polls"] = extra_polls
+        submit_metrics["post_bind_ms"] = int(round((time.perf_counter() - post_wall_started) * 1000.0))
 
         if post_snap is None:
             return UiTaskResult(

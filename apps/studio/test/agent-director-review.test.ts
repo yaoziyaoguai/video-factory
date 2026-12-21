@@ -322,6 +322,25 @@ test("1. 自然审片/比较/返修与整片授权意图门控：正例、区间
     assert.equal(isTranscriptInspectionAuthorized(allowedTranscript).allowed, true, `应放行明确转写审稿授权: ${allowedTranscript}`);
   }
   assert.equal(isWatchOnlyInstruction("只看 12 秒到 18 秒，别修"), true);
+  for (const politeWatchOnly of [
+    "先只帮我看看原片，别生成。",
+    "只帮我看一眼原片",
+    "仅帮我们检查一下原片",
+    "只替我核对一下第 3 到 6 秒",
+    "只看一眼原片",
+  ]) {
+    assert.equal(isWatchOnlyInstruction(politeWatchOnly), true, `受限礼貌修饰只看句应判只看: ${politeWatchOnly}`);
+  }
+  for (const notWatchOnly of [
+    "只要帮我看看没问题就剪成成片",
+    "只用现有素材剪成成片，别生成新素材",
+    "写一版脚本，只给我看",
+    "不仅帮我检查原片，还要直接修掉第 2 镜",
+    "同事说“先只帮我看看原片，别生成。”，你直接帮我剪成成片",
+    "只保留旧原声和第 2 镜锁点，不要加背景音乐，直接剪成成片",
+  ]) {
+    assert.equal(isWatchOnlyInstruction(notWatchOnly), false, `非只看正反例不得误判为只看: ${notWatchOnly}`);
+  }
   assert.equal(hasExplicitFlowEditInstruction("只看 12 秒到 18 秒，别修"), false);
   assert.equal(assessMediaReadIntent("看下 12 到 18 秒，先给我方案确认后再修", "video").confirmFirst, true);
   assert.equal(hasExplicitFlowEditInstruction("看下 12 到 18 秒，先给我方案确认后再修"), false);
@@ -1237,65 +1256,67 @@ test("4. 只看/先确认拦截、独立局部返修、Flow patch/direct 权限�
     ]);
     assert.equal(captured?.isError, true, `${blockedText} 应拦截 edit_video patch`);
   }
-  let watchRenderBlocked: CapturedToolResult | undefined;
-  let watchPrepareBlocked: CapturedToolResult | undefined;
-  await sendTurn(runtime, conversationId, "只看 3 到 6 秒，别改也别渲染", [
-    fauxAssistantMessage([
-      fauxToolCall("render_project", asJsonArgs({
-        workId: seeded.workId,
-        title: "禁止的渲染",
-        purpose: "draft",
-        scope: "尝试渲染",
-        inputSources: [],
-        reviewInputs: [],
-        outputTarget: finalVideoTarget(seeded.workId),
-        finalOutput: { operationId: "op_r", outputSlot: "v1" },
-        operations: [{
-          operationId: "op_r",
-          outputSlot: "v1",
-          kind: "render",
-          model: null,
-          inputs: [{ kind: "blob", blobId: uploadVideo.blobId, digest: uploadVideo.digest }],
-          parameters: {
-            assembly: "mixed_concat",
-            segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 3000, originalGain: 1 }],
-            segmentIds: ["seg-1"],
-          },
-        }],
-      })),
-    ]),
-    ctx => {
-      watchRenderBlocked = lastToolResult(ctx);
-      return fauxAssistantMessage([
-        fauxToolCall("prepare_production", asJsonArgs({
-          spec: {
-            workId: seeded.workId,
-            title: "只看时禁止的提案",
-            purpose: "draft",
-            scope: "尝试提案",
-            maxSpend: { currency: "CNY", amountMinor: 0 },
-            inputSources: [seeded.content],
-            reviewInputs: [],
-            finalOutput: { operationId: "op_w", outputSlot: "a1" },
-            operations: [{
-              operationId: "op_w",
-              outputSlot: "a1",
-              kind: "speech",
-              model: freeSpeechBinding,
-              inputs: [seeded.content],
-              parameters: { voiceId: "zh-CN-XiaoxiaoNeural", format: "wav" },
-            }],
-          },
+  for (const watchPrompt of ["只看 3 到 6 秒，别改也别渲染", "先只帮我看看原片，别生成。"]) {
+    let watchRenderBlocked: CapturedToolResult | undefined;
+    let watchPrepareBlocked: CapturedToolResult | undefined;
+    await sendTurn(runtime, conversationId, watchPrompt, [
+      fauxAssistantMessage([
+        fauxToolCall("render_project", asJsonArgs({
+          workId: seeded.workId,
+          title: "禁止的渲染",
+          purpose: "draft",
+          scope: "尝试渲染",
+          inputSources: [],
+          reviewInputs: [],
+          outputTarget: finalVideoTarget(seeded.workId),
+          finalOutput: { operationId: "op_r", outputSlot: "v1" },
+          operations: [{
+            operationId: "op_r",
+            outputSlot: "v1",
+            kind: "render",
+            model: null,
+            inputs: [{ kind: "blob", blobId: uploadVideo.blobId, digest: uploadVideo.digest }],
+            parameters: {
+              assembly: "mixed_concat",
+              segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 3000, originalGain: 1 }],
+              segmentIds: ["seg-1"],
+            },
+          }],
         })),
-      ]);
-    },
-    ctx => {
-      watchPrepareBlocked = lastToolResult(ctx);
-      return fauxAssistantMessage("只看模式不改不动。");
-    },
-  ]);
-  assert.equal(watchRenderBlocked?.isError, true, "只看指令必须拦截 render_project");
-  assert.equal(watchPrepareBlocked?.isError, true, "只看指令必须拦截 prepare_production");
+      ]),
+      ctx => {
+        watchRenderBlocked = lastToolResult(ctx);
+        return fauxAssistantMessage([
+          fauxToolCall("prepare_production", asJsonArgs({
+            spec: {
+              workId: seeded.workId,
+              title: "只看时禁止的提案",
+              purpose: "draft",
+              scope: "尝试提案",
+              maxSpend: { currency: "CNY", amountMinor: 0 },
+              inputSources: [seeded.content],
+              reviewInputs: [],
+              finalOutput: { operationId: "op_w", outputSlot: "a1" },
+              operations: [{
+                operationId: "op_w",
+                outputSlot: "a1",
+                kind: "speech",
+                model: freeSpeechBinding,
+                inputs: [seeded.content],
+                parameters: { voiceId: "zh-CN-XiaoxiaoNeural", format: "wav" },
+              }],
+            },
+          })),
+        ]);
+      },
+      ctx => {
+        watchPrepareBlocked = lastToolResult(ctx);
+        return fauxAssistantMessage("只看模式不改不动。");
+      },
+    ]);
+    assert.equal(watchRenderBlocked?.isError, true, `${watchPrompt} 必须拦截 render_project`);
+    assert.equal(watchPrepareBlocked?.isError, true, `${watchPrompt} 必须拦截 prepare_production`);
+  }
   assert.equal(runCount(), runsBeforeWatch, "只看/先确认不得产生任何本地渲染 run");
   assert.equal(proposalCount(), propsBeforeWatch, "只看不得产生任何制作提案");
 

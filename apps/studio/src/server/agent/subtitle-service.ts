@@ -60,7 +60,7 @@ import {
   type CutParameters,
   type SpeechTiming,
 } from "./subtitle-track.js";
-import { canonicalJson, newAgentId, type AgentClock } from "./util.js";
+import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js";
 import { validatorFor } from "./validate.js";
 
 type Scope = { ownerId: string; conversationId: string };
@@ -417,6 +417,26 @@ export function renderedCues(
   }).sort((a, b) => a.startMs - b.startMs);
   validateCues(cues, parameters.segments.reduce((sum, s) => sum + s.durationMs, 0));
   return { style: tracks[0]!.track.stylePreset, layout: parameters.subtitles.layout, cues };
+}
+
+/** 本地离线识音缓存版本；识音脚本解码或局部复查策略变更时统一递增，供所有识音缓存方共享。 */
+export const ASR_CACHE_VERSION = "words-vad-v7";
+
+/** 构建统一的本地识音缓存键（涵盖源摘要、音轨、模型/版本/语种配置、音频前导偏移与脚本版本）。 */
+export function asrCacheKey(
+  blobDigest: string,
+  audioLeadMs: number | undefined,
+  version = ASR_CACHE_VERSION,
+): string {
+  return digestOf([
+    blobDigest,
+    "a:0",
+    process.env.FRAME_ASR_MODEL_ID ?? "Systran/faster-whisper-base",
+    process.env.FRAME_ASR_MODEL_REVISION ?? "default",
+    process.env.FRAME_ASR_LANGUAGE ?? "auto",
+    audioLeadMs,
+    version,
+  ]);
 }
 
 export async function transcribeSource(file: string, signal?: AbortSignal, progress?: (ms: number) => void, audioLeadMs = 0): Promise<SpeechTiming> {

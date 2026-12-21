@@ -41,9 +41,9 @@ import { insertEvent, type EventHub } from "./event-log.js";
 import { probeRenderInputs, probeVideoFile, stereoWav } from "./media-probe.js";
 import type { ProductionService } from "./production-service.js";
 import { compileSelection, videoSource } from "./source-edit.js";
-import { registerSubtitle, scopedRevision, transcribeSource, validateSubtitleCommand } from "./subtitle-service.js";
+import { asrCacheKey, registerSubtitle, scopedRevision, transcribeSource, validateSubtitleCommand } from "./subtitle-service.js";
 import type { SpeechTiming } from "./subtitle-track.js";
-import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js";
+import { canonicalJson, newAgentId, type AgentClock } from "./util.js";
 
 type Scope = { ownerId: string; conversationId: string };
 type Suggest = Extract<ToolEditVideo, { action: "suggest" }>;
@@ -421,15 +421,7 @@ export class EditService {
           signal.throwIfAborted();
           if (!source.hasAudio || asrDegraded === "unavailable" || asrDegraded === "busy") continue;
           let timing: SpeechTiming | undefined;
-          const key = digestOf([
-            source.digest,
-            "a:0",
-            process.env.FRAME_ASR_MODEL_ID ?? "Systran/faster-whisper-base",
-            process.env.FRAME_ASR_MODEL_REVISION ?? "default",
-            process.env.FRAME_ASR_LANGUAGE ?? "auto",
-            audioLeadMs,
-            "words-vad-v6",
-          ]);
+          const key = asrCacheKey(source.digest, audioLeadMs);
           const cached = this.db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?")
             .pluck()
             .get(scope.ownerId, scope.conversationId, key) as string | undefined;
@@ -567,7 +559,7 @@ export class EditService {
         source.hasAudio = facts.hasAudio;
         source.durationMs = facts.videoDurationMs;
         if (!source.hasAudio) throw new AgentError("INVALID_INPUT", `第 ${slot + 1} 个视频没有声音轨，请改用实拍选段。`);
-        const key = digestOf([source.digest, "a:0", process.env.FRAME_ASR_MODEL_ID ?? "Systran/faster-whisper-base", process.env.FRAME_ASR_MODEL_REVISION ?? "default", process.env.FRAME_ASR_LANGUAGE ?? "auto", facts.audioLeadMs, "words-vad-v6"]);
+        const key = asrCacheKey(source.digest, facts.audioLeadMs);
         const cached = this.db.prepare("SELECT timing_json FROM edit_speech WHERE owner_id=? AND conversation_id=? AND key=?").pluck().get(scope.ownerId, scope.conversationId, key) as string | undefined;
         if (cached !== undefined) job.cacheHits++;
         const timing: SpeechTiming = cached === undefined ? await this.transcribe(file, signal, progress, facts.audioLeadMs) : JSON.parse(cached);

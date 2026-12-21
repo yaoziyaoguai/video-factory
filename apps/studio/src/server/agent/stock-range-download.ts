@@ -33,6 +33,31 @@ const DEFAULT_PROCESS_MAX_CONCURRENCY = 8;
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 const MIN_PUBLIC_MAX_AGE_SECONDS = 7 * 86_400;
 const MIN_IMMUTABLE_MAX_AGE_SECONDS = 86_400;
+const TRANSIENT_CHUNK_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ECONNABORTED",
+  "EAI_AGAIN",
+  "ERR_STREAM_PREMATURE_CLOSE",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+]);
+
+function isTransientChunkNetworkError(error: unknown): boolean {
+  if (error instanceof StockUnavailableError) return false;
+  let cur: unknown = error;
+  for (let depth = 0; depth < 4 && cur !== null && cur !== undefined; depth++) {
+    if (typeof cur !== "object") break;
+    const record = cur as { name?: unknown; code?: unknown; cause?: unknown };
+    if (record.name === "AbortError") return false;
+    if (typeof record.code === "string" && TRANSIENT_CHUNK_ERROR_CODES.has(record.code)) return true;
+    cur = record.cause;
+  }
+  return false;
+}
 
 export interface ParsedContentRange {
   start: number;
@@ -435,65 +460,74 @@ export async function downloadVideoWithRange(input: VideoRangeDownloadInput, sin
     const progress = createProgressReporter(input.onProgress);
     const inFlightPromises = new Set<Promise<unknown>>();
 
-    /** 读取单个小分片到有界 Buffer，完成后立即释放全局配额与连接；出错即刻取消所有兄弟连接。 */
+    /** 读取单个小分片到有界 Buffer，完成后立即释放全局配额与连接；仅强 ETag 遇到明确瞬态网络中断且未交付 sink 时按原范围最多恢复 1 次，其余错误即刻取消所有兄弟连接。 */
     const fetchChunkBuffer = (plan: ChunkPlan, chunkIdentity: RangeIdentity): Promise<Buffer> => {
       const p = (async (): Promise<Buffer> => {
-        let release: (() => void) | null = null;
-        let watchdog: ReturnType<typeof createIdleWatchdog> | null = null;
-        let res: OpenedMediaResponse | null = null;
-        try {
-          release = await limiter.acquire(controller.signal);
-          watchdog = createIdleWatchdog(controller.signal, idleTimeoutMs);
-          res = await openMediaResponse({
-            url: probeRes.resolvedUrl,
-            rules: input.rules,
-            fetchImpl: input.fetchImpl,
-            signal: watchdog.signal,
-            headers: rangeHeadersFor(plan.requestStart, plan.logicalEnd, chunkIdentity),
-            decompress: false,
-          });
-          const expectedWireBytes = validateChunkResponse(res, {
-            resolvedUrl: probeRes.resolvedUrl,
-            requestStart: plan.requestStart,
-            logicalEnd: plan.logicalEnd,
-            totalBytes,
-            identity: chunkIdentity,
-          });
-          const out = Buffer.allocUnsafe(expectedWireBytes);
-          let offset = 0;
-          for await (const raw of res.body!) {
-            watchdog.bump();
-            const piece = raw instanceof Uint8Array ? raw : Buffer.from(raw as string);
-            if (offset + piece.byteLength > expectedWireBytes) {
-              throw new StockUnavailableError("素材分段返回字节超出声明范围。");
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let release: (() => void) | null = null;
+          let watchdog: ReturnType<typeof createIdleWatchdog> | null = null;
+          let res: OpenedMediaResponse | null = null;
+          try {
+            release = await limiter.acquire(controller.signal);
+            watchdog = createIdleWatchdog(controller.signal, idleTimeoutMs);
+            res = await openMediaResponse({
+              url: probeRes.resolvedUrl,
+              rules: input.rules,
+              fetchImpl: input.fetchImpl,
+              signal: watchdog.signal,
+              headers: rangeHeadersFor(plan.requestStart, plan.logicalEnd, chunkIdentity),
+              decompress: false,
+            });
+            const expectedWireBytes = validateChunkResponse(res, {
+              resolvedUrl: probeRes.resolvedUrl,
+              requestStart: plan.requestStart,
+              logicalEnd: plan.logicalEnd,
+              totalBytes,
+              identity: chunkIdentity,
+            });
+            const out = Buffer.allocUnsafe(expectedWireBytes);
+            let offset = 0;
+            for await (const raw of res.body!) {
+              watchdog.bump();
+              const piece = raw instanceof Uint8Array ? raw : Buffer.from(raw as string);
+              if (offset + piece.byteLength > expectedWireBytes) {
+                throw new StockUnavailableError("素材分段返回字节超出声明范围。");
+              }
+              out.set(piece, offset);
+              offset += piece.byteLength;
             }
-            out.set(piece, offset);
-            offset += piece.byteLength;
+            if (watchdog.signal.aborted && !controller.signal.aborted) {
+              throw abortErrorOf(watchdog.signal);
+            }
+            if (controller.signal.aborted) {
+              throw primaryError ?? abortErrorOf(controller.signal);
+            }
+            if (offset !== expectedWireBytes) {
+              throw new StockUnavailableError("素材分段下载不完整，请稍后重试。");
+            }
+            return out;
+          } catch (error) {
+            const watchdogAborted = Boolean(watchdog?.signal.aborted && !controller.signal.aborted);
+            const cause = watchdogAborted ? abortErrorOf(watchdog!.signal) : error;
+            const canRetryOnce = attempt === 0
+              && chunkIdentity.kind === "etag"
+              && !watchdogAborted
+              && !controller.signal.aborted
+              && !input.signal?.aborted
+              && isTransientChunkNetworkError(cause);
+            if (canRetryOnce) continue;
+            const normalized = cause instanceof StockUnavailableError || input.signal?.aborted
+              ? cause
+              : new StockUnavailableError("素材分段下载暂时不可用，请稍后重试。");
+            failAll(normalized);
+            throw normalized;
+          } finally {
+            watchdog?.dispose();
+            discardMediaBody(res?.body);
+            release?.();
           }
-          if (watchdog.signal.aborted && !controller.signal.aborted) {
-            throw abortErrorOf(watchdog.signal);
-          }
-          if (controller.signal.aborted) {
-            throw primaryError ?? abortErrorOf(controller.signal);
-          }
-          if (offset !== expectedWireBytes) {
-            throw new StockUnavailableError("素材分段下载不完整，请稍后重试。");
-          }
-          return out;
-        } catch (error) {
-          const cause = watchdog?.signal.aborted && !controller.signal.aborted
-            ? abortErrorOf(watchdog.signal)
-            : error;
-          const normalized = cause instanceof StockUnavailableError || input.signal?.aborted
-            ? cause
-            : new StockUnavailableError("素材分段下载暂时不可用，请稍后重试。");
-          failAll(normalized);
-          throw normalized;
-        } finally {
-          watchdog?.dispose();
-          discardMediaBody(res?.body);
-          release?.();
         }
+        throw new StockUnavailableError("素材分段下载暂时不可用，请稍后重试。");
       })();
       // 落幕后移出在途集合，并避免兄弟分片早于顺序 await 报错时触发未处理拒绝告警；真实异常经 primaryError 与顺序 await 完整抛出。
       const cleanup = () => { inFlightPromises.delete(p); };

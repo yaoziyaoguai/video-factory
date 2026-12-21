@@ -35,7 +35,9 @@ import {
   evaluateDeliveryQcFrameVerification,
   inspectDecodedFinalCut,
   MAX_QC_INSPECT_FRAMES,
+  planDeliveryQcInspectTimes,
   resolveDeliveryQcConstraints,
+  type DeliveryQcReport,
   type DeliveryQcSpeechWord,
 } from "../src/server/agent/qc/delivery-qc.js";
 import {
@@ -1220,4 +1222,152 @@ test("偏心人物按真实 mouthRoi 取样不受中央与底部字幕干扰，�
   assert.equal(invalidRoiReport.lipSyncAudit?.status, "mouth_roi_missing");
   assert.equal(invalidRoiReport.lipSyncAudit?.canVerifyWithFrames, false);
   assert.ok(invalidRoiReport.actionableDefects.some(d => d.code === "lip_sync_risk" && d.evidence.includes("lip_sync_mouth_roi_invalid")));
+});
+
+test("W3 组合反例：口型发声/停顿对通过后绝不提前 return 绕过上次返修区与跨镜身份复查，超 6 帧上限分批补采且不宣称口型已认证", () => {
+  const constraints = {
+    visualFramesAllowed: true,
+    transcriptAllowed: false,
+    outboundRestricted: false,
+    explicitVisualReviewRequested: true,
+    explicitLipSyncRequested: true,
+    ambiguousVisualTime: false,
+    allowedFrameTimesMs: [],
+    allowedFrameRangesMs: [],
+    forbidsLocalCheck: false,
+    watchOnly: false,
+    confirmFirst: false,
+    preserveOriginalAudio: false,
+    lockedShotIndices: [],
+    lockedRangesMs: [],
+    lockedSegmentIds: [],
+    reason: "test",
+  };
+
+  const makeLipReport = (runId: string, segCount: 2 | 3, durationMs: number): DeliveryQcReport => {
+    const targets = Array.from({ length: segCount }, (_, i) => ({
+      segmentIndex: i,
+      startMs: i * 3000,
+      endMs: (i + 1) * 3000,
+      status: "applied" as const,
+      mouthRoi: CENTER_MOUTH_ROI,
+      voicedTimeMs: i * 3000 + 1100,
+      silentTimeMs: i * 3000 + 2400,
+      voicedWindows: [{ startMs: i * 3000 + 400, endMs: i * 3000 + 1800 }],
+      silentWindows: [{ startMs: i * 3000 + 1900, endMs: i * 3000 + 2900 }],
+      requiresSilentFrame: true,
+    }));
+    const lastShotStart = segCount * 3000;
+    return {
+      version: 1,
+      checkedAt: "2026-12-21T10:00:00.000Z",
+      runId,
+      durationMs,
+      defects: [{
+        code: "lip_sync_visual_review",
+        severity: "warning",
+        confidence: "low",
+        fixability: "visual_review_needed",
+        startMs: 0,
+        endMs: durationMs,
+        message: "需核查口型代表帧",
+        evidence: "authorized_lip_sync_visual_review",
+      }],
+      actionableDefects: [{
+        code: "lip_sync_visual_review",
+        severity: "warning",
+        confidence: "low",
+        fixability: "visual_review_needed",
+        startMs: 0,
+        endMs: durationMs,
+        message: "需核查口型代表帧",
+        evidence: "authorized_lip_sync_visual_review",
+      }],
+      blockedDefects: [],
+      defectSignature: "",
+      unverifiedChecks: [{ item: "audio_phoneme_audit", reason: "未听审音频，未做音素认证" }],
+      verificationBoundary: {
+        decodedLocally: true, framesSentToModel: false, inspectedFrameTimesMs: [],
+        audioAuditedByModel: false, lipSyncCertified: false, canClaimFullyVerified: false, note: "不承诺口型认证",
+      },
+      suggestedInspectTimesMs: targets.flatMap(t => [t.voicedTimeMs, t.silentTimeMs]).slice(0, MAX_QC_INSPECT_FRAMES),
+      identityReviewTargets: [
+        { shotIndex: 1, segmentId: "seg-1", startMs: 0, endMs: 3000, representativeTimeMs: 1500 },
+        { shotIndex: 2, segmentId: "seg-2", startMs: 3000, endMs: 6000, representativeTimeMs: 4500 },
+        { shotIndex: segCount + 1, segmentId: `seg-${segCount + 1}`, startMs: lastShotStart, endMs: durationMs, representativeTimeMs: Math.round((lastShotStart + durationMs) / 2), isLast: true },
+      ],
+      lipSyncAudit: {
+        active: true,
+        explicitlyRequested: true,
+        receiptPresent: true,
+        receiptAuthorized: true,
+        status: "ready_for_visual_review",
+        canVerifyWithFrames: true,
+        totalSegments: segCount,
+        appliedSegments: segCount,
+        fallbackRanges: [],
+        uncoveredRanges: [],
+        targets,
+        disclosureNote: "未做音素认证",
+      },
+      summary: "待口型与跨镜复核",
+    };
+  };
+
+  // (1) 口型 2 段发声+停顿全覆盖，但漏掉第 3 镜上次返修区 [7000,9000] -> 严禁提前 return verified=true
+  const report3Shot = makeLipReport("run-combo-3shot", 2, 9000);
+  const missPatched = evaluateDeliveryQcFrameVerification({
+    report: report3Shot,
+    currentRunId: "run-combo-3shot",
+    visualInspectedRunIds: ["run-combo-3shot"],
+    inspectedFrameTimesMs: [1100, 2400, 4000, 5300],
+    constraints,
+    priorPatchedDefectRanges: [{ startMs: 7000, endMs: 9000 }],
+  });
+  assert.equal(missPatched.verified, false, "口型通过不得提前 return 绕过上次返修区");
+  assert.equal(missPatched.reason, "patched_defect_frame_coverage_incomplete");
+  assert.deepEqual(missPatched.suggestedMissingTimesMs, [8000]);
+
+  // (2) 无上次返修区，但漏掉第 3 镜无对白镜的身份代表点 [6000,9000] -> 同样不得提前 return
+  const missIdentity = evaluateDeliveryQcFrameVerification({
+    report: report3Shot,
+    currentRunId: "run-combo-3shot",
+    visualInspectedRunIds: ["run-combo-3shot"],
+    inspectedFrameTimesMs: [1100, 2400, 4000, 5300],
+    constraints,
+  });
+  assert.equal(missIdentity.verified, false, "口型通过不得提前 return 绕过跨镜身份代表点");
+  assert.equal(missIdentity.reason, "identity_frame_coverage_incomplete");
+  assert.deepEqual(missIdentity.missingIdentityShots, [3]);
+  assert.deepEqual(missIdentity.suggestedMissingTimesMs, [7500]);
+
+  // (3) 补齐第 3 镜真帧 [8000] 后三者共同满足 -> verified=true，且绝不宣称口型已认证
+  const allJointOk = evaluateDeliveryQcFrameVerification({
+    report: report3Shot,
+    currentRunId: "run-combo-3shot",
+    visualInspectedRunIds: ["run-combo-3shot"],
+    inspectedFrameTimesMs: [1100, 2400, 4000, 5300, 8000],
+    constraints,
+    priorPatchedDefectRanges: [{ startMs: 7000, endMs: 9000 }],
+  });
+  assert.equal(allJointOk.verified, true, "口型发声/停顿对 + 上次返修区 + 跨镜身份共同满足后方可通过");
+  assert.equal(report3Shot.verificationBoundary.lipSyncCertified, false, "绝不可宣称口型已认证");
+
+  // (4) 超 6 帧总缺口（3 段口型 6 帧 + 第 4 镜返修 1 帧 = 7 帧）：首批严守 6 帧上限，补采仅建议第 7 帧
+  const report7Need = makeLipReport("run-combo-7need", 3, 12_000);
+  const firstBatch = planDeliveryQcInspectTimes({
+    report: report7Need,
+    constraints,
+    priorPatchedDefectRanges: [{ startMs: 9500, endMs: 11_500 }],
+  });
+  assert.equal(firstBatch.recommendedTimesMs.length, MAX_QC_INSPECT_FRAMES, "单次建议严守 6 帧上限不盲加");
+  assert.equal(firstBatch.uncoveredAfterBudget, true, "超 6 帧缺口须如实标 uncoveredAfterBudget");
+  const secondBatch = planDeliveryQcInspectTimes({
+    report: report7Need,
+    constraints,
+    priorPatchedDefectRanges: [{ startMs: 9500, endMs: 11_500 }],
+    alreadyInspectedTimesMs: firstBatch.recommendedTimesMs,
+  });
+  assert.deepEqual(secondBatch.recommendedTimesMs, [10_500], "补采规划仅给出尚未覆盖的第 7 帧");
+  assert.equal(secondBatch.uncoveredAfterBudget, false);
 });
