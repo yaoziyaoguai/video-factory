@@ -44,14 +44,31 @@ frame_backup_decode() {
   fi
 }
 frame_backup_write() {
-  local source=$1 directory=$2
+  local source=$1 directory=$2 compressor
+  local -a compress_cmd decompress_cmd
+  # 仅命令不存在时退回 gzip -1；已选中 pigz 后若运行期失败严禁吞错或回退。
+  if command -v pigz >/dev/null 2>&1; then
+    compressor=pigz
+    compress_cmd=(pigz -p 2 -1)
+    decompress_cmd=(pigz -dc -p 2)
+  else
+    command -v gzip >/dev/null 2>&1 || return 1
+    compressor=gzip
+    compress_cmd=(gzip -1)
+    decompress_cmd=(gzip -dc)
+  fi
   # 函数作为 if/|| 条件运行时 Bash 会忽略子壳内 set -e，显式 && 链保证任一步失败即中止清理且不发布。
   ( set -e -o pipefail; umask 077
     trap 'rm -f "$directory/$frame_archive_name.partial" "$directory/workspace-files.txt.partial"' EXIT
-    tar czf - -C "$source" . | frame_backup_encode > "$directory/$frame_archive_name.partial" \
+    local write_start=$SECONDS write_end verify_end
+    tar cf - -C "$source" . | "${compress_cmd[@]}" | frame_backup_encode > "$directory/$frame_archive_name.partial" \
       && chmod 600 "$directory/$frame_archive_name.partial" \
-      && frame_backup_decode "$directory/$frame_archive_name.partial" | tar tzf - > "$directory/workspace-files.txt.partial" \
+      && write_end=$SECONDS \
+      && frame_backup_decode "$directory/$frame_archive_name.partial" | "${decompress_cmd[@]}" | (tar tf - && cat >/dev/null) > "$directory/workspace-files.txt.partial" \
+      && verify_end=$SECONDS \
       && mv "$directory/workspace-files.txt.partial" "$directory/workspace-files.txt" \
-      && mv "$directory/$frame_archive_name.partial" "$directory/$frame_archive_name"
+      && mv "$directory/$frame_archive_name.partial" "$directory/$frame_archive_name" \
+      && printf 'Frame workspace backup timing: compressor=%s write=%ss readback=%ss total=%ss.\n' \
+        "$compressor" "$((write_end - write_start))" "$((verify_end - write_end))" "$((verify_end - write_start))" >&2
   )
 }
