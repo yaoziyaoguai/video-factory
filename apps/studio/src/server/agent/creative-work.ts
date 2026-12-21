@@ -173,7 +173,7 @@ export function verifyMessageContinueBindings(
   return [];
 }
 
-function sourceMatchesBound(bound: ContentSource, candidate: ContentSourceInput): boolean {
+export function sourceMatchesBound(bound: ContentSource, candidate: ContentSourceInput): boolean {
   if (bound.kind !== candidate.kind) return false;
   if (bound.kind === "artifact_revision" && candidate.kind === "artifact_revision") {
     return bound.artifactId === candidate.artifactId

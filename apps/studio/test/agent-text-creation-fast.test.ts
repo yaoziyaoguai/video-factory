@@ -9,6 +9,8 @@ import {
   fauxToolCall,
   getCurrentTools,
   getSystemMessageText,
+  validateToolArguments,
+  type JsonObject,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -16,23 +18,32 @@ import { Type } from "@earendil-works/pi-ai";
 import { getArtifactRow, insertRevision } from "../src/server/agent/artifact-store.js";
 import { nextSeq } from "../src/server/agent/conversation-store.js";
 import { CreativeRunner, CREATIVE_TOOL_NAMES } from "../src/server/agent/creative-runner.js";
-import { parseCreationState, recordWorkReviewConfirmation, requireWork, writeWorkState } from "../src/server/agent/creative-work.js";
+import { createWork, parseCreationState, recordWorkReviewConfirmation, requireWork, writeWorkState } from "../src/server/agent/creative-work.js";
 import type { AgentDatabase } from "../src/server/agent/db.js";
+import { AgentToolError } from "../src/server/agent/errors.js";
 import { savePexelsServiceSettings } from "../src/server/agent/free-service-settings.js";
+import { buildInstructionFacts } from "../src/server/agent/instruction-facts.js";
 import { assembleOfflineAgent, defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
 import {
   PiRuntimeHost,
   resolvePiExecutionDomain,
   type PiTurnDiagnosticHooks,
 } from "../src/server/agent/pi-runtime.js";
+import { buildAgentTools, buildTextDraftDeliveryTool, BusinessTools } from "../src/server/agent/pi-tools.js";
 import {
   assessPureTextRoute,
   DELIVER_TEXT_DRAFT_TOOL_NAME,
+  hasOmittedReviewGroupWorkId,
+  normalizeTextDraftDeliveryPlan,
   resolveTextCreationDomain,
   TEXT_CREATION_TOOLS,
+  type OmittedWorkIdBinding,
   type TextCreationDomain,
+  type TextCreationResolution,
+  type ToolDeliverTextDraft,
 } from "../src/server/agent/text-creation-domain.js";
 import type { ContentSource, MessageInput, Work } from "../src/shared/agent/generated/contracts.js";
+import type { RequestContext } from "../src/shared/agent/ports.js";
 
 const OWNER_ID = "local-owner";
 const NOW = "2026-12-21T12:00:00.000Z";
@@ -1028,6 +1039,525 @@ describe("S23 A：纯文字创作受限域 A/B 实测、无关改写、反例、
       assert.ok(busyCandidateTools.includes("start_work") && !busyCandidateTools.includes(DELIVER_TEXT_DRAFT_TOOL_NAME), "会话处于忙态时必须保守退回 normal 全能力");
     } finally {
       asm.database.prepare = origPrepare;
+    }
+  });
+
+  const makeOmittedTwoStoryboards = (
+    groupId: string,
+    itemId: string,
+    source: Extract<ContentSource, { kind: "artifact_revision" }>,
+    confirmationId: string,
+  ): ToolDeliverTextDraft => ({
+    items: [
+      { title: "分镜 1", kind: "script", text: "镜头 1（0-4s）：低角度特写雨滴拍打黑色车把与积水反光。" },
+      { title: "分镜 2", kind: "script", text: "镜头 2（4-8s）：侧跟拍骑行者迎着细雨穿过梧桐街角。" },
+    ],
+    reviewGroups: [{
+      group: { key: "grp_storyboard", title: "分镜审稿", nextIntent: null },
+      items: [
+        { itemIndex: 0, key: "sb_1", label: "分镜 1", role: "storyboard", required: true, purpose: "draft", inputSources: [source], reviewInputs: [{ groupId, itemId, source, confirmationId }] },
+        { itemIndex: 1, key: "sb_2", label: "分镜 2", role: "storyboard", required: true, purpose: "draft", inputSources: [source], reviewInputs: [{ groupId, itemId, source, confirmationId }] },
+      ],
+    }],
+  });
+
+  const createTurn1Work = async (asm: Awaited<ReturnType<typeof assembleOfflineAgent>>, title: string) => {
+    const convId = asm.service.createConversation(OWNER_ID, { commandId: `cmd-${randomUUID().slice(0, 8)}`, title }).conversation.id;
+    asm.faux!.setResponses([
+      () => fauxAssistantMessage([fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, {
+        newWorkTitle: title,
+        items: [{ title: "口播脚本", kind: "script", text: "两句雨天骑车口播。", narrationText: "两句雨天骑车口播。" }],
+        reviewGroups: [{ group: { key: "grp_script", title: "口播", nextIntent: "按这版脚本写两个分镜" }, items: [{ itemIndex: 0, key: "item_script", label: "口播脚本", role: "content" }] }],
+      })]),
+    ]);
+    await asm.service.sendMessage(OWNER_ID, convId, chatInput(ONLINE_BENCHMARK_TURN1));
+    await waitIdle(asm.database, convId);
+    const work = asm.service.snapshot(OWNER_ID, convId).works[0]!;
+    const group = work.reviewGroups[0]!;
+    const item = group.items[0]!;
+    return { convId, work, group, item, source: item.draft as Extract<ContentSource, { kind: "artifact_revision" }> };
+  };
+
+  test("省略 workId 契约与正规化边界：公共必填保留、逐组防跨组顶替与表驱动负例", () => {
+    const fakeTools = Object.create(BusinessTools.prototype) as BusinessTools;
+    const publicDeliver = buildAgentTools({ current: null }, fakeTools, { blobs: {} as never }).find(d => d.name === "deliver_artifacts")!;
+    const textTool = buildTextDraftDeliveryTool({ current: null }, {} as never, () => NOW);
+    const unitSrc: Extract<ContentSource, { kind: "artifact_revision" }> = {
+      kind: "artifact_revision", artifactId: "art_1", revisionId: "rev_1", digest: "a".repeat(64),
+    };
+    const unitBinding: OmittedWorkIdBinding = {
+      source: "text_continue_unique_approved_binding",
+      binding: { workId: "work_1", groupId: "grp_1", itemId: "item_1", confirmationId: "confirm_1", source: unitSrc },
+    };
+
+    // 公共 deliver_artifacts 依然必填 workId
+    assert.throws(
+      () => validateToolArguments(publicDeliver as never, {
+        type: "toolCall", id: "tc-pub", name: "deliver_artifacts",
+        arguments: {
+          items: [{ mode: "create", title: "分镜 1", kind: "script", content: { format: "markdown", text: "正文" } }],
+          reviewGroups: [{
+            group: { mode: "create", key: "g1", title: "分镜", nextIntent: null },
+            items: [{ item: { mode: "create", key: "i1", label: "分镜 1", role: "storyboard", required: true }, itemIndex: 0, inputSources: [unitSrc], reviewInputs: [{ groupId: "grp_1", itemId: "item_1", source: unitSrc, confirmationId: "confirm_1" }], purpose: "draft" }],
+          }],
+        },
+      }),
+      /workId/,
+    );
+
+    const validatedOmitted = validateToolArguments(textTool as never, {
+      type: "toolCall", id: "tc-omit", name: DELIVER_TEXT_DRAFT_TOOL_NAME,
+      arguments: makeOmittedTwoStoryboards("grp_1", "item_1", unitSrc, "confirm_1") as unknown as JsonObject,
+    }) as ToolDeliverTextDraft;
+    assert.equal(Object.prototype.hasOwnProperty.call(validatedOmitted.reviewGroups![0], "workId"), false);
+    assert.equal(hasOmittedReviewGroupWorkId(validatedOmitted), true);
+    assert.throws(() => normalizeTextDraftDeliveryPlan(validatedOmitted), /未提供 newWorkTitle 时，reviewGroups 必须提供既有 workId/);
+    assert.equal(normalizeTextDraftDeliveryPlan(validatedOmitted, unitBinding).reviewGroups?.[0]?.workId, "work_1");
+
+    // 显式空/空白/null/显式 undefined 键绝不回填；显式错误 workId 原样保留绝不静默覆盖
+    for (const badWorkId of ["", "   ", null, undefined] as unknown[]) {
+      const p = makeOmittedTwoStoryboards("grp_1", "item_1", unitSrc, "confirm_1");
+      (p.reviewGroups![0] as unknown as Record<string, unknown>).workId = badWorkId;
+      assert.equal(hasOmittedReviewGroupWorkId(p), false);
+      assert.throws(() => normalizeTextDraftDeliveryPlan(p, unitBinding), /reviewGroups 必须提供既有 workId/);
+    }
+    const explicitWrong = makeOmittedTwoStoryboards("grp_1", "item_1", unitSrc, "confirm_1");
+    explicitWrong.reviewGroups![0]!.workId = "work_wrong";
+    assert.equal(normalizeTextDraftDeliveryPlan(explicitWrong, unitBinding).reviewGroups?.[0]?.workId, "work_wrong");
+
+    // 表驱动负例：防跨组顶替、缺来源、缺确认、错凭据、旧修订、跨作品多组、空正文
+    const negativeCases: Array<{ name: string; build: () => ToolDeliverTextDraft; match: RegExp }> = [
+      {
+        name: "第2组省略workId借第1组inputSources顶替",
+        build: () => {
+          const p = makeOmittedTwoStoryboards("grp_1", "item_1", unitSrc, "confirm_1");
+          p.reviewGroups = [
+            { workId: "work_1", group: { key: "g1", title: "组1" }, items: [p.reviewGroups![0]!.items[0]!] },
+            { group: { key: "g2", title: "组2" }, items: [{ ...p.reviewGroups![0]!.items[1]!, inputSources: [] }] },
+          ];
+          return p;
+        },
+        match: /第 2 组.*inputSources/,
+      },
+      {
+        name: "第2组省略workId拿另一组reviewInputs顶替",
+        build: () => {
+          const p = makeOmittedTwoStoryboards("grp_1", "item_1", unitSrc, "confirm_1");
+          p.reviewGroups = [
+            { group: { key: "g1", title: "组1" }, items: [p.reviewGroups![0]!.items[0]!] },
+            {
+              group: { key: "g2", title: "组2" },
+              items: [{ ...p.reviewGroups![0]!.items[1]!, reviewInputs: [{ groupId: "grp_other", itemId: "item_other", source: unitSrc, confirmationId: "confirm_other" }] }],
+            },
+          ];
+          return p;
+        },
+        match: /第 2 组.*reviewInputs/,
+      },
+      {
+        name: "同组第2项缺inputSources",
+        build: () => {
+          const p = makeOmittedTwoStoryboards("grp_1", "item_1", unitSrc, "confirm_1");
+          delete p.reviewGroups![0]!.items[1]!.inputSources;
+          return p;
+        },
+        match: /inputSources/,
+      },
+      {
+        name: "错误confirmationId",
+        build: () => makeOmittedTwoStoryboards("grp_1", "item_1", unitSrc, "confirm_wrong"),
+        match: /reviewInputs/,
+      },
+      {
+        name: "旧修订来源",
+        build: () => makeOmittedTwoStoryboards("grp_1", "item_1", { ...unitSrc, revisionId: "rev_old" }, "confirm_1"),
+        match: /inputSources/,
+      },
+      {
+        name: "同批跨作品多组",
+        build: () => {
+          const p = makeOmittedTwoStoryboards("grp_1", "item_1", unitSrc, "confirm_1");
+          p.reviewGroups = [
+            { group: { key: "g1", title: "组1" }, items: [p.reviewGroups![0]!.items[0]!] },
+            { workId: "work_other", group: { key: "g2", title: "组2" }, items: [p.reviewGroups![0]!.items[1]!] },
+          ];
+          return p;
+        },
+        match: /跨目标歧义/,
+      },
+      {
+        name: "空正文绝不补正文",
+        build: () => {
+          const p = makeOmittedTwoStoryboards("grp_1", "item_1", unitSrc, "confirm_1");
+          p.items[0]!.text = "  ";
+          return p;
+        },
+        match: /正文不能为空/,
+      },
+    ];
+    for (const c of negativeCases) {
+      assert.throws(() => normalizeTextDraftDeliveryPlan(c.build(), unitBinding), c.match, `负例必须拒绝：${c.name}`);
+    }
+
+    // message_text 绑定精确匹配（复用 sourceMatchesBound，忽略 author 差异）
+    const msgBinding: OmittedWorkIdBinding = {
+      source: "text_continue_unique_approved_binding",
+      binding: { workId: "work_1", groupId: "grp_1", itemId: "item_1", confirmationId: "confirm_1", source: { kind: "message_text", messageId: "m1", author: "user", text: "原文" } },
+    };
+    assert.equal(normalizeTextDraftDeliveryPlan({
+      items: [{ title: "分镜", kind: "script", text: "正文" }],
+      reviewGroups: [{
+        group: { title: "分镜" },
+        items: [{ itemIndex: 0, label: "分镜", role: "storyboard", inputSources: [{ kind: "message_text", messageId: "m1", text: "原文" }], reviewInputs: [{ groupId: "grp_1", itemId: "item_1", source: { kind: "message_text", messageId: "m1", text: "原文" }, confirmationId: "confirm_1" }] }],
+      }],
+    }, msgBinding).reviewGroups?.[0]?.workId, "work_1");
+  });
+
+  test("真实 Pi 复现：一步「认可并继续」与手改 v2 两步继续漏 workId 一轮落库零额外模型", { timeout: 30_000 }, async (t: TestContext) => {
+    const root = await mkdtemp(path.join(tmpdir(), "frame-s23-omit-ok-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const asm = await assembleOfflineAgent({ dataDir: root, uiOrigin: "http://localhost:5173", media: {} });
+    t.after(() => asm.close());
+
+    // 一步「认可并继续」：inputSources 与 reviewInputs 已齐，仅漏 workId -> 1 轮落库 + 快收尾
+    const s1 = await createTurn1Work(asm, "雨天骑车小短片");
+    const turn2Calls: UpstreamCallMetrics[] = [];
+    asm.faux!.setResponses([
+      ctx => {
+        const m = measureUpstreamContext(ctx);
+        turn2Calls.push(m);
+        const confId = (((m.frameState?.works as Work[] | undefined) ?? [])[0]!).reviewGroups[0]!.items[0]!.confirmationId!;
+        return fauxAssistantMessage([fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, makeOmittedTwoStoryboards(s1.group.id, s1.item.id, s1.source, confId) as unknown as JsonObject)]);
+      },
+      () => fauxAssistantMessage("不应触发第二次模型往返"),
+    ]);
+    const sent = await asm.service.sendMessage(OWNER_ID, s1.convId, chatInput("认可「口播脚本」v1 这版脚本并继续制作。", {
+      reviewConfirmation: { workId: s1.work.id, groupId: s1.group.id, items: [{ itemId: s1.item.id, source: s1.source }], action: "approve_and_continue" },
+    }));
+    await waitIdle(asm.database, s1.convId);
+
+    assert.equal(turn2Calls.length, 1);
+    assert.deepEqual([...turn2Calls[0]!.activeToolNames].sort(), [...TEXT_CREATION_TOOLS.text_continue].sort());
+    const snap1 = asm.service.snapshot(OWNER_ID, s1.convId);
+    assert.equal(snap1.works.length, 1);
+    assert.equal(snap1.works[0]!.reviewGroups.length, 2);
+    const sbItems = snap1.works[0]!.reviewGroups[1]!.items;
+    assert.equal(sbItems.length, 2);
+    const realConfId = snap1.works[0]!.reviewGroups[0]!.items[0]!.confirmationId!;
+    for (const sb of sbItems) {
+      const sbSrc = sb.draft as Extract<ContentSource, { kind: "artifact_revision" }>;
+      const rev = asm.service.readRevision(OWNER_ID, sbSrc.artifactId, sbSrc.revisionId);
+      assert.equal(rev.creationBinding?.workId, s1.work.id);
+      assert.deepEqual(rev.creationBinding?.inputSources, [s1.source]);
+      assert.deepEqual(rev.creationBinding?.reviewInputs, [{ groupId: s1.group.id, itemId: s1.item.id, source: s1.source, confirmationId: realConfId }]);
+    }
+    assert.equal((asm.database.prepare("SELECT delivery_closed FROM requests WHERE id = ?").get(sent.receipt.requestId) as { delivery_closed: number }).delivery_closed, 1);
+    assert.match(snap1.messages.items.filter(m => m.role === "assistant")[0]!.text, /分镜 1.*v1.*分镜 2.*v1/);
+
+    // 手改 v2 后两步「用这版继续」：read_artifact + 漏 workId deliver_text_draft 共 2 轮快收尾
+    const s2 = await createTurn1Work(asm, "雨天手改v2");
+    const art2 = getArtifactRow(asm.database, OWNER_ID, s2.source.artifactId)!;
+    const rev2 = insertRevision(asm.database, "2026-12-21T12:05:00.000Z", art2, s2.source.revisionId, {
+      title: "口播脚本", kind: "script", content: { format: "markdown", text: "手改 v2 口播。", narrationText: "手改 v2 口播。" },
+    }, null, "delivered");
+    const s2v2: Extract<ContentSource, { kind: "artifact_revision" }> = { kind: "artifact_revision", artifactId: art2.id, revisionId: rev2.id, digest: rev2.digest };
+    const w2Row = requireWork(asm.database, OWNER_ID, s2.convId, s2.work.id);
+    const w2State = parseCreationState(w2Row);
+    w2State.groups[0]!.items[0]!.draft = s2v2;
+    writeWorkState(asm.database, "2026-12-21T12:05:01.000Z", w2Row, w2State);
+    await asm.service.sendMessage(OWNER_ID, s2.convId, chatInput("认可 v2", {
+      reviewConfirmation: { workId: s2.work.id, groupId: s2.group.id, items: [{ itemId: s2.item.id, source: s2v2 }], action: "approve" },
+    }));
+    let v2Rounds = 0;
+    asm.faux!.setResponses([
+      () => { v2Rounds += 1; return fauxAssistantMessage([fauxToolCall("read_artifact", { artifactId: s2v2.artifactId, revisionId: s2v2.revisionId })]); },
+      ctx => {
+        v2Rounds += 1;
+        const confId = (((measureUpstreamContext(ctx).frameState?.works as Work[] | undefined) ?? [])[0]!).reviewGroups[0]!.items[0]!.confirmationId!;
+        return fauxAssistantMessage([fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, makeOmittedTwoStoryboards(s2.group.id, s2.item.id, s2v2, confId) as unknown as JsonObject)]);
+      },
+      () => fauxAssistantMessage("不应触发第 3 轮"),
+    ]);
+    await asm.service.sendMessage(OWNER_ID, s2.convId, chatInput("已认可「口播脚本」v2 这版脚本，请继续制作。", {
+      reviewContext: { workId: s2.work.id, groupId: s2.group.id, intent: "continue", itemId: s2.item.id, source: s2v2 },
+    }));
+    await waitIdle(asm.database, s2.convId);
+    assert.equal(v2Rounds, 2);
+    assert.equal(asm.service.snapshot(OWNER_ID, s2.convId).works[0]!.reviewGroups[1]!.items.length, 2);
+  });
+
+  test("省略 workId 端到端负例：无绑定自然语言续作、显式错误/空/新建/缺来源、失败保护与插话暂停", { timeout: 30_000 }, async (t: TestContext) => {
+    const root = await mkdtemp(path.join(tmpdir(), "frame-s23-omit-e2e-neg-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const asm = await assembleOfflineAgent({ dataDir: root, uiOrigin: "http://localhost:5173", media: {} });
+    t.after(() => asm.close());
+
+    // 1) 无绑定自然语言 text_continue（分支 2，approvedBinding === null）漏 workId 必拒
+    const nl = await createTurn1Work(asm, "自然语言无绑定");
+    await asm.service.sendMessage(OWNER_ID, nl.convId, chatInput("认可这版口播", {
+      reviewConfirmation: { workId: nl.work.id, groupId: nl.group.id, items: [{ itemId: nl.item.id, source: nl.source }], action: "approve" },
+    }));
+    await waitIdle(asm.database, nl.convId);
+    const nlConfId = asm.service.snapshot(OWNER_ID, nl.convId).works[0]!.reviewGroups[0]!.items[0]!.confirmationId!;
+    let nlTools: string[] = [];
+    let nlErr = "";
+    asm.faux!.setResponses([
+      ctx => {
+        nlTools = getCurrentTools(ctx.messages).map(tool => tool.name);
+        return fauxAssistantMessage([fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, makeOmittedTwoStoryboards(nl.group.id, nl.item.id, nl.source, nlConfId) as unknown as JsonObject)]);
+      },
+      ctx => {
+        const tr = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+        assert.equal(tr.isError, true);
+        nlErr = tr.content.map(b => b.type === "text" ? b.text : "").join("");
+        return fauxAssistantMessage("无绑定续作需显式 workId。");
+      },
+    ]);
+    await asm.service.sendMessage(OWNER_ID, nl.convId, chatInput("请按已认可脚本写两个文字分镜放进作品里给我审稿，给完就停。只做文字，不要生成视频。"));
+    await waitIdle(asm.database, nl.convId);
+    assert.deepEqual([...nlTools].sort(), [...TEXT_CREATION_TOOLS.text_continue].sort(), "必须真实进入无绑定 text_continue 受限域");
+    assert.match(nlErr, /reviewGroups 必须提供既有 workId/);
+    assert.equal(asm.service.snapshot(OWNER_ID, nl.convId).works[0]!.reviewGroups.length, 1);
+
+    // 2) 绑定续作内依次表驱动试：显式错误 workId / 显式空 / 新建 newWorkTitle / 缺来源，随后补全验证失败保护不跳过回复
+    const neg = await createTurn1Work(asm, "端到端负例");
+    const mutateSteps: Array<(p: ToolDeliverTextDraft) => void> = [
+      p => { p.reviewGroups![0]!.workId = "work_wrong"; },
+      p => { p.reviewGroups![0]!.workId = ""; },
+      p => { p.newWorkTitle = "非法另建"; },
+      p => { p.reviewGroups![0]!.items[1]!.inputSources = []; },
+    ];
+    let stepIdx = 0;
+    const stepErrors: boolean[] = [];
+    asm.faux!.setResponses([
+      ...mutateSteps.map(mutate => (ctx: TranscriptContext) => {
+        if (stepIdx > 0) stepErrors.push(Boolean(ctx.messages.filter(m => m.role === "toolResult").at(-1)?.isError));
+        stepIdx += 1;
+        const confId = (((measureUpstreamContext(ctx).frameState?.works as Work[] | undefined) ?? [])[0]!).reviewGroups[0]!.items[0]!.confirmationId!;
+        const p = makeOmittedTwoStoryboards(neg.group.id, neg.item.id, neg.source, confId);
+        mutate(p);
+        return fauxAssistantMessage([fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, p as unknown as JsonObject)]);
+      }),
+      ctx => {
+        stepErrors.push(Boolean(ctx.messages.filter(m => m.role === "toolResult").at(-1)?.isError));
+        const confId = (((measureUpstreamContext(ctx).frameState?.works as Work[] | undefined) ?? [])[0]!).reviewGroups[0]!.items[0]!.confirmationId!;
+        return fauxAssistantMessage([fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, makeOmittedTwoStoryboards(neg.group.id, neg.item.id, neg.source, confId) as unknown as JsonObject)]);
+      },
+      ctx => {
+        assert.equal(ctx.messages.filter(m => m.role === "toolResult").at(-1)?.isError, false);
+        return fauxAssistantMessage("补全后已交付两分镜。");
+      },
+    ]);
+    await asm.service.sendMessage(OWNER_ID, neg.convId, chatInput("认可「口播脚本」v1 这版脚本并继续制作。", {
+      reviewConfirmation: { workId: neg.work.id, groupId: neg.group.id, items: [{ itemId: neg.item.id, source: neg.source }], action: "approve_and_continue" },
+    }));
+    await waitIdle(asm.database, neg.convId);
+    assert.deepEqual(stepErrors, [true, true, true, true]);
+    assert.equal(asm.service.snapshot(OWNER_ID, neg.convId).works.length, 1);
+
+    // 3) 中途插话暂停（steer 暂停/停手）：拒绝省略 workId 交付，零新分镜落库
+    const st = await createTurn1Work(asm, "插话暂停");
+    let entered!: () => void;
+    const enteredP = new Promise<void>(r => { entered = r; });
+    let release!: () => void;
+    const releaseP = new Promise<void>(r => { release = r; });
+    let blocked = false;
+    asm.faux!.setResponses([
+      async ctx => {
+        entered();
+        await releaseP;
+        const confId = (((measureUpstreamContext(ctx).frameState?.works as Work[] | undefined) ?? [])[0]!).reviewGroups[0]!.items[0]!.confirmationId!;
+        return fauxAssistantMessage([fauxToolCall(DELIVER_TEXT_DRAFT_TOOL_NAME, makeOmittedTwoStoryboards(st.group.id, st.item.id, st.source, confId) as unknown as JsonObject)]);
+      },
+      ctx => {
+        blocked = Boolean(ctx.messages.filter(m => m.role === "toolResult").at(-1)?.isError);
+        return fauxAssistantMessage("已按你的插话暂停。");
+      },
+    ]);
+    const sent = await asm.service.sendMessage(OWNER_ID, st.convId, chatInput("认可「口播脚本」v1 这版脚本并继续制作。", {
+      reviewConfirmation: { workId: st.work.id, groupId: st.group.id, items: [{ itemId: st.item.id, source: st.source }], action: "approve_and_continue" },
+    }));
+    await enteredP;
+    await asm.service.sendMessage(OWNER_ID, st.convId, chatInput("先停手，暂停一下别生成分镜了。", {
+      mode: "steer", steerRequestId: sent.receipt.requestId,
+    }));
+    release();
+    await waitIdle(asm.database, st.convId);
+    assert.equal(blocked, true);
+    assert.equal(asm.service.snapshot(OWNER_ID, st.convId).works[0]!.reviewGroups.length, 1);
+  });
+
+  test("省略 workId 服务端核验负例表、F7 重放与显式 workId 零额外核验", { timeout: 30_000 }, async (t: TestContext) => {
+    const root = await mkdtemp(path.join(tmpdir(), "frame-s23-omit-srv-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const asm = await assembleOfflineAgent({ dataDir: root, uiOrigin: "http://localhost:5173", media: {} });
+    t.after(() => asm.close());
+
+    const { convId, work, group, item, source } = await createTurn1Work(asm, "服务端矩阵与重放");
+    let entered!: () => void;
+    const enteredP = new Promise<void>(r => { entered = r; });
+    let release!: () => void;
+    const releaseP = new Promise<void>(r => { release = r; });
+    asm.faux!.setResponses([async () => { entered(); await releaseP; return fauxAssistantMessage("done"); }]);
+    const sent = await asm.service.sendMessage(OWNER_ID, convId, chatInput("认可「口播脚本」v1 这版脚本并继续制作。", {
+      reviewConfirmation: { workId: work.id, groupId: group.id, items: [{ itemId: item.id, source }], action: "approve_and_continue" },
+    }));
+    await enteredP;
+    try {
+
+    const req = asm.database.prepare("SELECT id, message_id, execution_epoch FROM requests WHERE id = ?")
+      .get(sent.receipt.requestId) as { id: string; message_id: string; execution_epoch: number };
+    const textCreation = resolveTextCreationDomain(asm.database, req.id, req.message_id)!;
+    assert.ok(textCreation?.domain === "text_continue" && textCreation.approvedBinding !== null);
+    const confId = textCreation.approvedBinding!.confirmationId;
+    const validOmitted = makeOmittedTwoStoryboards(group.id, item.id, source, confId);
+    const makeCtx = (toolCallId: string, actionSourceMessageId = req.message_id) => ({
+      actorId: OWNER_ID, conversationId: convId, requestId: req.id, executionEpoch: req.execution_epoch,
+      target: null, toolCallId, actionSourceMessageId,
+    }) as unknown as RequestContext;
+    const tools = new BusinessTools(asm.database, () => NOW, () => ({}));
+
+    // 服务端表驱动负例（每次 setup 后立刻 teardown，保持单次请求状态干净）
+    const serverCases: Array<{
+      name: string;
+      run: () => Promise<unknown>;
+      check: RegExp | ((err: unknown) => boolean);
+    }> = [
+      { name: "无textCreation直接调用", run: () => tools.deliverTextDraft(makeCtx("tc-n1"), validOmitted), check: /reviewGroups 必须提供既有 workId/ },
+      { name: "text_draft域", run: () => tools.deliverTextDraft(makeCtx("tc-n2"), validOmitted, { textCreation: { ...textCreation, domain: "text_draft", workId: null, approvedBinding: null } }), check: /reviewGroups 必须提供既有 workId/ },
+      {
+        name: "假已有组groupId",
+        run: () => {
+          const p = makeOmittedTwoStoryboards(group.id, item.id, source, confId);
+          p.reviewGroups![0]!.group = { groupId: "grp_other_work" };
+          return tools.deliverTextDraft(makeCtx("tc-n3"), p, { textCreation });
+        },
+        check: /没有找到审阅组/,
+      },
+      { name: "插话替换actionSourceMessageId", run: () => tools.deliverTextDraft(makeCtx("tc-n4", "msg_steered"), validOmitted, { textCreation }), check: /reviewGroups 必须提供既有 workId/ },
+      {
+        name: "同请求未消费暂停插话消息",
+        run: async () => {
+          const steerId = `msg-steer-${randomUUID().slice(0, 8)}`;
+          const steerText = "先等等，换个方向再写";
+          asm.database.prepare(
+            `INSERT INTO messages(id, conversation_id, owner_id, request_id, role, kind, text, state, revision, created_seq, references_json, instruction_facts_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'user', 'chat', ?, 'completed', 1, ?, '{"artifacts":[],"proposalIds":[],"runIds":[],"materialBatchIds":[]}', ?, ?, ?)`,
+          ).run(steerId, convId, OWNER_ID, req.id, steerText, nextSeq(asm.database, "messages", convId), JSON.stringify(buildInstructionFacts(steerText)), NOW, NOW);
+          try { return await tools.deliverTextDraft(makeCtx("tc-n5"), validOmitted, { textCreation }); }
+          finally { asm.database.prepare("DELETE FROM messages WHERE id = ?").run(steerId); }
+        },
+        check: /reviewGroups 必须提供既有 workId/,
+      },
+      {
+        name: "跨目标target_json",
+        run: async () => {
+          asm.database.prepare("UPDATE requests SET target_json = ? WHERE id = ?")
+            .run(JSON.stringify({ artifactId: source.artifactId, revisionId: source.revisionId, workId: "work_other" }), req.id);
+          try { return await tools.deliverTextDraft(makeCtx("tc-n6"), validOmitted, { textCreation }); }
+          finally { asm.database.prepare("UPDATE requests SET target_json = NULL WHERE id = ?").run(req.id); }
+        },
+        check: /reviewGroups 必须提供既有 workId/,
+      },
+      {
+        name: "多作品不唯一",
+        run: async () => {
+          const second = createWork(asm.database, NOW, { ownerId: OWNER_ID, conversationId: convId }, "第二件作品");
+          try { return await tools.deliverTextDraft(makeCtx("tc-n7"), validOmitted, { textCreation }); }
+          finally { asm.database.prepare("DELETE FROM works WHERE id = ?").run(second.id); }
+        },
+        check: /reviewGroups 必须提供既有 workId/,
+      },
+      {
+        name: "DB旧修订漂移",
+        run: async () => {
+          const artRow = getArtifactRow(asm.database, OWNER_ID, source.artifactId)!;
+          const driftedRev = insertRevision(asm.database, "2026-12-21T12:10:00.000Z", artRow, source.revisionId, {
+            title: "口播脚本", kind: "script", content: { format: "markdown", text: "已更新的 v2。" },
+          }, null, "delivered");
+          const wDrifted = requireWork(asm.database, OWNER_ID, convId, work.id);
+          const stDrifted = parseCreationState(wDrifted);
+          const origDraft = stDrifted.groups[0]!.items[0]!.draft;
+          stDrifted.groups[0]!.items[0]!.draft = { kind: "artifact_revision", artifactId: artRow.id, revisionId: driftedRev.id, digest: driftedRev.digest };
+          writeWorkState(asm.database, "2026-12-21T12:10:01.000Z", wDrifted, stDrifted);
+          try { return await tools.deliverTextDraft(makeCtx("tc-n8"), validOmitted, { textCreation }); }
+          finally {
+            stDrifted.groups[0]!.items[0]!.draft = origDraft;
+            writeWorkState(asm.database, "2026-12-21T12:10:02.000Z", requireWork(asm.database, OWNER_ID, convId, work.id), stDrifted);
+            asm.database.prepare("UPDATE artifacts SET head_revision_id = ? WHERE id = ?").run(source.revisionId, artRow.id);
+            asm.database.prepare("DELETE FROM artifact_revisions WHERE id = ?").run(driftedRev.id);
+          }
+        },
+        check: (err: unknown) => err instanceof AgentToolError && err.code === "STALE_REVISION",
+      },
+      {
+        name: "请求stop_requested",
+        run: async () => {
+          asm.database.prepare("UPDATE requests SET stop_requested = 1 WHERE id = ?").run(req.id);
+          try { return await tools.deliverTextDraft(makeCtx("tc-n9"), validOmitted, { textCreation }); }
+          finally { asm.database.prepare("UPDATE requests SET stop_requested = 0 WHERE id = ?").run(req.id); }
+        },
+        check: /reviewGroups 必须提供既有 workId|已停止/,
+      },
+      {
+        name: "多项非唯一绑定",
+        run: async () => {
+          const rawConf = (asm.database.prepare("SELECT review_confirmation_json FROM messages WHERE id = ?").get(req.message_id) as { review_confirmation_json: string }).review_confirmation_json;
+          const multiConf = JSON.parse(rawConf) as { items: unknown[] };
+          multiConf.items.push(multiConf.items[0]);
+          asm.database.prepare("UPDATE messages SET review_confirmation_json = ? WHERE id = ?").run(JSON.stringify(multiConf), req.message_id);
+          try { return await tools.deliverTextDraft(makeCtx("tc-n10"), validOmitted, { textCreation }); }
+          finally { asm.database.prepare("UPDATE messages SET review_confirmation_json = ? WHERE id = ?").run(rawConf, req.message_id); }
+        },
+        check: /reviewGroups 必须提供既有 workId/,
+      },
+    ];
+    for (const c of serverCases) {
+      await assert.rejects(c.run, c.check, `服务端负例必须拒绝：${c.name}`);
+    }
+
+    // F7 崩溃窗口落库 + 同/跨 toolCallId 重放 + 篡改拒重放 + 显式 workId 零额外域核验
+    const crashTools = new BusinessTools(asm.database, () => NOW, () => ({}), pt => {
+      if (pt === "after-deliver-commit") throw new Error("SIMULATED_F7_CRASH");
+    });
+    await assert.rejects(() => crashTools.deliverTextDraft(makeCtx("tc-f7-1"), validOmitted, { textCreation }), /SIMULATED_F7_CRASH/);
+    const rSame = await tools.deliverTextDraft(makeCtx("tc-f7-1"), validOmitted);
+    assert.equal(rSame.replayed, true);
+    const rDiffOmit = await tools.deliverTextDraft(makeCtx("tc-f7-2"), validOmitted, { textCreation });
+    assert.equal(rDiffOmit.replayed, true);
+    assert.equal(rDiffOmit.receiptId, rSame.receiptId);
+    const explicitSame = makeOmittedTwoStoryboards(group.id, item.id, source, confId);
+    explicitSame.reviewGroups![0]!.workId = work.id;
+    const rDiffExplicit = await tools.deliverTextDraft(makeCtx("tc-f7-3"), explicitSame, { textCreation });
+    assert.equal(rDiffExplicit.replayed, true);
+    assert.equal(rDiffExplicit.receiptId, rSame.receiptId);
+    const tampered = makeOmittedTwoStoryboards(group.id, item.id, source, confId);
+    tampered.items[0]!.text = "篡改正文";
+    await assert.rejects(() => tools.deliverTextDraft(makeCtx("tc-f7-4"), tampered, { textCreation }), /已交付其他内容|DELIVERY_CLOSED/);
+
+    const origPrepare = asm.database.prepare.bind(asm.database);
+    let extraDomainCheck = 0;
+    asm.database.prepare = ((sql: string) => {
+      const prepared = origPrepare(sql);
+      if (sql.includes("FROM director_continuations") && sql.includes("armed_on_proposal")) {
+        const origGet = prepared.get.bind(prepared);
+        prepared.get = ((...args: unknown[]) => { extraDomainCheck += 1; return origGet(...args); }) as typeof prepared.get;
+      }
+      return prepared;
+    }) as typeof asm.database.prepare;
+    try {
+      assert.equal((await tools.deliverTextDraft(makeCtx("tc-f7-5"), explicitSame, { textCreation })).replayed, true);
+      assert.equal(extraDomainCheck, 0, "显式传 workId 不得触发省略路径的额外域核验");
+    } finally {
+      asm.database.prepare = origPrepare;
+    }
+
+    assert.equal(asm.service.snapshot(OWNER_ID, convId).works.length, 1);
+    assert.equal(asm.service.snapshot(OWNER_ID, convId).works[0]!.reviewGroups.length, 2);
+    assert.equal(asm.service.snapshot(OWNER_ID, convId).artifacts.items.length, 3);
+    } finally {
+      release();
+      await waitIdle(asm.database, convId);
     }
   });
 });

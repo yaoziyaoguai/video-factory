@@ -1,6 +1,6 @@
 import { Type, type TSchema } from "@earendil-works/pi-ai";
 import type {
-  ContentSourceInput, CreationPurpose, DeliveryItem, DeliveryReceipt, MarkdownContent, MarkdownSection,
+  ContentSource, ContentSourceInput, CreationPurpose, DeliveryItem, DeliveryReceipt, MarkdownContent, MarkdownSection,
   MessageReferences, ReviewConfirmation, ReviewContext, ReviewGroupDelivery, ReviewInputInput,
   RevisionRef, Target, ToolDelivery, UploadAttachment, Work,
 } from "../../shared/agent/generated/contracts.js";
@@ -9,7 +9,7 @@ import { getArtifactRow, getRevisionRow, rowToArtifactRevision } from "./artifac
 import { getConversation, projectBoundContinueContext, type MessageRow, type RequestRow } from "./conversation-store.js";
 import {
   getWorkRow, isSourceBoundContinueContext, listWorkRows, parseCreationState,
-  sameContentSource, verifyBoundContinueSource, workInFlight, type WorkRow,
+  sameContentSource, sourceMatchesBound, verifyBoundContinueSource, workInFlight, type WorkRow,
 } from "./creative-work.js";
 import { stmt, type AgentDatabase } from "./db.js";
 import { isExplicitStopOrCancel, stripQuoted } from "./director/delegation-intent.js";
@@ -175,13 +175,88 @@ export const DELIVER_TEXT_DRAFT_PARAMETERS: TSchema = Type.Unsafe<ToolDeliverTex
 
 // —— 窄工具到官方 ToolDelivery 契约映射（复用 validatorFor("ToolDelivery") 统一校验） ——
 
+/** 仅由 resolveTextCreationDomain 的 text_continue UI 绑定分支产出的唯一已认可绑定。 */
+export interface TextContinueApprovedBinding {
+  readonly workId: string;
+  readonly groupId: string;
+  readonly itemId: string;
+  readonly confirmationId: string;
+  readonly source: ContentSource;
+}
+
+/** 显式标明省略 workId 出处：仅限内部 text_continue 服务端唯一认可绑定，禁止静默兜底必填字段。 */
+export interface OmittedWorkIdBinding {
+  readonly source: "text_continue_unique_approved_binding";
+  readonly binding: TextContinueApprovedBinding;
+}
+
 export interface NormalizedTextDeliveryPlan {
   newWorkTitle: string | null;
   items: [DeliveryItem, ...DeliveryItem[]];
   reviewGroups?: Array<{ workId: string | null; group: ReviewGroupDelivery["group"]; items: ReviewGroupDelivery["items"] }>;
 }
 
-export function normalizeTextDraftDeliveryPlan(input: ToolDeliverTextDraft): NormalizedTextDeliveryPlan {
+/** 仅未新建作品且存在确实省略 workId 键的 reviewGroups 条目时为 true，显式路径零额外核验。 */
+export function hasOmittedReviewGroupWorkId(input: ToolDeliverTextDraft): boolean {
+  return Boolean(
+    input
+    && input.newWorkTitle === undefined
+    && Array.isArray(input.reviewGroups)
+    && input.reviewGroups.some(
+      entry => entry !== null && typeof entry === "object" && !Object.prototype.hasOwnProperty.call(entry, "workId"),
+    ),
+  );
+}
+
+function resolveOmittedGroupWorkId(
+  entry: ToolDeliverTextDraftReviewGroup,
+  gIndex: number,
+  approvedBinding: TextContinueApprovedBinding | null,
+  hasExplicitOtherWork: boolean,
+): string {
+  if (!approvedBinding) {
+    throw new AgentToolError("INVALID_INPUT", "未提供 newWorkTitle 时，reviewGroups 必须提供既有 workId。");
+  }
+  if (hasExplicitOtherWork) {
+    throw new AgentToolError("INVALID_INPUT", "本批 reviewGroups 涉及其他目标作品，存在跨目标歧义，不能省略 reviewGroups.workId。");
+  }
+  if (!Array.isArray(entry.items) || entry.items.length === 0) {
+    throw new AgentToolError("INVALID_INPUT", "省略 reviewGroups.workId 时，审阅组必须包含至少一个审阅事项。");
+  }
+  // 逐组逐项核实本组自身已完整提供匹配的来源与认可凭据，不补来源/正文，也不允许借其他组顶替。
+  for (const itemEntry of entry.items) {
+    const hasMatchedSource = Array.isArray(itemEntry.inputSources)
+      && itemEntry.inputSources.some(src => src && typeof src === "object" && sourceMatchesBound(approvedBinding.source, src));
+    if (!hasMatchedSource) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        `第 ${gIndex + 1} 组省略 reviewGroups.workId 时，组内每项均须显式提供匹配本轮唯一认可来源的 inputSources。`,
+      );
+    }
+    const hasMatchedConfirmation = Array.isArray(itemEntry.reviewInputs)
+      && itemEntry.reviewInputs.some(ri =>
+        ri
+        && typeof ri === "object"
+        && ri.groupId === approvedBinding.groupId
+        && ri.itemId === approvedBinding.itemId
+        && ri.confirmationId === approvedBinding.confirmationId
+        && ri.source
+        && typeof ri.source === "object"
+        && sourceMatchesBound(approvedBinding.source, ri.source));
+    if (!hasMatchedConfirmation) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        `第 ${gIndex + 1} 组省略 reviewGroups.workId 时，组内每项均须显式提供匹配本轮唯一认可事项、版本与 confirmationId 的 reviewInputs。`,
+      );
+    }
+  }
+  return approvedBinding.workId;
+}
+
+export function normalizeTextDraftDeliveryPlan(
+  input: ToolDeliverTextDraft,
+  omittedWorkIdBinding?: OmittedWorkIdBinding | null,
+): NormalizedTextDeliveryPlan {
   if (!input || !Array.isArray(input.items) || input.items.length < 1 || input.items.length > 8) {
     throw new AgentToolError("INVALID_INPUT", "items 必须包含 1 到 8 份有效文字草稿。");
   }
@@ -223,13 +298,39 @@ export function normalizeTextDraftDeliveryPlan(input: ToolDeliverTextDraft): Nor
     return { mode: "create", title, kind: item.kind, content };
   });
 
+  const approvedBinding = omittedWorkIdBinding?.source === "text_continue_unique_approved_binding"
+    ? omittedWorkIdBinding.binding
+    : null;
+  const hasExplicitOtherWork = Boolean(
+    approvedBinding
+    && Array.isArray(input.reviewGroups)
+    && input.reviewGroups.some(candidate =>
+      candidate !== null
+      && typeof candidate === "object"
+      && Object.prototype.hasOwnProperty.call(candidate, "workId")
+      && typeof candidate.workId === "string"
+      && candidate.workId.trim() !== ""
+      && candidate.workId !== approvedBinding.workId),
+  );
+
   const reviewGroups = input.reviewGroups?.map((entry, gIndex) => {
-    if (newWorkTitle !== null && entry.workId !== undefined) {
-      throw new AgentToolError("INVALID_INPUT", "提供 newWorkTitle 时应省略 reviewGroups.workId 以绑定新作品。");
+    const hasWorkIdKey = Object.prototype.hasOwnProperty.call(entry, "workId");
+    let resolvedWorkId: string | null;
+    if (newWorkTitle !== null) {
+      if (entry.workId !== undefined) {
+        throw new AgentToolError("INVALID_INPUT", "提供 newWorkTitle 时应省略 reviewGroups.workId 以绑定新作品。");
+      }
+      resolvedWorkId = null;
+    } else if (hasWorkIdKey) {
+      // 显式提供 workId 键（含空串、空白、null、undefined 或错误 ID）一律走原门禁，绝不静默回填。
+      if (typeof entry.workId !== "string" || !entry.workId.trim()) {
+        throw new AgentToolError("INVALID_INPUT", "未提供 newWorkTitle 时，reviewGroups 必须提供既有 workId。");
+      }
+      resolvedWorkId = entry.workId;
+    } else {
+      resolvedWorkId = resolveOmittedGroupWorkId(entry, gIndex, approvedBinding, hasExplicitOtherWork);
     }
-    if (newWorkTitle === null && !entry.workId) {
-      throw new AgentToolError("INVALID_INPUT", "未提供 newWorkTitle 时，reviewGroups 必须提供既有 workId。");
-    }
+
     const rawGroup = entry.group;
     if (rawGroup.groupId !== undefined && rawGroup.key !== undefined) {
       throw new AgentToolError("INVALID_INPUT", "绑定已有审阅组时不能同时传新建 key。");
@@ -262,7 +363,7 @@ export function normalizeTextDraftDeliveryPlan(input: ToolDeliverTextDraft): Nor
         inputSources: itemEntry.inputSources ?? [], reviewInputs: itemEntry.reviewInputs ?? [], purpose: itemEntry.purpose ?? "draft",
       };
     }) as ReviewGroupDelivery["items"];
-    return { workId: newWorkTitle !== null ? null : entry.workId!, group, items: mappedItems };
+    return { workId: resolvedWorkId, group, items: mappedItems };
   });
 
   const plan: NormalizedTextDeliveryPlan = {
@@ -411,6 +512,8 @@ export interface TextCreationResolution {
   requestId: string;
   messageId: string;
   workId: string | null;
+  /** 仅 UI 绑定审阅继续（服务端唯一认可绑定）填充；首轮草稿与自然语言续作恒为 null。 */
+  approvedBinding: TextContinueApprovedBinding | null;
   fastFinishEligible: boolean;
   hint: string;
 }
@@ -472,10 +575,22 @@ export function isTextCreationCandidateMessage(
 }
 
 /** 保守准入纯文字受限域（text_draft / text_continue）；混合目标、提问、附件、技能、坏事实或不确定均返回 null 交回 normal。 */
-export function resolveTextCreationDomain(db: AgentDatabase, requestId: string, messageId: string): TextCreationResolution | null {
+export function resolveTextCreationDomain(
+  db: AgentDatabase,
+  requestId: string,
+  messageId: string,
+  options?: { allowDeliveryClosed?: boolean },
+): TextCreationResolution | null {
   if (!db.open || !requestId || !messageId) return null;
   const request = stmt(db, "SELECT * FROM requests WHERE id = ?").get(requestId) as RequestRow | undefined;
-  if (!request || (request.state !== "queued" && request.state !== "running") || request.stop_requested !== 0 || request.delivery_closed !== 0 || request.skill_id !== null || request.message_id !== messageId) {
+  if (
+    !request
+    || (request.state !== "queued" && request.state !== "running")
+    || request.stop_requested !== 0
+    || (!options?.allowDeliveryClosed && request.delivery_closed !== 0)
+    || request.skill_id !== null
+    || request.message_id !== messageId
+  ) {
     return null;
   }
   const scope = { ownerId: request.owner_id, conversationId: request.conversation_id };
@@ -511,6 +626,7 @@ export function resolveTextCreationDomain(db: AgentDatabase, requestId: string, 
     try { bound = verifyBoundContinueSource(db, scope, boundCtx); } catch { return null; }
     const works = listWorkRows(db, scope.conversationId, 2);
     if (works.length !== 1 || works[0]!.id !== bound.workId || !isPureTextWork(db, scope.ownerId, scope.conversationId, works[0]!)) return null;
+    if (target?.workId && target.workId !== bound.workId) return null;
     const work = works[0]!;
     const group = parseCreationState(work).groups.find(g => g.id === bound.groupId);
     const item = group?.items.find(i => i.id === bound.itemId);
@@ -554,12 +670,19 @@ export function resolveTextCreationDomain(db: AgentDatabase, requestId: string, 
       }
     }
 
+    const approvedBinding: TextContinueApprovedBinding = {
+      workId: work.id,
+      groupId: group.id,
+      itemId: item.id,
+      confirmationId: item.confirmationId,
+      source: bound.source,
+    };
     const hint = `系统纯文字续作指引：meta={kind:text_continue,workId:${work.id},approvedGroupId:${group.id},approvedItemId:${item.id},confirmationId:${item.confirmationId}${metaExtra},approvedEditedByUser:${editedByUser}}。${
       editedByUser
         ? "已认可文稿经用户手动修改，请先调 read_artifact 核对最新正文，再用 deliver_text_draft 在原 workId 下交付新审阅组并附 inputSources 与精确 reviewInputs（含 confirmationId）；不得另建新作品，交付后停手等审阅。"
         : "已认可来源与精确 confirmationId 已在 frame-current-state.works 中就绪，请直接调用一次 deliver_text_draft 在原 workId 下交付本轮纯文字审阅组并附 inputSources 与精确 reviewInputs（含 confirmationId）；不得另建新作品，交付后停手等审阅。"
     }`;
-    return { domain: "text_continue", requestId: request.id, messageId: message.id, workId: work.id, fastFinishEligible: true, hint };
+    return { domain: "text_continue", requestId: request.id, messageId: message.id, workId: work.id, approvedBinding, fastFinishEligible: true, hint };
   }
 
   // 分支 2：自然语言纯文字首轮或按已认可稿继续
@@ -569,7 +692,7 @@ export function resolveTextCreationDomain(db: AgentDatabase, requestId: string, 
 
   if (works.length === 0 && artifactCount === 0 && target === null) {
     return {
-      domain: "text_draft", requestId: request.id, messageId: message.id, workId: null, fastFinishEligible: true,
+      domain: "text_draft", requestId: request.id, messageId: message.id, workId: null, approvedBinding: null, fastFinishEligible: true,
       hint: "系统纯文字首轮指引：meta={kind:text_draft,existingWorks:0}。请直接调用一次 deliver_text_draft 交付本轮正式文字草稿：放进新作品审稿时传 newWorkTitle 并用 reviewGroups 绑定审阅组与事项（禁空建作品）；口播/旁白稿在 narrationText 完整保留逐字原旁白；交付后立即停手等审阅。",
     };
   }
@@ -579,7 +702,7 @@ export function resolveTextCreationDomain(db: AgentDatabase, requestId: string, 
     const hasApproved = parseCreationState(work).groups.some(g => g.items.some(i => i.approved !== null && i.confirmationId !== null));
     if (hasApproved || target !== null) {
       return {
-        domain: "text_continue", requestId: request.id, messageId: message.id, workId: work.id, fastFinishEligible: true,
+        domain: "text_continue", requestId: request.id, messageId: message.id, workId: work.id, approvedBinding: null, fastFinishEligible: true,
         hint: `系统纯文字续作指引：meta={kind:text_continue,workId:${work.id},hasTarget:${target !== null}}。请复用 frame-current-state.works 中的既有 workId、已认可来源（inputSources）与精确 confirmationId（reviewInputs），用 deliver_text_draft 交付本轮纯文字草稿（改已有稿先按需 read_artifact 再 mode="revise"）；不得另建新作品，交付后停手等审阅。`,
       };
     }

@@ -29,13 +29,18 @@ import {
   buildPersistedOrderedCutPlan,
   EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
   extractSourceOrderClauses,
+  formatOrderedCutDeliveryReply,
+  formatOrderedCutPlanReply,
   isOrderedCutConfirmCandidateMessage,
   isOrderedCutPlanCandidateMessage,
   MAX_ORDERED_CUT_CLIPS,
   orderedCutSourceKey,
+  parsePersistedOrderedCutPlan,
   resolveOrderedCutDomain,
+  SAVE_ORDERED_CUT_PLAN_PARAMETERS,
   SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
   type PersistedOrderedCutPlan,
+  type ToolSaveOrderedCutPlan,
 } from "../src/server/agent/ordered-cut-plan-domain.js";
 import { BusinessTools } from "../src/server/agent/pi-tools.js";
 import { snapshotFor, type RunRow } from "../src/server/agent/production-store.js";
@@ -203,7 +208,10 @@ function chatInput(text: string, extra: Partial<MessageInput> = {}): MessageInpu
   };
 }
 
-function makeFixturePlan(sourceText = LIVE_TURN1_PROMPT): PersistedOrderedCutPlan {
+function makeFixturePlan(
+  sourceText = LIVE_TURN1_PROMPT,
+  inputOverrides: Partial<ToolSaveOrderedCutPlan> = {},
+): PersistedOrderedCutPlan {
   const uploads = [
     {
       tag: "clip_1",
@@ -248,6 +256,7 @@ function makeFixturePlan(sourceText = LIVE_TURN1_PROMPT): PersistedOrderedCutPla
         { tag: "clip_2", description: "深蓝底青色方块从左向右移动" },
         { tag: "clip_1", description: "棕红底黄色方块从右向左移动" },
       ],
+      ...inputOverrides,
     },
     nowIso: T0,
   });
@@ -684,6 +693,85 @@ test("单元测试 1：首轮路由与窄肯定确认白名单（覆盖真实原
   }
 });
 
+test("单元测试 2：方案文案不叠加 summary、视觉描述与单次确认及旧结构兼容", () => {
+  const basePlan = makeFixturePlan(LIVE_TURN1_PROMPT);
+  const redundantSummary = "冷色在前、暖色在后，两段各原速完整保留 3 秒，共 6 秒直接硬切无声 MP4";
+  const planWithSummary = makeFixturePlan(LIVE_TURN1_PROMPT, { summary: redundantSummary });
+
+  assert.equal(planWithSummary.summary, redundantSummary, "持久化对象应保留可选 summary 以兼容旧协议");
+  assert.equal(planWithSummary.planDigest, basePlan.planDigest, "summary 不应影响既有方案摘要绑定");
+
+  const replyClean = formatOrderedCutPlanReply(basePlan);
+  assert.equal(
+    formatOrderedCutPlanReply(planWithSummary),
+    replyClean,
+    "宿主不得在技术总述后再次叠加括号 summary 复述",
+  );
+  assert.deepEqual(replyClean.split("\n"), [
+    "剪辑方案（尚未开始剪辑或渲染）：",
+    "1. 0–3 秒 · 深蓝底青色方块从左向右移动",
+    "2. 3–6 秒 · 棕红底黄色方块从右向左移动",
+    "共 6 秒，原速完整保留、直接硬切、无声 MP4，仅用现有素材，不加字幕、配乐或新素材。",
+    "确认按这个方案剪吗？",
+  ]);
+  assert.equal((replyClean.match(/确认/gu) ?? []).length, 1, "首轮方案仅询问一次确认");
+  assert.equal((replyClean.match(/？/gu) ?? []).length, 1, "首轮方案仅含一个确认问句");
+
+  // 旧方案结构（含 summary 与历史括号/段号描述）解析、摘要校验、确认绑定兼容且不做易错文本裁切
+  const legacyPlan = makeFixturePlan(LIVE_TURN1_PROMPT, {
+    summary: redundantSummary,
+    clips: [
+      { tag: "clip_2", description: "第1段（0–3秒，冷色）：深蓝底青色方块从左向右移动，原速完整保留3秒。" },
+      { tag: "clip_1", description: "第2段（3–6秒，暖色）：棕红底黄色方块从右向左移动，原速完整保留3秒。" },
+    ],
+  });
+  const parsedLegacy = parsePersistedOrderedCutPlan(JSON.stringify(legacyPlan));
+  assert.deepEqual(parsedLegacy, legacyPlan, "旧方案 JSON 必须原样解析并通过摘要校验");
+  assert.equal(assessOrderedCutConfirmation(LIVE_TURN2_PROMPT, parsedLegacy).ok, true, "旧方案仍能通过次轮确认绑定");
+  const legacyReply = formatOrderedCutPlanReply(parsedLegacy);
+  assert.ok(legacyReply.includes(legacyPlan.clips[0]!.description), "不得对旧描述做易错文本裁切");
+  assert.ok(!legacyReply.includes(`（${redundantSummary}）`), "旧方案展示同样不再叠加括号 summary");
+
+  // 次轮交付文案不二次索要确认
+  const deliveryDone = formatOrderedCutDeliveryReply(basePlan, {
+    runId: "run-1",
+    workId: "work-1",
+    title: basePlan.title,
+    state: "succeeded",
+    purpose: "draft",
+    issueCode: null,
+    finalOutput: {
+      artifactId: "art-out",
+      revisionId: "rev-out",
+      title: basePlan.title,
+      kind: "video",
+      revisionNumber: 1,
+      durationMs: 6000,
+    },
+  });
+  for (const text of [formatOrderedCutDeliveryReply(basePlan, null), deliveryDone]) {
+    assert.ok(!/确认按这个方案|确认吗|请确认|？|\?|clip_\d+|ocp-/u.test(text), `交付回复不得二次确认或泄露内部标识：${text}`);
+  }
+
+  // Schema 保持原有公共协议边界，且 summary / description 提示非空、不按具体案例硬编码
+  const schema = SAVE_ORDERED_CUT_PLAN_PARAMETERS as unknown as {
+    additionalProperties: boolean;
+    required: string[];
+    properties: {
+      summary: { type: string; description?: string };
+      clips: { items: { properties: { description: { type: string; description?: string } } } };
+    };
+  };
+  assert.equal(schema.additionalProperties, false);
+  assert.deepEqual(schema.required, ["clips"]);
+  assert.equal(schema.properties.summary.type, "string");
+  assert.ok(schema.properties.summary.description && !/方块|冷色|暖色/u.test(schema.properties.summary.description));
+  assert.ok(
+    schema.properties.clips.items.properties.description.description
+      && !/方块|冷色|暖色/u.test(schema.properties.clips.items.properties.description.description),
+  );
+});
+
 test("端到端真实 FFmpeg 验收：逆序上传 [暖,冷] → 实看关键帧+拒盲保存 → 0 渲染出方案 → 隔天确认直剪 → 像素实证 [冷在前,暖在后] 无声 6s MP4、无二次确认且拒重跑", { timeout: 120_000 }, async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "frame-ocp-e2e-"));
   let currentTime = T0;
@@ -764,6 +852,7 @@ test("端到端真实 FFmpeg 验收：逆序上传 [暖,冷] → 实看关键帧
       return fauxAssistantMessage([
         fauxToolCall(SAVE_ORDERED_CUT_PLAN_TOOL_NAME, {
           title: "双方块顺序硬切",
+          summary: "冷色在前、暖色在后，两段各原速完整保留 3 秒，共 6 秒直接硬切无声 MP4",
           clips: [
             { tag: "clip_2", description: "深蓝底青色方块从左向右移动" },
             { tag: "clip_1", description: "棕红底黄色方块从右向左移动" },
@@ -795,6 +884,8 @@ test("端到端真实 FFmpeg 验收：逆序上传 [暖,冷] → 实看关键帧
     "SELECT text FROM messages WHERE conversation_id = ? AND role = 'assistant' ORDER BY created_seq DESC LIMIT 1",
   ).pluck().get(convId) as string;
   assert.ok(!/clip_\d+|第\s*1\s*段/u.test(turn1Reply), `面向用户的方案不得暴露内部 clip_N 标签或重复“1. 第1段”：${turn1Reply}`);
+  assert.ok(!turn1Reply.includes("（冷色在前"), `技术总述后不得再次叠加重复的括号 summary：${turn1Reply}`);
+  assert.equal((turn1Reply.match(/确认/gu) ?? []).length, 1, `首轮方案只应询问一次确认：${turn1Reply}`);
   assert.ok(turn1Reply.includes("1. 0–3 秒 · 深蓝底青色方块从左向右移动"), `第 1 段顺序与格式不对：${turn1Reply}`);
   assert.ok(turn1Reply.includes("2. 3–6 秒 · 棕红底黄色方块从右向左移动"), `第 2 段顺序与格式不对：${turn1Reply}`);
   assert.ok(turn1Reply.includes("共 6 秒") && turn1Reply.includes("无声 MP4") && turn1Reply.includes("直接硬切"));

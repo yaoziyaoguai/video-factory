@@ -81,7 +81,12 @@ export const SAVE_ORDERED_CUT_PLAN_PARAMETERS: TSchema = Type.Unsafe<ToolSaveOrd
   required: ["clips"],
   properties: {
     title: { type: "string", minLength: 1, maxLength: 80 },
-    summary: { type: "string", minLength: 1, maxLength: 400 },
+    summary: {
+      type: "string",
+      minLength: 1,
+      maxLength: 400,
+      description: "可选兼容字段，默认省略；勿复述总时长或顺序规格。",
+    },
     clips: {
       type: "array",
       minItems: MIN_ORDERED_CUT_CLIPS,
@@ -92,7 +97,12 @@ export const SAVE_ORDERED_CUT_PLAN_PARAMETERS: TSchema = Type.Unsafe<ToolSaveOrd
         required: ["tag", "description"],
         properties: {
           tag: { type: "string", pattern: "^clip_[1-9][0-9]?$" },
-          description: { type: "string", minLength: 2, maxLength: 300 },
+          description: {
+            type: "string",
+            minLength: 2,
+            maxLength: 300,
+            description: "仅写画面主体、特征/动作方向与选镜理由；勿写序号、“第N段”、起止时段、保留时长或 clip_N。",
+          },
         },
       },
     },
@@ -1023,10 +1033,9 @@ export function resolveOrderedCutPlanDomain(
     .map(u => `${u.tag}(artifactId=${u.artifactId},revisionId=${u.revisionId},durationMs=${Math.round(u.durationMs)})`)
     .join(";");
   const hint = [
-    `系统多段原速无声硬切方案指引：meta={kind:ordered_cut_plan,clipCount:${uploads.length},totalDurationMs:${Math.round(totalMs)}}。`,
-    `本轮上传视频来源标签映射：[${uploadMeta}]。`,
+    `系统顺序硬切方案指引：meta={kind:ordered_cut_plan,clipCount:${uploads.length},totalDurationMs:${Math.round(totalMs)}}；来源=[${uploadMeta}]。`,
     "请先对每一段分别调用 read_artifact 实际查看关键帧（可传 frameTimesMs 覆盖多时刻以看清主体与运动方向），严禁凭文件名或上传顺序猜测。",
-    "看完全部片段关键帧后，调用一次 save_ordered_cut_plan 按目标顺序提交每段的 {tag, description}，由服务端按同一序列生成方案并停手等待用户确认，本轮绝不渲染。",
+    "再按用户意图调一次 save_ordered_cut_plan，description 只写主体/动作方向与选镜理由（勿写序号、时段、时长或 clip_N），省略 summary；宿主统一输出序号/时段、规格与单次确认，本轮不渲染。",
   ].join("");
 
   return {
@@ -1383,7 +1392,7 @@ function formatNumSec(ms: number): string {
   return Number.isInteger(sec) ? String(sec) : sec.toFixed(1);
 }
 
-/** 严格按持久化序列生成简洁的用户可见剪辑方案（不暴露内部 clip_N 标签，仅确认一次，尚未渲染）。 */
+/** 严格按持久化序列生成简洁的用户可见剪辑方案（由宿主统一列一次序号/时段与规格，不叠加重复 summary，不暴露 clip_N，仅确认一次，尚未渲染）。 */
 export function formatOrderedCutPlanReply(plan: PersistedOrderedCutPlan): string {
   const lines: string[] = ["剪辑方案（尚未开始剪辑或渲染）："];
   let cursorMs = 0;
@@ -1394,7 +1403,7 @@ export function formatOrderedCutPlanReply(plan: PersistedOrderedCutPlan): string
     lines.push(`${clip.orderIndex + 1}. ${formatNumSec(startMs)}–${formatNumSec(endMs)} 秒 · ${clip.description}`);
   }
   lines.push(
-    `共 ${formatSec(plan.totalDurationMs)}，原速完整保留、直接硬切、无声 MP4，仅用现有素材，不加字幕、配乐或新素材。${plan.summary ? `（${plan.summary}）` : ""}`,
+    `共 ${formatSec(plan.totalDurationMs)}，原速完整保留、直接硬切、无声 MP4，仅用现有素材，不加字幕、配乐或新素材。`,
   );
   lines.push("确认按这个方案剪吗？");
   return lines.join("\n");

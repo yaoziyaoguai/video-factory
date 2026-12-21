@@ -96,7 +96,7 @@ import { insertEvent } from "./event-log.js";
 import { importMaterial, persistSearchBatch, readMaterialBatch } from "./material-store.js";
 import {
   assertBoundContinueReferences, createWork, parseCreationState, recordReviewConfirmation, relatedWorkFeedback,
-  requireWork, verifyMessageContinueBindings, withStandaloneApproval, workInFlight, workProjection, writeWorkState,
+  requireWork, sameContentSource, verifyMessageContinueBindings, withStandaloneApproval, workInFlight, workProjection, writeWorkState,
 } from "./creative-work.js";
 import { adoptPreview } from "./preview-adoption.js";
 import type { CreativeRunner, CreativeWorkspace } from "./creative-runner.js";
@@ -119,7 +119,11 @@ import {
   DELIVER_TEXT_DRAFT_PARAMETERS,
   DELIVER_TEXT_DRAFT_TOOL_NAME,
   extractDeliveryRefsFromPlan,
+  hasOmittedReviewGroupWorkId,
   normalizeTextDraftDeliveryPlan,
+  resolveTextCreationDomain,
+  type OmittedWorkIdBinding,
+  type TextCreationResolution,
   type ToolDeliverTextDraft,
 } from "./text-creation-domain.js";
 import {
@@ -1341,7 +1345,11 @@ export class BusinessTools implements PiBusinessTools {
    * 窄 Pi 纯文字草稿正式交付适配：在同一 SQLite 事务内可选内联建作品并复用 applyDelivery 绑定审阅组与修订；
    * 绝不修改公开 ToolDelivery 契约，杜绝空建作品与同请求双交付。
    */
-  async deliverTextDraft(context: RequestContext, input: ToolDeliverTextDraft): Promise<DeliveryReceipt> {
+  async deliverTextDraft(
+    context: RequestContext,
+    input: ToolDeliverTextDraft,
+    options?: { textCreation?: TextCreationResolution | null },
+  ): Promise<DeliveryReceipt> {
     const reqBefore = this.requireRequest(context);
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
     // 同 toolCallId 已提交过：直接回放原回执，不建第二件作品也不二次交付（F7 幂等窗口先于停手校验）。
@@ -1352,7 +1360,44 @@ export class BusinessTools implements PiBusinessTools {
     if (!activeContinuation) {
       this.assertTurnNotExplicitlyStopped(reqBefore, context, "正式交付产物");
     }
-    const plan = normalizeTextDraftDeliveryPlan(input);
+    // 复用 resolveTextCreationDomain 的 text_continue 唯一绑定核验；仅确实省略 workId 时才触发。
+    const resolveOmittedWorkIdBinding = (
+      request: RequestRow,
+      allowDeliveryClosed: boolean,
+    ): OmittedWorkIdBinding | null => {
+      const active = options?.textCreation;
+      if (
+        !active
+        || active.domain !== "text_continue"
+        || !active.approvedBinding
+        || active.requestId !== request.id
+        || active.messageId !== request.message_id
+        || context.actionSourceMessageId !== request.message_id
+      ) {
+        return null;
+      }
+      const live = resolveTextCreationDomain(this.db, request.id, request.message_id, { allowDeliveryClosed });
+      if (
+        !live
+        || live.domain !== "text_continue"
+        || !live.approvedBinding
+        || live.approvedBinding.workId !== active.approvedBinding.workId
+        || live.approvedBinding.groupId !== active.approvedBinding.groupId
+        || live.approvedBinding.itemId !== active.approvedBinding.itemId
+        || live.approvedBinding.confirmationId !== active.approvedBinding.confirmationId
+        || !sameContentSource(live.approvedBinding.source, active.approvedBinding.source)
+      ) {
+        return null;
+      }
+      return { source: "text_continue_unique_approved_binding", binding: live.approvedBinding };
+    };
+    const omittedWorkId = !activeContinuation && hasOmittedReviewGroupWorkId(input);
+    if (omittedWorkId) {
+      // 若数据库绑定本身已漂移，优先透传原生 STALE_REVISION。
+      this.assertBoundContinueSourceActive(reqBefore, context);
+    }
+    const omittedBinding = omittedWorkId ? resolveOmittedWorkIdBinding(reqBefore, true) : null;
+    const plan = normalizeTextDraftDeliveryPlan(input, omittedBinding);
     const deliveryRefs = extractDeliveryRefsFromPlan(plan);
     this.assertBoundContinueSourceActive(reqBefore, context, deliveryRefs);
 
@@ -1397,6 +1442,9 @@ export class BusinessTools implements PiBusinessTools {
       const runningCont = assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
       if (!runningCont) {
         this.assertTurnNotExplicitlyStopped(running, context, "正式交付产物");
+      }
+      if (omittedWorkId && (runningCont || !omittedBinding || !resolveOmittedWorkIdBinding(running, false))) {
+        throw new AgentToolError("STALE_REVISION", "本轮唯一认可绑定状态已变化或已出现插话，不能省略 reviewGroups.workId 继续交付。");
       }
       const scope = { ownerId: context.actorId, conversationId: context.conversationId };
       if (plan.newWorkTitle !== null && context.actionSourceMessageId === running.message_id) {
@@ -5204,6 +5252,7 @@ export function buildTextDraftDeliveryTool(
   db: AgentDatabase,
   clock: AgentClock,
   crashPoint?: CrashPointHook,
+  getActiveTextCreation?: () => TextCreationResolution | null,
 ): ToolDefinition {
   const deliveryTools = new BusinessTools(db, clock, () => ({}), crashPoint);
   return {
@@ -5214,7 +5263,9 @@ export function buildTextDraftDeliveryTool(
     parameters: DELIVER_TEXT_DRAFT_PARAMETERS,
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
-      const receipt = await deliveryTools.deliverTextDraft(context, args as ToolDeliverTextDraft);
+      const receipt = await deliveryTools.deliverTextDraft(context, args as ToolDeliverTextDraft, {
+        textCreation: getActiveTextCreation?.() ?? null,
+      });
       const boundWorkId = receipt.reviewTargets[0]?.workId;
       if (holder.current && boundWorkId) holder.current.activatedWorkId = boundWorkId;
       return {

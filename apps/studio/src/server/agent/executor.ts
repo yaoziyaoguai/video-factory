@@ -1188,7 +1188,13 @@ export class ConversationRunner {
     // 独立内部纯文字交付工具与顺序硬切工具仅在 Pi 会话注册处追加（默认非活跃，不进入 buildAgentTools 普通白名单）。
     const internalTextTools = baseTools.some(tool => tool.name === "deliver_artifacts")
       && !baseTools.some(tool => tool.name === DELIVER_TEXT_DRAFT_TOOL_NAME)
-      ? [buildTextDraftDeliveryTool(this.holder, this.options.db, this.options.clock, this.options.crashPoint)]
+      ? [buildTextDraftDeliveryTool(
+        this.holder,
+        this.options.db,
+        this.options.clock,
+        this.options.crashPoint,
+        () => this.currentActiveTextContinueResolution(),
+      )]
       : [];
     const internalOrderedCutTools = this.options.orderedCutToolsFactory
       ? this.options.orderedCutToolsFactory(this.holder).filter(
@@ -3064,6 +3070,30 @@ export class ConversationRunner {
       workId: details.workId,
       toolCallId,
     };
+  }
+
+  /** 仅在当前回合处于活跃内部 text_continue 且无中止/插话排队时暴露给 deliver_text_draft 核验唯一认可绑定。 */
+  private currentActiveTextContinueResolution(): TextCreationResolution | null {
+    const active = this.holder.current;
+    const textCreation = this.activeTextCreation;
+    if (
+      !active
+      || active.continuation
+      || !this.current
+      || this.current.abortReason !== null
+      || !textCreation
+      || textCreation.domain !== "text_continue"
+      || textCreation.approvedBinding === null
+      || textCreation.requestId !== active.requestId
+      || textCreation.messageId !== active.actionSourceMessageId
+      || this.pendingSteerSources.length > 0
+      || this.steering.size > 0
+      || (this.session?.pendingMessageCount ?? 0) > 0
+      || this.session?.agent.hasQueuedMessages()
+    ) {
+      return null;
+    }
+    return textCreation;
   }
 
   private resolveTextDeliveryFastFinishCandidate(
