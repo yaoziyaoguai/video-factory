@@ -75,8 +75,9 @@ export function createWork(
   now: string,
   scope: { ownerId: string; conversationId: string },
   title: string,
+  workId?: string,
 ): WorkRow {
-  const id = newAgentId("work");
+  const id = workId ?? newAgentId("work");
   db.prepare(
     "INSERT INTO works(id, owner_id, conversation_id, title, creation_state_json, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
   ).run(id, scope.ownerId, scope.conversationId, title, canonicalJson(emptyCreationState()), now, now);

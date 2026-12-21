@@ -8,7 +8,7 @@ import { openAgentDatabase, type AgentDatabase } from "./db.js";
 import { EventHub } from "./event-log.js";
 import { PiRuntimeHost, type PiHostOptions } from "./pi-runtime.js";
 import { EditService } from "./edit-service.js";
-import { BusinessTools, buildAgentTools, type CrashPointHook } from "./pi-tools.js";
+import { BusinessTools, buildAgentTools, buildOrderedCutDomainTools, type CrashPointHook } from "./pi-tools.js";
 import { AgentService } from "./agent-service.js";
 import { ConversationRunnerRegistry, type TransientRetryPolicy } from "./executor.js";
 import { systemClock, type AgentClock } from "./util.js";
@@ -158,6 +158,9 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     toolFactory: holder => buildAgentTools(holder, businessTools, { blobs },
       options.creative ? undefined : { root: skillsRoot, directories: () => skillPackages.resources().skills.map(skill => skill.baseDir) },
       prepareLibraryInputs ? { ensure: prepareLibraryInputs } : undefined),
+    ...(businessTools.canUseOrderedCutPlan()
+      ? { orderedCutToolsFactory: holder => buildOrderedCutDomainTools(holder, businessTools) }
+      : {}),
     ...(options.creative ? { creativeSkills: () => skillPackages.resources().skills.map(skill => ({ id: skill.name, directory: skill.baseDir })) } : {}),
     ...(prepareLibraryInputs ? { prepareLibraryInputs } : {}),
     ...(options.limits ? { limits: options.limits } : {}),

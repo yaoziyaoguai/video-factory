@@ -210,166 +210,185 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
     return { run: runRow(this.db, runId), replayed: false };
   }
 
+  // render_project 的本地受理同步写库段（必须在调用方的 SQLite 事务内执行）；
+  // 调用方须在事务真正提交后再调用 notifyLocalRenderCommitted，避免回滚后误发 work/SSE 通知。
+  admitLocalRenderInTransaction(
+    ownerId: string,
+    conversationId: string,
+    request: { requestId: string; messageId: string },
+    intent: ToolRenderProject,
+    probes?: Map<string, RenderFileProbe>,
+    parent?: string,
+  ): LocalCreationReceipt {
+    if (!this.enabled) throw new AgentError("CAPABILITY_UNAVAILABLE", "制作能力尚未接入，暂不能受理这次本地制作。");
+    if (!this.db.inTransaction) throw new Error("admitLocalRenderInTransaction 必须在 SQLite 事务内调用。");
+    requireActiveConversation(this.db, ownerId, conversationId);
+    const work = requireWork(this.db, ownerId, conversationId, intent.workId);
+    if (workInFlight(this.db, work.id)) throw new AgentError("RUN_BUSY", "这件作品已经在制作中。");
+    if (this.db.prepare("SELECT 1 FROM edit_jobs WHERE (work_id=? OR request_id=?) AND state IN ('queued','running','ready')").get(work.id, request.requestId))
+      throw new AgentError("AUTHORIZATION_REQUIRED", "请先确认这版选段或取消建议，不能直接提交渲染。");
+    if (parent) {
+      const parentRow = runRow(this.db, parent);
+      if (parentRow.owner_id !== ownerId || parentRow.conversation_id !== conversationId || parentRow.work_id !== work.id) {
+        throw new AgentError("TARGET_SCOPE_MISMATCH", "继承或局部修改的原运行不属于当前作品。");
+      }
+    }
+    const scope = { ownerId, conversationId };
+    const inputSources = intent.inputSources.map(source => resolveContentSource(this.db, scope, source));
+    // 严禁跨作品误选：绑定到其他作品的媒体修订不得静默混入当前作品的本地渲染（会话级上传/库导入 work_id=NULL 照常放行）。
+    const assertSameWorkRevision = (artifactId: string) => {
+      const art = getArtifactRow(this.db, ownerId, artifactId);
+      if (!art || art.conversation_id !== conversationId) {
+        throw new AgentError("NOT_FOUND", "引用的素材修订不存在或不属于当前会话。");
+      }
+      if (art.work_id !== null && art.work_id !== work.id) {
+        throw new AgentError("TARGET_SCOPE_MISMATCH", "不能把其他作品的专属产物直接混入当前作品渲染。");
+      }
+    };
+    for (const source of inputSources) {
+      if (source.kind === "artifact_revision") assertSameWorkRevision(source.artifactId);
+    }
+    for (const op of intent.operations) {
+      for (const inp of op.inputs) {
+        if (inp.kind === "artifact_revision") assertSameWorkRevision(inp.artifactId);
+      }
+    }
+    const reviewInputs = intent.reviewInputs.map(input => verifyReviewInput(this.db, scope, input, { workId: work.id }));
+    const lastOperation = intent.operations[intent.operations.length - 1]!;
+    // 认可门覆盖整个受理批次：视频输出不在最后一项时（如成片后追加封面图）同样受正式认可约束。
+    if (intent.purpose === "production" && intent.operations.some(op => op.parameters.assembly !== "code_project" || op.parameters.expectedMediaKind === "video")) {
+      if (reviewInputs.length === 0) {
+        throw new AgentError("INVALID_INPUT", "正式视频制作需要先获得组审阅认可，再发起这次渲染。");
+      }
+      // 覆盖核对与付费受理同一推导（§11.5.4）：实际消费的必选依据各要有真实确认行。
+      const missing = missingRequiredApprovals(this.db, scope, work.id, {
+        revisions: [
+          ...inputSources.flatMap(source => source.kind === "artifact_revision" ? [{ artifactId: source.artifactId, revisionId: source.revisionId }] : []),
+          ...intent.operations.flatMap(op => op.inputs.flatMap(input =>
+            input.kind === "artifact_revision" ? [{ artifactId: input.artifactId, revisionId: input.revisionId }] : [])),
+        ],
+        projects: intent.operations.flatMap(op => [
+          ...(op.parameters.assembly === "code_project" ? [{ artifactId: op.parameters.projectRevision.artifactId, revisionId: op.parameters.projectRevision.revisionId }] : []),
+          ...op.inputs.flatMap(input => input.kind === "project_revision"
+            ? [{ artifactId: input.projectRevision.artifactId, revisionId: input.projectRevision.revisionId }] : []),
+        ]),
+      });
+      if (missing.length > 0) {
+        throw new AgentError("INVALID_INPUT", `正式渲染采用的「${missingApprovalText(missing).join("」「")}」这一版还未获得认可，请先认可实际采用的版本。`);
+      }
+    }
+    // 目标解析/分配：existing 必须已存在；create 的 key 只在本次受理内分配一次并写入作品状态。
+    const state = parseCreationState(work);
+    const createdGroups = new Map<string, StoredReviewGroup>();
+    const createdItems = new Map<string, { groupId: string; itemId: string }>();
+    const metadataChanged = new Set<StoredReviewGroup>();
+    const resolveTarget = (operation: ToolRenderProject["operations"][number]): FrozenReviewTarget => {
+      const groupDecl = operation.target.group;
+      let group = groupDecl.mode === "existing"
+        ? state.groups.find(group => group.id === groupDecl.groupId)
+        : createdGroups.get(groupDecl.key);
+      if (!group && groupDecl.mode === "create") {
+        group = { id: newAgentId("grp"), title: groupDecl.title, revision: 1, items: [], nextIntent: groupDecl.nextIntent };
+        state.groups.push(group);
+        createdGroups.set(groupDecl.key, group);
+      }
+      if (!group) throw new AgentError("NOT_FOUND", "渲染目标所属的审阅组不存在。");
+      if (groupDecl.mode === "existing") {
+        if (groupDecl.title !== undefined && groupDecl.title !== group.title) { group.title = groupDecl.title; metadataChanged.add(group); }
+        if (groupDecl.nextIntent !== undefined && groupDecl.nextIntent !== group.nextIntent) { group.nextIntent = groupDecl.nextIntent; metadataChanged.add(group); }
+      }
+      const itemDecl = operation.target.item;
+      let itemId = itemDecl.mode === "existing" ? itemDecl.itemId : createdItems.get(itemDecl.key)?.itemId;
+      const existingItem = itemId ? group.items.find(item => item.id === itemId) : undefined;
+      // 基准从受理时真实 item.draft 冻结（§11.6 S4）：调用者省略 baseRevisionId 不当作“此前无稿”；
+      // 显式给出的已读基准与当前事实不同时如实拒绝，不悄悄接受后覆盖后继稿。
+      let baseRevisionId: string | null = null;
+      if (itemDecl.mode === "existing") {
+        if (!existingItem) throw new AgentError("NOT_FOUND", "渲染目标事项不存在。");
+        // 事项呈现属性允许同次受理内更新；成员/required 变化随组版本对用户可见。
+        if (itemDecl.label !== undefined && itemDecl.label !== existingItem.label) { existingItem.label = itemDecl.label; metadataChanged.add(group); }
+        if (itemDecl.role !== undefined && itemDecl.role !== existingItem.role) { existingItem.role = itemDecl.role; metadataChanged.add(group); }
+        if (itemDecl.required !== undefined && itemDecl.required !== existingItem.required) { existingItem.required = itemDecl.required; metadataChanged.add(group); }
+        baseRevisionId = existingItem.draft?.kind === "artifact_revision" ? existingItem.draft.revisionId : null;
+        if (operation.baseRevisionId !== undefined && operation.baseRevisionId !== baseRevisionId) {
+          throw new AgentError("STALE_REVISION", `渲染目标「${existingItem.label}」的草稿已不是给出的基准版本，请基于当前版本重新发起渲染。`);
+        }
+      }
+      if (itemDecl.mode === "create" && !itemId) {
+        const item: StoredReviewItem = { id: newAgentId("item"), label: itemDecl.label, role: itemDecl.role, required: itemDecl.required,
+          draft: null, approved: null, confirmationId: null, approvedAt: null };
+        group.items.push(item);
+        group.revision += 1;
+        itemId = item.id;
+        createdItems.set(itemDecl.key, { groupId: group.id, itemId });
+      }
+      if (!itemId || !group.items.some(item => item.id === itemId)) throw new AgentError("INVALID_INPUT", "渲染目标事项与审阅组不一致。");
+      return { groupId: group.id, itemId, baseRevisionId };
+    };
+    const catalog = this.catalog();
+    const requestedOperations: Extract<OperationRequest, { kind: "render" }>[] = intent.operations.map(operation => ({
+      operationId: operation.operationId, outputSlot: operation.outputSlot, inputs: operation.inputs,
+      kind: "render", model: null, maxCreateAttempts: 1, parameters: operation.parameters,
+    }));
+    const { validation, renderParameters, musicSources } = normalizeOperationInputs(this.db, scope, inputSources, requestedOperations, catalog, probes, this.blobs,work.id);
+    const operations: LocalRenderOperation[] = [];
+    const projectArtifactIds: string[] = [];
+    for (const operation of intent.operations) {
+      const parameters = renderParameters.get(operation.operationId)!;
+      if (parameters.assembly === "code_project") {
+        projectArtifactIds.push(parameters.projectRevision.artifactId);
+      } else {
+        const entry = catalog[`render:${parameters.assembly}`];
+        if (!entry || entry.binding !== null) throw new AgentError("CAPABILITY_UNAVAILABLE", "本地合成能力尚未启用，不能受理这次渲染。");
+        const requested = requestedOperations.find(op => op.operationId === operation.operationId)!;
+        entry.validate?.({ ...requested, parameters }, validation.trusted.get(operation.operationId), validation);
+      }
+      const musicSource = musicSources.get(operation.operationId);
+      operations.push({ operationId: operation.operationId, outputSlot: operation.outputSlot, inputs: operation.inputs,
+        kind: "render", model: null, parameters, ...(musicSource ? { musicSource } : {}), target: resolveTarget(operation) });
+    }
+    const spec: LocalCreationSpec = { type: "local_creation", workId: work.id, title: intent.title,
+      requestSource: { requestId: request.requestId, messageId: request.messageId },
+      scope: intent.scope, purpose: intent.purpose, inputSources, reviewInputs,
+      operations: operations as LocalCreationSpec["operations"],
+      finalOutput: { operationId: lastOperation.operationId, outputSlot: lastOperation.outputSlot } };
+    validateProductionAudio(this.db, spec);
+    // 元数据实际变化才升组版本；同一受理内同组只升一次（新事项沿既有直接提升）。
+    for (const changed of metadataChanged) changed.revision += 1;
+    writeWorkState(this.db, this.clock(), work, state);
+    const now = this.clock();
+    const runId = newAgentId("run"), snapshotId = newAgentId("snp");
+    this.db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)").run(snapshotId, canonicalJson(spec), digestOf(spec), now);
+    const seq = (this.db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 AS n FROM production_runs WHERE conversation_id=?").get(conversationId) as { n: number }).n;
+    this.db.prepare("INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,source_request_id,title,frozen_target_json,state,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,NULL,?,?,NULL,'queued',?,?,?)")
+      .run(runId, ownerId, conversationId, work.id, snapshotId, request.requestId, intent.title, seq, now, now);
+    if (parent) this.db.prepare("UPDATE production_runs SET remix_of_run_id=? WHERE id=?").run(parent, runId);
+    for (const source of inputSources) if (source.kind === "artifact_revision") {
+      this.db.prepare("INSERT OR IGNORE INTO production_input_locks(run_id,artifact_id) VALUES(?,?)").run(runId, source.artifactId);
+    }
+    for (const artifactId of projectArtifactIds) this.db.prepare("INSERT OR IGNORE INTO production_input_locks(run_id,artifact_id) VALUES(?,?)")
+      .run(runId, artifactId);
+    for (const operation of operations) this.db.prepare("INSERT INTO production_operations(run_id,id,spec_json) VALUES(?,?,?)")
+      .run(runId, operation.operationId, canonicalJson(operation));
+    insertEvent(this.db, now, { ownerId, conversationId, kind: "run.changed", entityId: runId, entityVersion: 1 });
+    const run = runRow(this.db, runId);
+    return { run: toRun(this.db, run),
+      reviewTargets: operations.map(op => ({ operationId: op.operationId, groupId: op.target.groupId, itemId: op.target.itemId })) as LocalCreationReceipt["reviewTargets"] };
+  }
+
+  notifyLocalRenderCommitted(conversationId: string): void {
+    this.emit("work");
+    this.hub.notifyCommitted(conversationId);
+  }
+
   // render_project 的本地受理（§4.2.1）：免费动作不建提案/授权/账单；真实请求来源由调用方从
   // 当前请求注入。目标在同一事务内解析或分配并随操作冻结，新事项尚无草稿、只展示“制作中”。
   admitLocalRender(ownerId: string, conversationId: string, request: { requestId: string; messageId: string }, intent: ToolRenderProject, probes?: Map<string, RenderFileProbe>, parent?: string): LocalCreationReceipt {
     if (!this.enabled) throw new AgentError("CAPABILITY_UNAVAILABLE", "制作能力尚未接入，暂不能受理这次本地制作。");
-    const receipt = this.db.transaction(() => {
-      requireActiveConversation(this.db, ownerId, conversationId);
-      const work = requireWork(this.db, ownerId, conversationId, intent.workId);
-      if (workInFlight(this.db, work.id)) throw new AgentError("RUN_BUSY", "这件作品已经在制作中。");
-      if (this.db.prepare("SELECT 1 FROM edit_jobs WHERE (work_id=? OR request_id=?) AND state IN ('queued','running','ready')").get(work.id, request.requestId))
-        throw new AgentError("AUTHORIZATION_REQUIRED", "请先确认这版选段或取消建议，不能直接提交渲染。");
-      if (parent) {
-        const parentRow = runRow(this.db, parent);
-        if (parentRow.owner_id !== ownerId || parentRow.conversation_id !== conversationId || parentRow.work_id !== work.id) {
-          throw new AgentError("TARGET_SCOPE_MISMATCH", "继承或局部修改的原运行不属于当前作品。");
-        }
-      }
-      const scope = { ownerId, conversationId };
-      const inputSources = intent.inputSources.map(source => resolveContentSource(this.db, scope, source));
-      // 严禁跨作品误选：绑定到其他作品的媒体修订不得静默混入当前作品的本地渲染（会话级上传/库导入 work_id=NULL 照常放行）。
-      const assertSameWorkRevision = (artifactId: string) => {
-        const art = getArtifactRow(this.db, ownerId, artifactId);
-        if (!art || art.conversation_id !== conversationId) {
-          throw new AgentError("NOT_FOUND", "引用的素材修订不存在或不属于当前会话。");
-        }
-        if (art.work_id !== null && art.work_id !== work.id) {
-          throw new AgentError("TARGET_SCOPE_MISMATCH", "不能把其他作品的专属产物直接混入当前作品渲染。");
-        }
-      };
-      for (const source of inputSources) {
-        if (source.kind === "artifact_revision") assertSameWorkRevision(source.artifactId);
-      }
-      for (const op of intent.operations) {
-        for (const inp of op.inputs) {
-          if (inp.kind === "artifact_revision") assertSameWorkRevision(inp.artifactId);
-        }
-      }
-      const reviewInputs = intent.reviewInputs.map(input => verifyReviewInput(this.db, scope, input, { workId: work.id }));
-      const lastOperation = intent.operations[intent.operations.length - 1]!;
-      // 认可门覆盖整个受理批次：视频输出不在最后一项时（如成片后追加封面图）同样受正式认可约束。
-      if (intent.purpose === "production" && intent.operations.some(op => op.parameters.assembly !== "code_project" || op.parameters.expectedMediaKind === "video")) {
-        if (reviewInputs.length === 0) {
-          throw new AgentError("INVALID_INPUT", "正式视频制作需要先获得组审阅认可，再发起这次渲染。");
-        }
-        // 覆盖核对与付费受理同一推导（§11.5.4）：实际消费的必选依据各要有真实确认行。
-        const missing = missingRequiredApprovals(this.db, scope, work.id, {
-          revisions: [
-            ...inputSources.flatMap(source => source.kind === "artifact_revision" ? [{ artifactId: source.artifactId, revisionId: source.revisionId }] : []),
-            ...intent.operations.flatMap(op => op.inputs.flatMap(input =>
-              input.kind === "artifact_revision" ? [{ artifactId: input.artifactId, revisionId: input.revisionId }] : [])),
-          ],
-          projects: intent.operations.flatMap(op => [
-            ...(op.parameters.assembly === "code_project" ? [{ artifactId: op.parameters.projectRevision.artifactId, revisionId: op.parameters.projectRevision.revisionId }] : []),
-            ...op.inputs.flatMap(input => input.kind === "project_revision"
-              ? [{ artifactId: input.projectRevision.artifactId, revisionId: input.projectRevision.revisionId }] : []),
-          ]),
-        });
-        if (missing.length > 0) {
-          throw new AgentError("INVALID_INPUT", `正式渲染采用的「${missingApprovalText(missing).join("」「")}」这一版还未获得认可，请先认可实际采用的版本。`);
-        }
-      }
-      // 目标解析/分配：existing 必须已存在；create 的 key 只在本次受理内分配一次并写入作品状态。
-      const state = parseCreationState(work);
-      const createdGroups = new Map<string, StoredReviewGroup>();
-      const createdItems = new Map<string, { groupId: string; itemId: string }>();
-      const metadataChanged = new Set<StoredReviewGroup>();
-      const resolveTarget = (operation: ToolRenderProject["operations"][number]): FrozenReviewTarget => {
-        const groupDecl = operation.target.group;
-        let group = groupDecl.mode === "existing"
-          ? state.groups.find(group => group.id === groupDecl.groupId)
-          : createdGroups.get(groupDecl.key);
-        if (!group && groupDecl.mode === "create") {
-          group = { id: newAgentId("grp"), title: groupDecl.title, revision: 1, items: [], nextIntent: groupDecl.nextIntent };
-          state.groups.push(group);
-          createdGroups.set(groupDecl.key, group);
-        }
-        if (!group) throw new AgentError("NOT_FOUND", "渲染目标所属的审阅组不存在。");
-        if (groupDecl.mode === "existing") {
-          if (groupDecl.title !== undefined && groupDecl.title !== group.title) { group.title = groupDecl.title; metadataChanged.add(group); }
-          if (groupDecl.nextIntent !== undefined && groupDecl.nextIntent !== group.nextIntent) { group.nextIntent = groupDecl.nextIntent; metadataChanged.add(group); }
-        }
-        const itemDecl = operation.target.item;
-        let itemId = itemDecl.mode === "existing" ? itemDecl.itemId : createdItems.get(itemDecl.key)?.itemId;
-        const existingItem = itemId ? group.items.find(item => item.id === itemId) : undefined;
-        // 基准从受理时真实 item.draft 冻结（§11.6 S4）：调用者省略 baseRevisionId 不当作“此前无稿”；
-        // 显式给出的已读基准与当前事实不同时如实拒绝，不悄悄接受后覆盖后继稿。
-        let baseRevisionId: string | null = null;
-        if (itemDecl.mode === "existing") {
-          if (!existingItem) throw new AgentError("NOT_FOUND", "渲染目标事项不存在。");
-          // 事项呈现属性允许同次受理内更新；成员/required 变化随组版本对用户可见。
-          if (itemDecl.label !== undefined && itemDecl.label !== existingItem.label) { existingItem.label = itemDecl.label; metadataChanged.add(group); }
-          if (itemDecl.role !== undefined && itemDecl.role !== existingItem.role) { existingItem.role = itemDecl.role; metadataChanged.add(group); }
-          if (itemDecl.required !== undefined && itemDecl.required !== existingItem.required) { existingItem.required = itemDecl.required; metadataChanged.add(group); }
-          baseRevisionId = existingItem.draft?.kind === "artifact_revision" ? existingItem.draft.revisionId : null;
-          if (operation.baseRevisionId !== undefined && operation.baseRevisionId !== baseRevisionId) {
-            throw new AgentError("STALE_REVISION", `渲染目标「${existingItem.label}」的草稿已不是给出的基准版本，请基于当前版本重新发起渲染。`);
-          }
-        }
-        if (itemDecl.mode === "create" && !itemId) {
-          const item: StoredReviewItem = { id: newAgentId("item"), label: itemDecl.label, role: itemDecl.role, required: itemDecl.required,
-            draft: null, approved: null, confirmationId: null, approvedAt: null };
-          group.items.push(item);
-          group.revision += 1;
-          itemId = item.id;
-          createdItems.set(itemDecl.key, { groupId: group.id, itemId });
-        }
-        if (!itemId || !group.items.some(item => item.id === itemId)) throw new AgentError("INVALID_INPUT", "渲染目标事项与审阅组不一致。");
-        return { groupId: group.id, itemId, baseRevisionId };
-      };
-      const catalog = this.catalog();
-      const requestedOperations: Extract<OperationRequest, { kind: "render" }>[] = intent.operations.map(operation => ({
-        operationId: operation.operationId, outputSlot: operation.outputSlot, inputs: operation.inputs,
-        kind: "render", model: null, maxCreateAttempts: 1, parameters: operation.parameters,
-      }));
-      const { validation, renderParameters, musicSources } = normalizeOperationInputs(this.db, scope, inputSources, requestedOperations, catalog, probes, this.blobs,work.id);
-      const operations: LocalRenderOperation[] = [];
-      const projectArtifactIds: string[] = [];
-      for (const operation of intent.operations) {
-        const parameters = renderParameters.get(operation.operationId)!;
-        if (parameters.assembly === "code_project") {
-          projectArtifactIds.push(parameters.projectRevision.artifactId);
-        } else {
-          const entry = catalog[`render:${parameters.assembly}`];
-          if (!entry || entry.binding !== null) throw new AgentError("CAPABILITY_UNAVAILABLE", "本地合成能力尚未启用，不能受理这次渲染。");
-          const requested = requestedOperations.find(op => op.operationId === operation.operationId)!;
-          entry.validate?.({ ...requested, parameters }, validation.trusted.get(operation.operationId), validation);
-        }
-        const musicSource = musicSources.get(operation.operationId);
-        operations.push({ operationId: operation.operationId, outputSlot: operation.outputSlot, inputs: operation.inputs,
-          kind: "render", model: null, parameters, ...(musicSource ? { musicSource } : {}), target: resolveTarget(operation) });
-      }
-      const spec: LocalCreationSpec = { type: "local_creation", workId: work.id, title: intent.title,
-        requestSource: { requestId: request.requestId, messageId: request.messageId },
-        scope: intent.scope, purpose: intent.purpose, inputSources, reviewInputs,
-        operations: operations as LocalCreationSpec["operations"],
-        finalOutput: { operationId: lastOperation.operationId, outputSlot: lastOperation.outputSlot } };
-      validateProductionAudio(this.db, spec);
-      // 元数据实际变化才升组版本；同一受理内同组只升一次（新事项沿既有直接提升）。
-      for (const changed of metadataChanged) changed.revision += 1;
-      writeWorkState(this.db, this.clock(), work, state);
-      const now = this.clock();
-      const runId = newAgentId("run"), snapshotId = newAgentId("snp");
-      this.db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)").run(snapshotId, canonicalJson(spec), digestOf(spec), now);
-      const seq = (this.db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 AS n FROM production_runs WHERE conversation_id=?").get(conversationId) as { n: number }).n;
-      this.db.prepare("INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,source_request_id,title,frozen_target_json,state,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,NULL,?,?,NULL,'queued',?,?,?)")
-        .run(runId, ownerId, conversationId, work.id, snapshotId, request.requestId, intent.title, seq, now, now);
-      if (parent) this.db.prepare("UPDATE production_runs SET remix_of_run_id=? WHERE id=?").run(parent, runId);
-      for (const source of inputSources) if (source.kind === "artifact_revision") {
-        this.db.prepare("INSERT OR IGNORE INTO production_input_locks(run_id,artifact_id) VALUES(?,?)").run(runId, source.artifactId);
-      }
-      for (const artifactId of projectArtifactIds) this.db.prepare("INSERT OR IGNORE INTO production_input_locks(run_id,artifact_id) VALUES(?,?)")
-        .run(runId, artifactId);
-      for (const operation of operations) this.db.prepare("INSERT INTO production_operations(run_id,id,spec_json) VALUES(?,?,?)")
-        .run(runId, operation.operationId, canonicalJson(operation));
-      insertEvent(this.db, now, { ownerId, conversationId, kind: "run.changed", entityId: runId, entityVersion: 1 });
-      const run = runRow(this.db, runId);
-      return { run: toRun(this.db, run),
-        reviewTargets: operations.map(op => ({ operationId: op.operationId, groupId: op.target.groupId, itemId: op.target.itemId })) as LocalCreationReceipt["reviewTargets"] };
-    }).immediate();
-    this.emit("work");
-    this.hub.notifyCommitted(conversationId);
+    const receipt = this.db.transaction(() =>
+      this.admitLocalRenderInTransaction(ownerId, conversationId, request, intent, probes, parent),
+    ).immediate();
+    this.notifyLocalRenderCommitted(conversationId);
     return receipt;
   }
 

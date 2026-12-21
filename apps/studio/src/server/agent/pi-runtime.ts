@@ -21,6 +21,12 @@ import {
   TEXT_CREATION_TOOLS,
   type TextCreationDomain,
 } from "./text-creation-domain.js";
+import {
+  EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
+  ORDERED_CUT_TOOLS,
+  SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
+  type OrderedCutDomain,
+} from "./ordered-cut-plan-domain.js";
 import { HistoryImageCache } from "./image-projection.js";
 import {
   createAgentSession, DefaultResourceLoader, formatDimensionNote, formatSkillsForPrompt, ModelRuntime, SessionManager, SettingsManager,
@@ -64,6 +70,7 @@ export type PiExecutionDomain =
   | "shortcut_upload"
   | "shortcut_continue"
   | TextCreationDomain
+  | OrderedCutDomain
   | "continuation"
   | "delivery_qc";
 
@@ -72,6 +79,8 @@ const RESTRICTED_DOMAIN_GUIDANCE: Readonly<Record<Exclude<PiExecutionDomain, "no
   shortcut_continue: `- 当前为已认可字幕配音快捷合成受控通道（仅开放 search_materials、compose_subtitled_audio）：按 frame-turn-guidance 次序，先用 search_materials（kind="video"）检索可 1x 匀速覆盖原声的本轮免费视频候选，再用 compose_subtitled_audio 仅传 candidateIds 完成导入与本地混剪；不回读字幕正文、不改已认可字幕与原音频，渲染状态以 frame-current-state.currentRequestLocalRuns 为准。`,
   text_draft: `- 当前为纯文字创作受控通道（仅开放 deliver_text_draft）：忠实保留用户要求与文字创作质量，严守仅文字边界，不承诺或触发画面、配音、音乐、字幕或视频生成。\n- 一次调用 deliver_text_draft 完成本轮正式文字草稿交付（1-8 项）：需放进新作品审稿时传 newWorkTitle 并通过 reviewGroups 绑定正式审阅组与事项（同事务建作品，禁止空建作品）；独立文稿可省略 newWorkTitle 与 reviewGroups。口播/旁白稿须在 narrationText 完整保留逐字原旁白，分段稿用 sections；交付草稿不等于用户认可或制作授权，完成后立即停手等待用户审稿。`,
   text_continue: `- 当前为纯文字续作与修订受控通道（仅开放 deliver_text_draft、read_artifact、read_work）：忠实保留用户要求、既有稿件与文字创作质量，严守仅文字边界，不触发非文字制作。\n- 按已认可稿继续时直接复用 frame-current-state.works 中的既有 workId、已认可稿件来源（inputSources）及精确 confirmationId（reviewInputs），在同作品下用 deliver_text_draft 一次交付新审阅组草稿（不得另建新作品，不得篡改已认可原文）；若改已有稿或已认可文稿经用户手动修改，先调 read_artifact 核对最新正文，改已有稿用 mode="revise" 传 artifactId 与 baseRevisionId，必要时用 read_work 核对审阅组与意见。口播/旁白保留 narrationText，引用段落用 sourceSectionIds；交付后立即停手等待用户审阅。`,
+  ordered_cut_plan: `- 当前为多段上传视频原速无声硬切方案受控通道（仅开放 read_artifact、save_ordered_cut_plan）：严格遵守本轮上传视觉授权，先对每一段分别调 read_artifact 真实查看关键帧（可传 frameTimesMs 覆盖多帧看清画面与运动方向），严禁凭文件名或上传顺序猜测。\n- 看完全部片段关键帧后，仅调一次 save_ordered_cut_plan 按用户要求顺序提交每段的 {tag, description}（使用 read_artifact 返回的精确 sourceTag），由服务端按同一持久顺序生成方案并停手等待用户确认，本轮绝不建作品或渲染。`,
+  ordered_cut_execute: `- 当前为已保存顺序硬切方案的确认直剪受控通道（仅在服务端校验通过时开放 execute_ordered_cut_plan；若存在改序冲突、否定/撤回或方案失效则零渲染工具）：仔细核对 frame-current-state.orderedCut 中的已保存顺序与用户本轮确认消息。\n- 仅当用户明确确认按该顺序执行且无改序、无新增参数/字幕/音轨/素材要求且无歧义时，调用一次 execute_ordered_cut_plan({ planId }) 由服务端直接编译本地无声硬切交付；若存在任何冲突、否定、改序或方案失效，绝不调用该工具，也绝不假装已剪辑，直接简明向用户说明原因并等待明确指示。`,
   continuation: `- 当前为宿主激活的受控自动续剪阶段（frame-current-state.activeContinuation，仅开放 read_run、read_proposal、read_work、read_artifact、edit_video、render_project）：按本轮宿主接续指令次序，先用 read_run（按需配合 read_proposal、read_work 或允许清单内 read_artifact）核对真实产出、时长、质量提醒与缺口，仅用本次产出与 allowedAssets 免费本地 render_project 或 edit_video(action="direct") 交付，禁以 edit_video(patch/suggest) 改原片，不丢弃需用户确认的配音/字幕与审阅要求。`,
   delivery_qc: `- 当前为宿主激活的交付前 QC 受控复查阶段（frame-current-state.activeContinuation.deliveryQc，仅开放 read_run、read_proposal、read_work、read_artifact、edit_video、render_project、review_media）：严格跟随本轮宿主接续指令次序，不强加互斥前置步骤；同版补帧或仅复核真帧时直接按宿主目标修订与 frameTimesMs 调 read_artifact（不强迫重走 read_run，不重复采样已核对帧，不越窗、不无故重渲染）；需查时间线或定位缺陷时按宿主指令调 read_run、review_media 或允许清单内 read_artifact；仅在确凿证据且严守原声、锁点与已认可字幕边界时对问题段调一次 edit_video(action="patch")（绑定当前 runId 与 baseRevisionId，保留原版、不重复失败参数）。`,
 };
@@ -85,6 +94,8 @@ export function resolvePiExecutionDomain(turnHooks?: PiTurnDiagnosticHooks): PiE
   if (shortcut === "continue") return "shortcut_continue";
   const textDomain = turnHooks?.activeTextCreationDomain?.() ?? null;
   if (textDomain) return textDomain;
+  const orderedCut = turnHooks?.activeOrderedCutDomain?.() ?? null;
+  if (orderedCut) return orderedCut.domain;
   return "normal";
 }
 
@@ -135,6 +146,8 @@ export interface PiTurnDiagnosticHooks {
   activeShortcutKind?: () => "upload" | "continue" | null;
   /** 宿主基于冻结授权事实与数据库核验返回当前纯文字创作受限域，供系统提示裁剪与 beforeToolCall 纵深防御复用。 */
   activeTextCreationDomain?: () => TextCreationDomain | null;
+  /** 宿主基于冻结授权事实与持久化计划核验返回当前顺序硬切受限域（含阻断态），供提示裁剪与 beforeToolCall 纵深防御复用。 */
+  activeOrderedCutDomain?: () => { domain: OrderedCutDomain; canExecute: boolean } | null;
   /** 仅对 CreativeRunner 注入的原生工具（read/write/edit/bash）调用一次，复用宿主同一守卫且不重复包装业务工具。 */
   wrapTool?: (tool: ToolDefinition) => ToolDefinition;
 }
@@ -414,6 +427,7 @@ export class PiRuntimeHost {
                 privateEditMedia?: boolean;
                 artifactId?: string;
                 revisionId?: string;
+                sourceTag?: string;
                 receiptIds?: string[];
               } | undefined;
               // 旧版 Frame 回执也有准确修订。不要仅凭时间标签丢掉其它工具的图片。
@@ -426,7 +440,9 @@ export class PiRuntimeHost {
                   ? "上轮已完成本机审片诊断，转写细节未重复发送。"
                   : original.toolName === "inspect_shot_candidates"
                     ? `上轮已完成导演选镜实测与低清关键帧比对（收据 ${details?.receiptIds?.join(",") || "已缓存"}），关键帧与转写细节未重复发送。`
-                    : "上轮已读取，画面和字幕未重复发送。";
+                    : details?.sourceTag && details?.artifactId && details?.revisionId
+                      ? `上轮已读取（sourceTag=${details.sourceTag}，artifactId=${details.artifactId}，revisionId=${details.revisionId}），画面和字幕未重复发送。`
+                      : "上轮已读取，画面和字幕未重复发送。";
                 messages.push({ ...original, content: [{ type: "text", text: notice }] });
                 continue;
               }
@@ -681,11 +697,15 @@ export class PiRuntimeHost {
     });
     await session.bindExtensions({});
     // Frame 业务合同保留严格原类型；Pi 原生工具使用 SDK 自己的 Schema 与归一化。
-    const internalTextToolNames = customToolList
-      .filter(tool => tool.name === DELIVER_TEXT_DRAFT_TOOL_NAME)
+    const internalDomainToolNames = customToolList
+      .filter(tool =>
+        tool.name === DELIVER_TEXT_DRAFT_TOOL_NAME
+        || tool.name === SAVE_ORDERED_CUT_PLAN_TOOL_NAME
+        || tool.name === EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
+      )
       .map(tool => tool.name);
     const businessToolNames = new Set(
-      [...effectiveToolNames, ...internalTextToolNames].filter(name => !(CREATIVE_TOOL_NAMES as readonly string[]).includes(name)),
+      [...effectiveToolNames, ...internalDomainToolNames].filter(name => !(CREATIVE_TOOL_NAMES as readonly string[]).includes(name)),
     );
     const beforeToolCall = session.agent.beforeToolCall;
     session.agent.beforeToolCall = async (context, signal) => {
@@ -718,6 +738,24 @@ export class PiRuntimeHost {
       }
       if (textDomain && !(TEXT_CREATION_TOOLS[textDomain] as readonly string[]).includes(context.toolCall.name)) {
         return { block: true, reason: "当前纯文字创作通道仅允许使用本回合开放的文字工具，禁止调用该工具。" };
+      }
+      const orderedCut = turnHooks?.activeOrderedCutDomain?.() ?? null;
+      if (context.toolCall.name === SAVE_ORDERED_CUT_PLAN_TOOL_NAME && orderedCut?.domain !== "ordered_cut_plan") {
+        return { block: true, reason: "当前回合未开启多段顺序硬切方案保存通道，请使用常规工具。" };
+      }
+      if (
+        context.toolCall.name === EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME
+        && (orderedCut?.domain !== "ordered_cut_execute" || !orderedCut.canExecute)
+      ) {
+        return { block: true, reason: "当前回合未开启已确认顺序硬切直剪通道，禁止调用该工具。" };
+      }
+      if (orderedCut) {
+        const allowed = orderedCut.domain === "ordered_cut_execute" && !orderedCut.canExecute
+          ? ([] as readonly string[])
+          : ORDERED_CUT_TOOLS[orderedCut.domain];
+        if (!allowed.includes(context.toolCall.name)) {
+          return { block: true, reason: "当前顺序硬切受限通道不允许调用该工具。" };
+        }
       }
       if (businessToolNames.has(context.toolCall.name) && !isDeepStrictEqual(context.toolCall.arguments, context.args)) {
         return { block: true, reason: "工具参数不符合严格类型合同，不能隐式转换或删除字段。请按声明重新提供。" };

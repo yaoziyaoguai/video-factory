@@ -68,7 +68,9 @@ export interface ToolDeliverTextDraft {
   reviewGroups?: ToolDeliverTextDraftReviewGroup[];
 }
 
+const ID_SCHEMA = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$" } as const;
 const ID_REF = { $ref: "#/$defs/Id" };
+const WORK_ID_REF = { $ref: "#/$defs/WorkId" };
 const SOURCE_REF = { $ref: "#/$defs/Source" };
 
 /** 窄 Pi 纯文字正式交付参数 Schema：仅暴露文字稿、内联新建作品标题与审阅组/来源/认可绑定，不改公开契约。 */
@@ -77,7 +79,11 @@ export const DELIVER_TEXT_DRAFT_PARAMETERS: TSchema = Type.Unsafe<ToolDeliverTex
   additionalProperties: false,
   required: ["items"],
   $defs: {
-    Id: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$" },
+    Id: ID_SCHEMA,
+    WorkId: {
+      ...ID_SCHEMA,
+      description: "既有作品 ID（位于 reviewGroups[] 内）：未传 newWorkTitle 时必填；传 newWorkTitle 时省略。",
+    },
     Source: {
       anyOf: [
         {
@@ -115,7 +121,10 @@ export const DELIVER_TEXT_DRAFT_PARAMETERS: TSchema = Type.Unsafe<ToolDeliverTex
                 id: ID_REF,
                 title: { type: "string", minLength: 1, maxLength: 200 },
                 text: { type: "string", minLength: 1, maxLength: 64000 },
-                sourceSectionIds: { type: "array", minItems: 1, maxItems: 24, items: ID_REF },
+                sourceSectionIds: {
+                  type: "array", minItems: 1, maxItems: 24, items: ID_REF,
+                  description: "仅引用已有来源段落 id 时提供非空数组（如 [\"sec_1\"]）；无引用时省略，勿传 []。",
+                },
               },
             },
           },
@@ -127,7 +136,7 @@ export const DELIVER_TEXT_DRAFT_PARAMETERS: TSchema = Type.Unsafe<ToolDeliverTex
       items: {
         type: "object", additionalProperties: false, required: ["group", "items"],
         properties: {
-          workId: ID_REF,
+          workId: WORK_ID_REF,
           group: {
             type: "object", additionalProperties: false,
             properties: {

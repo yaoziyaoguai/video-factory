@@ -6,6 +6,10 @@ import {
   SUBTITLE_FROM_UPLOAD_TOOL_NAME,
   type SubtitleShortcutResolution,
 } from "./subtitle-shortcut.js";
+import {
+  EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
+  SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
+} from "./ordered-cut-plan-domain.js";
 import { DELIVER_TEXT_DRAFT_TOOL_NAME } from "./text-creation-domain.js";
 import type { LocalCreationSpec, Run } from "../../shared/agent/generated/contracts.js";
 
@@ -20,6 +24,8 @@ export const SHORTCUT_ONLY_TOOL_NAMES = new Set<string>([
   SUBTITLE_FROM_UPLOAD_TOOL_NAME,
   COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
   DELIVER_TEXT_DRAFT_TOOL_NAME,
+  SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
+  EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
 ]);
 
 // —— 受控下载进度解析、脱敏格式化与节流（仅限 import_material / compose_subtitled_audio） ——

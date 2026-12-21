@@ -122,6 +122,23 @@ import {
   normalizeTextDraftDeliveryPlan,
   type ToolDeliverTextDraft,
 } from "./text-creation-domain.js";
+import {
+  buildPersistedOrderedCutPlan,
+  compileOrderedCutRenderProject,
+  EXECUTE_ORDERED_CUT_PLAN_PARAMETERS,
+  EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
+  loadPersistedOrderedCutPlanById,
+  ORDERED_CUT_EXEC_RECEIPT_OP,
+  orderedCutSourceKey,
+  resolveOrderedCutPlanDomain,
+  SAVE_ORDERED_CUT_PLAN_PARAMETERS,
+  SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
+  validatePersistedOrderedCutPlanForExecution,
+  type InspectedOrderedCutSource,
+  type PersistedOrderedCutPlan,
+  type ToolExecuteOrderedCutPlan,
+  type ToolSaveOrderedCutPlan,
+} from "./ordered-cut-plan-domain.js";
 import { operationsFor, specFor, toRun, runSegments, type RunRow } from "./production-store.js";
 import { getMessageRow, getRequestRow, lookupCommandReceipt, nextSeq, saveAssistantMessage, storeCommandReceipt, type MessageRow, type RequestRow } from "./conversation-store.js";
 import {
@@ -2434,14 +2451,17 @@ export class BusinessTools implements PiBusinessTools {
     return originals;
   }
 
-  async renderProject(
+  /**
+   * renderProject 异步准备段：完成受理前门禁、probeRenderInputs、选镜核验与混剪优化，
+   * 不持有 SQLite 事务、不写入数据库，供 renderProject 与 executeOrderedCutPlan 共用。
+   */
+  private async prepareLocalRender(
     context: RequestContext,
     input: ToolRenderProject,
     parent?: string,
-    beforeAdmit?: () => void,
     signal?: AbortSignal,
     options?: { patchOnlyReplacedSegments?: boolean },
-  ): Promise<LocalCreationReceipt> {
+  ) {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
     if (!this.production || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "免费本地渲染通道未装配。");
@@ -2542,6 +2562,20 @@ export class BusinessTools implements PiBusinessTools {
         ...(options?.patchOnlyReplacedSegments ? { patchOnlyReplacedSegments: true } : {}),
       });
     }
+    return { project, probes, activeContinuation, renderContinueRefs, buildContinuationCheck };
+  }
+
+  /**
+   * renderProject 同步终检与受理写库段（必须在调用方的 SQLite 事务内执行，不含任何 await）。
+   */
+  private admitPreparedLocalRenderInTransaction(
+    context: RequestContext,
+    prepared: Awaited<ReturnType<BusinessTools["prepareLocalRender"]>>,
+    parent?: string,
+    beforeAdmit?: () => void,
+  ): LocalCreationReceipt {
+    if (!this.production) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "免费本地渲染通道未装配。");
+    const { project, probes, activeContinuation, renderContinueRefs, buildContinuationCheck } = prepared;
     const current = this.requireRunningRequest(context);
     if (current.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
     if (activeContinuation) {
@@ -2559,11 +2593,33 @@ export class BusinessTools implements PiBusinessTools {
       this.assertRenderWaitCleared(current, context, project, probes);
     }
     beforeAdmit?.();
-    const receipt = this.production.admitLocalRender(context.actorId, context.conversationId,
-      { requestId: context.requestId, messageId: context.actionSourceMessageId }, project, probes, parent);
+    const receipt = this.production.admitLocalRenderInTransaction(
+      context.actorId,
+      context.conversationId,
+      { requestId: context.requestId, messageId: context.actionSourceMessageId },
+      project,
+      probes,
+      parent,
+    );
     if (activeContinuation) {
       recordContinuationDeliveryRun(this.db, this.clock(), activeContinuation.id, receipt.run.id);
     }
+    return receipt;
+  }
+
+  async renderProject(
+    context: RequestContext,
+    input: ToolRenderProject,
+    parent?: string,
+    beforeAdmit?: () => void,
+    signal?: AbortSignal,
+    options?: { patchOnlyReplacedSegments?: boolean },
+  ): Promise<LocalCreationReceipt> {
+    const prepared = await this.prepareLocalRender(context, input, parent, signal, options);
+    const receipt = this.db.transaction(() =>
+      this.admitPreparedLocalRenderInTransaction(context, prepared, parent, beforeAdmit),
+    ).immediate();
+    this.production!.notifyLocalRenderCommitted(context.conversationId);
     return receipt;
   }
 
@@ -3500,6 +3556,263 @@ export class BusinessTools implements PiBusinessTools {
     );
   }
 
+  canUseOrderedCutPlan(): boolean {
+    return Boolean(this.blobs && this.production);
+  }
+
+  /**
+   * 首轮顺序硬切方案持久化：仅允许在当前回合通过 read_artifact 真实看完全部上传视频关键帧后保存，
+   * 复用 tool_invocations.result_json 持久化 {tag, 描述} 与精确修订/digest，本轮绝不建作品或渲染。
+   */
+  async saveOrderedCutPlan(
+    context: RequestContext,
+    input: ToolSaveOrderedCutPlan,
+    inspectedSources: ReadonlyMap<string, InspectedOrderedCutSource>,
+  ): Promise<PersistedOrderedCutPlan> {
+    const reqBefore = this.requireRunningRequest(context);
+    if (reqBefore.delivery_closed) {
+      throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再保存剪辑方案。");
+    }
+    assertContinuationToolAllowed(this.db, context.requestId, "read_artifact");
+    if (context.actionSourceMessageId !== reqBefore.message_id) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "本回合已收到新消息，请按最新指令重新处理。");
+    }
+    const existingInvocation = getInvocation(this.db, context.actorId, context.requestId, context.toolCallId);
+    if (existingInvocation?.state === "committed" && existingInvocation.result_json) {
+      return JSON.parse(existingInvocation.result_json) as PersistedOrderedCutPlan;
+    }
+    this.assertTurnNotExplicitlyStopped(reqBefore, context, "保存剪辑方案");
+
+    const resolution = resolveOrderedCutPlanDomain(this.db, context.requestId, context.actionSourceMessageId);
+    if (!resolution) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前回合不满足多段上传原速无声硬切方案保存条件。");
+    }
+
+    const msg = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
+    if (!msg || msg.conversation_id !== context.conversationId) {
+      throw new AgentToolError("NOT_FOUND", "当前请求来源消息不存在。");
+    }
+
+    const priorCommitted = this.db.prepare(
+      `SELECT tool_call_id FROM tool_invocations
+       WHERE owner_id = ? AND request_id = ? AND tool_name = ? AND state = 'committed'
+       LIMIT 1`,
+    ).get(context.actorId, context.requestId, SAVE_ORDERED_CUT_PLAN_TOOL_NAME) as { tool_call_id: string } | undefined;
+    if (priorCommitted && priorCommitted.tool_call_id !== context.toolCallId) {
+      throw new AgentToolError("INVALID_INPUT", "本回合已保存剪辑方案，无需重复提交。");
+    }
+
+    const maxArtifactSeqAtPlan = Number(
+      this.db.prepare("SELECT COALESCE(MAX(created_seq), 0) FROM artifacts WHERE conversation_id = ?")
+        .pluck().get(context.conversationId) ?? 0,
+    );
+    const maxRunSeqAtPlan = Number(
+      this.db.prepare("SELECT COALESCE(MAX(created_seq), 0) FROM production_runs WHERE conversation_id = ?")
+        .pluck().get(context.conversationId) ?? 0,
+    );
+
+    const plan = buildPersistedOrderedCutPlan({
+      ownerId: context.actorId,
+      conversationId: context.conversationId,
+      sourceRequestId: context.requestId,
+      sourceMessageId: msg.id,
+      sourceMessageSeq: msg.created_seq,
+      sourceMessageText: msg.text,
+      maxArtifactSeqAtPlan,
+      maxRunSeqAtPlan,
+      uploads: resolution.uploads,
+      inspectedSources,
+      input,
+      nowIso: this.clock(),
+    });
+
+    this.db.transaction(() => {
+      registerInvocation(this.db, this.clock(), {
+        ownerId: context.actorId,
+        requestId: context.requestId,
+        toolCallId: context.toolCallId,
+        toolName: SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
+        args: input,
+      });
+      commitInvocationResult(this.db, this.clock(), {
+        ownerId: context.actorId,
+        requestId: context.requestId,
+        toolCallId: context.toolCallId,
+      }, plan);
+    }).immediate();
+
+    return plan;
+  }
+
+  /**
+   * 次轮已确认顺序硬切直剪：重新核验持久化方案、来源修订/digest/blob 与本轮确认无冲突，
+   * 由服务端编译为既有本地无声 ordered_concat（purpose="draft"，不冒充 production 正式认可）并直接提交渲染。
+   */
+  async executeOrderedCutPlan(
+    context: RequestContext,
+    input: ToolExecuteOrderedCutPlan,
+    signal?: AbortSignal,
+  ): Promise<{
+    planId: string;
+    workId: string;
+    runId: string;
+    orderedTags: string[];
+    receipt: LocalCreationReceipt;
+    replayed: boolean;
+  }> {
+    if (!this.blobs || !this.production) {
+      throw new AgentToolError("CAPABILITY_UNAVAILABLE", "本地渲染或媒体存储未装配，无法执行顺序硬切。");
+    }
+    const reqBefore = this.requireRunningRequest(context);
+    if (reqBefore.delivery_closed) {
+      throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再提交本地渲染。");
+    }
+    assertContinuationToolAllowed(this.db, context.requestId, "render_project");
+    if (context.actionSourceMessageId !== reqBefore.message_id) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", "本回合已收到新消息，不再按原方案直接执行。");
+    }
+    const expectedArgsDigest = digestOf(input);
+    const readCommittedReplay = () => {
+      const existingInvocation = getInvocation(this.db, context.actorId, context.requestId, context.toolCallId);
+      if (!existingInvocation) return null;
+      if (
+        existingInvocation.args_digest !== expectedArgsDigest
+        || existingInvocation.tool_name !== EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME
+      ) {
+        throw new AgentError("IDEMPOTENCY_CONFLICT", "同一工具调用 ID 已绑定不同参数。");
+      }
+      if (existingInvocation.state === "committed" && existingInvocation.result_json) {
+        const stored = JSON.parse(existingInvocation.result_json) as {
+          planId: string;
+          workId: string;
+          runId: string;
+          orderedTags: string[];
+          receipt: LocalCreationReceipt;
+        };
+        return { ...stored, replayed: true as const };
+      }
+      return null;
+    };
+    const earlyReplay = readCommittedReplay();
+    if (earlyReplay) return earlyReplay;
+    this.assertTurnNotExplicitlyStopped(reqBefore, context, "按方案执行本地硬切");
+    this.assertTurnAllowsLocalEdit(
+      reqBefore,
+      context,
+      "本轮用户明确要求只看、仅诊断或先别修改，不能执行本地渲染。",
+      "本次本地顺序硬切",
+    );
+
+    const scope = { ownerId: context.actorId, conversationId: context.conversationId };
+    const msg = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
+    if (!msg || msg.conversation_id !== context.conversationId || msg.role !== "user") {
+      throw new AgentToolError("NOT_FOUND", "当前确认消息不存在。");
+    }
+    const plan = loadPersistedOrderedCutPlanById(this.db, scope, input.planId);
+    if (!plan) {
+      throw new AgentToolError("NOT_FOUND", "当前会话中没有找到对应的已保存顺序硬切方案。");
+    }
+
+    const reverify = () => {
+      const liveReq = this.requireRunningRequest(context);
+      if (liveReq.delivery_closed || context.actionSourceMessageId !== liveReq.message_id) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前请求状态已变化，无法按原方案直接渲染。");
+      }
+      this.assertTurnNotExplicitlyStopped(liveReq, context, "按方案执行本地硬切");
+      this.assertTurnAllowsLocalEdit(
+        liveReq,
+        context,
+        "本轮用户明确要求只看、仅诊断或先别修改，不能执行本地渲染。",
+        "本次本地顺序硬切",
+      );
+      const check = validatePersistedOrderedCutPlanForExecution(this.db, scope, plan, msg, context.requestId);
+      if (!check.ok) {
+        throw new AgentToolError(
+          check.code === "NOT_FOUND" ? "NOT_FOUND" : "AUTHORIZATION_REQUIRED",
+          check.message,
+        );
+      }
+    };
+    reverify();
+
+    let firstFrameRate: number | null | undefined;
+    for (const clip of plan.clips) {
+      const blob = this.blobs.get(context.actorId, clip.blobId);
+      this.blobs.verify(blob);
+      const probed = await probeVideoFile(this.blobs.filePath(blob.digest), "ffprobe", signal);
+      if (probed.videoDurationMs <= 0) {
+        throw new AgentToolError("INVALID_INPUT", `素材 ${clip.tag} 的视频文件不可解码，无法按方案拼接。`);
+      }
+      if (firstFrameRate === undefined) firstFrameRate = probed.frameRate ?? null;
+    }
+
+    // 异步探测返回后再次复核，关闭探测期间的新插话/停手/重复执行窗口。
+    reverify();
+
+    const workId = newAgentId("work");
+    const project = compileOrderedCutRenderProject({
+      workId,
+      plan,
+      fps: selectRenderFps(firstFrameRate),
+    });
+
+    // 全部异步探测与 renderProject 受理前检查在事务外完成，绝不跨 await 持事务，也不提前落库作品或占位回执。
+    const prepared = await this.prepareLocalRender(context, project, undefined, signal);
+
+    const outcome = this.db.transaction(() => {
+      const replayed = readCommittedReplay();
+      if (replayed) return { committed: false as const, result: replayed };
+
+      // 单一 IMMEDIATE 事务原子提交：复核 -> 建作品 -> 本地渲染受理 -> 写含真实 runId 的执行回执 -> 工具幂等提交；
+      // 任意一步异常均整体回滚，不留空作品、不留 runId:null 幽灵回执，且事务提交前不触发 work/SSE 通知。
+      reverify();
+      const now = this.clock();
+      createWork(this.db, now, scope, plan.title, workId);
+      const receipt = this.admitPreparedLocalRenderInTransaction(context, prepared);
+      const runId = receipt.run.id;
+      const inserted = this.db.prepare(
+        `INSERT OR IGNORE INTO command_receipts(owner_id, operation, target_id, command_id, body_digest, receipt_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        context.actorId,
+        ORDERED_CUT_EXEC_RECEIPT_OP,
+        plan.planId,
+        plan.planId,
+        plan.planDigest,
+        JSON.stringify({ planId: plan.planId, planDigest: plan.planDigest, workId, runId }),
+        now,
+      );
+      if (inserted.changes !== 1) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", "该剪辑方案已完成执行交付，不能重复提交渲染。");
+      }
+      const resultPayload = {
+        planId: plan.planId,
+        workId,
+        runId,
+        orderedTags: plan.clips.map(c => c.tag),
+        receipt,
+      };
+      registerInvocation(this.db, now, {
+        ownerId: context.actorId,
+        requestId: context.requestId,
+        toolCallId: context.toolCallId,
+        toolName: EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
+        args: input,
+      });
+      commitInvocationResult(this.db, now, {
+        ownerId: context.actorId,
+        requestId: context.requestId,
+        toolCallId: context.toolCallId,
+      }, resultPayload);
+      return { committed: true as const, result: { ...resultPayload, replayed: false as const } };
+    }).immediate();
+
+    if (outcome.committed) {
+      this.production.notifyLocalRenderCommitted(context.conversationId);
+    }
+    return outcome.result;
+  }
+
   async updateWorkMemory(context: RequestContext, input: DirectorWorkMemoryPatch) {
     const write = this.db.transaction(() => {
       const request = this.requireRunningRequest(context);
@@ -3857,6 +4170,10 @@ export interface ActiveRequestContext {
   activatedWorkId?: string;
   /** 宿主在获授权生产完成后唤醒的受控主动接续上下文（仅限绑定作品免费本地混剪与交付）。 */
   continuation?: ActiveContinuationContext;
+  /** 本回合顺序硬切方案域分配的稳定来源标签（artifactId:revisionId -> tag/digest），仅本回合有效。 */
+  orderedCutPlanSourceTags?: ReadonlyMap<string, { tag: string; artifactId: string; revisionId: string; digest: string }>;
+  /** 本回合经 read_artifact 真实返回关键帧的来源记录，供 save_ordered_cut_plan 校验防猜单。 */
+  orderedCutInspectedSources?: Map<string, InspectedOrderedCutSource>;
   nativeRecovery?: boolean;
 }
 
@@ -4013,12 +4330,41 @@ export function buildAgentTools(
         const receiptId = tools instanceof BusinessTools
           ? tools.recordReadArtifactVisualReceipt(context, revision, mediaPresentation.blocks, rangePlan, mediaPresentation.reusedFrames)
           : null;
+        let blocks = mediaPresentation.blocks;
+        let sourceTag: string | undefined;
+        if (content.format === "media" && content.mimeType.startsWith("video/") && holder.current?.orderedCutPlanSourceTags) {
+          const sourceKey = orderedCutSourceKey(revision.artifactId, revision.revisionId);
+          const boundTag = holder.current.orderedCutPlanSourceTags.get(sourceKey);
+          if (boundTag && boundTag.digest === revision.digest) {
+            const imageBlockCount = mediaPresentation.blocks.filter(b => b.type === "image").length;
+            const frameCount = imageBlockCount + mediaPresentation.reusedFrames.length;
+            if (frameCount > 0) {
+              sourceTag = boundTag.tag;
+              const prev = holder.current.orderedCutInspectedSources?.get(sourceKey);
+              holder.current.orderedCutInspectedSources?.set(sourceKey, {
+                tag: boundTag.tag,
+                artifactId: revision.artifactId,
+                revisionId: revision.revisionId,
+                digest: revision.digest,
+                frameCount: Math.max(prev?.frameCount ?? 0, frameCount),
+              });
+              blocks = [
+                {
+                  type: "text",
+                  text: `[sourceTag=${boundTag.tag} artifactId=${revision.artifactId} revisionId=${revision.revisionId} digest=${revision.digest.slice(0, 12)}]`,
+                },
+                ...mediaPresentation.blocks,
+              ];
+            }
+          }
+        }
         return {
-          content: mediaPresentation.blocks,
+          content: blocks,
           details: {
             privateEditMedia: isPrivateMedia,
             artifactId: revision.artifactId,
             revisionId: revision.revisionId,
+            ...(sourceTag ? { sourceTag } : {}),
             ...(receiptId ? { receiptId } : {}),
             ...(mediaPresentation.emittedVisualEvidence.length ? { visualEvidence: mediaPresentation.emittedVisualEvidence } : {}),
             ...(forceReinspect ? { visualForceRefresh: true } : {}),
@@ -4059,7 +4405,7 @@ export function buildAgentTools(
   const prepareProduction: ToolDefinition = {
     name: "prepare_production",
     label: "准备制作提案",
-    description: "创建待确认制作提案（付费生成或新配音；纯本地合成走 render_project）。明确先做配音和同步字幕、先不渲染时直接提 kind=speech 提案（勿先交稿关闭本轮，“先不渲染”仅暂缓出片）。模型取自 mediaModels，点名传 user_named 禁暗换；Flow 禁附 render，规则详见 flow-video 与 multi-source-director 技能；最终视频带 workId/outputTarget，正式整片带已认可 reviewInputs。",
+    description: "创建待确认制作提案（付费生成或新配音；纯本地合成走 render_project）。outputSlot 为字符串槽 ID（如 \"video\"/\"audio\"，非数字）。明确先做配音和同步字幕、先不渲染时直接提 kind=speech 提案（勿先交稿关闭本轮，“先不渲染”仅暂缓出片）。模型取自 mediaModels，点名传 user_named 禁暗换；Flow 禁附 render，规则详见 flow-video 与 multi-source-director 技能；最终视频带 workId/outputTarget，正式整片带已认可 reviewInputs。",
     parameters: schemaOf("ToolPrepareProposal"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4098,7 +4444,7 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。Flow 原片须另获剪辑指令或 activeContinuation；等确认/先看方案时禁调；普通合并用 draft 勿覆原片；普通授权混剪可见真实画面后可直接调用本工具走 mixed_concat（服务端自动复核选镜收据并完成受控入点/timeAnchors/静音空镜有效窗/短尾/配乐/已认可字幕优化，与自动续剪一致，无需机械抄收据或先搬 plan_mixed_cut）；仅当用户要先看方案、需显式 cutawayInputs 遮剪同源跳剪或渲染前需只读测算替代方案时先调 plan_mixed_cut；全片配音字幕一律走 subtitles 轨（勿用多条底部 text_patch 手填字幕）；有清晰参考修人物/工牌/局部物件时善用 image_patch(sourceCrop+trackRegion:true)。",
+    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。Flow 原片须另获剪辑指令或 activeContinuation；等确认/先看方案时禁调；普通合并用 draft 勿覆原片；普通授权混剪可见真实画面后可直接调用本工具走 mixed_concat（服务端自动复核选镜收据并完成受控入点/timeAnchors/静音空镜有效窗/短尾/配乐/已认可字幕优化，与自动续剪一致，无需机械抄收据或先搬 plan_mixed_cut）；仅当用户要先看方案、需显式 cutawayInputs 遮剪同源跳剪或渲染前需只读测算替代方案时先调 plan_mixed_cut；全片配音字幕一律走 subtitles 轨（勿用多条底部 text_patch 手填字幕）；有清晰参考修人物/工牌/局部物件时善用 image_patch(sourceCrop+trackRegion:true)。",
     parameters: schemaOf("ToolRenderProject"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -4863,7 +5209,7 @@ export function buildTextDraftDeliveryTool(
   return {
     name: DELIVER_TEXT_DRAFT_TOOL_NAME,
     label: "交付文字草稿",
-    description: "纯文字正式交付（1-8 项 script/prompt/analysis，不等于认可，完成后停等）：新建作品审稿时传 newWorkTitle 并用 reviewGroups 绑定审阅组与事项（同事务原子建作品，禁空建）；既有作品续作/改稿传 workId，按已认可稿继续须附 inputSources 与精确 reviewInputs.confirmationId；口播/旁白稿用 narrationText 完整保留逐字原旁白，分段稿用 sections/sourceSectionIds，改已有稿先 read_artifact 再 mode=\"revise\"。",
+    description: "纯文字正式交付（1-8 项 script/prompt/analysis，不等于认可，完成后停等）：新建作品审稿时传 newWorkTitle 并用 reviewGroups 绑定审阅组与事项（同事务原子建作品，禁空建）；既有作品续作/改稿在 reviewGroups[].workId 传既有 workId，按已认可稿继续须附 inputSources 与精确 reviewInputs.confirmationId；口播/旁白稿用 narrationText 完整保留逐字原旁白，分段稿用 sections，改已有稿先 read_artifact 再 mode=\"revise\"。",
     defaultActive: false,
     parameters: DELIVER_TEXT_DRAFT_PARAMETERS,
     async execute(toolCallId, args) {
@@ -4877,6 +5223,77 @@ export function buildTextDraftDeliveryTool(
       };
     },
   };
+}
+
+/**
+ * 窄 Pi 多段原速无声硬切内部工具对（默认非活跃，不进 buildAgentTools 普通白名单，仅在受限域激活）：
+ * - save_ordered_cut_plan：绑定本轮真实看帧后的 {tag, description} 序列并持久化；
+ * - execute_ordered_cut_plan：下轮确认后按 planId 复核来源并由服务端直接编译为本地无声 ordered_concat。
+ */
+export function buildOrderedCutDomainTools(
+  holder: { current: ActiveRequestContext | null },
+  tools: BusinessTools,
+): ToolDefinition[] {
+  const saveOrderedCutPlan: ToolDefinition = {
+    name: SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
+    label: "保存顺序硬切方案",
+    description: "在通过 read_artifact 看完全部本轮上传视频关键帧后，按目标顺序持久化每段的 {tag, description} 与精确来源修订/digest；仅保存方案不启动渲染，用户看到的建议将按同一序列生成。",
+    defaultActive: false,
+    parameters: SAVE_ORDERED_CUT_PLAN_PARAMETERS,
+    async execute(toolCallId, args) {
+      const context = requireContext(holder, toolCallId);
+      const inspected = holder.current?.orderedCutInspectedSources ?? new Map<string, InspectedOrderedCutSource>();
+      const plan = await tools.saveOrderedCutPlan(context, args as ToolSaveOrderedCutPlan, inspected);
+      return {
+        content: [{
+          type: "text" as const,
+          text: `顺序硬切方案已持久化：${JSON.stringify({
+            planId: plan.planId,
+            planDigest: plan.planDigest,
+            order: plan.clips.map(c => ({ orderIndex: c.orderIndex, tag: c.tag, description: c.description })),
+          })}`,
+        }],
+        details: {
+          planId: plan.planId,
+          planDigest: plan.planDigest,
+          requestId: context.requestId,
+        },
+      };
+    },
+  };
+
+  const executeOrderedCutPlan: ToolDefinition = {
+    name: EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
+    label: "按确认方案本地硬切交付",
+    description: "仅在用户明确确认按已保存顺序方案交付无声 MP4 且无改序、无新增要求、无歧义时调用一次；仅传 planId，由服务端复核精确修订与 digest 并直接编译为本地无声 ordered_concat 渲染交付。",
+    defaultActive: false,
+    parameters: EXECUTE_ORDERED_CUT_PLAN_PARAMETERS,
+    async execute(toolCallId, args, signal) {
+      const context = requireContext(holder, toolCallId);
+      const result = await tools.executeOrderedCutPlan(context, args as ToolExecuteOrderedCutPlan, signal);
+      if (holder.current && result.workId) holder.current.activatedWorkId = result.workId;
+      return {
+        content: [{
+          type: "text" as const,
+          text: `已按确认方案受理本地无声硬切：${JSON.stringify({
+            planId: result.planId,
+            workId: result.workId,
+            runId: result.runId,
+            orderedTags: result.orderedTags,
+            state: result.receipt.run.state,
+          })}`,
+        }],
+        details: {
+          planId: result.planId,
+          workId: result.workId,
+          runId: result.runId,
+          orderedTags: result.orderedTags,
+        },
+      };
+    },
+  };
+
+  return [saveOrderedCutPlan, executeOrderedCutPlan];
 }
 
 function requireContext(holder: { current: ActiveRequestContext | null }, toolCallId: string): RequestContext {
