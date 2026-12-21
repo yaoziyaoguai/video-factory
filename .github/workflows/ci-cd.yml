@@ -9,8 +9,75 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: Test (${{ matrix.lane }})
+    # 矩阵按 lane+ref 独立互斥，避免五路测试互相取消；绝不设顶层 concurrency，防止取消生产 deploy。
+    # 测试矩阵不接触任何生产/ACR 密钥。
+    concurrency:
+      group: video-factory-test-${{ matrix.lane }}-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: core
+            shard: 0
+          - lane: agent-1
+            shard: 1
+          - lane: agent-2
+            shard: 2
+          - lane: agent-3
+            shard: 3
+          - lane: agent-4
+            shard: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install media test dependencies
+        run: |
+          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
+          sudo apt-get -o Acquire::Retries=2 update
+          sudo apt-get install -y ffmpeg fonts-noto-cjk python3-pil
+          /usr/bin/python3 -I -c 'from PIL import Image, ImageDraw, ImageFont'
+          python -m pip install jsonschema==4.25.1 numpy==2.2.6
+      - run: npm ci
+      - name: Run core checks, unit tests and build
+        if: matrix.lane == 'core'
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          npm run typecheck
+          npm run test:ultra
+          node --test scripts/test-agent-test-shards.mjs
+          npm run test:core --workspace @video-factory/studio
+          npm run build
+      - name: Run agent test shard ${{ matrix.shard }}/4
+        if: matrix.shard > 0
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rm -rf "$RUNNER_TEMP/agent-test-shards"
+          mkdir -p "$RUNNER_TEMP/agent-test-shards"
+          node scripts/agent-test-shards.mjs run "${{ matrix.shard }}" 4 "$RUNNER_TEMP/agent-test-shards" "$GITHUB_SHA"
+      - name: Upload agent test shard receipt
+        if: success() && matrix.shard > 0
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-test-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/agent-test-shards/agent-shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 3
+
   verify:
     name: Test and build Frame
+    needs: test
     # 运输方式在本作业解析一次，deploy 只引用非敏感输出；secrets 不允许出现在 if 条件里
     #（候选运行的作业数为 0、四个步骤被拒即由此而来）。
     outputs:
@@ -42,17 +109,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install media test dependencies
+      - name: Install OpenAPI contract validator
+        run: python -m pip install jsonschema==4.25.1
+      - name: Prepare shard receipt directory
         run: |
-          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
-          sudo apt-get -o Acquire::Retries=2 update
-          sudo apt-get install -y ffmpeg fonts-noto-cjk python3-pil
-          /usr/bin/python3 -I -c 'from PIL import Image, ImageDraw, ImageFont'
-          python -m pip install jsonschema==4.25.1 numpy==2.2.6
+          rm -rf "$RUNNER_TEMP/agent-test-shards"
+          mkdir -p "$RUNNER_TEMP/agent-test-shards"
+      - name: Download agent test shard receipts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: agent-test-shard-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/agent-test-shards
+      - name: Verify agent test shard completeness and SHA
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node scripts/agent-test-shards.mjs verify 4 "$RUNNER_TEMP/agent-test-shards" "$GITHUB_SHA"
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run contracts:check && python contracts/agent/v1/verify-openapi.py
-      - run: npm test
       - run: bash -n scripts/deploy-frame.sh && bash -n scripts/smoke-frame-release.sh && bash -n scripts/acr-pull-frame.sh && bash -n docker/flow-browser-entrypoint.sh && bash -n scripts/flow_browser_login.sh && node --check scripts/smoke-creative-container.mjs
       - name: Free runner disk space for multi-image build
         # GitHub 官方托管 Runner 惯例：移除预装但本流水线用不到的大目录，为首次

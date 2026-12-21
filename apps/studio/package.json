@@ -12,7 +12,8 @@
   "dev:client": "vite --host 127.0.0.1",
   "dev:server": "STUDIO_DEV=1 tsx watch src/server/main.ts",
   "start": "node dist/server/server/main.js",
-  "test": "vitest run && node --import tsx --test --test-concurrency=4 --test-timeout=300000 test/auth.test.ts && node --import tsx --test --test-concurrency=1 --test-timeout=300000 test/agent-*.test.ts",
+  "test:core": "vitest run && node --import tsx --test --test-concurrency=4 --test-timeout=300000 test/auth.test.ts",
+  "test": "npm run test:core && node --import tsx --test --test-concurrency=1 --test-timeout=300000 test/agent-*.test.ts",
   "typecheck": "tsc -p tsconfig.server.json && tsc -p tsconfig.client.json",
   "test:agent": "vitest run && node --import tsx --test --test-concurrency=1 --test-timeout=300000 test/agent-*.test.ts",
   "agent:offline": "tsx src/server/agent/offline-main.ts"
