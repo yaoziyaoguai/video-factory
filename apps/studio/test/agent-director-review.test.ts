@@ -15,6 +15,7 @@ import { getContinuationForProposal } from "../src/server/agent/director/continu
 import type { ReviewMediaResult } from "../src/server/agent/director/media-review.js";
 import {
   allowsPureSpeechProposalDespiteRenderDeferral,
+  allowsPureTextNewVideoProposalDespitePreservedShotNoRedo,
   assessCandidateReviewIntent,
   assessMediaReadIntent,
   extractExplicitVersionNumbers,
@@ -443,6 +444,85 @@ test("1. 自然审片/比较/返修与整片授权意图门控：正例、区间
     false,
     "后到未消费禁止配音必须收紧拒绝",
   );
+
+  // ④b 局部精准识别：明确保留具体旧镜不重做 + 同一消息明确授权另做纯文生新视频原片（含仅后期剪辑延后），
+  // 全局 isWatchOnlyInstruction 保持 true 不变，且引用转述/STOP/停手/只看/否定新镜/无新授权/混合编辑/后到停手全部继续拦截。
+  const preserveAndNewPureTextPrompt =
+    "保留 B 到 E，绝不重做。我明确授权制作以下3条此前未生成、互不相同的纯文生视频原片。只生成原片，后续剪辑等我说。";
+  assert.equal(isWatchOnlyInstruction(preserveAndNewPureTextPrompt), true, "全局 watchOnly 语义必须维持不变");
+  assert.equal(
+    allowsPureTextNewVideoProposalDespitePreservedShotNoRedo([preserveAndNewPureTextPrompt]),
+    true,
+    "同消息明确保留具体旧镜且明确授权另做纯文生新原片时应放行独立 draft 提案准备",
+  );
+  assert.equal(
+    allowsPureTextNewVideoProposalDespitePreservedShotNoRedo([
+      `${preserveAndNewPureTextPrompt}\n1. First frame extreme close-up: a bright circle.`,
+    ]),
+    true,
+  );
+  // 纯文字/提示词层面的拼接/合并（明确限文字宾语，无视频剪辑/合并动作）不得误判为剪片。
+  for (const allowedPromptCombine of [
+    `${preserveAndNewPureTextPrompt} 只要把各句英文和公共风格拼到一起给每一镜，不需要解释与重写。`,
+    `${preserveAndNewPureTextPrompt} 把提示词拼到一起。`,
+    `${preserveAndNewPureTextPrompt} 把提示词拼到一起给每一镜。`,
+    `${preserveAndNewPureTextPrompt} 把每条英文提示词与公共风格合并。`,
+  ]) {
+    assert.equal(
+      allowsPureTextNewVideoProposalDespitePreservedShotNoRedo([allowedPromptCombine]),
+      true,
+      `纯文字提示词拼接不应误判剪片: ${allowedPromptCombine}`,
+    );
+  }
+  for (const deniedNewVideo of [
+    ["保留 B 到 E，绝不重做。"],
+    ["绝不重做。我明确授权制作以下3条此前未生成、互不相同的纯文生视频原片。只生成原片，后续剪辑等我说。"],
+    ["保留 B 到 E，绝不重做。", "我明确授权制作以下3条此前未生成、互不相同的纯文生视频原片。"],
+    ["保留 B 到 E，绝不重做。我没有授权制作新的纯文生视频原片。"],
+    ["保留 B 到 E，绝不重做。我拒绝生成新的纯文生视频原片。"],
+    ["保留 B 到 E，绝不重做。未授权制作新的纯文生视频原片。"],
+    ["保留 B 到 E，绝不重做。我明确授权制作以下3条此前未生成、互不相同的纯文生视频原片。去把前面的重新生成。"],
+    ["保留 B 到 E，绝不重做。我明确授权制作以下3条此前未生成、互不相同的纯文生视频原片。别下单。"],
+    ["保留 B 到 E，绝不重做。我明确授权制作以下3条此前未生成、互不相同的纯文生视频原片。这轮不做了。"],
+    ["保留 B 到 E，绝不重做。我明确授权制作以下3条此前未生成、互不相同的纯文生视频原片。还是过会儿再说。"],
+    [`${preserveAndNewPureTextPrompt} 把原片拼到一起。`],
+    [`${preserveAndNewPureTextPrompt} 把画面拼到一起。`],
+    [`${preserveAndNewPureTextPrompt} 把提示词和原片拼到一起。`],
+    [`${preserveAndNewPureTextPrompt} 把各句英文和旧原片合并。`],
+    [`${preserveAndNewPureTextPrompt} 把它们拼到一起。`],
+    [`${preserveAndNewPureTextPrompt} 把上面的合并一下。`],
+    [`${preserveAndNewPureTextPrompt} 把提示词拼成成片。`],
+    [`${preserveAndNewPureTextPrompt} 把提示词拼到一起再合并视频。`],
+    [`${preserveAndNewPureTextPrompt} 把提示词拼到一起，再合并视频。`],
+    [`${preserveAndNewPureTextPrompt} 把提示词拼到一起给每一镜，再剪视频。`],
+    [`${preserveAndNewPureTextPrompt} 把提示词拼到一起给每一镜，再剪原片。`],
+    [`${preserveAndNewPureTextPrompt} 把提示词拼到一起给每一镜，再拼视频。`],
+    [`${preserveAndNewPureTextPrompt} 只要把各句英文和公共风格拼到一起给每一镜，生成后剪辑成成片。`],
+    [`${preserveAndNewPureTextPrompt} 只要把各句英文和公共风格拼到一起给每一镜，再把原片拼到一起。`],
+    ["保留 B 到 E，绝不重做。另外还有3条此前未生成、互不相同的纯文生视频原片。"],
+    ["保留 B 到 E，绝不重做。以下是3条此前未生成的纯文生视频原片提示词方案。"],
+    ["保留 B 到 E，绝不重做。先不要生成这3条此前未生成的纯文生视频原片。"],
+    [`${preserveAndNewPureTextPrompt} 只看一下问题。`],
+    [`${preserveAndNewPureTextPrompt} STOP`],
+    [`${preserveAndNewPureTextPrompt} 先停手`],
+    ["保留 B 到 E，绝不重做。我明确授权制作以下3条此前未生成的纯文生视频原片，并一起剪成成片。"],
+    ["保留 B 到 E，绝不重做。我明确授权制作以下3条此前未生成的纯文生视频原片，等我确认后再制作。"],
+    [`他说“${preserveAndNewPureTextPrompt}”`],
+    ["保留 B 到 E，绝不重做。要不要制作以下3条此前未生成的纯文生视频原片？"],
+  ]) {
+    assert.equal(
+      allowsPureTextNewVideoProposalDespitePreservedShotNoRedo(deniedNewVideo),
+      false,
+      `必须继续拦截不安全或无授权表达: ${deniedNewVideo.join(" | ")}`,
+    );
+  }
+  for (const laterMsg of ["别下单", "这轮不做了", "还是过会儿再说", "停手", "先停一下", "STOP", "只看先别动"]) {
+    assert.equal(
+      allowsPureTextNewVideoProposalDespitePreservedShotNoRedo([preserveAndNewPureTextPrompt], [laterMsg]),
+      false,
+      `后到未消费「${laterMsg}」必须保守拒绝本例外`,
+    );
+  }
 });
 
 test("2. read_artifact 合成多镜头视频：按区间自动抽最多 8 帧覆盖不同镜头、对照上下文帧、越界/版本/禁外发拒绝与跨轮裁剪", { timeout: 120_000 }, async (t: TestContext) => {
@@ -1461,6 +1541,12 @@ test("5. ④a 纯配音提案放行与确认门保留 + ④c 不发文字方案�
     connectionId: "edge-free",
     configurationRevisionId: "cfg-edge-six",
   };
+  const pureVideoBinding = {
+    providerId: "ark",
+    modelId: "seedance-2.0-fast",
+    connectionId: "ark-conn-review",
+    configurationRevisionId: "cfg-ark-review",
+  };
   const runtime = await createAgentRuntime({
     dataDir: path.join(dir, "data"),
     skillsRoot: defaultSkillsRoot,
@@ -1473,6 +1559,12 @@ test("5. ④a 纯配音提案放行与确认门保留 + ④c 不发文字方案�
       "speech:zh-CN-XiaoyiNeural": {
         binding: freeSpeechBinding,
         quoteMinor: 0,
+        priceKind: "bounded",
+        maxCreateAttempts: 1,
+      },
+      "video:seedance-2.0-fast": {
+        binding: pureVideoBinding,
+        quoteMinor: 100,
         priceKind: "bounded",
         maxCreateAttempts: 1,
       },
@@ -1651,4 +1743,156 @@ test("5. ④a 纯配音提案放行与确认门保留 + ④c 不发文字方案�
     assert.equal(blockedRead?.isError, true, `追加「${negTail}」必须继续拦截 read_artifact`);
     assert.equal(imagesOf(blockedRead!.parts).length, 0, `拦截「${negTail}」后不得外发图像`);
   }
+
+  // ④d 端到端 Pi 提案门：保留 B 到 E 绝不重做 + 明确授权制作 3 条纯文生新视频原片（含英文 First frame 运镜与“后续剪辑等我说”），
+  // 仅放行独立纯文生 draft 提案准备（不自动剪出片、不直接扣费）；非 draft / 混剪 / 后到停手仍拦截。
+  const preserveAndNewPrompt =
+    "保留 B 到 E，绝不重做。我明确授权制作以下3条此前未生成、互不相同的纯文生视频原片。只生成原片，后续剪辑等我说。\n1. First frame extreme close-up: a bright circle.";
+  const pureNewVideoDraftSpec = (overrides: Record<string, unknown> = {}) => ({
+    workId: seeded.workId,
+    title: "3条纯文生新原片",
+    purpose: "draft",
+    scope: "仅生成 3 条此前未生成的纯文生新原片，后续剪辑等用户通知",
+    maxSpend: { currency: "CNY", amountMinor: 300 },
+    inputSources: [],
+    reviewInputs: [],
+    outputTarget: finalVideoTarget(seeded.workId),
+    finalOutput: { operationId: "op_v3", outputSlot: "v3" },
+    operations: [
+      {
+        operationId: "op_v1", outputSlot: "v1", kind: "video", model: pureVideoBinding,
+        inputs: [{ kind: "text", text: "First frame extreme close-up: a bright circle fading into dawn." }],
+        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+      },
+      {
+        operationId: "op_v2", outputSlot: "v2", kind: "video", model: pureVideoBinding,
+        inputs: [{ kind: "text", text: "Slow pan over misty pine hills at sunrise." }],
+        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+      },
+      {
+        operationId: "op_v3", outputSlot: "v3", kind: "video", model: pureVideoBinding,
+        inputs: [{ kind: "text", text: "Close-up of rain droplets rippling on a dark pond." }],
+        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+      },
+    ],
+    ...overrides,
+  });
+
+  const beforeProposals = proposalCount();
+  let pureVideoRes: CapturedToolResult | undefined;
+  await sendTurn(runtime, conversationId, preserveAndNewPrompt, [
+    fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({ spec: pureNewVideoDraftSpec() }))]),
+    ctx => {
+      pureVideoRes = lastToolResult(ctx);
+      return fauxAssistantMessage("已准备好 3 条纯文生新原片提案，待您确认后再扣费制作。");
+    },
+  ]);
+  assert.equal(pureVideoRes?.isError, false, `独立纯文生 draft 提案应放行: ${pureVideoRes ? textsOf(pureVideoRes.parts).join("\n") : ""}`);
+  assert.equal(proposalCount(), beforeProposals + 1, "应成功登记 1 条待用户确认的 draft 提案");
+  assert.equal(runCount(), 0, "提案准备不得直接扣费或自动启动执行");
+  const latestProposalId = db.prepare("SELECT id FROM proposals WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1").pluck().get(conversationId) as string;
+  assert.equal(getContinuationForProposal(db, latestProposalId), undefined, "“后续剪辑等我说”必须继续阻止自动剪出片续剪");
+
+  // 反例：同句提交非 draft（production）、输出指向已有旧项（item.mode=existing）、携带旧视频输入源、操作含旧视频输入、混剪 render 或后到未消费消息，均必须继续拦截。
+  for (const [label, spec] of [
+    ["非draft提案", pureNewVideoDraftSpec({ purpose: "production" })],
+    ["输出指向已有旧项", pureNewVideoDraftSpec({
+      outputTarget: {
+        group: { mode: "existing", groupId: seeded.groupId },
+        item: { mode: "existing", itemId: seeded.itemId },
+      },
+    })],
+    ["inputSources含旧视频", pureNewVideoDraftSpec({
+      inputSources: [{
+        kind: "artifact_revision",
+        artifactId: videoRef.artifactId,
+        revisionId: videoRef.revisionId,
+        digest: videoRef.digest,
+      }],
+    })],
+    ["操作inputs含旧视频", pureNewVideoDraftSpec({
+      operations: [
+        {
+          operationId: "op_v1", outputSlot: "v1", kind: "video", model: pureVideoBinding,
+          inputs: [
+            { kind: "text", text: "First frame extreme close-up: a bright circle fading into dawn." },
+            { kind: "blob", blobId: videoRef.blobId, digest: videoRef.digest },
+          ],
+          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
+        },
+        ...pureNewVideoDraftSpec().operations.slice(1),
+      ],
+    })],
+    ["混剪旧片render", pureNewVideoDraftSpec({
+      finalOutput: { operationId: "op_mix", outputSlot: "out" },
+      operations: [
+        ...pureNewVideoDraftSpec().operations,
+        {
+          operationId: "op_mix", outputSlot: "out", kind: "render", model: null,
+          inputs: [{ kind: "blob", blobId: videoRef.blobId, digest: videoRef.digest }],
+          parameters: {
+            assembly: "mixed_concat",
+            segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 1 }],
+            segmentIds: ["seg-old"],
+          },
+        },
+      ],
+    })],
+  ] as const) {
+    let blockedVidRes: CapturedToolResult | undefined;
+    await sendTurn(runtime, conversationId, preserveAndNewPrompt, [
+      fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({ spec }))]),
+      ctx => {
+        blockedVidRes = lastToolResult(ctx);
+        return fauxAssistantMessage("已拒绝。");
+      },
+    ]);
+    assert.equal(blockedVidRes?.isError, true, `${label} 必须被提案门拦截`);
+  }
+  assert.equal(proposalCount(), beforeProposals + 1);
+
+  for (const laterUnconsumedText of ["停手", "别下单"]) {
+    let laterStopVideoRes: CapturedToolResult | undefined;
+    await sendTurn(runtime, conversationId, preserveAndNewPrompt, [
+      () => {
+        const runningReq = db.prepare("SELECT id FROM requests WHERE conversation_id = ? AND state = 'running' LIMIT 1").get(conversationId) as { id: string };
+        insertMessage(db, clock(), {
+          id: newAgentId("msg"),
+          conversationId,
+          ownerId,
+          requestId: runningReq.id,
+          role: "user",
+          kind: "chat",
+          state: "queued",
+          text: laterUnconsumedText,
+          target: null,
+          references: emptyReferences(),
+          createdSeq: nextSeq(db, "messages", conversationId),
+        });
+        return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({ spec: pureNewVideoDraftSpec() }))]);
+      },
+      ctx => {
+        laterStopVideoRes = lastToolResult(ctx);
+        return fauxAssistantMessage("收到后到消息，保守取消准备提案。");
+      },
+    ]);
+    assert.equal(laterStopVideoRes?.isError, true, `后到未消费「${laterUnconsumedText}」必须拦截纯文生新原片提案`);
+  }
+  assert.equal(proposalCount(), beforeProposals + 1);
+
+  for (const blockedNegPrompt of [
+    "保留 B 到 E，绝不重做。我没有授权制作新的纯文生视频原片。",
+    "保留 B 到 E，绝不重做。我明确授权制作以下3条此前未生成、互不相同的纯文生视频原片。去把前面的重新生成。",
+  ]) {
+    let blockedNegRes: CapturedToolResult | undefined;
+    await sendTurn(runtime, conversationId, blockedNegPrompt, [
+      fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({ spec: pureNewVideoDraftSpec() }))]),
+      ctx => {
+        blockedNegRes = lastToolResult(ctx);
+        return fauxAssistantMessage("已拦截。");
+      },
+    ]);
+    assert.equal(blockedNegRes?.isError, true, `否定授权或重做旧镜必须拦截: ${blockedNegPrompt}`);
+  }
+  assert.equal(proposalCount(), beforeProposals + 1);
 });

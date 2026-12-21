@@ -29,7 +29,7 @@ from scripts.flow_browser_contract import (
     UiSubmitRequest,
     UiTaskResult,
 )
-from scripts.ultra_media_common import TaskLedger
+from scripts.ultra_media_common import MediaProbeTimeoutError, TaskLedger
 
 
 def _menu_item(
@@ -1078,9 +1078,18 @@ class FlowVideoHdCreditsTests(unittest.TestCase):
             mock.patch.object(self.driver, "_snapshot", return_value=menu_snap),
             mock.patch.object(ui.time, "sleep"),
         ):
-            with self.assertRaises(UiDriverError) as err_timeout:
-                self.driver.query(req1)
-        self.assertEqual((err_timeout.exception.code, err_timeout.exception.not_submitted), ("MEDIA_UNAVAILABLE", False))
+            res_pending = self.driver.query(req1)
+        self.assertEqual(
+            (
+                res_pending.state,
+                res_pending.task_id,
+                res_pending.download_option,
+                res_pending.download_balance_before,
+                res_pending.not_submitted,
+                res_pending.flow_video_stage,
+            ),
+            ("submitted", bound1, "1080p_credits", 24135, False, "download_pending"),
+        )
         self.assertTrue(pending_existed_before_click and pending_existed_before_click[0])
         self.assertTrue(self.driver._pending_video_path.is_file())
         self.assertEqual(len(seen_atspi_calls), 1)
@@ -1099,6 +1108,7 @@ class FlowVideoHdCreditsTests(unittest.TestCase):
         )
         pending_on_disk = json.loads(self.driver._pending_video_path.read_text(encoding="utf-8"))
         self.assertEqual(pending_on_disk["attempt_id"], "hd-att-1")
+        self.assertTrue(pending_on_disk["click_confirmed"])
         self.assertEqual(pending_on_disk["download_option"]["code"], "1080p_credits")
         self.assertEqual(pending_on_disk["download_option"]["hd_max_credits"], 5)
         self.assertEqual(pending_on_disk["download_option"]["expected_credits"], 5)
@@ -1141,12 +1151,10 @@ class FlowVideoHdCreditsTests(unittest.TestCase):
         click_other.assert_not_called()
         self.assertTrue(late_file.is_file())
 
-        # 3) 原任务再次轮询：直接沿用 pending 认领迟到的 1080p 文件，零二次点击
+        # 3) 原任务再次轮询：直接沿用 pending 本地短查询认领迟到的 1080p 文件，零浏览器切换、零二次点击
         with (
-            mock.patch.object(self.driver, "_navigate_to_channel", return_value=menu_snap),
+            mock.patch.object(self.driver, "_navigate_to_channel", side_effect=AssertionError("no browser reentry")),
             mock.patch.object(self.driver, "_click_control") as click_resume,
-            mock.patch.object(self.driver, "_return_from_asset_detail_to_project_grid", return_value=menu_snap),
-            mock.patch.object(self.driver, "_read_balance_from_account_panel", return_value=(24130, menu_snap)),
             mock.patch.object(ui.time, "sleep"),
         ):
             res_resumed = self.driver.query(req1)
@@ -1504,7 +1512,7 @@ class FlowVideoHdCreditsTests(unittest.TestCase):
         ):
             self.assertEqual(self.driver.query(fx_ok["req"]).state, "unknown")
 
-        # 第 3 轮点击 1080p 后模拟下载超时（留 pending），第 4 轮原单续取不重复点
+        # 第 3 轮点击 1080p 后未在短窗口落盘：返回 submitted（留 click_confirmed pending），第 4 轮原单续取不重复点
         clicked_ok3: list[dict] = []
         with (
             mock.patch.object(self.driver, "_navigate_to_channel", return_value=fx_ok["detail_ready_menu"]),
@@ -1512,12 +1520,15 @@ class FlowVideoHdCreditsTests(unittest.TestCase):
             mock.patch.object(self.driver, "_snapshot", return_value=fx_ok["detail_ready_menu"]),
             mock.patch.object(ui.time, "sleep"),
         ):
-            with self.assertRaises(UiDriverError) as err_ok3:
-                self.driver.query(fx_ok["req"])
-        self.assertEqual(err_ok3.exception.code, "MEDIA_UNAVAILABLE")
+            r_ok3 = self.driver.query(fx_ok["req"])
+        self.assertEqual(
+            (r_ok3.state, r_ok3.download_option, r_ok3.download_balance_before, r_ok3.not_submitted),
+            ("submitted", "1080p_credits", 24135, False),
+        )
         self.assertEqual([c["name"] for c in clicked_ok3], ["1080p 已高清重塑 · 消耗 5 个点数"])
         self.assertEqual(clicked_ok3[0]["hd_download_policy"]["available_balance"], 24135)
         self.assertTrue(self.driver._pending_video_path.is_file())
+        self.assertTrue(json.loads(self.driver._pending_video_path.read_text(encoding="utf-8"))["click_confirmed"])
 
         _write_mp4(self.driver._browser_downloads_dir / "ok_24135_1080.mp4", 15, height=1080)
         with (
@@ -2662,6 +2673,3016 @@ class FlowVideoHdCreditsTests(unittest.TestCase):
         self.assertEqual(choice["download_option"], "720p_original")
         # 悬停浮层退去后必须使用刷新后的新卡坐标 [40, 148, 300, 180] 而非旧坐标 [40, 120, 300, 180]
         self.assertEqual(clicked_boxes, [[40, 148, 300, 180]])
+
+    def _seed_verified_hd_attempt(
+        self,
+        tag: str,
+        *,
+        driver: ui.OfficialFlowUiDriver | None = None,
+        hd_max_credits: int | None = 5,
+        duration_seconds: int = 15,
+    ) -> dict:
+        drv = self.driver if driver is None else driver
+        attempt_id = f"hd-rec-{tag}"
+        prompt = f"Night sleep cycle cinematic shot {tag} with calm moonlight"
+        expected_tile = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        project_id = f"proj_{tag}"
+        asset_id = f"asset_{tag}"
+        tile_id = f"tile-clip-{tag}-1"
+        editor = f"flow.google.com/project/{project_id}/edit/{asset_id}"
+        raw_dir = drv._media_root / attempt_id / "raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "attempt_id": attempt_id,
+            "channel": "flow_video",
+            "model_id": "omni-flash-1.2",
+            "output_count": 1,
+            "submitted": True,
+            "project_id": project_id,
+            "verified_asset_id": asset_id,
+            "verified_tile_id": tile_id,
+            "duration_seconds": duration_seconds,
+            "hd_max_credits": hd_max_credits,
+            "task_id": expected_tile,
+            "expected_tile_id": expected_tile,
+            "is_grid_tile": True,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": [],
+            "credits_quoted": 60,
+            "observed_balance_before": 24195,
+            "staged_media_path": None,
+        }
+        drv._save_attempt_meta(attempt_id, dict(meta))
+        orig = _menu_item("720p 原始尺寸", index=10)
+        hd = _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=11)
+        four_k = _menu_item("4K 已高清重塑 · 消耗 75 个点数", index=12)
+        dl_btn = {
+            "index": 4,
+            "role": "button",
+            "name": "下载媒体内容",
+            "text": "",
+            "description": "",
+            "in_grid": False,
+            "in_menu": False,
+            "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+        }
+        detail_closed = {
+            "address_url": f"https://{editor}",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["24,135 个 Google Flow 点数"],
+            "history_texts": [prompt],
+            "video_duration_seconds": duration_seconds,
+            "controls": [dl_btn],
+            "cards": [],
+        }
+        detail_menu = {
+            **detail_closed,
+            "controls": [orig, hd, four_k],
+        }
+        params: dict[str, object] = {"durationSeconds": duration_seconds}
+        if hd_max_credits is not None:
+            params["hdMaxCredits"] = hd_max_credits
+        req = UiQueryRequest(
+            attempt_id=attempt_id,
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters=params,
+            task_id=expected_tile,
+            output_dir=raw_dir,
+            meta={},
+            prompt=prompt,
+        )
+        return {
+            "attempt_id": attempt_id,
+            "prompt": prompt,
+            "expected_tile": expected_tile,
+            "project_id": project_id,
+            "asset_id": asset_id,
+            "tile_id": tile_id,
+            "editor": editor,
+            "raw_dir": raw_dir,
+            "meta": meta,
+            "detail_closed": detail_closed,
+            "detail_menu": detail_menu,
+            "req": req,
+        }
+
+    def test_hd_110s_late_arrival_short_query_restart_no_reenter_and_no_90s_lock(self) -> None:
+        """Default 90s driver must NOT hold lock 90s on confirmed HD click, supports 110s late arrival & restart without re-entering editor."""
+        prod_driver = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "prod-110s-state",
+            media_root=self.root / "prod-110s-media",
+            home_override=str(self.root / "prod-110s-home"),
+        )
+        self.assertEqual(prod_driver._download_timeout_s, 90.0)
+        self.assertEqual(prod_driver._hd_reload_wait_s, 180.0)
+        self.assertEqual(prod_driver._hd_fallback_wait_s, 300.0)
+        fx = self._seed_verified_hd_attempt("110s", driver=prod_driver)
+
+        clock = {"mono": 1000.0, "wall": 1_700_000_000.0}
+
+        def advance(dt: float) -> None:
+            clock["mono"] += dt
+            clock["wall"] += dt
+
+        atspi_acts: list[tuple[str, ...]] = []
+
+        def fake_atspi(*args: str, not_submitted: bool, timeout_s=None) -> dict:
+            atspi_acts.append(args)
+            return {"ok": True, "do_action": True, "action_attempted": True, "bbox": [10, 20, 160, 36]}
+
+        with (
+            mock.patch.object(prod_driver, "_navigate_to_channel", return_value=fx["detail_menu"]),
+            mock.patch.object(prod_driver, "_run_atspi", side_effect=fake_atspi),
+            mock.patch.object(prod_driver, "_snapshot", return_value=fx["detail_menu"]),
+            mock.patch.object(ui.time, "monotonic", side_effect=lambda: clock["mono"]),
+            mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+            mock.patch.object(ui.time, "sleep", side_effect=advance),
+        ):
+            t0 = clock["mono"]
+            res_click = prod_driver.query(fx["req"])
+            click_elapsed = clock["mono"] - t0
+
+        # 绝不在账号锁内盲等 90s：点击确认后短窗退出并返回 submitted + download_pending
+        self.assertLessEqual(click_elapsed, 6.0)
+        self.assertEqual(len(atspi_acts), 1)
+        self.assertEqual(
+            (
+                res_click.state,
+                res_click.task_id,
+                res_click.download_option,
+                res_click.download_balance_before,
+                res_click.not_submitted,
+                res_click.flow_video_stage,
+            ),
+            ("submitted", fx["expected_tile"], "1080p_credits", 24135, False, "download_pending"),
+        )
+        pending_disk = json.loads(prod_driver._pending_video_path.read_text(encoding="utf-8"))
+        self.assertTrue(pending_disk["click_confirmed"])
+
+        # 重启新 driver 实例：30s / 75s / 95s 短查询与同 attempt submit 重入均 0 浏览器调用、0 重复点击、0s 等待
+        restarted = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "prod-110s-state",
+            media_root=self.root / "prod-110s-media",
+            home_override=str(self.root / "prod-110s-home"),
+        )
+        same_submit = UiSubmitRequest(
+            attempt_id=fx["attempt_id"],
+            channel="flow_video",
+            model_id="omni-flash-1.2",
+            prompt=fx["prompt"],
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+            output_count=1,
+            quote_id="q-110s",
+            max_credits=60,
+            unit="flow_video_credits",
+            image_paths=(),
+            output_dir=fx["raw_dir"],
+        )
+        with (
+            mock.patch.object(restarted, "_navigate_to_channel", side_effect=AssertionError("must not navigate browser")),
+            mock.patch.object(restarted, "_snapshot", side_effect=AssertionError("must not snapshot browser")),
+            mock.patch.object(restarted, "_click_control", side_effect=AssertionError("must not click")),
+            mock.patch.object(restarted, "_click_bbox", side_effect=AssertionError("must not click bbox")),
+            mock.patch.object(ui.time, "monotonic", side_effect=lambda: clock["mono"]),
+            mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+            mock.patch.object(ui.time, "sleep", side_effect=advance),
+        ):
+            for target_age in (30.0, 75.0, 95.0):
+                clock["wall"] = 1_700_000_000.0 + target_age
+                clock["mono"] = 1000.0 + target_age
+                before_mono = clock["mono"]
+                r_poll = restarted.submit(same_submit) if target_age == 75.0 else restarted.query(fx["req"])
+                self.assertEqual(clock["mono"] - before_mono, 0.0)
+                self.assertEqual(
+                    (
+                        r_poll.state,
+                        r_poll.task_id,
+                        r_poll.download_option,
+                        r_poll.download_balance_before,
+                        r_poll.flow_video_stage,
+                    ),
+                    ("submitted", fx["expected_tile"], "1080p_credits", 24135, "download_pending"),
+                )
+
+            # 105s 时浏览器开始写入 .crdownload：短窗探测（<=4s，非 90s）并保持 submitted + download_pending
+            clock["wall"] = 1_700_000_000.0 + 105.0
+            clock["mono"] = 1000.0 + 105.0
+            part_path = restarted._browser_downloads_dir / "flow_110s.mp4.crdownload"
+            part_path.write_bytes(b"downloading")
+            t_part = clock["mono"]
+            r_part = restarted.query(fx["req"])
+            self.assertLessEqual(clock["mono"] - t_part, 4.0)
+            self.assertEqual(
+                (r_part.state, r_part.download_option, r_part.flow_video_stage),
+                ("submitted", "1080p_credits", "download_pending"),
+            )
+
+            # 110s 迟到 1080p 成片落盘：本地直接核验稳定性、probe 与收口，零浏览器导航、零重复点击
+            part_path.unlink()
+            clock["wall"] = 1_700_000_000.0 + 110.0
+            clock["mono"] = 1000.0 + 110.0
+            _write_mp4(restarted._browser_downloads_dir / "flow_110s.mp4", 15, height=1080)
+            r_done = restarted.query(fx["req"])
+            self.assertEqual(
+                (
+                    r_done.state,
+                    r_done.task_id,
+                    r_done.download_option,
+                    r_done.download_balance_before,
+                    r_done.not_submitted,
+                    r_done.flow_video_stage,
+                ),
+                ("succeeded", fx["expected_tile"], "1080p_credits", 24135, False, None),
+            )
+            self.assertFalse(restarted._pending_video_path.exists())
+            saved = restarted._load_attempt_meta(fx["attempt_id"])
+            if shutil.which("ffprobe"):
+                self.assertEqual(saved["download_facts"], {"width": 1920, "height": 1080, "duration_ms": 15000})
+
+            # 完成后同 attempt 重入 submit/query 直接命中已落盘缓存
+            r_again = restarted.submit(same_submit)
+            self.assertEqual((r_again.state, r_again.media_path), ("succeeded", r_done.media_path))
+
+    def test_hd_conservative_errors_crash_unconfirmed_wrong_clip_probe_timeout_and_bounded_stall(self) -> None:
+        """Click error/crash, unclear ownership, wrong clip, probe timeout, foreign files, and >180s/>300s stall stay conservative."""
+        # 1) 点击异常（action_attempted=True, do_action=False）：click_confirmed=False，重启后绝不误报 submitted、绝不双击
+        drv_err = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "err-state",
+            media_root=self.root / "err-media",
+            home_override=str(self.root / "err-home"),
+        )
+        fx_err = self._seed_verified_hd_attempt("clickerr", driver=drv_err)
+        with (
+            mock.patch.object(drv_err, "_navigate_to_channel", return_value=fx_err["detail_menu"]),
+            mock.patch.object(drv_err, "_run_atspi", return_value={"ok": True, "do_action": False, "action_attempted": True}),
+        ):
+            with self.assertRaises(UiDriverError) as e_click:
+                drv_err.query(fx_err["req"])
+        self.assertEqual((e_click.exception.code, e_click.exception.state), ("BROWSER_UNAVAILABLE", "unknown"))
+        self.assertFalse(json.loads(drv_err._pending_video_path.read_text(encoding="utf-8"))["click_confirmed"])
+
+        drv_err2 = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "err-state",
+            media_root=self.root / "err-media",
+            home_override=str(self.root / "err-home"),
+            download_timeout_s=0.35,
+        )
+        with (
+            mock.patch.object(drv_err2, "_navigate_to_channel", return_value=fx_err["detail_closed"]),
+            mock.patch.object(drv_err2, "_snapshot", return_value=fx_err["detail_closed"]),
+            mock.patch.object(drv_err2, "_click_control") as no_reclick,
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            with self.assertRaises(UiDriverError) as e_after_crash:
+                drv_err2.query(fx_err["req"])
+        self.assertEqual((e_after_crash.exception.code, e_after_crash.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+        no_reclick.assert_not_called()
+
+        # 2) 所有权/身份被篡改（verified_asset_id 失配、未观测基线、提示词失配）：即使 click_confirmed=True 也绝不返 submitted
+        for bad_case in ("asset_mismatch", "missing_pre_cards", "wrong_prompt"):
+            with self.subTest(ownership_case=bad_case):
+                drv_own = ui.OfficialFlowUiDriver(
+                    state_dir=self.root / f"own-{bad_case}-state",
+                    media_root=self.root / f"own-{bad_case}-media",
+                    home_override=str(self.root / f"own-{bad_case}-home"),
+                )
+                fx_own = self._seed_verified_hd_attempt(f"own_{bad_case}", driver=drv_own)
+                drv_own._save_private_json(
+                    drv_own._pending_video_path,
+                    {
+                        "attempt_id": fx_own["attempt_id"],
+                        "editor": fx_own["editor"],
+                        "name": "1080p 已高清重塑 · 消耗 5 个点数",
+                        "download_option": {"name": "1080p 已高清重塑 · 消耗 5 个点数", "tier": "1080p", "pricing": "explicit_credits", "code": "1080p_credits"},
+                        "download_balance_before": 24135,
+                        "started_at": time.time(),
+                        "before": {},
+                        "capture_sha256": None,
+                        "click_confirmed": True,
+                    },
+                )
+                req_own = fx_own["req"]
+                meta_own = drv_own._load_attempt_meta(fx_own["attempt_id"])
+                if bad_case == "asset_mismatch":
+                    meta_own["verified_asset_id"] = "other_asset"
+                    drv_own._save_attempt_meta(fx_own["attempt_id"], meta_own)
+                elif bad_case == "missing_pre_cards":
+                    meta_own["pre_click_cards_observed"] = False
+                    drv_own._save_attempt_meta(fx_own["attempt_id"], meta_own)
+                elif bad_case == "wrong_prompt":
+                    req_own = UiQueryRequest(
+                        attempt_id=req_own.attempt_id,
+                        channel=req_own.channel,
+                        unit=req_own.unit,
+                        model_id=req_own.model_id,
+                        parameters=req_own.parameters,
+                        task_id=req_own.task_id,
+                        output_dir=req_own.output_dir,
+                        meta=req_own.meta,
+                        prompt="Completely different shot prompt",
+                    )
+                with mock.patch.object(drv_own, "_click_control") as click_own:
+                    if bad_case == "wrong_prompt":
+                        self.assertEqual(drv_own.query(req_own).state, "unknown")
+                    else:
+                        with self.assertRaises(UiDriverError) as e_own:
+                            drv_own.query(req_own)
+                        self.assertEqual((e_own.exception.code, e_own.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+                click_own.assert_not_called()
+
+        # 3) 错片（15s 任务落盘 8s 视频）：清理无效暂存、保留 pending 并置 validation_failed，后续绝不返 submitted 或重购/双击
+        if shutil.which("ffprobe"):
+            drv_bad = ui.OfficialFlowUiDriver(
+                state_dir=self.root / "badclip-state",
+                media_root=self.root / "badclip-media",
+                home_override=str(self.root / "badclip-home"),
+                download_timeout_s=0.35,
+            )
+            fx_bad = self._seed_verified_hd_attempt("badclip", driver=drv_bad)
+            drv_bad._save_private_json(
+                drv_bad._pending_video_path,
+                {
+                    "attempt_id": fx_bad["attempt_id"],
+                    "editor": fx_bad["editor"],
+                    "name": "1080p 已高清重塑 · 消耗 5 个点数",
+                    "download_option": {"name": "1080p 已高清重塑 · 消耗 5 个点数", "tier": "1080p", "pricing": "explicit_credits", "code": "1080p_credits"},
+                    "download_balance_before": 24135,
+                    "started_at": time.time(),
+                    "before": {},
+                    "capture_sha256": None,
+                    "click_confirmed": True,
+                },
+            )
+            _write_mp4(drv_bad._browser_downloads_dir / "wrong_8s.mp4", 8, height=1080)
+            with (
+                mock.patch.object(drv_bad, "_navigate_to_channel", side_effect=AssertionError("direct check first")),
+                mock.patch.object(drv_bad, "_click_control") as click_bad1,
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                with self.assertRaises(UiDriverError) as e_wrong:
+                    drv_bad.query(fx_bad["req"])
+            self.assertEqual((e_wrong.exception.code, e_wrong.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+            click_bad1.assert_not_called()
+            self.assertTrue(drv_bad._pending_video_path.is_file())
+            bad_pending = json.loads(drv_bad._pending_video_path.read_text(encoding="utf-8"))
+            self.assertTrue(bad_pending["validation_failed"])
+            self.assertIsNotNone(bad_pending["capture_sha256"])
+            self.assertEqual(list(fx_bad["raw_dir"].iterdir()), [])
+            # 后续再查（空下载目录）：绝不返 submitted、绝不补点或兜底
+            with (
+                mock.patch.object(drv_bad, "_navigate_to_channel", return_value=fx_bad["detail_menu"]),
+                mock.patch.object(drv_bad, "_snapshot", return_value=fx_bad["detail_menu"]),
+                mock.patch.object(drv_bad, "_click_control") as click_bad2,
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                with self.assertRaises(UiDriverError) as e_wrong2:
+                    drv_bad.query(fx_bad["req"])
+            self.assertEqual((e_wrong2.exception.code, e_wrong2.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+            click_bad2.assert_not_called()
+
+        # 4) ffprobe 超时：保留已移入 raw 的原文件与 capture_sha256，下一次短查询零浏览器直接回收成功
+        drv_probe = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "probe-state",
+            media_root=self.root / "probe-media",
+            home_override=str(self.root / "probe-home"),
+        )
+        fx_probe = self._seed_verified_hd_attempt("probe", driver=drv_probe)
+        drv_probe._save_private_json(
+            drv_probe._pending_video_path,
+            {
+                "attempt_id": fx_probe["attempt_id"],
+                "editor": fx_probe["editor"],
+                "name": "1080p 已高清重塑 · 消耗 5 个点数",
+                "download_option": {"name": "1080p 已高清重塑 · 消耗 5 个点数", "tier": "1080p", "pricing": "explicit_credits", "code": "1080p_credits"},
+                "download_balance_before": 24135,
+                "started_at": time.time(),
+                "before": {},
+                "capture_sha256": None,
+                "click_confirmed": True,
+            },
+        )
+        _write_mp4(drv_probe._browser_downloads_dir / "probe_1080p.mp4", 15, height=1080)
+        with (
+            mock.patch.object(ui, "verify_media_file", side_effect=MediaProbeTimeoutError("ffprobe timed out")),
+            mock.patch.object(drv_probe, "_navigate_to_channel", side_effect=AssertionError("no browser")),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            with self.assertRaises(UiDriverError) as e_probe:
+                drv_probe.query(fx_probe["req"])
+        self.assertEqual((e_probe.exception.code, e_probe.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+        staged_probe = fx_probe["raw_dir"] / f"receipt_{fx_probe['attempt_id']}.mp4"
+        self.assertTrue(staged_probe.is_file())
+        self.assertTrue(drv_probe._pending_video_path.is_file())
+        with (
+            mock.patch.object(drv_probe, "_navigate_to_channel", side_effect=AssertionError("no browser on probe retry")),
+            mock.patch.object(drv_probe, "_click_control", side_effect=AssertionError("no click on probe retry")),
+        ):
+            r_probe_ok = drv_probe.query(fx_probe["req"])
+        self.assertEqual((r_probe_ok.state, r_probe_ok.download_option, r_probe_ok.media_path), ("succeeded", "1080p_credits", staged_probe))
+        self.assertFalse(drv_probe._pending_video_path.exists())
+
+        # 5) 共享目录无关文件污染 / 双文件冲突 -> 保守拒绝，绝不返 submitted
+        drv_dir = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "dir-state",
+            media_root=self.root / "dir-media",
+            home_override=str(self.root / "dir-home"),
+        )
+        fx_dir = self._seed_verified_hd_attempt("dirguard", driver=drv_dir)
+        drv_dir._save_private_json(
+            drv_dir._pending_video_path,
+            {
+                "attempt_id": fx_dir["attempt_id"],
+                "editor": fx_dir["editor"],
+                "name": "1080p 已高清重塑 · 消耗 5 个点数",
+                "download_option": {"name": "1080p 已高清重塑 · 消耗 5 个点数", "tier": "1080p", "pricing": "explicit_credits", "code": "1080p_credits"},
+                "download_balance_before": 24135,
+                "started_at": time.time(),
+                "before": {},
+                "capture_sha256": None,
+                "click_confirmed": True,
+            },
+        )
+        drv_dir._browser_downloads_dir.mkdir(parents=True, exist_ok=True)
+        foreign_txt = drv_dir._browser_downloads_dir / "unrelated.txt"
+        foreign_txt.write_text("noise", encoding="utf-8")
+        with mock.patch.object(drv_dir, "_navigate_to_channel", side_effect=AssertionError("no browser")):
+            with self.assertRaises(UiDriverError) as e_noise:
+                drv_dir.query(fx_dir["req"])
+        self.assertEqual((e_noise.exception.code, e_noise.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+        foreign_txt.unlink()
+
+        _write_mp4(drv_dir._browser_downloads_dir / "dup_a.mp4", 15, height=1080)
+        _write_mp4(drv_dir._browser_downloads_dir / "dup_b.mp4", 15, height=1080)
+        with mock.patch.object(drv_dir, "_navigate_to_channel", side_effect=AssertionError("no browser")):
+            with self.assertRaises(UiDriverError) as e_dup:
+                drv_dir.query(fx_dir["req"])
+        self.assertEqual((e_dup.exception.code, e_dup.exception.state), ("CONFLICT", "unknown"))
+        self.assertTrue(drv_dir._pending_video_path.is_file())
+
+        # 6) 超过 180s 停滞冷却后退出 submitted，沿用同因有界停滞策略（短等非 90s + 单次 ctrl+r）；超 300s 触发一次 720p 兜底
+        drv_stall = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "stall-state",
+            media_root=self.root / "stall-media",
+            home_override=str(self.root / "stall-home"),
+        )
+        fx_stall = self._seed_verified_hd_attempt("stall180", driver=drv_stall)
+        base_wall = 1_700_000_000.0
+        clock_s = {"mono": 500.0, "wall": base_wall + 190.0}
+
+        def adv_s(dt: float) -> None:
+            clock_s["mono"] += dt
+            clock_s["wall"] += dt
+
+        drv_stall._save_private_json(
+            drv_stall._pending_video_path,
+            {
+                "attempt_id": fx_stall["attempt_id"],
+                "editor": fx_stall["editor"],
+                "name": "1080p 已高清重塑 · 消耗 5 个点数",
+                "download_option": {"name": "1080p 已高清重塑 · 消耗 5 个点数", "tier": "1080p", "pricing": "explicit_credits", "code": "1080p_credits"},
+                "download_balance_before": 24135,
+                "started_at": base_wall,
+                "before": {},
+                "capture_sha256": None,
+                "click_confirmed": True,
+            },
+        )
+        with (
+            mock.patch.object(drv_stall, "_navigate_to_channel", return_value=fx_stall["detail_closed"]),
+            mock.patch.object(drv_stall, "_snapshot", return_value=fx_stall["detail_closed"]),
+            mock.patch.object(drv_stall, "_press_key") as press_stall,
+            mock.patch.object(drv_stall, "_click_control") as click_stall,
+            mock.patch.object(ui.time, "monotonic", side_effect=lambda: clock_s["mono"]),
+            mock.patch.object(ui.time, "time", side_effect=lambda: clock_s["wall"]),
+            mock.patch.object(ui.time, "sleep", side_effect=adv_s),
+        ):
+            t_s1 = clock_s["mono"]
+            with self.assertRaises(UiDriverError) as e_st1:
+                drv_stall.query(fx_stall["req"])
+            self.assertLessEqual(clock_s["mono"] - t_s1, 4.0)
+            self.assertEqual((e_st1.exception.code, e_st1.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+            press_stall.assert_not_called()
+
+            # 第 2 次超 180s 空闲复查 -> 单次 ctrl+r，仍不重购 1080p
+            with self.assertRaises(UiDriverError) as e_st2:
+                drv_stall.query(fx_stall["req"])
+            self.assertEqual((e_st2.exception.code, e_st2.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+            press_stall.assert_called_once_with("ctrl+r", not_submitted=False)
+            click_stall.assert_not_called()
+
+        # 推进至 310s（超过 300s 兜底窗）-> 合法触发单次免单 720p 兜底
+        clock_s["wall"] = base_wall + 310.0
+        clock_s["mono"] = 900.0
+        fb_clicked: list[str] = []
+
+        def click_fb(ctrl: dict, *, not_submitted: bool) -> None:
+            fb_clicked.append(str(ctrl["name"]))
+            _write_mp4(drv_stall._browser_downloads_dir / "stall_fb_720p.mp4", 15, height=720)
+
+        with (
+            mock.patch.object(drv_stall, "_navigate_to_channel", return_value=fx_stall["detail_menu"]),
+            mock.patch.object(drv_stall, "_snapshot", return_value=fx_stall["detail_menu"]),
+            mock.patch.object(drv_stall, "_click_control", side_effect=click_fb),
+            mock.patch.object(drv_stall, "_return_from_asset_detail_to_project_grid", return_value=fx_stall["detail_menu"]),
+            mock.patch.object(drv_stall, "_read_balance_from_account_panel", return_value=(24130, fx_stall["detail_menu"])),
+            mock.patch.object(ui.time, "monotonic", side_effect=lambda: clock_s["mono"]),
+            mock.patch.object(ui.time, "time", side_effect=lambda: clock_s["wall"]),
+            mock.patch.object(ui.time, "sleep", side_effect=adv_s),
+        ):
+            r_fb = drv_stall.query(fx_stall["req"])
+        self.assertEqual((r_fb.state, r_fb.download_option), ("succeeded", "720p_original"))
+        self.assertEqual(fb_clicked, ["720p 原始尺寸"])
+
+    def test_hd_shared_downloads_exclusivity_blocks_music_and_other_video_shots_and_api_transitions(self) -> None:
+        """Shared downloads dir is exclusive to active pending video: neither other video shots nor flow_music can steal or collide."""
+        drv = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "excl-state",
+            media_root=self.root / "excl-media",
+            home_override=str(self.root / "excl-home"),
+            download_timeout_s=0.35,
+            hd_reload_wait_s=180.0,
+        )
+        fx_a = self._seed_verified_hd_attempt("shotA", driver=drv)
+        drv._save_private_json(
+            drv._pending_video_path,
+            {
+                "attempt_id": fx_a["attempt_id"],
+                "editor": fx_a["editor"],
+                "name": "1080p 已高清重塑 · 消耗 5 个点数",
+                "download_option": {"name": "1080p 已高清重塑 · 消耗 5 个点数", "tier": "1080p", "pricing": "explicit_credits", "code": "1080p_credits"},
+                "download_balance_before": 24135,
+                "started_at": time.time(),
+                "before": {},
+                "capture_sha256": None,
+                "click_confirmed": True,
+            },
+        )
+        late_a = drv._browser_downloads_dir / "shot_a_1080p.mp4"
+        _write_mp4(late_a, 15, height=1080)
+
+        # 1) 另一视频镜头 shotB 停在网格页准备进详情下载：在点击网格卡之前即被排他拦截，绝不切走页面也不抢文件
+        prompt_b = "Shot B sunlit library table"
+        bound_b = "tile-" + hashlib.sha256(prompt_b.encode()).hexdigest()[:16] + "-1"
+        title_b = "Library table pan"
+        card_b = {
+            "card_id": "tile-" + hashlib.sha256(title_b.encode()).hexdigest()[:16] + "-1",
+            "name": title_b,
+            "is_grid_tile": True,
+            "video_thumbnail": True,
+            "bbox": [40, 120, 300, 180],
+            "texts": [title_b],
+        }
+        meta_b = {
+            "attempt_id": "shot-b",
+            "channel": "flow_video",
+            "model_id": "omni-flash-1.2",
+            "output_count": 1,
+            "submitted": True,
+            "project_id": "proj_shotB",
+            "duration_seconds": 15,
+            "hd_max_credits": 5,
+            "task_id": bound_b,
+            "expected_tile_id": bound_b,
+            "is_grid_tile": True,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": [],
+        }
+        drv._save_attempt_meta("shot-b", meta_b)
+        grid_b = {
+            "address_url": "https://flow.google.com/project/proj_shotB",
+            "window_bbox": [0, 0, 1280, 900],
+            "doc_bbox": [0, 80, 1280, 820],
+            "texts": ["24,135 个 Google Flow 点数"],
+            "controls": [],
+            "cards": [card_b],
+        }
+        req_b = UiQueryRequest(
+            attempt_id="shot-b",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "hdMaxCredits": 5},
+            task_id=bound_b,
+            output_dir=drv._media_root / "shot-b" / "raw",
+            meta={},
+            prompt=prompt_b,
+        )
+        with (
+            mock.patch.object(drv, "_snapshot", side_effect=AssertionError("must not touch browser while HD pending")),
+            mock.patch.object(drv, "_run_atspi", side_effect=AssertionError("must not switch tabs while HD pending")),
+            mock.patch.object(drv, "_return_from_asset_detail_to_project_grid", side_effect=AssertionError("must not leave HD detail")),
+            mock.patch.object(drv, "_click_bbox") as click_bbox_b,
+            mock.patch.object(drv, "_click_control") as click_ctrl_b,
+        ):
+            with self.assertRaises(UiDriverError) as e_b:
+                drv.query(req_b)
+        self.assertEqual((e_b.exception.code, e_b.exception.state, e_b.exception.not_submitted), ("MEDIA_UNAVAILABLE", "unknown", False))
+        click_bbox_b.assert_not_called()
+        click_ctrl_b.assert_not_called()
+        self.assertTrue(late_a.is_file())
+
+        # 1b) 同一账号有高清 pending 时，音乐 side_chat query 与他单 cancel 同样绝不切走浏览器页面
+        drv._save_attempt_meta(
+            "mus-side-1",
+            {
+                "attempt_id": "mus-side-1",
+                "channel": "flow_music",
+                "music_mode": "side_chat",
+                "music_title": "Midnight lullaby",
+                "requested_format": "wav",
+                "submitted": True,
+                "staged_media_path": None,
+            },
+        )
+        req_mus_q = UiQueryRequest(
+            attempt_id="mus-side-1",
+            channel="flow_music",
+            unit="flow_music_credits",
+            model_id="flow-lyria",
+            parameters={"format": "wav"},
+            task_id=None,
+            output_dir=drv._media_root / "mus-side-1" / "raw",
+            meta={},
+        )
+        with (
+            mock.patch.object(drv, "_snapshot", side_effect=AssertionError("must not switch to flow_music")),
+            mock.patch.object(drv, "_run_atspi", side_effect=AssertionError("must not select flow_music tab")),
+        ):
+            with self.assertRaises(UiDriverError) as e_mus_q:
+                drv.query(req_mus_q)
+        self.assertEqual((e_mus_q.exception.code, e_mus_q.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+        from scripts.flow_browser_contract import UiCancelRequest
+        with (
+            mock.patch.object(drv, "_snapshot", side_effect=AssertionError("cancel must not touch browser")),
+            mock.patch.object(drv, "_navigate_to_channel", side_effect=AssertionError("cancel must not switch tab")),
+        ):
+            c_other = drv.cancel(
+                UiCancelRequest(
+                    attempt_id="shot-b",
+                    channel="flow_video",
+                    unit="flow_video_credits",
+                    task_id=bound_b,
+                    meta={},
+                )
+            )
+        self.assertEqual((c_other.state, c_other.code), ("unknown", "CANCEL_UNSAFE"))
+
+        # 2) flow_music 在视频 pending 在途时绝不能点击下载或共享下载目录
+        music_ctrl = {
+            "index": 3,
+            "role": "menu item",
+            "name": "Download WAV",
+            "receipt_id": "song-1",
+            "receipt_url": "https://www.flowmusic.app/",
+            "format": "wav",
+        }
+        with mock.patch.object(drv, "_click_control") as click_music:
+            with self.assertRaises(UiDriverError) as e_mus:
+                drv._download_bound_card_to_output_dir(
+                    download_controls=[music_ctrl],
+                    output_dir=drv._media_root / "mus-1" / "raw",
+                    attempt_id="mus-1",
+                    channel="flow_music",
+                )
+        self.assertEqual((e_mus.exception.code, e_mus.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+        click_music.assert_not_called()
+        self.assertTrue(late_a.is_file())
+
+        # 3) 通过 FlowBrowserApiService 验证 submitted -> unknown（不粘滞在 submitted）-> succeeded 账本契约
+        ledger = TaskLedger(self.root / "excl-api.db")
+        service = api.FlowBrowserApiService(
+            ledger=ledger,
+            media_root=drv._media_root,
+            driver=drv,
+        )
+        row = {
+            "task_id": fx_a["attempt_id"],
+            "kind": "flow_video",
+            "status": "submitted",
+            "external_id": fx_a["expected_tile"],
+            "request": {
+                "modelId": "omni-flash-1.2",
+                "parameters": {"durationSeconds": 15, "hdMaxCredits": 5},
+                "prompt": fx_a["prompt"],
+            },
+            "external_meta": {"unit": "flow_video_credits"},
+            "file_sha256": None,
+        }
+        ledger.create_or_get(
+            task_id=fx_a["attempt_id"],
+            kind="flow_video",
+            idempotency_key=f"flow-attempt:{fx_a['attempt_id']}",
+            request=row["request"],
+            external_meta={"channel": "flow_video", "unit": "flow_video_credits"},
+        )
+        ledger.update(fx_a["attempt_id"], status="submitted", external_id=fx_a["expected_tile"])
+
+        # 先把 late_a 移出模拟等待态 -> API 返回 submitted
+        late_tmp = self.root / "held_late_a.mp4"
+        shutil.move(str(late_a), str(late_tmp))
+        q1 = service._query_driver_locked(ledger.get(fx_a["attempt_id"]))
+        self.assertEqual((q1["state"], q1["downloadOption"], q1.get("code")), ("submitted", "1080p_credits", None))
+
+        # 放入无关文件触发 MEDIA_UNAVAILABLE(state="unknown") -> API 账本必须转为 unknown，不粘滞在 submitted
+        noise = drv._browser_downloads_dir / "noise.txt"
+        noise.write_text("x", encoding="utf-8")
+        q2 = service._query_driver_locked(ledger.get(fx_a["attempt_id"]))
+        self.assertEqual((q2["state"], q2["code"]), ("unknown", "MEDIA_UNAVAILABLE"))
+        noise.unlink()
+
+        # 放回原片 late_a -> API 直接收口为 succeeded 并释放 pending
+        shutil.move(str(late_tmp), str(late_a))
+        with mock.patch.object(ui.time, "sleep"):
+            q3 = service._query_driver_locked(ledger.get(fx_a["attempt_id"]))
+        self.assertEqual((q3["state"], q3["downloadOption"]), ("succeeded", "1080p_credits"))
+        self.assertFalse(drv._pending_video_path.exists())
+
+        # pending 释放后，flow_music 通道不再受排他阻塞（可正常触发下载流程）
+        music_clicked: list[str] = []
+
+        def click_music_ok(ctrl: dict, *, not_submitted: bool) -> None:
+            music_clicked.append(str(ctrl["name"]))
+            (drv._browser_downloads_dir / "song_1.wav").write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+
+        with (
+            mock.patch.object(drv, "_click_control", side_effect=click_music_ok),
+            mock.patch.object(ui, "_verify_flow_music_audio", return_value={"mime_type": "audio/wav"}),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            mus_path, mus_ct = drv._download_bound_card_to_output_dir(
+                download_controls=[music_ctrl],
+                output_dir=drv._media_root / "mus-1" / "raw",
+                attempt_id="mus-1",
+                channel="flow_music",
+            )
+        self.assertEqual((music_clicked, mus_ct), (["Download WAV"], "audio/wav"))
+        self.assertTrue(mus_path.is_file())
+
+    def test_real_generating_grid_tile_returns_submitted_with_bound_task_id_never_fakes_expected_id(self) -> None:
+        """Strict generating_bound gate in submit & query: pure-text x1 same-project unique full-prompt card with explicit independent status."""
+        self.assertIsNone(UiTaskResult(state="submitted").flow_video_stage)
+        prompt = "Quiet bedroom moonlight shifting across linen curtains for eight hours"
+        expected = "tile-" + hashlib.sha256(prompt.encode()).hexdigest()[:16] + "-1"
+        project_id = "proj-gen-real"
+        attempt_id = "gen-grid-1"
+        meta_unbound = {
+            "attempt_id": attempt_id,
+            "channel": "flow_video",
+            "model_id": "omni-flash-1.2",
+            "output_count": 1,
+            "submitted": True,
+            "project_id": project_id,
+            "duration_seconds": 15,
+            "task_id": None,
+            "expected_tile_id": expected,
+            "pre_click_cards_observed": True,
+            "pre_click_card_ids": ["tile-0123456789abcdef-1"],
+            "credits_quoted": 60,
+            "observed_balance_before": 24195,
+            "staged_media_path": None,
+        }
+        old_card = {
+            "card_id": "tile-0123456789abcdef-1",
+            "name": "Older finished clip",
+            "is_grid_tile": True,
+            "video_thumbnail": True,
+            "texts": ["Older finished clip"],
+            "control_indices": [],
+        }
+        req_unbound = UiQueryRequest(
+            attempt_id=attempt_id,
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "outputCount": 1},
+            task_id=None,
+            output_dir=self.driver._media_root / attempt_id / "raw",
+            meta={},
+            prompt=prompt,
+        )
+
+        # 1) 缺卡/旧卡/他单/双卡 -> 绝不计算预期 ID 冒充绑定，state=unknown, task_id=None, flow_video_stage=None
+        dup_a = {"card_id": expected, "name": prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": ["12%"], "control_indices": []}
+        dup_b = {**dup_a, "card_id": expected[:-1] + "2"}
+        other_card = {"card_id": "tile-fedcba9876543210-1", "name": "Other shot", "is_grid_tile": True, "video_thumbnail": False, "texts": ["20%"], "control_indices": []}
+        for case, cards in (
+            ("empty", []),
+            ("old_only", [old_card]),
+            ("other_shot", [old_card, other_card]),
+            ("duplicate_prefix", [old_card, dup_b, dup_a]),
+        ):
+            with self.subTest(unbound_case=case):
+                self.driver._save_attempt_meta(attempt_id, dict(meta_unbound))
+                snap = {
+                    "address_url": f"https://flow.google.com/project/{project_id}",
+                    "has_document": True,
+                    "doc_busy": False,
+                    "texts": ["24,135 个 Google Flow 点数"],
+                    "controls": [],
+                    "cards": cards,
+                }
+                with mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap):
+                    res = self.driver.query(req_unbound)
+                self.assertEqual((res.state, res.task_id, res.flow_video_stage), ("unknown", None, None))
+                self.assertIsNone(self.driver._load_attempt_meta(attempt_id)["task_id"])
+
+        # 2) 纯文本 x1 同项目、唯一非空完整 prompt 实卡 + 独立生成中状态（单独生成中/百分比）-> query & submit 均标 generating_bound
+        for texts_case in ([prompt, "37%"], [prompt, "生成中"], [prompt, "Generating", "37%"], ["0%"], ["100%"], ["正在生成…"]):
+            with self.subTest(generating_texts=texts_case):
+                self.driver._save_attempt_meta(attempt_id, dict(meta_unbound))
+                gen_card = {
+                    "card_id": expected,
+                    "name": prompt,
+                    "is_grid_tile": True,
+                    "video_thumbnail": False,
+                    "texts": texts_case,
+                    "control_indices": [],
+                }
+                snap = {
+                    "address_url": f"https://flow.google.com/project/{project_id}",
+                    "has_document": True,
+                    "doc_busy": False,
+                    "texts": ["24,135 个 Google Flow 点数"],
+                    "controls": [],
+                    "cards": [gen_card, old_card],
+                }
+                with mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap):
+                    res1 = self.driver.query(req_unbound)
+                self.assertEqual(
+                    (res1.state, res1.task_id, res1.code, res1.not_submitted, res1.flow_video_stage),
+                    ("submitted", expected, None, False, "generating_bound"),
+                )
+                saved = self.driver._load_attempt_meta(attempt_id)
+                self.assertEqual((saved["task_id"], saved["is_grid_tile"]), (expected, True))
+
+                req_bound = UiQueryRequest(
+                    attempt_id=attempt_id,
+                    channel="flow_video",
+                    unit="flow_video_credits",
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=expected,
+                    output_dir=self.driver._media_root / attempt_id / "raw",
+                    meta={},
+                    prompt=prompt,
+                )
+                snap_78 = {**snap, "cards": [{**gen_card, "texts": ["78%"]}, old_card]}
+                with mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap_78):
+                    res2 = self.driver.query(req_bound)
+                self.assertEqual((res2.state, res2.task_id, res2.flow_video_stage), ("submitted", expected, "generating_bound"))
+
+        # 2b) submit() 命中唯一完整 prompt + 独立百分比/生成中 -> submitted + bound task_id + generating_bound；无独立状态则不标 generating_bound
+        gen_btn = {"index": 0, "role": "button", "name": "Generate 60 credits", "states": ["enabled", "sensitive"]}
+        prompt_entry = {"index": 1, "role": "entry", "name": "请描述视频内容", "text": prompt, "states": ["enabled", "editable", "sensitive"]}
+        pre_grid = {
+            "address_url": f"https://flow.google.com/project/{project_id}",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Model: Omni 1.2 Flash", "15s", "Balance: 24195"],
+            "controls": [gen_btn, prompt_entry],
+            "cards": [old_card],
+        }
+        for sub_tag, card_texts, expect_stage in (
+            ("sub_pct", [prompt, "12%"], "generating_bound"),
+            ("sub_zh", [prompt, "生成中"], "generating_bound"),
+            ("sub_no_status", [prompt], None),
+            ("sub_empty_status", [], None),
+        ):
+            with self.subTest(submit_case=sub_tag):
+                post_grid = {
+                    **pre_grid,
+                    "cards": [
+                        {"card_id": expected, "name": prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": card_texts, "control_indices": []},
+                        old_card,
+                    ],
+                }
+                sub_req = UiSubmitRequest(
+                    attempt_id=f"gen-{sub_tag}",
+                    channel="flow_video",
+                    model_id="omni-flash-1.2",
+                    prompt=prompt,
+                    parameters={"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none", "outputCount": 1},
+                    output_count=1,
+                    quote_id=f"q-{sub_tag}",
+                    max_credits=60,
+                    unit="flow_video_credits",
+                    image_paths=(),
+                    output_dir=self.driver._media_root / f"gen-{sub_tag}" / "raw",
+                )
+                with (
+                    mock.patch.object(self.driver, "_navigate_to_channel", return_value=pre_grid),
+                    mock.patch.object(self.driver, "_ensure_settings_and_apply_parameters", return_value=(pre_grid, "Omni 1.2 Flash", False)),
+                    mock.patch.object(self.driver, "_enter_prompt", return_value=pre_grid),
+                    mock.patch.object(self.driver, "_click_control"),
+                    mock.patch.object(self.driver, "_snapshot", return_value=post_grid),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    r_sub = self.driver.submit(sub_req)
+                self.assertEqual((r_sub.state, r_sub.task_id, r_sub.flow_video_stage), ("submitted", expected, expect_stage))
+
+        # 3) 严格反例：不以无失败/无缩略图代替在生成；禁止 prompt 自带字触发；非纯文本/非 x1/空名/收费/故障/pending 均不给 generating_bound
+        req_bound = UiQueryRequest(
+            attempt_id=attempt_id,
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "outputCount": 1},
+            task_id=expected,
+            output_dir=self.driver._media_root / attempt_id / "raw",
+            meta={},
+            prompt=prompt,
+        )
+        base_snap = {
+            "address_url": f"https://flow.google.com/project/{project_id}",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": [],
+            "controls": [],
+        }
+
+        # 3a) 无独立状态文案（仅 prompt 或空列表）与非法百分比（999%）-> 如实回 unknown，绝不给 generating_bound
+        for no_stat_texts in ([prompt], [], ["999%"], [prompt, "视频"]):
+            with self.subTest(no_status=no_stat_texts):
+                self.driver._save_attempt_meta(attempt_id, {**meta_unbound, "task_id": expected, "is_grid_tile": True})
+                snap = {
+                    **base_snap,
+                    "cards": [{"card_id": expected, "name": prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": no_stat_texts, "control_indices": []}, old_card],
+                }
+                with mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap):
+                    r_ns = self.driver.query(req_bound)
+                self.assertEqual((r_ns.state, r_ns.task_id, r_ns.flow_video_stage), ("unknown", expected, None))
+
+        # 3b) prompt 自身含“generating / 生成中 / 37%”或 prompt 恰好就是“生成中”，页面无独立状态节点 -> 绝不能自触发 submitted 或 generating_bound
+        for tricky_prompt in ("A turbine generating 37% power 生成中", "生成中"):
+            with self.subTest(tricky_prompt=tricky_prompt):
+                tricky_exp = "tile-" + hashlib.sha256(tricky_prompt.encode()).hexdigest()[:16] + "-1"
+                tricky_aid = "gen-tricky-" + hashlib.sha256(tricky_prompt.encode()).hexdigest()[:6]
+                self.driver._save_attempt_meta(
+                    tricky_aid,
+                    {**meta_unbound, "attempt_id": tricky_aid, "expected_tile_id": tricky_exp, "task_id": tricky_exp, "is_grid_tile": True},
+                )
+                tricky_snap = {
+                    **base_snap,
+                    "cards": [{"card_id": tricky_exp, "name": tricky_prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": [tricky_prompt], "control_indices": []}, old_card],
+                }
+                tricky_req = UiQueryRequest(
+                    attempt_id=tricky_aid,
+                    channel="flow_video",
+                    unit="flow_video_credits",
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=tricky_exp,
+                    output_dir=self.driver._media_root / tricky_aid / "raw",
+                    meta={},
+                    prompt=tricky_prompt,
+                )
+                with mock.patch.object(self.driver, "_navigate_to_channel", return_value=tricky_snap):
+                    r_tricky = self.driver.query(tricky_req)
+                self.assertEqual((r_tricky.state, r_tricky.task_id, r_tricky.flow_video_stage), ("unknown", tricky_exp, None))
+
+        # 3c) 空名/非完全匹配名、未明收费、瞬态加载失败、非纯文本、非 x1 -> 绝不标 generating_bound
+        neg_cases = [
+            ("empty_name", {**meta_unbound, "task_id": expected, "is_grid_tile": True}, {"card_id": expected, "name": "", "is_grid_tile": True, "video_thumbnail": False, "texts": ["生成中"], "control_indices": []}, {"durationSeconds": 15, "outputCount": 1}, "submitted"),
+            ("short_name", {**meta_unbound, "task_id": expected, "is_grid_tile": True}, {"card_id": expected, "name": "Short title", "is_grid_tile": True, "video_thumbnail": False, "texts": ["37%"], "control_indices": []}, {"durationSeconds": 15, "outputCount": 1}, "unknown"),
+            ("unassigned_fee", {**meta_unbound, "task_id": expected, "is_grid_tile": True}, {"card_id": expected, "name": prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": [prompt, "生成中", "生成将消耗 60 点"], "control_indices": []}, {"durationSeconds": 15, "outputCount": 1}, "unknown"),
+            ("transient_load_err", {**meta_unbound, "task_id": expected, "is_grid_tile": True}, {"card_id": expected, "name": prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": [prompt, "生成中", "视频加载失败。"], "control_indices": []}, {"durationSeconds": 15, "outputCount": 1}, "submitted"),
+            ("transient_load_only", {**meta_unbound, "task_id": expected, "is_grid_tile": True}, {"card_id": expected, "name": prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": [prompt, "视频加载失败。"], "control_indices": []}, {"durationSeconds": 15, "outputCount": 1}, "unknown"),
+            ("with_attached_image", {**meta_unbound, "task_id": expected, "is_grid_tile": True, "attached_images": [{"role": "reference", "sha256": "a" * 64, "filename": "r.png"}]}, {"card_id": expected, "name": prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": [prompt, "Generating"], "control_indices": []}, {"durationSeconds": 15, "outputCount": 1}, "submitted"),
+            ("video_mode_edit", {**meta_unbound, "task_id": expected, "is_grid_tile": True, "video_mode": "edit"}, {"card_id": expected, "name": prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": [prompt, "37%"], "control_indices": []}, {"durationSeconds": 15, "outputCount": 1}, "unknown"),
+            ("output_count_2", {**meta_unbound, "task_id": expected, "is_grid_tile": True, "output_count": 2}, {"card_id": expected, "name": prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": [prompt, "生成中"], "control_indices": []}, {"durationSeconds": 15, "outputCount": 2}, "submitted"),
+        ]
+        for label, m_neg, card_neg, p_neg, exp_state in neg_cases:
+            with self.subTest(neg_stage_case=label):
+                self.driver._save_attempt_meta(attempt_id, dict(m_neg))
+                req_neg = UiQueryRequest(
+                    attempt_id=attempt_id,
+                    channel="flow_video",
+                    unit="flow_video_credits",
+                    model_id="omni-flash-1.2",
+                    parameters=p_neg,
+                    task_id=expected,
+                    output_dir=self.driver._media_root / attempt_id / "raw",
+                    meta={},
+                    prompt=prompt,
+                )
+                with mock.patch.object(self.driver, "_navigate_to_channel", return_value={**base_snap, "cards": [card_neg, old_card]}):
+                    r_neg = self.driver.query(req_neg)
+                self.assertEqual((r_neg.state, r_neg.task_id, r_neg.flow_video_stage), (exp_state, expected, None))
+
+        # 3d) 存在 pending_video_download.json 时禁止标 generating_bound（即使卡片本身带 37%）
+        self.driver._save_attempt_meta(attempt_id, {**meta_unbound, "task_id": expected, "is_grid_tile": True})
+        self.driver._save_private_json(
+            self.driver._pending_video_path,
+            {"attempt_id": attempt_id, "editor": f"flow.google.com/project/{project_id}/edit/other", "name": "1080p 已高清重塑", "before": {}},
+        )
+        try:
+            snap_with_pend = {
+                **base_snap,
+                "cards": [{"card_id": expected, "name": prompt, "is_grid_tile": True, "video_thumbnail": False, "texts": [prompt, "37%"], "control_indices": []}, old_card],
+            }
+            with mock.patch.object(self.driver, "_navigate_to_channel", return_value=snap_with_pend):
+                r_pend_block = self.driver.query(req_bound)
+            self.assertEqual((r_pend_block.state, r_pend_block.flow_video_stage), ("unknown", None))
+        finally:
+            self.driver._pending_video_path.unlink(missing_ok=True)
+
+        # 3e) 显式政策失败卡必须如实返回 failed + flow_video_stage=None
+        fail_snap = {
+            **base_snap,
+            "cards": [
+                {
+                    "card_id": expected,
+                    "name": prompt,
+                    "is_grid_tile": True,
+                    "video_thumbnail": False,
+                    "texts": ["失败", "违反政策"],
+                    "control_indices": [],
+                },
+                old_card,
+            ],
+        }
+        with mock.patch.object(self.driver, "_navigate_to_channel", return_value=fail_snap):
+            r_fail = self.driver.query(req_bound)
+        self.assertEqual((r_fail.state, r_fail.task_id, r_fail.code, r_fail.flow_video_stage), ("failed", expected, "POLICY_BLOCKED", None))
+
+    def test_interleaved_two_bound_shots_both_renamed_bounded_readonly_probe_and_strict_negatives(self) -> None:
+        """Two strictly anchored bound pure-text x1 shots both renamed: bounded read-only detail probe resolves both keeping old task_id; unproven multi-candidates stay 0-click."""
+        def make_env(tag: str) -> dict:
+            drv = ui.OfficialFlowUiDriver(
+                state_dir=self.root / f"pair-{tag}-state",
+                media_root=self.root / f"pair-{tag}-media",
+                home_override=str(self.root / f"pair-{tag}-home"),
+                download_timeout_s=0.35,
+            )
+            proj = f"proj_pair_{tag}"
+            old_id = "tile-0000111122223333-1"
+            old_card = {
+                "card_id": old_id,
+                "name": "Existing finished shot",
+                "is_grid_tile": True,
+                "video_thumbnail": True,
+                "bbox": [40, 420, 300, 180],
+                "texts": ["Existing finished shot"],
+                "control_indices": [],
+            }
+            p_a = f"Shot A moonlight ocean pier wide dolly {tag}"
+            p_b = f"Shot B warm cedar cabin rain window {tag}"
+            e_a = "tile-" + hashlib.sha256(p_a.encode()).hexdigest()[:16] + "-1"
+            e_b = "tile-" + hashlib.sha256(p_b.encode()).hexdigest()[:16] + "-1"
+            t_a = f"Moonlight pier {tag}"
+            t_b = f"Cedar rain {tag}"
+            r_a = "tile-" + hashlib.sha256(t_a.encode()).hexdigest()[:16] + "-1"
+            r_b = "tile-" + hashlib.sha256(t_b.encode()).hexdigest()[:16] + "-1"
+            card_a = {"card_id": r_a, "name": t_a, "is_grid_tile": True, "video_thumbnail": True, "bbox": [40, 220, 300, 180], "texts": [t_a], "control_indices": []}
+            card_b = {"card_id": r_b, "name": t_b, "is_grid_tile": True, "video_thumbnail": True, "bbox": [40, 20, 300, 180], "texts": [t_b], "control_indices": []}
+            meta_a = {
+                "attempt_id": f"att-a-{tag}",
+                "channel": "flow_video",
+                "model_id": "omni-flash-1.2",
+                "output_count": 1,
+                "submitted": True,
+                "clicked_at_ns": 1_700_000_001_000_000_000,
+                "project_id": proj,
+                "duration_seconds": 15,
+                "hd_max_credits": 5,
+                "task_id": e_a,
+                "expected_tile_id": e_a,
+                "is_grid_tile": True,
+                "pre_click_cards_observed": True,
+                "pre_click_card_ids": [old_id],
+                "credits_quoted": 60,
+                "observed_balance_before": 24200,
+                "staged_media_path": None,
+            }
+            meta_b = {
+                "attempt_id": f"att-b-{tag}",
+                "channel": "flow_video",
+                "model_id": "omni-flash-1.2",
+                "output_count": 1,
+                "submitted": True,
+                "clicked_at_ns": 1_700_000_002_000_000_000,
+                "project_id": proj,
+                "duration_seconds": 15,
+                "hd_max_credits": 5,
+                "task_id": e_b,
+                "expected_tile_id": e_b,
+                "is_grid_tile": True,
+                "pre_click_cards_observed": True,
+                "pre_click_card_ids": [e_a, old_id],
+                "credits_quoted": 60,
+                "observed_balance_before": 24140,
+                "staged_media_path": None,
+            }
+            drv._save_attempt_meta(meta_a["attempt_id"], dict(meta_a))
+            drv._save_attempt_meta(meta_b["attempt_id"], dict(meta_b))
+            back_btn = {
+                "index": 1,
+                "role": "button",
+                "name": "返回按钮，用于前往上一页",
+                "text": "",
+                "description": "",
+                "in_grid": False,
+                "in_menu": False,
+                "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+            }
+            dl_btn = {
+                "index": 2,
+                "role": "button",
+                "name": "下载媒体内容",
+                "text": "",
+                "description": "",
+                "in_grid": False,
+                "in_menu": False,
+                "states": ["enabled", "focusable", "sensitive", "showing", "visible"],
+            }
+            orig_item = _menu_item("720p 原始尺寸", index=10)
+            hd_item = _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=11)
+            four_k = _menu_item("4K 已高清重塑 · 消耗 75 个点数", index=12)
+            def make_detail(asset: str, title: str, prompt_text: str, *, with_menu: bool) -> dict:
+                ctrls = [
+                    back_btn,
+                    {"index": 0, "role": "entry", "name": "可编辑文本", "text": title, "in_grid": False, "in_menu": False, "states": ["enabled", "editable"]},
+                ]
+                if with_menu:
+                    ctrls.extend([orig_item, hd_item, four_k])
+                else:
+                    ctrls.append(dl_btn)
+                return {
+                    "address_url": f"https://flow.google.com/project/{proj}/edit/{asset}",
+                    "has_document": True,
+                    "doc_busy": False,
+                    "window_bbox": [0, 0, 1280, 900],
+                    "doc_bbox": [0, 80, 1280, 820],
+                    "texts": ["24,080 个 Google Flow 点数"],
+                    "history_texts": [prompt_text],
+                    "video_duration_seconds": 15,
+                    "controls": ctrls,
+                    "cards": [],
+                }
+            grid_ba = {
+                "address_url": f"https://flow.google.com/project/{proj}",
+                "has_document": True,
+                "doc_busy": False,
+                "window_bbox": [0, 0, 1280, 900],
+                "doc_bbox": [0, 80, 1280, 820],
+                "texts": ["24,080 个 Google Flow 点数"],
+                "controls": [],
+                "cards": [card_b, card_a, old_card],
+            }
+            req_a = UiQueryRequest(
+                attempt_id=meta_a["attempt_id"],
+                channel="flow_video",
+                unit="flow_video_credits",
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "hdMaxCredits": 5, "outputCount": 1},
+                task_id=e_a,
+                output_dir=drv._media_root / meta_a["attempt_id"] / "raw",
+                meta={},
+                prompt=p_a,
+            )
+            req_b = UiQueryRequest(
+                attempt_id=meta_b["attempt_id"],
+                channel="flow_video",
+                unit="flow_video_credits",
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "hdMaxCredits": 5, "outputCount": 1},
+                task_id=e_b,
+                output_dir=drv._media_root / meta_b["attempt_id"] / "raw",
+                meta={},
+                prompt=p_b,
+            )
+            return {
+                "drv": drv,
+                "proj": proj,
+                "old_id": old_id,
+                "old_card": old_card,
+                "p_a": p_a,
+                "p_b": p_b,
+                "e_a": e_a,
+                "e_b": e_b,
+                "r_a": r_a,
+                "r_b": r_b,
+                "card_a": card_a,
+                "card_b": card_b,
+                "meta_a": meta_a,
+                "meta_b": meta_b,
+                "grid_ba": grid_ba,
+                "detail_a_closed": make_detail("asset_a", t_a, p_a, with_menu=False),
+                "detail_a_menu": make_detail("asset_a", t_a, p_a, with_menu=True),
+                "detail_b_closed": make_detail("asset_b", t_b, p_b, with_menu=False),
+                "detail_b_menu": make_detail("asset_b", t_b, p_b, with_menu=True),
+                "req_a": req_a,
+                "req_b": req_b,
+            }
+
+        # 1) 正例：两镜均改短标题 [R2, R1, old1]。A 先查：先探 R2（历史是 B -> 零下载，点返回）再探 R1（历史匹配 A -> 保留旧 task_id E1，走原 HD 预算/平衡校验并下载）
+        env = make_env("ab")
+        drv = env["drv"]
+        state = {"page": env["grid_ba"]}
+        clicked_boxes: list[list[int]] = []
+        clicked_ctrls: list[dict] = []
+
+        def fake_click_bbox(bbox: list[int], *, not_submitted: bool) -> None:
+            clicked_boxes.append(list(bbox))
+            if bbox == env["card_b"]["bbox"]:
+                state["page"] = env["detail_b_closed"]
+            elif bbox == env["card_a"]["bbox"]:
+                state["page"] = env["detail_a_closed"]
+
+        def fake_click_ctrl(ctrl: dict, *, not_submitted: bool) -> None:
+            clicked_ctrls.append(dict(ctrl))
+            name = ctrl.get("name", "")
+            if name == "返回按钮，用于前往上一页":
+                state["page"] = env["grid_ba"]
+            elif name == "下载媒体内容":
+                state["page"] = env["detail_a_menu"] if "asset_a" in str(ctrl.get("verified_editor")) else env["detail_b_menu"]
+            elif "1080p" in name:
+                fname = "pair_a_1080.mp4" if "asset_a" in str(ctrl.get("verified_editor")) else "pair_b_1080.mp4"
+                _write_mp4(drv._browser_downloads_dir / fname, 15, height=1080)
+
+        with (
+            mock.patch.object(drv, "_navigate_to_channel", side_effect=lambda *a, **kw: state["page"]),
+            mock.patch.object(drv, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: state["page"]),
+            mock.patch.object(drv, "_move_mouse"),
+            mock.patch.object(drv, "_click_bbox", side_effect=fake_click_bbox),
+            mock.patch.object(drv, "_click_control", side_effect=fake_click_ctrl),
+            mock.patch.object(drv, "_return_from_asset_detail_to_project_grid", return_value=env["grid_ba"]),
+            mock.patch.object(drv, "_read_balance_from_account_panel", return_value=(24075, env["grid_ba"])),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_a = drv.query(env["req_a"])
+        self.assertEqual((res_a.state, res_a.task_id, res_a.download_option), ("succeeded", env["e_a"], "1080p_credits"))
+        self.assertEqual(clicked_boxes, [env["card_b"]["bbox"], env["card_a"]["bbox"]])
+        self.assertEqual([c["name"] for c in clicked_ctrls], ["返回按钮，用于前往上一页", "下载媒体内容", "1080p 已高清重塑 · 消耗 5 个点数"])
+        self.assertEqual(clicked_ctrls[2]["hd_download_policy"]["hd_max_credits"], 5)
+        self.assertEqual(drv._load_attempt_meta(env["meta_a"]["attempt_id"])["task_id"], env["e_a"])
+        self.assertEqual(drv._load_attempt_meta(env["meta_a"]["attempt_id"])["verified_tile_id"], env["r_a"])
+        self.assertIsNone(drv._load_attempt_meta(env["meta_b"]["attempt_id"]).get("verified_tile_id"))
+
+        # 2) 接着 B 在同一网格 [R2, R1, old1] 查询：识别 A 已核验 R1，单次直开 R2 并核验完整历史与资产防重，保留旧 task_id E2
+        state["page"] = env["grid_ba"]
+        clicked_boxes.clear()
+        clicked_ctrls.clear()
+        with (
+            mock.patch.object(drv, "_navigate_to_channel", side_effect=lambda *a, **kw: state["page"]),
+            mock.patch.object(drv, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: state["page"]),
+            mock.patch.object(drv, "_move_mouse"),
+            mock.patch.object(drv, "_click_bbox", side_effect=fake_click_bbox),
+            mock.patch.object(drv, "_click_control", side_effect=fake_click_ctrl),
+            mock.patch.object(drv, "_return_from_asset_detail_to_project_grid", return_value=env["grid_ba"]),
+            mock.patch.object(drv, "_read_balance_from_account_panel", return_value=(24070, env["grid_ba"])),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            res_b = drv.query(env["req_b"])
+        self.assertEqual((res_b.state, res_b.task_id, res_b.download_option), ("succeeded", env["e_b"], "1080p_credits"))
+        self.assertEqual(clicked_boxes, [env["card_b"]["bbox"]])
+        self.assertEqual([c["name"] for c in clicked_ctrls], ["下载媒体内容", "1080p 已高清重塑 · 消耗 5 个点数"])
+        self.assertEqual(drv._load_attempt_meta(env["meta_b"]["attempt_id"])["task_id"], env["e_b"])
+
+        # 3) 正例（反序验证不依赖网格顺序）：网格为 [R1, R2, old1]，B 先查（探 R1 不匹配 -> 返回 -> 探 R2 匹配），A 后查直开 R1
+        env_rev = make_env("rev")
+        drv_r = env_rev["drv"]
+        grid_ab = {**env_rev["grid_ba"], "cards": [env_rev["card_a"], env_rev["card_b"], env_rev["old_card"]]}
+        st_r = {"page": grid_ab}
+        boxes_r: list[list[int]] = []
+
+        def click_bbox_r(bbox: list[int], *, not_submitted: bool) -> None:
+            boxes_r.append(list(bbox))
+            st_r["page"] = env_rev["detail_a_closed"] if bbox == env_rev["card_a"]["bbox"] else env_rev["detail_b_closed"]
+
+        def click_ctrl_r(ctrl: dict, *, not_submitted: bool) -> None:
+            name = ctrl.get("name", "")
+            if name == "返回按钮，用于前往上一页":
+                st_r["page"] = grid_ab
+            elif name == "下载媒体内容":
+                st_r["page"] = env_rev["detail_a_menu"] if "asset_a" in str(ctrl.get("verified_editor")) else env_rev["detail_b_menu"]
+            elif "1080p" in name:
+                fname = "rev_a_1080.mp4" if "asset_a" in str(ctrl.get("verified_editor")) else "rev_b_1080.mp4"
+                _write_mp4(drv_r._browser_downloads_dir / fname, 15, height=1080)
+
+        with (
+            mock.patch.object(drv_r, "_navigate_to_channel", side_effect=lambda *a, **kw: st_r["page"]),
+            mock.patch.object(drv_r, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: st_r["page"]),
+            mock.patch.object(drv_r, "_move_mouse"),
+            mock.patch.object(drv_r, "_click_bbox", side_effect=click_bbox_r),
+            mock.patch.object(drv_r, "_click_control", side_effect=click_ctrl_r),
+            mock.patch.object(drv_r, "_return_from_asset_detail_to_project_grid", return_value=grid_ab),
+            mock.patch.object(drv_r, "_read_balance_from_account_panel", return_value=(24070, grid_ab)),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            r_b1 = drv_r.query(env_rev["req_b"])
+            self.assertEqual((r_b1.state, r_b1.task_id), ("succeeded", env_rev["e_b"]))
+            self.assertEqual(boxes_r, [env_rev["card_a"]["bbox"], env_rev["card_b"]["bbox"]])
+            st_r["page"] = grid_ab
+            boxes_r.clear()
+            r_a2 = drv_r.query(env_rev["req_a"])
+            self.assertEqual((r_a2.state, r_a2.task_id), ("succeeded", env_rev["e_a"]))
+            self.assertEqual(boxes_r, [env_rev["card_a"]["bbox"]])
+
+        # 4) 严格反例矩阵：无归属/未绑定/锚点断裂/陌生卡插入/第三单并发/三张新卡/非纯文本/非 x1/伙伴已失败/历史残缺 -> 全部 0 点击返回 unknown
+        neg_scenarios = (
+            "cur_unbound",
+            "partner_unbound",
+            "missing_e1_anchor",
+            "foreign_between_clicks",
+            "third_unresolved",
+            "third_newer_resolved",
+            "three_new_cards",
+            "partner_has_image",
+            "partner_output_2",
+            "partner_failed",
+            "corrupt_history_file",
+        )
+        for neg_case in neg_scenarios:
+            with self.subTest(pair_negative=neg_case):
+                e = make_env(f"neg_{neg_case}")
+                d = e["drv"]
+                grid = dict(e["grid_ba"])
+                req = e["req_a"]
+                ma = dict(e["meta_a"])
+                mb = dict(e["meta_b"])
+                if neg_case == "cur_unbound":
+                    ma["task_id"] = None
+                    d._save_attempt_meta(ma["attempt_id"], ma)
+                    req = UiQueryRequest(
+                        attempt_id=req.attempt_id, channel=req.channel, unit=req.unit, model_id=req.model_id,
+                        parameters=req.parameters, task_id=None, output_dir=req.output_dir, meta={}, prompt=req.prompt,
+                    )
+                elif neg_case == "partner_unbound":
+                    mb["task_id"] = None
+                    d._save_attempt_meta(mb["attempt_id"], mb)
+                elif neg_case == "missing_e1_anchor":
+                    mb["pre_click_card_ids"] = [e["old_id"]]
+                    d._save_attempt_meta(mb["attempt_id"], mb)
+                elif neg_case == "foreign_between_clicks":
+                    mb["pre_click_card_ids"] = [e["e_a"], "tile-9999888877776666-1", e["old_id"]]
+                    d._save_attempt_meta(mb["attempt_id"], mb)
+                elif neg_case == "third_unresolved":
+                    d._save_attempt_meta("att-third-unres", {
+                        **mb, "attempt_id": "att-third-unres", "clicked_at_ns": 1_700_000_000_500_000_000,
+                        "expected_tile_id": "tile-aaaaaaaaaaaaaaaa-1", "task_id": "tile-aaaaaaaaaaaaaaaa-1",
+                        "pre_click_card_ids": [], "staged_media_path": None,
+                    })
+                elif neg_case == "third_newer_resolved":
+                    d._save_attempt_meta("att-third-newer", {
+                        **mb, "attempt_id": "att-third-newer", "clicked_at_ns": 1_700_000_003_000_000_000,
+                        "expected_tile_id": "tile-bbbbbbbbbbbbbbbb-1", "task_id": "tile-bbbbbbbbbbbbbbbb-1",
+                        "pre_click_card_ids": [e["e_a"], e["old_id"]], "staged_media_path": "/tmp/fake.mp4",
+                    })
+                elif neg_case == "three_new_cards":
+                    c3 = {"card_id": "tile-cccccccccccccccc-1", "name": "Third card", "is_grid_tile": True, "video_thumbnail": True, "bbox": [360, 20, 300, 180], "texts": ["Third card"], "control_indices": []}
+                    grid = {**grid, "cards": [c3, e["card_b"], e["card_a"], e["old_card"]]}
+                elif neg_case == "partner_has_image":
+                    mb["attached_images"] = [{"role": "reference", "sha256": "a" * 64, "filename": "r.png"}]
+                    d._save_attempt_meta(mb["attempt_id"], mb)
+                elif neg_case == "partner_output_2":
+                    mb["output_count"] = 2
+                    d._save_attempt_meta(mb["attempt_id"], mb)
+                elif neg_case == "partner_failed":
+                    mb["verified_failure"] = {
+                        "attempt_id": mb["attempt_id"], "project_id": e["proj"], "card_id": e["e_b"],
+                        "code": "POLICY_BLOCKED", "expected_tile_id": e["e_b"],
+                        "prompt_sha256": hashlib.sha256(e["p_b"].encode()).hexdigest(),
+                        "verified_via": "reuse_prompt", "verified_at_ns": 1_700_000_005_000_000_000,
+                    }
+                    d._save_attempt_meta(mb["attempt_id"], mb)
+                elif neg_case == "corrupt_history_file":
+                    (d._attempts_dir / ("f" * 28 + ".json")).write_text("{corrupt", encoding="utf-8")
+
+                with (
+                    mock.patch.object(d, "_navigate_to_channel", return_value=grid),
+                    mock.patch.object(d, "_click_bbox") as no_box,
+                    mock.patch.object(d, "_click_control") as no_ctrl,
+                ):
+                    r_neg = d.query(req)
+                self.assertEqual(r_neg.state, "unknown")
+                no_box.assert_not_called()
+                no_ctrl.assert_not_called()
+
+        # 5) 详情历史两张都不匹配 / 无返回按钮 -> 零下载，绝不写入错误 verified_asset_id
+        env_mm = make_env("mismatch")
+        drv_mm = env_mm["drv"]
+        wrong_a = {**env_mm["detail_a_closed"], "history_texts": ["Unrelated third prompt"]}
+        st_mm = {"page": env_mm["grid_ba"]}
+
+        def click_bbox_mm(bbox: list[int], *, not_submitted: bool) -> None:
+            st_mm["page"] = env_mm["detail_b_closed"] if bbox == env_mm["card_b"]["bbox"] else wrong_a
+
+        def click_ctrl_mm(ctrl: dict, *, not_submitted: bool) -> None:
+            if ctrl.get("name") == "返回按钮，用于前往上一页":
+                st_mm["page"] = env_mm["grid_ba"]
+            else:
+                raise AssertionError(f"unexpected download click: {ctrl}")
+
+        with (
+            mock.patch.object(drv_mm, "_navigate_to_channel", side_effect=lambda *a, **kw: st_mm["page"]),
+            mock.patch.object(drv_mm, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: st_mm["page"]),
+            mock.patch.object(drv_mm, "_move_mouse"),
+            mock.patch.object(drv_mm, "_click_bbox", side_effect=click_bbox_mm),
+            mock.patch.object(drv_mm, "_click_control", side_effect=click_ctrl_mm),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            r_mm = drv_mm.query(env_mm["req_a"])
+        self.assertEqual(r_mm.state, "unknown")
+        self.assertIsNone(drv_mm._load_attempt_meta(env_mm["meta_a"]["attempt_id"]).get("verified_asset_id"))
+
+    def test_navigate_guard_blocks_foreign_quote_submit_query_cancel_without_permanent_lock(self) -> None:
+        """Unified _navigate_to_channel guard blocks foreign quote/new-submit/query/cancel during active confirmed HD pending, preserves self & not_submitted=True, and never permanently locks on stale/expired/corrupt pending."""
+        from scripts.flow_browser_contract import UiCancelRequest
+
+        drv = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "navguard-state",
+            media_root=self.root / "navguard-media",
+            home_override=str(self.root / "navguard-home"),
+        )
+        fx_a = self._seed_verified_hd_attempt("navA", driver=drv)
+        base_wall = 1_700_000_000.0
+        clock = {"wall": base_wall + 40.0}
+
+        def seed_pending(extra: dict | None = None) -> None:
+            payload = {
+                "attempt_id": fx_a["attempt_id"],
+                "editor": fx_a["editor"],
+                "name": "1080p 已高清重塑 · 消耗 5 个点数",
+                "download_option": {
+                    "name": "1080p 已高清重塑 · 消耗 5 个点数",
+                    "tier": "1080p",
+                    "pricing": "explicit_credits",
+                    "code": "1080p_credits",
+                },
+                "download_balance_before": 24135,
+                "started_at": base_wall,
+                "before": {},
+                "capture_sha256": None,
+                "click_confirmed": True,
+            }
+            if extra:
+                payload.update(extra)
+            drv._save_private_json(drv._pending_video_path, payload)
+
+        seed_pending()
+        quote_vid = UiQuoteRequest(
+            channel="flow_video",
+            model_id="omni-flash-1.2",
+            prompt="New run quote prompt",
+            parameters={"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none"},
+            output_count=1,
+        )
+        quote_mus = UiQuoteRequest(
+            channel="flow_music",
+            model_id="flow-lyria",
+            prompt="New run music prompt",
+            parameters={"format": "wav"},
+            output_count=1,
+        )
+        new_submit = UiSubmitRequest(
+            attempt_id="new-run-shot-1",
+            channel="flow_video",
+            model_id="omni-flash-1.2",
+            prompt="Brand new run shot should never be falsely charged",
+            parameters={"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none", "outputCount": 1},
+            output_count=1,
+            quote_id="q-new-run",
+            max_credits=60,
+            unit="flow_video_credits",
+            image_paths=(),
+            output_dir=drv._media_root / "new-run-shot-1" / "raw",
+        )
+        other_query = UiQueryRequest(
+            attempt_id="other-run-q",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15},
+            task_id="tile-1111222233334444-1",
+            output_dir=drv._media_root / "other-run-q" / "raw",
+            meta={},
+            prompt="Other run query",
+        )
+        drv._save_attempt_meta(
+            "other-run-q",
+            {
+                "attempt_id": "other-run-q",
+                "channel": "flow_video",
+                "project_id": "other_proj",
+                "submitted": True,
+                "task_id": "tile-1111222233334444-1",
+                "staged_media_path": None,
+            },
+        )
+
+        # 1) 确认有效且未过期（40s < 180s）的 HD pending 在途：其他 run 核价/新提交/查询/取消均在 _navigate_to_channel 入口被拦截，0 浏览器操作、不切离详情
+        with (
+            mock.patch.object(drv, "_snapshot", side_effect=AssertionError("must not snapshot or exit HD detail")),
+            mock.patch.object(drv, "_run_atspi", side_effect=AssertionError("must not call AT-SPI")),
+            mock.patch.object(drv, "_return_from_asset_detail_to_project_grid", side_effect=AssertionError("must not exit detail")),
+            mock.patch.object(drv, "_click_control", side_effect=AssertionError("must not click")),
+            mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+        ):
+            for q_req in (quote_vid, quote_mus):
+                with self.assertRaises(UiDriverError) as e_q:
+                    drv.quote(q_req)
+                self.assertEqual((e_q.exception.code, e_q.exception.not_submitted), ("BROWSER_UNAVAILABLE", True))
+
+            with self.assertRaises(UiDriverError) as e_sub:
+                drv.submit(new_submit)
+            self.assertEqual((e_sub.exception.code, e_sub.exception.not_submitted), ("BROWSER_UNAVAILABLE", True))
+            # 新提交绝不落盘为已提交
+            self.assertIsNone(drv._load_attempt_meta("new-run-shot-1"))
+
+            with self.assertRaises(UiDriverError) as e_oq:
+                drv.query(other_query)
+            self.assertEqual((e_oq.exception.code, e_oq.exception.state, e_oq.exception.not_submitted), ("MEDIA_UNAVAILABLE", "unknown", False))
+
+            c_res = drv.cancel(
+                UiCancelRequest(
+                    attempt_id="other-run-q",
+                    channel="flow_video",
+                    unit="flow_video_credits",
+                    task_id="tile-1111222233334444-1",
+                    meta={},
+                )
+            )
+            self.assertEqual((c_res.state, c_res.code, c_res.not_submitted), ("unknown", "CANCEL_UNSAFE", False))
+
+        # 1b) 经 FlowBrowserApiService 验证新提交被拒时返回 HTTP 503 + notSubmitted=True（绝不误标为已扣/unknown）
+        ledger = TaskLedger(self.root / "navguard-api.db")
+        svc = api.FlowBrowserApiService(ledger=ledger, media_root=drv._media_root, driver=drv)
+        quote_params = {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none", "outputCount": 1}
+        with mock.patch.object(drv, "quote", return_value=UiQuoteResult(channel="flow_video", credits=60, unit="flow_video_credits", output_count=1, parameters=quote_params, observed_balance=24000)):
+            _, q_resp = svc.handle_quote(
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": new_submit.prompt,
+                    "parameters": quote_params,
+                    "outputCount": 1,
+                }
+            )
+        digest = api.compute_input_digest(
+            channel="flow_video",
+            model_id="omni-flash-1.2",
+            prompt=new_submit.prompt,
+            parameters={**quote_params, "modelId": "omni-flash-1.2", "outputCount": 1},
+        )
+        with (
+            mock.patch.object(drv, "_snapshot", side_effect=AssertionError("must not touch browser")),
+            mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+        ):
+            with self.assertRaises(api.ApiHttpError) as api_err:
+                svc.handle_create_task(
+                    {
+                        "attemptId": new_submit.attempt_id,
+                        "channel": "flow_video",
+                        "unit": "flow_video_credits",
+                        "modelId": "omni-flash-1.2",
+                        "prompt": new_submit.prompt,
+                        "parameters": quote_params,
+                        "outputCount": 1,
+                        "quoteId": q_resp["quoteId"],
+                        "maxCredits": 60,
+                        "inputDigest": digest,
+                    }
+                )
+        self.assertEqual((api_err.exception.status, api_err.exception.code, api_err.exception.not_submitted), (503, "BROWSER_UNAVAILABLE", True))
+        saved_row = ledger.get(new_submit.attempt_id)
+        self.assertEqual(saved_row["status"], "failed")
+        self.assertTrue(saved_row["external_meta"]["notSubmitted"])
+
+        # 2) 本单原任务自身调用 _navigate_to_channel(attempt_id=fx_a["attempt_id"]) 不被拦截（保留原任务自恢复）
+        with (
+            mock.patch.object(drv, "_snapshot", return_value=fx_a["detail_closed"]) as self_snap,
+            mock.patch.object(drv, "_dismiss_whats_new_modal", side_effect=lambda s, **kw: s),
+            mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+        ):
+            nav_self = drv._navigate_to_channel(
+                "flow_video",
+                preserve_if_same_origin=True,
+                not_submitted=False,
+                expected_project_id=fx_a["project_id"],
+                attempt_id=fx_a["attempt_id"],
+            )
+        self.assertIs(nav_self, fx_a["detail_closed"])
+        self_snap.assert_called_once()
+
+        # 2b) P2 回归：180s..300s 窗口（含 180s 单次刷新 download_reloaded=True 前后，无 .crdownload 时）
+        # 仍须阻止外来视频/音乐核价、新提交、查询与取消，同时原任务自身可放行且退出 180s 盲等自查。
+        for mid_label, mid_wall, reloaded in (
+            ("195s_before_reload", base_wall + 195.0, False),
+            ("240s_after_reload", base_wall + 240.0, True),
+        ):
+            with self.subTest(hd_nav_guard_mid_window=mid_label):
+                seed_pending()
+                owner_mid = drv._load_attempt_meta(fx_a["attempt_id"])
+                owner_mid["download_stalled"] = reloaded
+                owner_mid["download_reloaded"] = reloaded
+                drv._save_attempt_meta(fx_a["attempt_id"], owner_mid)
+                clock["wall"] = mid_wall
+                with (
+                    mock.patch.object(drv, "_snapshot", side_effect=AssertionError("must not switch away in 180..300s")),
+                    mock.patch.object(drv, "_run_atspi", side_effect=AssertionError("must not call AT-SPI in 180..300s")),
+                    mock.patch.object(drv, "_click_control", side_effect=AssertionError("must not click in 180..300s")),
+                    mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+                ):
+                    for q_req in (quote_vid, quote_mus):
+                        with self.assertRaises(UiDriverError) as e_mid_q:
+                            drv.quote(q_req)
+                        self.assertEqual((e_mid_q.exception.code, e_mid_q.exception.not_submitted), ("BROWSER_UNAVAILABLE", True))
+                    with self.assertRaises(UiDriverError) as e_mid_sub:
+                        drv.submit(new_submit)
+                    self.assertEqual((e_mid_sub.exception.code, e_mid_sub.exception.not_submitted), ("BROWSER_UNAVAILABLE", True))
+                    self.assertIsNone(drv._load_attempt_meta("new-run-shot-1"))
+                    with self.assertRaises(UiDriverError) as e_mid_oq:
+                        drv.query(other_query)
+                    self.assertEqual((e_mid_oq.exception.code, e_mid_oq.exception.state, e_mid_oq.exception.not_submitted), ("MEDIA_UNAVAILABLE", "unknown", False))
+                    c_mid = drv.cancel(
+                        UiCancelRequest(
+                            attempt_id="other-run-q",
+                            channel="flow_video",
+                            unit="flow_video_credits",
+                            task_id="tile-1111222233334444-1",
+                            meta={},
+                        )
+                    )
+                    self.assertEqual((c_mid.state, c_mid.code, c_mid.not_submitted), ("unknown", "CANCEL_UNSAFE", False))
+
+                # 原任务自身在 180..300s 不被拦截，且经真实 drv.query 入口主动退出 180s 短查询盲等进入详情自查（绝不锁死原任务）
+                with (
+                    mock.patch.object(drv, "_snapshot", return_value=fx_a["detail_closed"]) as self_mid_snap,
+                    mock.patch.object(drv, "_dismiss_whats_new_modal", side_effect=lambda s, **kw: s),
+                    mock.patch.object(drv, "_wait_for_browser_download", return_value=None),
+                    mock.patch.object(drv, "_press_key") as mid_reload_key,
+                    mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+                ):
+                    nav_self_mid = drv._navigate_to_channel(
+                        "flow_video",
+                        preserve_if_same_origin=True,
+                        not_submitted=False,
+                        expected_project_id=fx_a["project_id"],
+                        attempt_id=fx_a["attempt_id"],
+                    )
+                    fast_res = drv._short_query_confirmed_hd_pending(
+                        fx_a["req"],
+                        drv._read_pending_video_download(),
+                        drv._load_attempt_meta(fx_a["attempt_id"]),
+                    )
+                    with self.assertRaises(UiDriverError) as self_q_err:
+                        drv.query(fx_a["req"])
+                self.assertIs(nav_self_mid, fx_a["detail_closed"])
+                self.assertGreaterEqual(self_mid_snap.call_count, 2)
+                self.assertIsNone(fast_res)
+                self.assertEqual((self_q_err.exception.code, self_q_err.exception.state), ("MEDIA_UNAVAILABLE", "unknown"))
+                if reloaded:
+                    mid_reload_key.assert_not_called()
+
+        # 恢复 owner 初始状态供后续用例验证
+        owner_reset = drv._load_attempt_meta(fx_a["attempt_id"])
+        owner_reset.pop("download_stalled", None)
+        owner_reset.pop("download_reloaded", None)
+        drv._save_attempt_meta(fx_a["attempt_id"], owner_reset)
+
+        # 3) 确有部分下载（.crdownload）在 220s/290s 受保护；超过 300s 兜底窗或点击前已残留的临时文件不永久锁死
+        part_file = drv._browser_downloads_dir / "nav_a.mp4.crdownload"
+        drv._browser_downloads_dir.mkdir(parents=True, exist_ok=True)
+        part_file.write_bytes(b"active")
+        try:
+            seed_pending()
+            for part_wall in (base_wall + 220.0, base_wall + 290.0):
+                clock["wall"] = part_wall
+                with (
+                    mock.patch.object(drv, "_snapshot", side_effect=AssertionError("must not switch during active crdownload")),
+                    mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+                ):
+                    with self.assertRaises(UiDriverError) as e_part:
+                        drv.quote(quote_vid)
+                    self.assertEqual((e_part.exception.code, e_part.exception.not_submitted), ("BROWSER_UNAVAILABLE", True))
+                    with self.assertRaises(UiDriverError) as e_part_mus:
+                        drv.quote(quote_mus)
+                    self.assertEqual((e_part_mus.exception.code, e_part_mus.exception.not_submitted), ("BROWSER_UNAVAILABLE", True))
+
+            clock["wall"] = base_wall + 310.0
+            with (
+                mock.patch.object(drv, "_snapshot", return_value={"has_document": True, "doc_busy": False, "address_url": "https://flow.google.com/project/p", "texts": [], "controls": []}) as snap_exp_part,
+                mock.patch.object(drv, "_dismiss_whats_new_modal", side_effect=lambda s, **kw: s),
+                mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+            ):
+                drv._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+            snap_exp_part.assert_called_once()
+
+            # 点击前 before 清单中已存在的陈旧 .crdownload 不得冒充本次活动传输锁死切页
+            st_part = part_file.stat()
+            seed_pending({"before": {part_file.name: [st_part.st_size, st_part.st_mtime_ns, st_part.st_ino]}})
+            clock["wall"] = base_wall + 40.0
+            with (
+                mock.patch.object(drv, "_snapshot", return_value={"has_document": True, "doc_busy": False, "address_url": "https://flow.google.com/project/p", "texts": [], "controls": []}) as snap_pre_temp,
+                mock.patch.object(drv, "_dismiss_whats_new_modal", side_effect=lambda s, **kw: s),
+                mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+            ):
+                drv._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+            snap_pre_temp.assert_called_once()
+        finally:
+            part_file.unlink(missing_ok=True)
+
+        # 4) 释放后绝不永久锁死：超过 300s 兜底窗（含已刷新）、已切 720p 兜底、pending 释放、未确认或损坏 JSON 均放行新单
+        probe_page = {"has_document": True, "doc_busy": False, "address_url": "https://flow.google.com/project/p", "texts": [], "controls": []}
+        for stale_case in ("expired_300s", "fallback_attempted", "pending_unlinked", "unconfirmed", "corrupt_json"):
+            with self.subTest(stale_nav_case=stale_case):
+                if stale_case == "expired_300s":
+                    seed_pending()
+                    owner_exp = drv._load_attempt_meta(fx_a["attempt_id"])
+                    owner_exp["download_reloaded"] = True
+                    drv._save_attempt_meta(fx_a["attempt_id"], owner_exp)
+                    clock["wall"] = base_wall + 305.0
+                elif stale_case == "fallback_attempted":
+                    seed_pending({"fallback_attempted": True})
+                    clock["wall"] = base_wall + 240.0
+                elif stale_case == "pending_unlinked":
+                    drv._pending_video_path.unlink(missing_ok=True)
+                    clock["wall"] = base_wall + 240.0
+                elif stale_case == "unconfirmed":
+                    seed_pending({"click_confirmed": False})
+                    clock["wall"] = base_wall + 10.0
+                elif stale_case == "corrupt_json":
+                    drv._pending_video_path.write_text("{corrupt", encoding="utf-8")
+                    clock["wall"] = base_wall + 10.0
+                with (
+                    mock.patch.object(drv, "_snapshot", return_value=probe_page) as snap_ok,
+                    mock.patch.object(drv, "_dismiss_whats_new_modal", side_effect=lambda s, **kw: s),
+                    mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+                ):
+                    out = drv._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+                self.assertIs(out, probe_page)
+                snap_ok.assert_called_once()
+                if stale_case == "expired_300s":
+                    owner_exp = drv._load_attempt_meta(fx_a["attempt_id"])
+                    owner_exp.pop("download_reloaded", None)
+                    drv._save_attempt_meta(fx_a["attempt_id"], owner_exp)
+
+        # 5) 原任务已移入 raw/ 的文件：他单导航前可替原单静默补齐回执并释放 pending，不锁新单
+        seed_pending({"capture_sha256": None})
+        staged_a = fx_a["raw_dir"] / f"receipt_{fx_a['attempt_id']}.mp4"
+        _write_mp4(staged_a, 15, height=1080)
+        seed_pending({"capture_sha256": ui.sha256_file(staged_a)})
+        clock["wall"] = base_wall + 30.0
+        with (
+            mock.patch.object(drv, "_snapshot", return_value=probe_page) as snap_reconciled,
+            mock.patch.object(drv, "_dismiss_whats_new_modal", side_effect=lambda s, **kw: s),
+            mock.patch.object(ui.time, "time", side_effect=lambda: clock["wall"]),
+        ):
+            out_rec = drv._navigate_to_channel("flow_video", preserve_if_same_origin=True, not_submitted=True)
+        self.assertIs(out_rec, probe_page)
+        snap_reconciled.assert_called_once()
+        self.assertFalse(drv._pending_video_path.exists())
+        self.assertEqual(drv._load_attempt_meta(fx_a["attempt_id"])["staged_media_path"], str(staged_a))
+
+    def test_sliding_window_interleaved_abc_landed_witness_old_history_and_strict_negatives(self) -> None:
+        """P1 组合回归：滑窗 A->B->C（A 先收或 B 先收、两镜分别/同时改名、先收 B/C 或 A/C、A+B 都先收再发 C）、旧项目失败/取消/无关记录不拦截、第三方卡/伪证/碰撞严格拒收。"""
+
+        def build_sw_env(tag: str) -> dict:
+            drv = ui.OfficialFlowUiDriver(
+                state_dir=self.root / f"sw-{tag}-state",
+                media_root=self.root / f"sw-{tag}-media",
+                home_override=str(self.root / f"sw-{tag}-home"),
+                download_timeout_s=0.35,
+                hd_reload_wait_s=180.0,
+                hd_fallback_wait_s=300.0,
+            )
+            drv._browser_downloads_dir.mkdir(parents=True, exist_ok=True)
+            proj = f"proj-sw-{tag}"
+            old_title = "Existing prologue clip"
+            old_id = ui._video_tile_id(old_title)
+            old_card = {
+                "card_id": old_id, "name": old_title, "is_grid_tile": True, "video_thumbnail": True,
+                "bbox": [40, 480, 300, 180], "texts": [old_title], "control_indices": [],
+            }
+            prompts = {
+                "a": f"Shot A full prompt {tag}: midnight alarm ticks quietly beside frosted glass.",
+                "b": f"Shot B full prompt {tag}: blue streetlight glides across empty hallway floor.",
+                "c": f"Shot C full prompt {tag}: morning kettle steams softly on wooden kitchen counter.",
+            }
+            short_titles = {
+                "a": f"Midnight alarm {tag}",
+                "b": f"Blue hallway {tag}",
+                "c": f"Morning kettle {tag}",
+            }
+            exp = {k: ui._video_tile_id(v) for k, v in prompts.items()}
+            ren = {k: ui._video_tile_id(v) for k, v in short_titles.items()}
+            assets = {"a": f"asset-a-{tag}", "b": f"asset-b-{tag}", "c": f"asset-c-{tag}"}
+            aids = {"a": f"att-sw-{tag}-a", "b": f"att-sw-{tag}-b", "c": f"att-sw-{tag}-c"}
+            bboxes = {
+                "c": [40, 20, 300, 180],
+                "b": [40, 200, 300, 180],
+                "a": [40, 340, 300, 180],
+            }
+            gen_cards = {
+                k: {
+                    "card_id": exp[k], "name": prompts[k], "is_grid_tile": True, "video_thumbnail": False,
+                    "bbox": bboxes[k], "texts": [prompts[k], "45%"], "control_indices": [],
+                }
+                for k in ("a", "b", "c")
+            }
+            ren_cards = {
+                k: {
+                    "card_id": ren[k], "name": short_titles[k], "is_grid_tile": True, "video_thumbnail": True,
+                    "bbox": bboxes[k], "texts": [short_titles[k]], "control_indices": [],
+                }
+                for k in ("a", "b", "c")
+            }
+
+            back_btn = {
+                "index": 1, "role": "button", "name": "返回按钮，用于前往上一页",
+                "in_grid": False, "in_menu": False, "states": ["enabled", "sensitive"],
+            }
+            dl_btn = {
+                "index": 2, "role": "button", "name": "下载媒体内容",
+                "in_grid": False, "in_menu": False, "states": ["enabled", "sensitive"],
+            }
+            orig_item = _menu_item("720p 原始尺寸", index=10)
+            hd_item = _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=11)
+            four_k = _menu_item("4K 已高清重塑 · 消耗 75 个点数", index=12)
+
+            def make_detail(asset: str, title: str, prompt_text: str, *, with_menu: bool) -> dict:
+                ctrls = [
+                    back_btn,
+                    {"index": 0, "role": "entry", "name": "可编辑文本", "text": title, "in_grid": False, "in_menu": False, "states": ["enabled", "editable"]},
+                ]
+                if with_menu:
+                    ctrls.extend([orig_item, hd_item, four_k])
+                else:
+                    ctrls.append(dl_btn)
+                return {
+                    "address_url": f"https://flow.google.com/project/{proj}/edit/{asset}",
+                    "has_document": True,
+                    "doc_busy": False,
+                    "window_bbox": [0, 0, 1280, 900],
+                    "doc_bbox": [0, 80, 1280, 820],
+                    "texts": ["24,080 个 Google Flow 点数"],
+                    "history_texts": [prompt_text],
+                    "video_duration_seconds": 15,
+                    "controls": ctrls,
+                    "cards": [],
+                }
+
+            def make_grid(card_list: list[dict]) -> dict:
+                return {
+                    "address_url": f"https://flow.google.com/project/{proj}",
+                    "has_document": True,
+                    "doc_busy": False,
+                    "window_bbox": [0, 0, 1280, 900],
+                    "doc_bbox": [0, 80, 1280, 820],
+                    "texts": ["24,080 个 Google Flow 点数"],
+                    "controls": [],
+                    "cards": list(card_list),
+                }
+
+            def save_shot(k: str, *, before_ids: list[str], clicked_at_ns: int, landed: bool = False) -> dict:
+                meta = {
+                    "attempt_id": aids[k],
+                    "channel": "flow_video",
+                    "project_id": proj,
+                    "submitted": True,
+                    "task_id": exp[k],
+                    "expected_tile_id": exp[k],
+                    "is_grid_tile": True,
+                    "output_count": 1,
+                    "duration_seconds": 15,
+                    "prompt_sha256": hashlib.sha256(prompts[k].encode()).hexdigest(),
+                    "pre_click_card_ids": list(before_ids),
+                    "pre_click_cards_observed": True,
+                    "clicked_at_ns": clicked_at_ns,
+                    "observed_balance_before": 24100,
+                    "credits_quoted": 60,
+                    "staged_media_path": None,
+                }
+                if landed:
+                    raw_dir = drv._media_root / aids[k] / "raw"
+                    raw_dir.mkdir(parents=True, exist_ok=True)
+                    staged = raw_dir / f"receipt_{aids[k]}.mp4"
+                    _write_mp4(staged, 15, height=1080)
+                    meta.update(
+                        verified_tile_id=ren[k],
+                        verified_asset_id=assets[k],
+                        downloaded_tile_ids=[ren[k]],
+                        staged_media_path=str(staged),
+                        content_type="video/mp4",
+                        download_sha256=ui.sha256_file(staged),
+                        download_facts={"width": 1920, "height": 1080, "duration_ms": 15000},
+                        download_option_code="1080p_credits",
+                    )
+                drv._save_attempt_meta(aids[k], meta)
+                return meta
+
+            def make_req(k: str) -> UiQueryRequest:
+                return UiQueryRequest(
+                    attempt_id=aids[k],
+                    channel="flow_video",
+                    unit="flow_video_credits",
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "hdMaxCredits": 5, "outputCount": 1},
+                    task_id=exp[k],
+                    output_dir=drv._media_root / aids[k] / "raw",
+                    meta={},
+                    prompt=prompts[k],
+                )
+
+            details_closed = {k: make_detail(assets[k], short_titles[k], prompts[k], with_menu=False) for k in ("a", "b", "c")}
+            details_menu = {k: make_detail(assets[k], short_titles[k], prompts[k], with_menu=True) for k in ("a", "b", "c")}
+
+            def run_query(k: str, grid_snap: dict, *, custom_details: dict | None = None) -> tuple[UiTaskResult, list[list[int]], list[dict]]:
+                state = {"page": grid_snap}
+                clicked_boxes: list[list[int]] = []
+                clicked_ctrls: list[dict] = []
+                closed_map = custom_details if custom_details is not None else details_closed
+                bbox_to_k = {tuple(ren_cards[key]["bbox"]): key for key in ("a", "b", "c")}
+
+                def fake_click_bbox(bbox: list[int], *, not_submitted: bool) -> None:
+                    clicked_boxes.append(list(bbox))
+                    hit = bbox_to_k.get(tuple(bbox))
+                    if hit is not None:
+                        state["page"] = closed_map[hit]
+                    elif "__extra__" in closed_map:
+                        state["page"] = closed_map["__extra__"]
+
+                def fake_click_ctrl(ctrl: dict, *, not_submitted: bool) -> None:
+                    clicked_ctrls.append(dict(ctrl))
+                    name = ctrl.get("name", "")
+                    if name == "返回按钮，用于前往上一页":
+                        state["page"] = grid_snap
+                    elif name == "下载媒体内容":
+                        ed = str(ctrl.get("verified_editor", ""))
+                        for key in ("a", "b", "c"):
+                            if assets[key] in ed:
+                                state["page"] = details_menu[key]
+                                break
+                    elif "1080p" in name:
+                        ed = str(ctrl.get("verified_editor", ""))
+                        for key in ("a", "b", "c"):
+                            if assets[key] in ed:
+                                _write_mp4(drv._browser_downloads_dir / f"sw_{tag}_{key}.mp4", 15, height=1080)
+                                break
+
+                with (
+                    mock.patch.object(drv, "_navigate_to_channel", side_effect=lambda *a, **kw: state["page"]),
+                    mock.patch.object(drv, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: state["page"]),
+                    mock.patch.object(drv, "_move_mouse"),
+                    mock.patch.object(drv, "_click_bbox", side_effect=fake_click_bbox),
+                    mock.patch.object(drv, "_click_control", side_effect=fake_click_ctrl),
+                    mock.patch.object(drv, "_return_from_asset_detail_to_project_grid", return_value=grid_snap),
+                    mock.patch.object(drv, "_read_balance_from_account_panel", return_value=(24075, grid_snap)),
+                    mock.patch.object(ui.time, "sleep"),
+                ):
+                    res = drv.query(make_req(k))
+                return res, clicked_boxes, clicked_ctrls
+
+            def seed_old_project_noise() -> None:
+                # 1) 旧项目已验证失败（POLICY_BLOCKED）
+                fail_exp = ui._video_tile_id(f"Old failed shot {tag}")
+                drv._save_attempt_meta(
+                    f"att-old-fail-{tag}",
+                    {
+                        "attempt_id": f"att-old-fail-{tag}",
+                        "channel": "flow_video",
+                        "project_id": proj,
+                        "submitted": True,
+                        "task_id": fail_exp,
+                        "expected_tile_id": fail_exp,
+                        "is_grid_tile": True,
+                        "output_count": 1,
+                        "clicked_at_ns": 1_700_000_000_100_000_000,
+                        "pre_click_card_ids": [],
+                        "pre_click_cards_observed": True,
+                        "staged_media_path": None,
+                        "verified_failure": {
+                            "attempt_id": f"att-old-fail-{tag}",
+                            "project_id": proj,
+                            "card_id": fail_exp,
+                            "code": "POLICY_BLOCKED",
+                            "expected_tile_id": fail_exp,
+                            "prompt_sha256": hashlib.sha256(f"Old failed shot {tag}".encode()).hexdigest(),
+                            "verified_via": "reuse_prompt",
+                            "verified_at_ns": 1_700_000_000_200_000_000,
+                        },
+                    },
+                )
+                # 2) 旧项目提交页报错（submit_page_failure_code）
+                drv._save_attempt_meta(
+                    f"att-old-pagefail-{tag}",
+                    {
+                        "attempt_id": f"att-old-pagefail-{tag}",
+                        "channel": "flow_video",
+                        "project_id": proj,
+                        "submitted": True,
+                        "task_id": None,
+                        "is_grid_tile": True,
+                        "output_count": 1,
+                        "clicked_at_ns": 1_700_000_000_300_000_000,
+                        "staged_media_path": None,
+                        "submit_page_failure_code": "PROVIDER_REJECTED",
+                    },
+                )
+                # 3) 旧项目已取消记录
+                drv._save_attempt_meta(
+                    f"att-old-cancel-{tag}",
+                    {
+                        "attempt_id": f"att-old-cancel-{tag}",
+                        "channel": "flow_video",
+                        "project_id": proj,
+                        "submitted": True,
+                        "task_id": None,
+                        "clicked_at_ns": 1_700_000_000_400_000_000,
+                        "staged_media_path": None,
+                        "cancelled": True,
+                    },
+                )
+                # 4) 老无 project_id 已完成历史记录 + 同项目缺少 clicked_at_ns 的旧完成记录 + 音乐记录 + 他项目未结案记录
+                drv._save_attempt_meta(
+                    f"att-legacy-noproj-{tag}",
+                    {
+                        "attempt_id": f"att-legacy-noproj-{tag}",
+                        "channel": "flow_video",
+                        "project_id": None,
+                        "submitted": True,
+                        "staged_media_path": "/legacy/old_done.mp4",
+                        "verified_asset_id": f"legacy-asset-{tag}",
+                    },
+                )
+                drv._save_attempt_meta(
+                    f"att-old-notime-{tag}",
+                    {
+                        "attempt_id": f"att-old-notime-{tag}",
+                        "channel": "flow_video",
+                        "project_id": proj,
+                        "submitted": True,
+                        "staged_media_path": "/legacy/old_proj_done.mp4",
+                        "verified_asset_id": f"old-proj-asset-{tag}",
+                    },
+                )
+                drv._save_attempt_meta(
+                    f"att-music-{tag}",
+                    {
+                        "attempt_id": f"att-music-{tag}",
+                        "channel": "flow_music",
+                        "submitted": True,
+                        "staged_media_path": None,
+                    },
+                )
+                drv._save_attempt_meta(
+                    f"att-other-proj-{tag}",
+                    {
+                        "attempt_id": f"att-other-proj-{tag}",
+                        "channel": "flow_video",
+                        "project_id": f"other-proj-{tag}",
+                        "submitted": True,
+                        "staged_media_path": None,
+                    },
+                )
+
+            return {
+                "drv": drv, "proj": proj, "old_id": old_id, "old_card": old_card,
+                "prompts": prompts, "short_titles": short_titles, "exp": exp, "ren": ren,
+                "assets": assets, "aids": aids, "gen_cards": gen_cards, "ren_cards": ren_cards,
+                "details_closed": details_closed, "make_detail": make_detail, "make_grid": make_grid,
+                "save_shot": save_shot, "run_query": run_query, "seed_old_project_noise": seed_old_project_noise,
+            }
+
+        T1, T2, T3 = 1_700_000_001_000_000_000, 1_700_000_002_000_000_000, 1_700_000_003_000_000_000
+
+        # 1) A 已收，B 改名而 C 尚未入库/未落盘 meta 或正在生成 EC：B 消去 RA 直接 1 次点击收 RB；随后 C 改名 RC 亦 1 次点击收 RC
+        for c_state in ("c_not_persisted_yet", "c_generating_ec"):
+            with self.subTest(case=f"a_landed_b_first_{c_state}"):
+                e = build_sw_env(f"a1_{c_state}")
+                e["seed_old_project_noise"]()
+                e["save_shot"]("a", before_ids=[e["old_id"]], clicked_at_ns=T1, landed=True)
+                e["save_shot"]("b", before_ids=[e["exp"]["a"], e["old_id"]], clicked_at_ns=T2, landed=False)
+                if c_state == "c_generating_ec":
+                    e["save_shot"]("c", before_ids=[e["exp"]["b"], e["ren"]["a"], e["old_id"]], clicked_at_ns=T3, landed=False)
+                    grid_b = e["make_grid"]([e["gen_cards"]["c"], e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]])
+                else:
+                    grid_b = e["make_grid"]([e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]])
+                rb, boxes_b, _ = e["run_query"]("b", grid_b)
+                self.assertEqual((rb.state, rb.task_id, rb.download_option), ("succeeded", e["exp"]["b"], "1080p_credits"))
+                self.assertEqual(boxes_b, [e["ren_cards"]["b"]["bbox"]])
+                if c_state == "c_generating_ec":
+                    grid_c = e["make_grid"]([e["ren_cards"]["c"], e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]])
+                    rc, boxes_c, _ = e["run_query"]("c", grid_c)
+                    self.assertEqual((rc.state, rc.task_id, rc.download_option), ("succeeded", e["exp"]["c"], "1080p_credits"))
+                    self.assertEqual(boxes_c, [e["ren_cards"]["c"]["bbox"]])
+
+        # 2) A 已收，C 先改名 RC（B 仍在生成 EB）-> C 先收完 -> B 再改名 RB -> B 消去 RA+RC 收 RB
+        with self.subTest(case="a_landed_c_renames_before_b"):
+            e = build_sw_env("a2_c_first")
+            e["seed_old_project_noise"]()
+            e["save_shot"]("a", before_ids=[e["old_id"]], clicked_at_ns=T1, landed=True)
+            e["save_shot"]("b", before_ids=[e["exp"]["a"], e["old_id"]], clicked_at_ns=T2, landed=False)
+            e["save_shot"]("c", before_ids=[e["exp"]["b"], e["ren"]["a"], e["old_id"]], clicked_at_ns=T3, landed=False)
+            rc, boxes_c, _ = e["run_query"]("c", e["make_grid"]([e["ren_cards"]["c"], e["gen_cards"]["b"], e["ren_cards"]["a"], e["old_card"]]))
+            self.assertEqual((rc.state, rc.task_id), ("succeeded", e["exp"]["c"]))
+            self.assertEqual(boxes_c, [e["ren_cards"]["c"]["bbox"]])
+            rb, boxes_b, _ = e["run_query"]("b", e["make_grid"]([e["ren_cards"]["c"], e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]]))
+            self.assertEqual((rb.state, rb.task_id), ("succeeded", e["exp"]["b"]))
+            self.assertEqual(boxes_b, [e["ren_cards"]["b"]["bbox"]])
+
+        # 3) A 已收，B 和 C 同时改名 [RC, RB, RA, old]：先收 B 后收 C 与先收 C 后收 B 均成功（含旧项目噪声）
+        for order in (("b", "c"), ("c", "b")):
+            with self.subTest(case=f"a_landed_bc_both_renamed_order_{''.join(order)}"):
+                e = build_sw_env(f"a3_{''.join(order)}")
+                e["seed_old_project_noise"]()
+                e["save_shot"]("a", before_ids=[e["old_id"]], clicked_at_ns=T1, landed=True)
+                e["save_shot"]("b", before_ids=[e["exp"]["a"], e["old_id"]], clicked_at_ns=T2, landed=False)
+                e["save_shot"]("c", before_ids=[e["exp"]["b"], e["ren"]["a"], e["old_id"]], clicked_at_ns=T3, landed=False)
+                grid_all = e["make_grid"]([e["ren_cards"]["c"], e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]])
+                r1, boxes1, _ = e["run_query"](order[0], grid_all)
+                self.assertEqual((r1.state, r1.task_id, r1.download_option), ("succeeded", e["exp"][order[0]], "1080p_credits"))
+                if order[0] == "c":
+                    self.assertEqual(boxes1, [e["ren_cards"]["c"]["bbox"]])
+                else:
+                    self.assertEqual(boxes1, [e["ren_cards"]["c"]["bbox"], e["ren_cards"]["b"]["bbox"]])
+                r2, boxes2, _ = e["run_query"](order[1], grid_all)
+                self.assertEqual((r2.state, r2.task_id, r2.download_option), ("succeeded", e["exp"][order[1]], "1080p_credits"))
+                self.assertEqual(boxes2, [e["ren_cards"][order[1]]["bbox"]])
+
+        # 4) B 先入库再发 C（C.before=[RB, EA, old]）：分别改名与 A/C 同时改名（先收 A 或先收 C）均成功
+        with self.subTest(case="b_landed_a_renames_while_c_generating"):
+            e = build_sw_env("b1_sep")
+            e["seed_old_project_noise"]()
+            e["save_shot"]("a", before_ids=[e["old_id"]], clicked_at_ns=T1, landed=False)
+            e["save_shot"]("b", before_ids=[e["exp"]["a"], e["old_id"]], clicked_at_ns=T2, landed=True)
+            e["save_shot"]("c", before_ids=[e["ren"]["b"], e["exp"]["a"], e["old_id"]], clicked_at_ns=T3, landed=False)
+            ra, boxes_a, _ = e["run_query"]("a", e["make_grid"]([e["gen_cards"]["c"], e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]]))
+            self.assertEqual((ra.state, ra.task_id), ("succeeded", e["exp"]["a"]))
+            self.assertEqual(boxes_a, [e["ren_cards"]["a"]["bbox"]])
+            rc, boxes_c, _ = e["run_query"]("c", e["make_grid"]([e["ren_cards"]["c"], e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]]))
+            self.assertEqual((rc.state, rc.task_id), ("succeeded", e["exp"]["c"]))
+            self.assertEqual(boxes_c, [e["ren_cards"]["c"]["bbox"]])
+
+        for order in (("a", "c"), ("c", "a")):
+            with self.subTest(case=f"b_landed_ac_both_renamed_order_{''.join(order)}"):
+                e = build_sw_env(f"b2_{''.join(order)}")
+                e["seed_old_project_noise"]()
+                e["save_shot"]("a", before_ids=[e["old_id"]], clicked_at_ns=T1, landed=False)
+                e["save_shot"]("b", before_ids=[e["exp"]["a"], e["old_id"]], clicked_at_ns=T2, landed=True)
+                e["save_shot"]("c", before_ids=[e["ren"]["b"], e["exp"]["a"], e["old_id"]], clicked_at_ns=T3, landed=False)
+                grid_all = e["make_grid"]([e["ren_cards"]["c"], e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]])
+                r1, boxes1, _ = e["run_query"](order[0], grid_all)
+                self.assertEqual((r1.state, r1.task_id, r1.download_option), ("succeeded", e["exp"][order[0]], "1080p_credits"))
+                if order[0] == "c":
+                    self.assertEqual(boxes1, [e["ren_cards"]["c"]["bbox"]])
+                else:
+                    self.assertEqual(boxes1, [e["ren_cards"]["c"]["bbox"], e["ren_cards"]["a"]["bbox"]])
+                r2, boxes2, _ = e["run_query"](order[1], grid_all)
+                self.assertEqual((r2.state, r2.task_id, r2.download_option), ("succeeded", e["exp"][order[1]], "1080p_credits"))
+                self.assertEqual(boxes2, [e["ren_cards"][order[1]]["bbox"]])
+
+        # 5) A+B 同时改名且两者都先收完再发 C（C.before=[RB, RA, old]）维持成功
+        with self.subTest(case="ab_both_landed_before_c"):
+            e = build_sw_env("ab_done_c")
+            e["save_shot"]("a", before_ids=[e["old_id"]], clicked_at_ns=T1, landed=True)
+            e["save_shot"]("b", before_ids=[e["exp"]["a"], e["old_id"]], clicked_at_ns=T2, landed=True)
+            e["save_shot"]("c", before_ids=[e["ren"]["b"], e["ren"]["a"], e["old_id"]], clicked_at_ns=T3, landed=False)
+            rc, boxes_c, _ = e["run_query"]("c", e["make_grid"]([e["ren_cards"]["c"], e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]]))
+            self.assertEqual((rc.state, rc.task_id), ("succeeded", e["exp"]["c"]))
+            self.assertEqual(boxes_c, [e["ren_cards"]["c"]["bbox"]])
+
+        # 6) 严格保守反例：证据不足/伪造落盘/多产出/跨项目/夹入陌生第4张/并发未绑定/未结案无 project_id -> 全部 0 点击返回 unknown
+        zero_click_negatives = (
+            "a_missing_staged_file",
+            "a_tampered_sha256",
+            "a_bad_duration_facts",
+            "a_output_count_2",
+            "a_wrong_project",
+            "fourth_foreign_card_after_a_landed",
+            "third_foreign_card_with_single_b",
+            "unresolved_legacy_no_project",
+            "suspicious_concurrent_unbound",
+        )
+        for neg in zero_click_negatives:
+            with self.subTest(sw_zero_click_negative=neg):
+                e = build_sw_env(f"neg_{neg}")
+                d = e["drv"]
+                meta_a = e["save_shot"]("a", before_ids=[e["old_id"]], clicked_at_ns=T1, landed=True)
+                e["save_shot"]("b", before_ids=[e["exp"]["a"], e["old_id"]], clicked_at_ns=T2, landed=False)
+                grid_cards = [e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]]
+                target_k = "b"
+                if neg == "a_missing_staged_file":
+                    pathlib.Path(meta_a["staged_media_path"]).unlink()
+                elif neg == "a_tampered_sha256":
+                    pathlib.Path(meta_a["staged_media_path"]).write_bytes(b"tampered-mp4-bytes")
+                elif neg == "a_bad_duration_facts":
+                    meta_a["download_facts"] = {"width": 1920, "height": 1080, "duration_ms": 8000}
+                    d._save_attempt_meta(meta_a["attempt_id"], meta_a)
+                elif neg == "a_output_count_2":
+                    meta_a["output_count"] = 2
+                    d._save_attempt_meta(meta_a["attempt_id"], meta_a)
+                elif neg == "a_wrong_project":
+                    meta_a["project_id"] = "completely-other-proj"
+                    d._save_attempt_meta(meta_a["attempt_id"], meta_a)
+                elif neg == "fourth_foreign_card_after_a_landed":
+                    e["save_shot"]("c", before_ids=[e["exp"]["b"], e["ren"]["a"], e["old_id"]], clicked_at_ns=T3, landed=False)
+                    foreign_card = {
+                        "card_id": ui._video_tile_id(f"Stranger clip {neg}"),
+                        "name": f"Stranger clip {neg}", "is_grid_tile": True, "video_thumbnail": True,
+                        "bbox": [360, 20, 300, 180], "texts": [f"Stranger clip {neg}"], "control_indices": [],
+                    }
+                    grid_cards = [foreign_card, e["ren_cards"]["c"], e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]]
+                elif neg == "third_foreign_card_with_single_b":
+                    foreign_card = {
+                        "card_id": ui._video_tile_id(f"Stranger clip {neg}"),
+                        "name": f"Stranger clip {neg}", "is_grid_tile": True, "video_thumbnail": True,
+                        "bbox": [360, 20, 300, 180], "texts": [f"Stranger clip {neg}"], "control_indices": [],
+                    }
+                    grid_cards = [foreign_card, e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]]
+                elif neg == "unresolved_legacy_no_project":
+                    d._save_attempt_meta(
+                        f"att-unres-noproj-{neg}",
+                        {
+                            "attempt_id": f"att-unres-noproj-{neg}",
+                            "channel": "flow_video",
+                            "project_id": None,
+                            "submitted": True,
+                            "staged_media_path": None,
+                        },
+                    )
+                elif neg == "suspicious_concurrent_unbound":
+                    d._save_attempt_meta(
+                        f"att-unbound-{neg}",
+                        {
+                            "attempt_id": f"att-unbound-{neg}",
+                            "channel": "flow_video",
+                            "project_id": e["proj"],
+                            "submitted": True,
+                            "task_id": None,
+                            "expected_tile_id": ui._video_tile_id("Unbound concurrent shot"),
+                            "is_grid_tile": True,
+                            "output_count": 1,
+                            "clicked_at_ns": T3,
+                            "pre_click_card_ids": [e["ren"]["a"], e["old_id"]],
+                            "pre_click_cards_observed": True,
+                            "staged_media_path": None,
+                        },
+                    )
+                res_neg, boxes_neg, ctrls_neg = e["run_query"](target_k, e["make_grid"](grid_cards))
+                self.assertEqual(res_neg.state, "unknown")
+                self.assertEqual(boxes_neg, [])
+                self.assertEqual(ctrls_neg, [])
+
+        # 7) A 入库后 B 落入错片详情（错误 prompt 或资产 ID 与 A 冲突）：0 下载，绝不误认他片或写入 verified_asset_id
+        for detail_neg in ("wrong_prompt", "claimed_asset_collision"):
+            with self.subTest(sw_detail_negative=detail_neg):
+                e = build_sw_env(f"dneg_{detail_neg}")
+                e["save_shot"]("a", before_ids=[e["old_id"]], clicked_at_ns=T1, landed=True)
+                e["save_shot"]("b", before_ids=[e["exp"]["a"], e["old_id"]], clicked_at_ns=T2, landed=False)
+                grid_ba = e["make_grid"]([e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]])
+                if detail_neg == "wrong_prompt":
+                    bad_detail = e["make_detail"](e["assets"]["b"], e["short_titles"]["b"], "Completely unrelated prompt", with_menu=False)
+                else:
+                    bad_detail = e["make_detail"](e["assets"]["a"], e["short_titles"]["b"], e["prompts"]["b"], with_menu=False)
+                res_dn, _, ctrls_dn = e["run_query"]("b", grid_ba, custom_details={**e["details_closed"], "b": bad_detail})
+                self.assertEqual(res_dn.state, "unknown")
+                self.assertEqual(ctrls_dn, [])
+                self.assertIsNone(e["drv"]._load_attempt_meta(e["aids"]["b"]).get("verified_asset_id"))
+
+        # 8) 性能回归：同项目存在真实已入库旧视频（verified_tile_id == expected_tile_id，位于每次 pre_click_card_ids 中）
+        # 及已滚出可见网格的旧改名视频时，B/C 查询不得对无关旧 MP4 执行 sha256_file，同时仍对真正参与消元的见证 MP4 验摘要。
+        with self.subTest(case="skip_hashing_unrelated_old_landed_mp4"):
+            e = build_sw_env("perf_hash")
+            d = e["drv"]
+            # 真实旧视频 1：verified_tile_id == expected_tile_id == old_id，存在于每次 pre_click_card_ids 中
+            old_aid = "att-old-unrenamed-perf"
+            old_raw = d._media_root / old_aid / "raw"
+            old_raw.mkdir(parents=True, exist_ok=True)
+            old_mp4 = old_raw / f"receipt_{old_aid}.mp4"
+            _write_mp4(old_mp4, 15, height=1080)
+            d._save_attempt_meta(
+                old_aid,
+                {
+                    "attempt_id": old_aid,
+                    "channel": "flow_video",
+                    "project_id": e["proj"],
+                    "submitted": True,
+                    "task_id": e["old_id"],
+                    "expected_tile_id": e["old_id"],
+                    "verified_tile_id": e["old_id"],
+                    "verified_asset_id": "asset-old-unrenamed-perf",
+                    "downloaded_tile_ids": [e["old_id"]],
+                    "is_grid_tile": True,
+                    "output_count": 1,
+                    "duration_seconds": 15,
+                    "pre_click_card_ids": [],
+                    "pre_click_cards_observed": True,
+                    "clicked_at_ns": T1 - 2_000_000_000,
+                    "staged_media_path": str(old_mp4),
+                    "content_type": "video/mp4",
+                    "download_sha256": ui.sha256_file(old_mp4),
+                    "download_facts": {"width": 1920, "height": 1080, "duration_ms": 15000},
+                },
+            )
+            # 真实旧视频 2：更早改名且已滚出当前可见网格（不在 b2 也不在 live_grid）
+            off_aid = "att-old-offgrid-perf"
+            off_exp = ui._video_tile_id("Very old prologue prompt offgrid")
+            off_ren = ui._video_tile_id("Very old prologue short")
+            off_raw = d._media_root / off_aid / "raw"
+            off_raw.mkdir(parents=True, exist_ok=True)
+            off_mp4 = off_raw / f"receipt_{off_aid}.mp4"
+            _write_mp4(off_mp4, 15, height=1080)
+            d._save_attempt_meta(
+                off_aid,
+                {
+                    "attempt_id": off_aid,
+                    "channel": "flow_video",
+                    "project_id": e["proj"],
+                    "submitted": True,
+                    "task_id": off_exp,
+                    "expected_tile_id": off_exp,
+                    "verified_tile_id": off_ren,
+                    "verified_asset_id": "asset-old-offgrid-perf",
+                    "downloaded_tile_ids": [off_ren],
+                    "is_grid_tile": True,
+                    "output_count": 1,
+                    "duration_seconds": 15,
+                    "pre_click_card_ids": [],
+                    "pre_click_cards_observed": True,
+                    "clicked_at_ns": T1 - 1_000_000_000,
+                    "staged_media_path": str(off_mp4),
+                    "content_type": "video/mp4",
+                    "download_sha256": ui.sha256_file(off_mp4),
+                    "download_facts": {"width": 1920, "height": 1080, "duration_ms": 15000},
+                },
+            )
+            meta_a = e["save_shot"]("a", before_ids=[e["old_id"], off_exp], clicked_at_ns=T1, landed=True)
+            e["save_shot"]("b", before_ids=[e["exp"]["a"], e["old_id"], off_exp], clicked_at_ns=T2, landed=False)
+            e["save_shot"]("c", before_ids=[e["exp"]["b"], e["ren"]["a"], e["old_id"], off_exp], clicked_at_ns=T3, landed=False)
+            grid_all = e["make_grid"]([e["ren_cards"]["c"], e["ren_cards"]["b"], e["ren_cards"]["a"], e["old_card"]])
+
+            hashed_paths: list[str] = []
+            orig_sha256_file = ui.sha256_file
+
+            def spy_sha256_file(path: pathlib.Path) -> str:
+                hashed_paths.append(str(path))
+                return orig_sha256_file(path)
+
+            with mock.patch.object(ui, "sha256_file", side_effect=spy_sha256_file):
+                rb, _, _ = e["run_query"]("b", grid_all)
+                rc, _, _ = e["run_query"]("c", grid_all)
+            self.assertEqual((rb.state, rb.task_id), ("succeeded", e["exp"]["b"]))
+            self.assertEqual((rc.state, rc.task_id), ("succeeded", e["exp"]["c"]))
+            # 无关旧视频（old_mp4 与已滚出网格的 off_mp4）绝不得触发 sha256_file
+            self.assertNotIn(str(old_mp4), hashed_paths)
+            self.assertNotIn(str(off_mp4), hashed_paths)
+            # 真正参与消元的 A 与 B 见证文件均必须经过真实 sha256_file 校验
+            self.assertIn(meta_a["staged_media_path"], hashed_paths)
+            self.assertIn(d._load_attempt_meta(e["aids"]["b"])["staged_media_path"], hashed_paths)
+
+    def test_bound_card_failure_persistence_three_entries_title_progress_guard_and_sliding_window(self) -> None:
+        """实测 P1 返修回归：submit/query/cancel 三入口持久化确证失败（含无余额读数）、标题/进度反例不误判不落盘、真实 query(X) 落盘后 X 滑出网格不阻断新三镜改名收片。"""
+        from scripts.flow_browser_contract import UiCancelRequest
+
+        drv = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "bcf-state",
+            media_root=self.root / "bcf-media",
+            home_override=str(self.root / "bcf-home"),
+            download_timeout_s=0.35,
+            hd_reload_wait_s=180.0,
+            hd_fallback_wait_s=300.0,
+        )
+        drv._browser_downloads_dir.mkdir(parents=True, exist_ok=True)
+        proj = "proj-bcf-live"
+        proj_url = f"https://flow.google.com/project/{proj}"
+
+        # 1) 三入口真实调用（submit / query / cancel）在读不到余额（obs_after=None）时均持久化确证失败码 POLICY_BLOCKED
+        # 1a) submit 入口（无余额读数亦持久化确证失败码 POLICY_BLOCKED）
+        p_sub = "Submit blocked video prompt for persistence check"
+        e_sub = ui._video_tile_id(p_sub)
+        gen_btn_sub = {
+            "index": 0, "role": "button", "name": "Generate 60 credits",
+            "states": ["enabled", "sensitive"],
+        }
+        prompt_entry_sub = {
+            "index": 1, "role": "entry", "name": "请描述视频内容", "text": p_sub,
+            "states": ["enabled", "editable", "sensitive"],
+        }
+        pre_snap = {
+            "address_url": proj_url,
+            "has_document": True,
+            "doc_busy": False,
+            "texts": ["Model: Omni 1.2 Flash", "15s", "Balance: 24195"],
+            "controls": [gen_btn_sub, prompt_entry_sub],
+            "cards": [],
+        }
+        post_fail_snap = {
+            "address_url": proj_url,
+            "has_document": True,
+            "doc_busy": False,
+            "texts": [],
+            "controls": [gen_btn_sub, prompt_entry_sub],
+            "cards": [
+                {
+                    "card_id": e_sub,
+                    "name": p_sub,
+                    "is_grid_tile": True,
+                    "video_thumbnail": False,
+                    "bbox": [40, 20, 300, 180],
+                    "texts": ["失败", "违反政策"],
+                    "control_indices": [],
+                }
+            ],
+        }
+        sub_req = UiSubmitRequest(
+            attempt_id="att-bcf-submit",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            prompt=p_sub,
+            parameters={"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none", "outputCount": 1},
+            output_count=1,
+            max_credits=60,
+            quote_id="q-bcf-submit",
+            image_paths=(),
+            output_dir=drv._media_root / "att-bcf-submit" / "raw",
+        )
+        with (
+            mock.patch.object(drv, "_navigate_to_channel", return_value=pre_snap),
+            mock.patch.object(drv, "_ensure_settings_and_apply_parameters", return_value=(pre_snap, "Omni 1.2 Flash", False)),
+            mock.patch.object(drv, "_enter_prompt", return_value=pre_snap),
+            mock.patch.object(drv, "_read_balance_from_account_panel", return_value=(None, post_fail_snap)),
+            mock.patch.object(drv, "_click_control"),
+            mock.patch.object(drv, "_snapshot", return_value=post_fail_snap),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            r_sub = drv.submit(sub_req)
+        self.assertEqual((r_sub.state, r_sub.code, r_sub.task_id, r_sub.observed_balance_after), ("failed", "POLICY_BLOCKED", e_sub, None))
+        saved_sub = drv._load_attempt_meta("att-bcf-submit")
+        self.assertEqual(saved_sub["bound_card_failure"]["code"], "POLICY_BLOCKED")
+        self.assertEqual(saved_sub["bound_card_failure"]["source"], "submit")
+        self.assertTrue(drv._is_confirmed_terminal_non_delivery(saved_sub))
+
+        # 1b) query 入口（真实 drv.query(X)，无余额，显式 ['失败','违反政策'] 无标题）
+        p_x = "Shot X bound policy blocked prompt"
+        e_x = ui._video_tile_id(p_x)
+        T0 = 1_700_000_000_500_000_000
+        drv._save_attempt_meta(
+            "att-bcf-query-x",
+            {
+                "attempt_id": "att-bcf-query-x",
+                "channel": "flow_video",
+                "project_id": proj,
+                "submitted": True,
+                "task_id": e_x,
+                "expected_tile_id": e_x,
+                "is_grid_tile": True,
+                "output_count": 1,
+                "duration_seconds": 15,
+                "pre_click_card_ids": [],
+                "pre_click_cards_observed": True,
+                "clicked_at_ns": T0,
+                "staged_media_path": None,
+            },
+        )
+        snap_q_fail = {
+            "address_url": proj_url,
+            "has_document": True,
+            "doc_busy": False,
+            "texts": [],
+            "controls": [],
+            "cards": [
+                {
+                    "card_id": e_x,
+                    "name": p_x,
+                    "is_grid_tile": True,
+                    "video_thumbnail": False,
+                    "bbox": [40, 20, 300, 180],
+                    "texts": ["失败", "违反政策"],
+                    "control_indices": [],
+                }
+            ],
+        }
+        req_x = UiQueryRequest(
+            attempt_id="att-bcf-query-x",
+            channel="flow_video",
+            unit="flow_video_credits",
+            model_id="omni-flash-1.2",
+            parameters={"durationSeconds": 15, "outputCount": 1},
+            task_id=e_x,
+            output_dir=drv._media_root / "att-bcf-query-x" / "raw",
+            meta={},
+            prompt=p_x,
+        )
+        with (
+            mock.patch.object(drv, "_navigate_to_channel", return_value=snap_q_fail),
+            mock.patch.object(drv, "_read_balance_from_account_panel", return_value=(None, snap_q_fail)),
+        ):
+            r_x = drv.query(req_x)
+        self.assertEqual((r_x.state, r_x.code, r_x.task_id, r_x.observed_balance_after), ("failed", "POLICY_BLOCKED", e_x, None))
+        saved_x = drv._load_attempt_meta("att-bcf-query-x")
+        self.assertEqual(saved_x["bound_card_failure"]["code"], "POLICY_BLOCKED")
+        self.assertEqual(saved_x["bound_card_failure"]["source"], "query")
+        self.assertTrue(drv._is_confirmed_terminal_non_delivery(saved_x))
+
+        # 1c) cancel 入口（读不到余额亦持久化确证失败码；他项目页面绝不误写）
+        p_can = "Shot cancel bound policy blocked prompt"
+        e_can = ui._video_tile_id(p_can)
+        drv._save_attempt_meta(
+            "att-bcf-cancel",
+            {
+                "attempt_id": "att-bcf-cancel",
+                "channel": "flow_video",
+                "project_id": proj,
+                "submitted": True,
+                "task_id": e_can,
+                "expected_tile_id": e_can,
+                "is_grid_tile": True,
+                "output_count": 1,
+                "duration_seconds": 15,
+                "pre_click_card_ids": [],
+                "pre_click_cards_observed": True,
+                "clicked_at_ns": T0 + 100,
+                "staged_media_path": None,
+            },
+        )
+        snap_c_wrong_proj = {
+            "address_url": "https://flow.google.com/project/other-unrelated-proj",
+            "has_document": True,
+            "doc_busy": False,
+            "texts": [],
+            "controls": [],
+            "cards": [
+                {
+                    "card_id": e_can,
+                    "name": p_can,
+                    "is_grid_tile": True,
+                    "video_thumbnail": False,
+                    "bbox": [40, 20, 300, 180],
+                    "texts": ["失败", "违反政策"],
+                    "control_indices": [],
+                }
+            ],
+        }
+        req_can = UiCancelRequest(
+            attempt_id="att-bcf-cancel",
+            channel="flow_video",
+            unit="flow_video_credits",
+            task_id=e_can,
+            meta={},
+        )
+        with (
+            mock.patch.object(drv, "_navigate_to_channel", return_value=snap_c_wrong_proj),
+            mock.patch.object(drv, "_read_balance_from_account_panel", return_value=(None, snap_c_wrong_proj)),
+        ):
+            drv.cancel(req_can)
+        self.assertNotIn("bound_card_failure", drv._load_attempt_meta("att-bcf-cancel"))
+
+        snap_c_fail = {**snap_c_wrong_proj, "address_url": proj_url}
+        with (
+            mock.patch.object(drv, "_navigate_to_channel", return_value=snap_c_fail),
+            mock.patch.object(drv, "_read_balance_from_account_panel", return_value=(None, snap_c_fail)),
+        ):
+            r_can = drv.cancel(req_can)
+        self.assertEqual((r_can.state, r_can.code, r_can.task_id, r_can.observed_balance_after), ("failed", "POLICY_BLOCKED", e_can, None))
+        saved_can = drv._load_attempt_meta("att-bcf-cancel")
+        self.assertEqual(saved_can["bound_card_failure"]["code"], "POLICY_BLOCKED")
+        self.assertEqual(saved_can["bound_card_failure"]["source"], "cancel")
+        self.assertTrue(drv._is_confirmed_terminal_non_delivery(saved_can))
+
+        # 2) 标题与进度反例：卡名/prompt 为“违反政策”时，生成中/百分比/空白/预览加载失败/冲突信号均不得误判为确证失败且不写终态
+        p_tricky = "违反政策"
+        e_tricky = ui._video_tile_id(p_tricky)
+        tricky_cases = (
+            ("title_policy_generating", ["违反政策", "生成中"], "submitted", "generating_bound"),
+            ("title_policy_percent", ["违反政策", "42%"], "submitted", "generating_bound"),
+            ("title_policy_blank", ["违反政策"], "unknown", None),
+            ("title_policy_preview_load_err", ["违反政策", "视频加载失败。"], "unknown", None),
+            ("title_policy_conflict_progress_and_fail", ["违反政策", "生成中", "失败"], "unknown", None),
+        )
+        for cname, texts_list, want_state, want_stage in tricky_cases:
+            with self.subTest(title_progress_guard=cname):
+                tdrv = ui.OfficialFlowUiDriver(
+                    state_dir=self.root / f"tricky-{cname}-s",
+                    media_root=self.root / f"tricky-{cname}-m",
+                    home_override=str(self.root / f"tricky-{cname}-h"),
+                )
+                aid_t = f"att-tricky-{cname}"
+                tdrv._save_attempt_meta(
+                    aid_t,
+                    {
+                        "attempt_id": aid_t,
+                        "channel": "flow_video",
+                        "project_id": proj,
+                        "submitted": True,
+                        "task_id": e_tricky,
+                        "expected_tile_id": e_tricky,
+                        "is_grid_tile": True,
+                        "output_count": 1,
+                        "duration_seconds": 15,
+                        "pre_click_card_ids": [],
+                        "pre_click_cards_observed": True,
+                        "clicked_at_ns": T0,
+                        "staged_media_path": None,
+                    },
+                )
+                snap_t = {
+                    "address_url": proj_url,
+                    "has_document": True,
+                    "doc_busy": False,
+                    "texts": [],
+                    "controls": [],
+                    "cards": [
+                        {
+                            "card_id": e_tricky,
+                            "name": p_tricky,
+                            "is_grid_tile": True,
+                            "video_thumbnail": False,
+                            "bbox": [40, 20, 300, 180],
+                            "texts": texts_list,
+                            "control_indices": [],
+                        }
+                    ],
+                }
+                req_t = UiQueryRequest(
+                    attempt_id=aid_t,
+                    channel="flow_video",
+                    unit="flow_video_credits",
+                    model_id="omni-flash-1.2",
+                    parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=e_tricky,
+                    output_dir=tdrv._media_root / aid_t / "raw",
+                    meta={},
+                    prompt=p_tricky,
+                )
+                with (
+                    mock.patch.object(tdrv, "_navigate_to_channel", return_value=snap_t),
+                    mock.patch.object(tdrv, "_read_balance_from_account_panel", return_value=(None, snap_t)),
+                ):
+                    rt = tdrv.query(req_t)
+                self.assertEqual((rt.state, rt.code, rt.flow_video_stage), (want_state, None, want_stage))
+                saved_t = tdrv._load_attempt_meta(aid_t)
+                self.assertNotIn("bound_card_failure", saved_t)
+                self.assertFalse(tdrv._is_confirmed_terminal_non_delivery(saved_t))
+
+        # 3) 读取规则严格边界：已有 staged_media_path/verified_asset_id、弱失败码/unknown/timeout、身份不符一律拒收
+        valid_rec = dict(saved_x)
+        self.assertIsNotNone(ui.OfficialFlowUiDriver._load_confirmed_bound_card_failure(valid_rec))
+        bad_read_variants = (
+            ("has_staged_media", {**valid_rec, "staged_media_path": "/tmp/some.mp4"}),
+            ("has_verified_asset", {**valid_rec, "verified_asset_id": "asset-already-claimed"}),
+            ("not_submitted", {**valid_rec, "submitted": False}),
+            ("code_unknown", {**valid_rec, "bound_card_failure": {**valid_rec["bound_card_failure"], "code": "UNKNOWN"}}),
+            ("code_timeout", {**valid_rec, "bound_card_failure": {**valid_rec["bound_card_failure"], "code": "TIMEOUT"}}),
+            ("code_media_unavailable", {**valid_rec, "bound_card_failure": {**valid_rec["bound_card_failure"], "code": "MEDIA_UNAVAILABLE"}}),
+            ("code_cancel_unsafe", {**valid_rec, "bound_card_failure": {**valid_rec["bound_card_failure"], "code": "CANCEL_UNSAFE"}}),
+            ("bad_verified_via", {**valid_rec, "bound_card_failure": {**valid_rec["bound_card_failure"], "verified_via": "manual"}}),
+            ("bad_source", {**valid_rec, "bound_card_failure": {**valid_rec["bound_card_failure"], "source": "manual"}}),
+            ("mismatch_attempt", {**valid_rec, "bound_card_failure": {**valid_rec["bound_card_failure"], "attempt_id": "other-att"}}),
+            ("mismatch_task", {**valid_rec, "bound_card_failure": {**valid_rec["bound_card_failure"], "task_id": "tile-0000000000000000-1", "card_id": "tile-0000000000000000-1"}}),
+            ("mismatch_project", {**valid_rec, "bound_card_failure": {**valid_rec["bound_card_failure"], "project_id": "other-proj"}}),
+        )
+        for vname, rec_v in bad_read_variants:
+            with self.subTest(bcf_read_reject=vname):
+                self.assertIsNone(ui.OfficialFlowUiDriver._load_confirmed_bound_card_failure(rec_v))
+                self.assertFalse(ui.OfficialFlowUiDriver._is_confirmed_terminal_non_delivery(rec_v))
+
+        # 4) 端到端链路：真实 drv.query(X) 落盘失败（不手填任何失败标记）-> X 滑出可见网格 ->
+        #    新三镜 A/B/C（A 先收 + B/C 同时改名，以及独立环境中 A/B 同时改名）均顺利收片；
+        #    若 X 仅标题含“违反政策”且仍在生成（未落盘失败），则仍保守阻断（0 点击）。
+        def run_x_then_three_shots(*, x_is_truly_failed: bool, tag: str) -> tuple[UiTaskResult, UiTaskResult, list[list[int]]]:
+            d = ui.OfficialFlowUiDriver(
+                state_dir=self.root / f"e2e-{tag}-s",
+                media_root=self.root / f"e2e-{tag}-m",
+                home_override=str(self.root / f"e2e-{tag}-h"),
+                download_timeout_s=0.35,
+                hd_reload_wait_s=180.0,
+                hd_fallback_wait_s=300.0,
+            )
+            d._browser_downloads_dir.mkdir(parents=True, exist_ok=True)
+            p_local = f"proj-e2e-{tag}"
+            url_local = f"https://flow.google.com/project/{p_local}"
+            old_title = "Existing opening clip"
+            old_id = ui._video_tile_id(old_title)
+            old_card = {
+                "card_id": old_id, "name": old_title, "is_grid_tile": True, "video_thumbnail": True,
+                "bbox": [40, 480, 300, 180], "texts": [old_title], "control_indices": [],
+            }
+            px = "Shot X blocked real query" if x_is_truly_failed else "违反政策"
+            ex = ui._video_tile_id(px)
+            d._save_attempt_meta(
+                f"att-x-{tag}",
+                {
+                    "attempt_id": f"att-x-{tag}",
+                    "channel": "flow_video",
+                    "project_id": p_local,
+                    "submitted": True,
+                    "task_id": ex,
+                    "expected_tile_id": ex,
+                    "is_grid_tile": True,
+                    "output_count": 1,
+                    "duration_seconds": 15,
+                    "pre_click_card_ids": [old_id],
+                    "pre_click_cards_observed": True,
+                    "clicked_at_ns": 1_700_000_000_500_000_000,
+                    "staged_media_path": None,
+                },
+            )
+            snap_x_live = {
+                "address_url": url_local,
+                "has_document": True,
+                "doc_busy": False,
+                "texts": [],
+                "controls": [],
+                "cards": [
+                    {
+                        "card_id": ex,
+                        "name": px,
+                        "is_grid_tile": True,
+                        "video_thumbnail": False,
+                        "bbox": [40, 20, 300, 180],
+                        "texts": ["失败", "违反政策"] if x_is_truly_failed else ["违反政策", "生成中"],
+                        "control_indices": [],
+                    },
+                    old_card,
+                ],
+            }
+            req_x_live = UiQueryRequest(
+                attempt_id=f"att-x-{tag}",
+                channel="flow_video",
+                unit="flow_video_credits",
+                model_id="omni-flash-1.2",
+                parameters={"durationSeconds": 15, "outputCount": 1},
+                task_id=ex,
+                output_dir=d._media_root / f"att-x-{tag}" / "raw",
+                meta={},
+                prompt=px,
+            )
+            with (
+                mock.patch.object(d, "_navigate_to_channel", return_value=snap_x_live),
+                mock.patch.object(d, "_read_balance_from_account_panel", return_value=(None, snap_x_live)),
+            ):
+                rx = d.query(req_x_live)
+            if x_is_truly_failed:
+                self.assertEqual((rx.state, rx.code), ("failed", "POLICY_BLOCKED"))
+            else:
+                self.assertEqual((rx.state, rx.flow_video_stage), ("submitted", "generating_bound"))
+
+            # X 随后滑出可见网格；新三镜 A（先收）、B、C（同时改名 [RC, RB, RA, old]）
+            prompts = {
+                "a": f"New shot A after X {tag}: rain taps balcony railing",
+                "b": f"New shot B after X {tag}: train glides past lantern",
+                "c": f"New shot C after X {tag}: dawn mist rises over river",
+            }
+            titles = {"a": f"Balcony rain {tag}", "b": f"Lantern train {tag}", "c": f"Dawn river {tag}"}
+            exp = {k: ui._video_tile_id(v) for k, v in prompts.items()}
+            ren = {k: ui._video_tile_id(v) for k, v in titles.items()}
+            assets = {"a": f"asset-e2e-a-{tag}", "b": f"asset-e2e-b-{tag}", "c": f"asset-e2e-c-{tag}"}
+            bboxes = {"c": [40, 20, 300, 180], "b": [40, 180, 300, 180], "a": [40, 340, 300, 180]}
+            ren_cards = {
+                k: {"card_id": ren[k], "name": titles[k], "is_grid_tile": True, "video_thumbnail": True, "bbox": bboxes[k], "texts": [titles[k]], "control_indices": []}
+                for k in ("a", "b", "c")
+            }
+            # A 已落盘
+            a_raw = d._media_root / f"att-a-{tag}" / "raw"
+            a_raw.mkdir(parents=True, exist_ok=True)
+            a_mp4 = a_raw / f"receipt_att-a-{tag}.mp4"
+            _write_mp4(a_mp4, 15, height=1080)
+            d._save_attempt_meta(
+                f"att-a-{tag}",
+                {
+                    "attempt_id": f"att-a-{tag}", "channel": "flow_video", "project_id": p_local, "submitted": True,
+                    "task_id": exp["a"], "expected_tile_id": exp["a"], "verified_tile_id": ren["a"], "verified_asset_id": assets["a"],
+                    "downloaded_tile_ids": [ren["a"]], "is_grid_tile": True, "output_count": 1, "duration_seconds": 15,
+                    "pre_click_card_ids": [old_id], "pre_click_cards_observed": True, "clicked_at_ns": 1_700_000_001_000_000_000,
+                    "staged_media_path": str(a_mp4), "content_type": "video/mp4",
+                    "download_sha256": ui.sha256_file(a_mp4), "download_facts": {"width": 1920, "height": 1080, "duration_ms": 15000},
+                },
+            )
+            d._save_attempt_meta(
+                f"att-b-{tag}",
+                {
+                    "attempt_id": f"att-b-{tag}", "channel": "flow_video", "project_id": p_local, "submitted": True,
+                    "task_id": exp["b"], "expected_tile_id": exp["b"], "is_grid_tile": True, "output_count": 1, "duration_seconds": 15,
+                    "pre_click_card_ids": [exp["a"], old_id], "pre_click_cards_observed": True, "clicked_at_ns": 1_700_000_002_000_000_000,
+                    "staged_media_path": None, "observed_balance_before": 24100, "credits_quoted": 60,
+                },
+            )
+            d._save_attempt_meta(
+                f"att-c-{tag}",
+                {
+                    "attempt_id": f"att-c-{tag}", "channel": "flow_video", "project_id": p_local, "submitted": True,
+                    "task_id": exp["c"], "expected_tile_id": exp["c"], "is_grid_tile": True, "output_count": 1, "duration_seconds": 15,
+                    "pre_click_card_ids": [exp["b"], ren["a"], old_id], "pre_click_cards_observed": True, "clicked_at_ns": 1_700_000_003_000_000_000,
+                    "staged_media_path": None, "observed_balance_before": 24040, "credits_quoted": 60,
+                },
+            )
+
+            back_btn = {"index": 1, "role": "button", "name": "返回按钮，用于前往上一页", "in_grid": False, "in_menu": False, "states": ["enabled", "sensitive"]}
+            dl_btn = {"index": 2, "role": "button", "name": "下载媒体内容", "in_grid": False, "in_menu": False, "states": ["enabled", "sensitive"]}
+            orig_item = _menu_item("720p 原始尺寸", index=10)
+            hd_item = _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=11)
+
+            def mk_detail(k: str, *, with_menu: bool) -> dict:
+                ctrls = [back_btn, {"index": 0, "role": "entry", "name": "可编辑文本", "text": titles[k], "in_grid": False, "in_menu": False, "states": ["enabled", "editable"]}]
+                ctrls.extend([orig_item, hd_item] if with_menu else [dl_btn])
+                return {
+                    "address_url": f"{url_local}/edit/{assets[k]}", "has_document": True, "doc_busy": False,
+                    "window_bbox": [0, 0, 1280, 900], "doc_bbox": [0, 80, 1280, 820],
+                    "texts": ["24,080 个 Google Flow 点数"], "history_texts": [prompts[k]], "video_duration_seconds": 15,
+                    "controls": ctrls, "cards": [],
+                }
+
+            grid_abc = {
+                "address_url": url_local, "has_document": True, "doc_busy": False,
+                "window_bbox": [0, 0, 1280, 900], "doc_bbox": [0, 80, 1280, 820],
+                "texts": ["24,080 个 Google Flow 点数"], "controls": [],
+                "cards": [ren_cards["c"], ren_cards["b"], ren_cards["a"], old_card],
+            }
+            details_c = {k: mk_detail(k, with_menu=False) for k in ("b", "c")}
+            details_m = {k: mk_detail(k, with_menu=True) for k in ("b", "c")}
+            state = {"page": grid_abc}
+            clicked_boxes: list[list[int]] = []
+
+            def on_bbox(bbox: list[int], *, not_submitted: bool) -> None:
+                clicked_boxes.append(list(bbox))
+                state["page"] = details_c["c"] if bbox == bboxes["c"] else details_c["b"]
+
+            def on_ctrl(ctrl: dict, *, not_submitted: bool) -> None:
+                nm = ctrl.get("name", "")
+                if nm == "返回按钮，用于前往上一页":
+                    state["page"] = grid_abc
+                elif nm == "下载媒体内容":
+                    state["page"] = details_m["c"] if assets["c"] in str(ctrl.get("verified_editor")) else details_m["b"]
+                elif "1080p" in nm:
+                    key = "c" if assets["c"] in str(ctrl.get("verified_editor")) else "b"
+                    _write_mp4(d._browser_downloads_dir / f"e2e_{tag}_{key}.mp4", 15, height=1080)
+
+            with (
+                mock.patch.object(d, "_navigate_to_channel", side_effect=lambda *a, **kw: state["page"]),
+                mock.patch.object(d, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: state["page"]),
+                mock.patch.object(d, "_move_mouse"),
+                mock.patch.object(d, "_click_bbox", side_effect=on_bbox),
+                mock.patch.object(d, "_click_control", side_effect=on_ctrl),
+                mock.patch.object(d, "_return_from_asset_detail_to_project_grid", return_value=grid_abc),
+                mock.patch.object(d, "_read_balance_from_account_panel", return_value=(24075, grid_abc)),
+                mock.patch.object(ui.time, "sleep"),
+            ):
+                rb = d.query(
+                    UiQueryRequest(
+                        attempt_id=f"att-b-{tag}", channel="flow_video", unit="flow_video_credits",
+                        model_id="omni-flash-1.2", parameters={"durationSeconds": 15, "hdMaxCredits": 5, "outputCount": 1},
+                        task_id=exp["b"], output_dir=d._media_root / f"att-b-{tag}" / "raw", meta={}, prompt=prompts["b"],
+                    )
+                )
+                rc = d.query(
+                    UiQueryRequest(
+                        attempt_id=f"att-c-{tag}", channel="flow_video", unit="flow_video_credits",
+                        model_id="omni-flash-1.2", parameters={"durationSeconds": 15, "hdMaxCredits": 5, "outputCount": 1},
+                        task_id=exp["c"], output_dir=d._media_root / f"att-c-{tag}" / "raw", meta={}, prompt=prompts["c"],
+                    )
+                )
+            return rb, rc, clicked_boxes
+
+        rb_ok, rc_ok, boxes_ok = run_x_then_three_shots(x_is_truly_failed=True, tag="real_fail_x")
+        self.assertEqual((rb_ok.state, rb_ok.download_option), ("succeeded", "1080p_credits"))
+        self.assertEqual((rc_ok.state, rc_ok.download_option), ("succeeded", "1080p_credits"))
+        self.assertEqual(len(boxes_ok), 3)  # B 探 C+B (2 clicks)，C 直接点 C (1 click)
+
+        rb_blk, rc_blk, boxes_blk = run_x_then_three_shots(x_is_truly_failed=False, tag="title_only_x")
+        self.assertEqual((rb_blk.state, rc_blk.state), ("unknown", "unknown"))
+        self.assertEqual(boxes_blk, [])
+
+        # 5) 真实 drv.query(X) 落盘失败 -> X 滑出可见网格 -> 新两镜 A/B 同时改名 [RB, RA, old] 亦顺利收片
+        d_ab = ui.OfficialFlowUiDriver(
+            state_dir=self.root / "e2e-x-ab-s",
+            media_root=self.root / "e2e-x-ab-m",
+            home_override=str(self.root / "e2e-x-ab-h"),
+            download_timeout_s=0.35,
+            hd_reload_wait_s=180.0,
+            hd_fallback_wait_s=300.0,
+        )
+        d_ab._browser_downloads_dir.mkdir(parents=True, exist_ok=True)
+        p_ab = "proj-e2e-x-ab"
+        url_ab = f"https://flow.google.com/project/{p_ab}"
+        old_ab_id = ui._video_tile_id("Prologue before X AB")
+        old_ab_card = {
+            "card_id": old_ab_id, "name": "Prologue before X AB", "is_grid_tile": True, "video_thumbnail": True,
+            "bbox": [40, 420, 300, 180], "texts": ["Prologue before X AB"], "control_indices": [],
+        }
+        px_ab = "Shot X blocked before AB pair"
+        ex_ab = ui._video_tile_id(px_ab)
+        d_ab._save_attempt_meta(
+            "att-x-ab",
+            {
+                "attempt_id": "att-x-ab", "channel": "flow_video", "project_id": p_ab, "submitted": True,
+                "task_id": ex_ab, "expected_tile_id": ex_ab, "is_grid_tile": True, "output_count": 1,
+                "duration_seconds": 15, "pre_click_card_ids": [old_ab_id], "pre_click_cards_observed": True,
+                "clicked_at_ns": 1_700_000_000_500_000_000, "staged_media_path": None,
+            },
+        )
+        snap_x_ab = {
+            "address_url": url_ab, "has_document": True, "doc_busy": False, "texts": [], "controls": [],
+            "cards": [
+                {"card_id": ex_ab, "name": px_ab, "is_grid_tile": True, "video_thumbnail": False, "bbox": [40, 20, 300, 180], "texts": ["失败", "违反政策"], "control_indices": []},
+                old_ab_card,
+            ],
+        }
+        with (
+            mock.patch.object(d_ab, "_navigate_to_channel", return_value=snap_x_ab),
+            mock.patch.object(d_ab, "_read_balance_from_account_panel", return_value=(None, snap_x_ab)),
+        ):
+            rx_ab = d_ab.query(
+                UiQueryRequest(
+                    attempt_id="att-x-ab", channel="flow_video", unit="flow_video_credits",
+                    model_id="omni-flash-1.2", parameters={"durationSeconds": 15, "outputCount": 1},
+                    task_id=ex_ab, output_dir=d_ab._media_root / "att-x-ab" / "raw", meta={}, prompt=px_ab,
+                )
+            )
+        self.assertEqual((rx_ab.state, rx_ab.code), ("failed", "POLICY_BLOCKED"))
+        pa_ab, pb_ab = "Pair shot A after X", "Pair shot B after X"
+        ta_ab, tb_ab = "Pair short A", "Pair short B"
+        ea_ab, eb_ab = ui._video_tile_id(pa_ab), ui._video_tile_id(pb_ab)
+        ra_ab, rb_ab = ui._video_tile_id(ta_ab), ui._video_tile_id(tb_ab)
+        ca_ab = {"card_id": ra_ab, "name": ta_ab, "is_grid_tile": True, "video_thumbnail": True, "bbox": [40, 220, 300, 180], "texts": [ta_ab], "control_indices": []}
+        cb_ab = {"card_id": rb_ab, "name": tb_ab, "is_grid_tile": True, "video_thumbnail": True, "bbox": [40, 20, 300, 180], "texts": [tb_ab], "control_indices": []}
+        d_ab._save_attempt_meta(
+            "att-pair-a",
+            {
+                "attempt_id": "att-pair-a", "channel": "flow_video", "project_id": p_ab, "submitted": True,
+                "task_id": ea_ab, "expected_tile_id": ea_ab, "is_grid_tile": True, "output_count": 1, "duration_seconds": 15,
+                "pre_click_card_ids": [old_ab_id], "pre_click_cards_observed": True, "clicked_at_ns": 1_700_000_001_000_000_000,
+                "staged_media_path": None, "observed_balance_before": 24100, "credits_quoted": 60,
+            },
+        )
+        d_ab._save_attempt_meta(
+            "att-pair-b",
+            {
+                "attempt_id": "att-pair-b", "channel": "flow_video", "project_id": p_ab, "submitted": True,
+                "task_id": eb_ab, "expected_tile_id": eb_ab, "is_grid_tile": True, "output_count": 1, "duration_seconds": 15,
+                "pre_click_card_ids": [ea_ab, old_ab_id], "pre_click_cards_observed": True, "clicked_at_ns": 1_700_000_002_000_000_000,
+                "staged_media_path": None, "observed_balance_before": 24040, "credits_quoted": 60,
+            },
+        )
+        back_ab = {"index": 1, "role": "button", "name": "返回按钮，用于前往上一页", "in_grid": False, "in_menu": False, "states": ["enabled", "sensitive"]}
+        dl_ab = {"index": 2, "role": "button", "name": "下载媒体内容", "in_grid": False, "in_menu": False, "states": ["enabled", "sensitive"]}
+        orig_ab = _menu_item("720p 原始尺寸", index=10)
+        hd_ab = _menu_item("1080p 已高清重塑 · 消耗 5 个点数", index=11)
+
+        def mk_ab_det(asset: str, ttl: str, prm: str, *, menu: bool) -> dict:
+            ctrls = [back_ab, {"index": 0, "role": "entry", "name": "可编辑文本", "text": ttl, "in_grid": False, "in_menu": False, "states": ["enabled", "editable"]}]
+            ctrls.extend([orig_ab, hd_ab] if menu else [dl_ab])
+            return {
+                "address_url": f"{url_ab}/edit/{asset}", "has_document": True, "doc_busy": False,
+                "window_bbox": [0, 0, 1280, 900], "doc_bbox": [0, 80, 1280, 820],
+                "texts": ["24,080 个 Google Flow 点数"], "history_texts": [prm], "video_duration_seconds": 15,
+                "controls": ctrls, "cards": [],
+            }
+
+        grid_ab_only = {
+            "address_url": url_ab, "has_document": True, "doc_busy": False,
+            "window_bbox": [0, 0, 1280, 900], "doc_bbox": [0, 80, 1280, 820],
+            "texts": ["24,080 个 Google Flow 点数"], "controls": [],
+            "cards": [cb_ab, ca_ab, old_ab_card],
+        }
+        da_c, da_m = mk_ab_det("asset-xab-a", ta_ab, pa_ab, menu=False), mk_ab_det("asset-xab-a", ta_ab, pa_ab, menu=True)
+        db_c, db_m = mk_ab_det("asset-xab-b", tb_ab, pb_ab, menu=False), mk_ab_det("asset-xab-b", tb_ab, pb_ab, menu=True)
+        st_ab = {"page": grid_ab_only}
+
+        def ab_bbox(bbox: list[int], *, not_submitted: bool) -> None:
+            st_ab["page"] = db_c if bbox == cb_ab["bbox"] else da_c
+
+        def ab_ctrl(ctrl: dict, *, not_submitted: bool) -> None:
+            nm = ctrl.get("name", "")
+            if nm == "返回按钮，用于前往上一页":
+                st_ab["page"] = grid_ab_only
+            elif nm == "下载媒体内容":
+                st_ab["page"] = db_m if "asset-xab-b" in str(ctrl.get("verified_editor")) else da_m
+            elif "1080p" in nm:
+                k = "b" if "asset-xab-b" in str(ctrl.get("verified_editor")) else "a"
+                _write_mp4(d_ab._browser_downloads_dir / f"xab_{k}.mp4", 15, height=1080)
+
+        with (
+            mock.patch.object(d_ab, "_navigate_to_channel", side_effect=lambda *a, **kw: st_ab["page"]),
+            mock.patch.object(d_ab, "_snapshot", side_effect=lambda *, not_submitted, timeout_s=None: st_ab["page"]),
+            mock.patch.object(d_ab, "_move_mouse"),
+            mock.patch.object(d_ab, "_click_bbox", side_effect=ab_bbox),
+            mock.patch.object(d_ab, "_click_control", side_effect=ab_ctrl),
+            mock.patch.object(d_ab, "_return_from_asset_detail_to_project_grid", return_value=grid_ab_only),
+            mock.patch.object(d_ab, "_read_balance_from_account_panel", return_value=(24075, grid_ab_only)),
+            mock.patch.object(ui.time, "sleep"),
+        ):
+            r_pa = d_ab.query(
+                UiQueryRequest(
+                    attempt_id="att-pair-a", channel="flow_video", unit="flow_video_credits",
+                    model_id="omni-flash-1.2", parameters={"durationSeconds": 15, "hdMaxCredits": 5, "outputCount": 1},
+                    task_id=ea_ab, output_dir=d_ab._media_root / "att-pair-a" / "raw", meta={}, prompt=pa_ab,
+                )
+            )
+            r_pb = d_ab.query(
+                UiQueryRequest(
+                    attempt_id="att-pair-b", channel="flow_video", unit="flow_video_credits",
+                    model_id="omni-flash-1.2", parameters={"durationSeconds": 15, "hdMaxCredits": 5, "outputCount": 1},
+                    task_id=eb_ab, output_dir=d_ab._media_root / "att-pair-b" / "raw", meta={}, prompt=pb_ab,
+                )
+            )
+        self.assertEqual((r_pa.state, r_pa.task_id, r_pa.download_option), ("succeeded", ea_ab, "1080p_credits"))
+        self.assertEqual((r_pb.state, r_pb.task_id, r_pb.download_option), ("succeeded", eb_ab, "1080p_credits"))
 
 
 if __name__ == "__main__":

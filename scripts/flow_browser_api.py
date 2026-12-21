@@ -20,6 +20,7 @@ import argparse
 import base64
 import binascii
 import contextlib
+import dataclasses
 import datetime as dt
 import fcntl
 import hashlib
@@ -127,6 +128,8 @@ PRE_SUBMIT_ERROR_STATUS: dict[str, int] = {
 }
 
 MAX_QUOTE_BODY_BYTES = 256 * 1024
+MAX_QUOTE_BATCH_BODY_BYTES = 512 * 1024
+MAX_QUOTE_BATCH_ITEMS = 64
 MAX_TASK_BODY_BYTES = CONTRACT_MAX_TASK_BODY_BYTES
 # 未知路由仅为保持连接干净而排空请求体，不需要容纳大体积上传。
 MAX_UNKNOWN_ROUTE_BODY_BYTES = 64 * 1024
@@ -138,6 +141,21 @@ FORBIDDEN_BINARY_META_FIELDS = frozenset(
 )
 FORBIDDEN_QUOTE_MEDIA_FIELDS = frozenset(
     {"images", "sourceVideo", "sourceVideoPath", "sourceVideoBase64", "videoBase64", "videoBytes"}
+)
+# 批量同规格复测仅限纯文本 flow_video x1；出现任一媒体/槽位/遗留图参数均禁止共享读价。
+BATCH_SHARE_FORBIDDEN_PARAM_KEYS = frozenset(
+    {
+        "imageInputs",
+        "videoMode",
+        "sourceVideoSha256",
+        "hasFirstFrame",
+        "hasLastFrame",
+        "referenceImageCount",
+        "firstFrameSlot",
+        "lastFrameSlot",
+        "referenceImageSlots",
+        "sourceVideoSlot",
+    }
 )
 FORBIDDEN_JSON_TASK_VIDEO_FIELDS = frozenset(
     {"sourceVideo", "sourceVideoPath", "sourceVideoBase64", "videoBase64", "videoBytes"}
@@ -181,6 +199,10 @@ CREATE INDEX IF NOT EXISTS idx_flow_quotes_channel_quoted
 
 
 ALLOWED_CAPABILITY_HINTS = frozenset({"first_frame_slot_unavailable"})
+ALLOWED_FLOW_VIDEO_STAGES: frozenset[str] = frozenset({"generating_bound", "download_pending"})
+# 仅抑制被交叠污染的单笔差额与推算花费；保留 observedBalanceBefore/downloadBalanceBefore/observedBalanceAfter 原始观测。
+OVERLAP_SUPPRESSED_META_KEYS: tuple[str, ...] = ("observedBalanceDelta", "creditsSpent")
+ACTIVE_OVERLAP_STATUSES: tuple[str, ...] = ("submitting", "queued", "submitted")
 
 
 def _allowed_capability_hint(err: UiDriverError) -> str | None:
@@ -188,6 +210,30 @@ def _allowed_capability_hint(err: UiDriverError) -> str | None:
         return None
     hint = getattr(err, "capability_hint", None)
     return hint if isinstance(hint, str) and hint in ALLOWED_CAPABILITY_HINTS else None
+
+
+def _normalize_flow_video_stage(
+    value: Any,
+    *,
+    channel: str,
+    state: str,
+    task_id: str | None,
+    code: str | None,
+) -> str | None:
+    if (
+        channel != "flow_video"
+        or state != "submitted"
+        or task_id is None
+        or code is not None
+        or not isinstance(value, str)
+    ):
+        return None
+    normalized = value.strip()
+    return normalized if normalized in ALLOWED_FLOW_VIDEO_STAGES else None
+
+
+def _strip_derived_balance_delta(meta: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in meta.items() if k not in OVERLAP_SUPPRESSED_META_KEYS}
 
 
 class ApiHttpError(Exception):
@@ -319,6 +365,129 @@ def _log_response_disconnect(context: str, err: BaseException) -> None:
     )
 
 
+def _log_quote_batch_diagnostics(
+    *,
+    status: str,
+    items: int,
+    groups: int,
+    driver_calls: int,
+    shared: int,
+    duration_ms: int,
+    code: str | None = None,
+) -> None:
+    """Emit ONLY fixed counters/codes/timing to stderr (never prompt, webpage text, URL, or token)."""
+    code_part = f" code={code}" if code is not None else ""
+    print(
+        f"[flow-browser-api] quote_batch status={status}{code_part} "
+        f"items={items} groups={groups} driver_calls={driver_calls} "
+        f"shared={shared} duration_ms={duration_ms}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _ValidatedQuoteInput:
+    item_id: str | None
+    channel: str
+    expected_unit: str
+    model_id: str
+    prompt: str
+    parameters: dict[str, Any]
+    output_count: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _VerifiedDriverQuote:
+    channel: str
+    unit: str
+    credits: int | float | None
+    output_count: int
+    observed_balance: int | float | None
+    parameters: dict[str, Any] | None
+    quote_id: str | None
+    expires_at: str | None
+
+
+def _parse_quote_input(body: dict[str, Any], *, require_item_id: bool = False) -> _ValidatedQuoteInput:
+    if not isinstance(body, dict) or any(body.get(k) is not None for k in FORBIDDEN_QUOTE_MEDIA_FIELDS):
+        raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+    item_id: str | None = None
+    if require_item_id:
+        item_id = _parse_opaque_id(body.get("itemId"))
+        if item_id is None:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+    channel = body.get("channel")
+    if channel not in CHANNEL_TO_UNIT:
+        raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+    expected_unit = CHANNEL_TO_UNIT[channel]
+    model_id = _validate_channel_model(channel, body.get("modelId"))
+    prompt = body.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 20_000:
+        raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+    prompt = prompt.strip()
+    parameters = _validate_channel_parameters(channel, body.get("parameters"))
+    parameters["modelId"] = model_id
+    raw_count = body.get("outputCount", parameters.get("outputCount", 1))
+    output_count = _parse_output_count(raw_count)
+    if output_count is None:
+        raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+    parameters["outputCount"] = output_count
+    return _ValidatedQuoteInput(
+        item_id=item_id,
+        channel=channel,
+        expected_unit=expected_unit,
+        model_id=model_id,
+        prompt=prompt,
+        parameters=parameters,
+        output_count=output_count,
+    )
+
+
+def _batch_share_spec_key(item: _ValidatedQuoteInput) -> str | None:
+    """Return canonical grouping key ONLY for pure-text `flow_video` x1 quotes; otherwise None."""
+    if item.channel != "flow_video" or item.output_count != 1:
+        return None
+    if item.parameters.get("outputCount") != 1:
+        return None
+    if any(k in item.parameters for k in BATCH_SHARE_FORBIDDEN_PARAM_KEYS):
+        return None
+    return canonical_json(
+        {
+            "channel": item.channel,
+            "modelId": item.model_id,
+            "outputCount": item.output_count,
+            "parameters": item.parameters,
+        }
+    )
+
+
+def _finalize_quote_parameters(item: _ValidatedQuoteInput, verified: _VerifiedDriverQuote) -> dict[str, Any]:
+    final_params = dict(item.parameters)
+    if isinstance(verified.parameters, dict):
+        final_params.update(verified.parameters)
+    final_params["outputCount"] = verified.output_count
+    return final_params
+
+
+def _can_share_verified_quote(item: _ValidatedQuoteInput, verified: _VerifiedDriverQuote) -> bool:
+    if (
+        item.channel != "flow_video"
+        or item.output_count != 1
+        or verified.channel != "flow_video"
+        or verified.unit != CHANNEL_TO_UNIT["flow_video"]
+        or verified.output_count != 1
+        or verified.credits is None
+    ):
+        return False
+    final_params = _finalize_quote_parameters(item, verified)
+    if any(k in final_params for k in BATCH_SHARE_FORBIDDEN_PARAM_KEYS):
+        return False
+    req_core = {k: v for k, v in item.parameters.items() if k != "outputCount"}
+    res_core = {k: v for k, v in final_params.items() if k != "outputCount"}
+    return canonical_json(req_core) == canonical_json(res_core)
+
+
 def _ensure_dir(path: pathlib.Path, mode: int = 0o700) -> pathlib.Path:
     path.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
@@ -445,6 +614,72 @@ class FlowBrowserApiService:
         self._init_quotes_table()
         self._cleanup_stale_staging()
 
+    def _mark_submitting_and_overlap_locked(
+        self,
+        *,
+        attempt_id: str,
+        channel: str,
+    ) -> dict[str, Any]:
+        """在账号锁内单事务置 submitting，并仅对同积分池（同 kind）且有可靠活跃在途证据的双方标记 balanceOverlap。
+
+        - 绝不跨 flow_video / flow_music 独立积分池污染；
+        - 历史无标记长期 unknown 不计入活跃交错源，绝不重置、重发或回写无关历史单；
+        - 仅抑制被污染的单笔 observedBalanceDelta / creditsSpent，保留原始余额观测与报价。
+        """
+        now_iso = utc_now_iso()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            current_row = conn.execute(
+                "SELECT * FROM external_tasks WHERE task_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if current_row is None:
+                raise KeyError(f"Task not found in ledger: {attempt_id}")
+
+            active_others = conn.execute(
+                """
+                SELECT task_id, external_meta_json
+                FROM external_tasks
+                WHERE task_id != ?
+                  AND kind = ?
+                  AND status IN (?, ?, ?)
+                """,
+                (attempt_id, channel, *ACTIVE_OVERLAP_STATUSES),
+            ).fetchall()
+
+            current_meta = json.loads(current_row["external_meta_json"] or "{}")
+            if active_others:
+                current_meta = _strip_derived_balance_delta(current_meta)
+                current_meta["balanceOverlap"] = True
+                other_updates: list[tuple[str, str, str]] = []
+                for other in active_others:
+                    other_meta = _strip_derived_balance_delta(json.loads(other["external_meta_json"] or "{}"))
+                    other_meta["balanceOverlap"] = True
+                    other_updates.append((canonical_json(other_meta), now_iso, other["task_id"]))
+                conn.executemany(
+                    "UPDATE external_tasks SET external_meta_json = ?, updated_at = ? WHERE task_id = ?",
+                    other_updates,
+                )
+
+            conn.execute(
+                "UPDATE external_tasks SET status = 'submitting', external_meta_json = ?, updated_at = ? WHERE task_id = ?",
+                (canonical_json(current_meta), now_iso, attempt_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM external_tasks WHERE task_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            conn.execute("COMMIT")
+            assert updated is not None
+            return self.ledger._decode_row(updated)
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
     def _cleanup_stale_staging(self) -> None:
         """Remove leftover binary-upload temp files in `.staging/` after an abrupt restart."""
         staging_dir = self.media_root / ".staging"
@@ -495,82 +730,141 @@ class FlowBrowserApiService:
             finally:
                 os.close(fd)
 
-    # -- POST /quote --
+    # -- POST /quote & POST /quotes/batch --
 
-    def handle_quote(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        if any(body.get(k) is not None for k in FORBIDDEN_QUOTE_MEDIA_FIELDS):
-            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
-        channel = body.get("channel")
-        if channel not in CHANNEL_TO_UNIT:
-            raise ApiHttpError(400, "INVALID_INPUT")
-        expected_unit = CHANNEL_TO_UNIT[channel]
-        model_id = _validate_channel_model(channel, body.get("modelId"))
-        prompt = body.get("prompt")
-        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 20_000:
-            raise ApiHttpError(400, "INVALID_INPUT")
-        prompt = prompt.strip()
-        parameters = _validate_channel_parameters(channel, body.get("parameters"))
-        parameters["modelId"] = model_id
-        raw_count = body.get("outputCount", parameters.get("outputCount", 1))
-        output_count = _parse_output_count(raw_count)
-        if output_count is None:
-            raise ApiHttpError(400, "INVALID_INPUT")
-        parameters["outputCount"] = output_count
-
+    def _invoke_driver_quote_locked(
+        self,
+        item: _ValidatedQuoteInput,
+        *,
+        log_context: str = "handle_quote",
+    ) -> _VerifiedDriverQuote:
         req = UiQuoteRequest(
-            channel=channel,
-            model_id=model_id,
-            prompt=prompt,
-            parameters=dict(parameters),
-            output_count=output_count,
+            channel=item.channel,
+            model_id=item.model_id,
+            prompt=item.prompt,
+            parameters=dict(item.parameters),
+            output_count=item.output_count,
         )
-        with self._account_lock():
-            try:
-                result = self.driver.quote(req)
-            except UiDriverError as err:
-                status = PRE_SUBMIT_ERROR_STATUS.get(err.code, 503)
-                state = (
-                    "auth_required"
-                    if err.code == "AUTH_REQUIRED"
-                    else "quote_unavailable"
-                    if err.code in ("QUOTE_UNAVAILABLE", "PRICE_UNAVAILABLE")
-                    else None
-                )
-                hint = _allowed_capability_hint(err)
-                extra = {"capabilityHint": hint} if hint is not None else None
-                raise ApiHttpError(status, err.code, state=state, not_submitted=True, extra=extra) from err
-            except Exception as err:
-                _log_sanitized_exception("handle_quote", err)
-                raise ApiHttpError(503, "BROWSER_UNAVAILABLE", not_submitted=True) from err
+        try:
+            result = self.driver.quote(req)
+        except UiDriverError as err:
+            status = PRE_SUBMIT_ERROR_STATUS.get(err.code, 503)
+            state = (
+                "auth_required"
+                if err.code == "AUTH_REQUIRED"
+                else "quote_unavailable"
+                if err.code in ("QUOTE_UNAVAILABLE", "PRICE_UNAVAILABLE")
+                else None
+            )
+            hint = _allowed_capability_hint(err)
+            extra = {"capabilityHint": hint} if hint is not None else None
+            raise ApiHttpError(status, err.code, state=state, not_submitted=True, extra=extra) from err
+        except Exception as err:
+            _log_sanitized_exception(log_context, err)
+            raise ApiHttpError(503, "BROWSER_UNAVAILABLE", not_submitted=True) from err
 
         credits = _parse_finite_non_neg(result.credits)
         real_count = _parse_output_count(result.output_count)
         observed_balance = _parse_finite_non_neg(result.observed_balance)
-        unpriced = (channel == "flow_music" and result.credits is None and real_count == output_count == 1
-                    and observed_balance is not None and observed_balance > 0)
-        if result.channel != channel or result.unit != expected_unit or (credits is None and not unpriced) or real_count is None:
+        unpriced = (
+            item.channel == "flow_music"
+            and result.credits is None
+            and real_count == item.output_count == 1
+            and observed_balance is not None
+            and observed_balance > 0
+        )
+        if (
+            result.channel != item.channel
+            or result.unit != item.expected_unit
+            or (credits is None and not unpriced)
+            or real_count is None
+        ):
             raise ApiHttpError(422, "QUOTE_UNAVAILABLE", state="quote_unavailable", not_submitted=True)
 
+        return _VerifiedDriverQuote(
+            channel=item.channel,
+            unit=item.expected_unit,
+            credits=credits,
+            output_count=real_count,
+            observed_balance=observed_balance,
+            parameters=dict(result.parameters) if isinstance(result.parameters, dict) else None,
+            quote_id=_parse_opaque_id(result.quote_id),
+            expires_at=result.expires_at,
+        )
+
+    def _persist_verified_quotes(
+        self,
+        entries: list[tuple[_ValidatedQuoteInput, _VerifiedDriverQuote, bool]],
+        *,
+        include_batch_binding: bool,
+    ) -> list[dict[str, Any]]:
         now_iso = str(self.clock())
         now_dt = _parse_iso_utc(now_iso) or dt.datetime.now(dt.timezone.utc)
         now_utc_iso = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-        expires_dt = _parse_iso_utc(result.expires_at) if result.expires_at is not None else None
-        if expires_dt is None:
-            expires_dt = now_dt + dt.timedelta(seconds=self.quote_ttl_seconds)
-        expires_iso = expires_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-        final_params = dict(parameters)
-        if isinstance(result.parameters, dict):
-            final_params.update(result.parameters)
-        final_params["outputCount"] = real_count
-        input_digest = compute_input_digest(
-            channel=channel, model_id=model_id, prompt=prompt, parameters=final_params
-        )
+        rows_to_insert: list[tuple[Any, ...]] = []
+        payloads: list[dict[str, Any]] = []
+        used_quote_ids: set[str] = set()
 
-        quote_id = _parse_opaque_id(result.quote_id)
-        if quote_id is None:
-            nonce = sha256_bytes(f"{channel}:{input_digest}:{now_iso}:{os.urandom(8).hex()}".encode("utf-8"))[:16]
-            quote_id = f"qt-{nonce}"
+        for item, verified, is_shared_reuse in entries:
+            expires_dt = _parse_iso_utc(verified.expires_at) if verified.expires_at is not None else None
+            if expires_dt is None:
+                expires_dt = now_dt + dt.timedelta(seconds=self.quote_ttl_seconds)
+            expires_iso = expires_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+            final_params = _finalize_quote_parameters(item, verified)
+            input_digest = compute_input_digest(
+                channel=item.channel,
+                model_id=item.model_id,
+                prompt=item.prompt,
+                parameters=final_params,
+            )
+
+            # 批量核价每镜均由侧车生成独立强随机 quoteId（不沿用驱动静态 quote_id），保证跨提案与批内均不可复用。
+            quote_id = None if (include_batch_binding or is_shared_reuse) else verified.quote_id
+            if quote_id is None or quote_id in used_quote_ids:
+                while True:
+                    nonce = sha256_bytes(
+                        f"{item.channel}:{input_digest}:{now_iso}:{secrets.token_hex(12)}".encode("utf-8")
+                    )[:16]
+                    candidate = f"qt-{nonce}"
+                    if candidate not in used_quote_ids:
+                        quote_id = candidate
+                        break
+            used_quote_ids.add(quote_id)
+
+            rows_to_insert.append(
+                (
+                    quote_id,
+                    item.channel,
+                    item.expected_unit,
+                    item.model_id,
+                    item.prompt,
+                    canonical_json(final_params),
+                    input_digest,
+                    verified.output_count,
+                    float(verified.credits) if verified.credits is not None else None,
+                    float(verified.observed_balance) if verified.observed_balance is not None else None,
+                    now_iso,
+                    expires_iso,
+                )
+            )
+
+            payload: dict[str, Any] = {
+                "channel": item.channel,
+                "quoteId": quote_id,
+                "credits": verified.credits,
+                "unit": item.expected_unit,
+                "outputCount": verified.output_count,
+                "parameters": final_params,
+                "expiresAt": expires_iso,
+            }
+            if verified.observed_balance is not None:
+                payload["observedBalance"] = verified.observed_balance
+            if include_batch_binding:
+                payload["itemId"] = item.item_id
+                payload["inputDigest"] = input_digest
+            payloads.append(payload)
 
         conn = self._connect()
         try:
@@ -579,7 +873,7 @@ class FlowBrowserApiService:
                 "DELETE FROM flow_quotes WHERE used_by_attempt_id IS NULL AND expires_at < ?",
                 (now_utc_iso,),
             )
-            conn.execute(
+            conn.executemany(
                 """
                 INSERT INTO flow_quotes(
                     quote_id, channel, unit, model_id, prompt, parameters_json,
@@ -587,20 +881,7 @@ class FlowBrowserApiService:
                     quoted_at, expires_at, used_by_attempt_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 """,
-                (
-                    quote_id,
-                    channel,
-                    expected_unit,
-                    model_id,
-                    prompt,
-                    canonical_json(final_params),
-                    input_digest,
-                    real_count,
-                    float(credits) if credits is not None else None,
-                    float(observed_balance) if observed_balance is not None else None,
-                    now_iso,
-                    expires_iso,
-                ),
+                rows_to_insert,
             )
             conn.execute("COMMIT")
         except BaseException:
@@ -611,19 +892,91 @@ class FlowBrowserApiService:
             conn.close()
 
         self._maybe_cleanup_expired_artifacts()
+        return payloads
 
-        payload: dict[str, Any] = {
-            "channel": channel,
-            "quoteId": quote_id,
-            "credits": credits,
-            "unit": expected_unit,
-            "outputCount": real_count,
-            "parameters": final_params,
-            "expiresAt": expires_iso,
+    def handle_quote(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        item = _parse_quote_input(body, require_item_id=False)
+        with self._account_lock():
+            verified = self._invoke_driver_quote_locked(item, log_context="handle_quote")
+        payloads = self._persist_verified_quotes([(item, verified, False)], include_batch_binding=False)
+        return 200, payloads[0]
+
+    def handle_quote_batch(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        started = time.monotonic()
+        if not isinstance(body, dict) or set(body.keys()) != {"items"}:
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+        raw_items = body.get("items")
+        if not isinstance(raw_items, list) or not (1 <= len(raw_items) <= MAX_QUOTE_BATCH_ITEMS):
+            raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+
+        # 全量前置校验：任一项参数非法或 itemId 重复，零网页调用直接拒绝。
+        validated_items: list[_ValidatedQuoteInput] = []
+        seen_item_ids: set[str] = set()
+        for raw_item in raw_items:
+            if not isinstance(raw_item, dict):
+                raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+            parsed = _parse_quote_input(raw_item, require_item_id=True)
+            assert parsed.item_id is not None
+            if parsed.item_id in seen_item_ids:
+                raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+            seen_item_ids.add(parsed.item_id)
+            validated_items.append(parsed)
+
+        # 仅在本次请求栈内按纯文本 flow_video x1 同规格共享一次网页实测，绝不跨提案缓存。
+        shared_by_spec: dict[str, _VerifiedDriverQuote] = {}
+        distinct_groups: set[str] = set()
+        entries: list[tuple[_ValidatedQuoteInput, _VerifiedDriverQuote, bool]] = []
+        driver_calls = 0
+        shared_hits = 0
+
+        try:
+            with self._account_lock():
+                for idx, item in enumerate(validated_items):
+                    share_key = _batch_share_spec_key(item)
+                    distinct_groups.add(share_key if share_key is not None else f"unshared:{idx}")
+                    if share_key is not None and share_key in shared_by_spec:
+                        entries.append((item, shared_by_spec[share_key], True))
+                        shared_hits += 1
+                        continue
+                    verified = self._invoke_driver_quote_locked(item, log_context="handle_quote_batch")
+                    driver_calls += 1
+                    if share_key is not None and _can_share_verified_quote(item, verified):
+                        shared_by_spec[share_key] = verified
+                    entries.append((item, verified, False))
+
+            payloads = self._persist_verified_quotes(entries, include_batch_binding=True)
+        except ApiHttpError as err:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            _log_quote_batch_diagnostics(
+                status="error",
+                code=err.code,
+                items=len(validated_items),
+                groups=len(distinct_groups),
+                driver_calls=driver_calls,
+                shared=shared_hits,
+                duration_ms=duration_ms,
+            )
+            raise
+
+        duration_ms = int((time.monotonic() - started) * 1000)
+        _log_quote_batch_diagnostics(
+            status="ok",
+            items=len(validated_items),
+            groups=len(distinct_groups),
+            driver_calls=driver_calls,
+            shared=shared_hits,
+            duration_ms=duration_ms,
+        )
+        return 200, {
+            "quotes": payloads,
+            "diagnostics": {
+                "itemCount": len(validated_items),
+                "groupCount": len(distinct_groups),
+                "driverCalls": driver_calls,
+                "sharedHits": shared_hits,
+                "durationMs": duration_ms,
+            },
         }
-        if observed_balance is not None:
-            payload["observedBalance"] = observed_balance
-        return 200, payload
 
     # -- POST /tasks --
 
@@ -842,7 +1195,7 @@ class FlowBrowserApiService:
                     shutil.rmtree(input_dir, ignore_errors=True)
                     raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
 
-            # 实际点击前先原子写入 TaskLedger（status="submitting"），断电/崩溃重启绝不双扣。
+            # 实际点击前复用 TaskLedger 建账，并在单事务内原子置 submitting 及标记同积分池活跃交叠双方。
             quoted_credits = quote_row["credits"]
             task_row, created = self.ledger.create_or_get(
                 task_id=attempt_id,
@@ -880,7 +1233,7 @@ class FlowBrowserApiService:
                     input_digest=input_digest,
                     output_count=output_count,
                 )
-            task_row = self.ledger.update(attempt_id, status="submitting")
+            task_row = self._mark_submitting_and_overlap_locked(attempt_id=attempt_id, channel=channel)
 
             submit_req = UiSubmitRequest(
                 attempt_id=attempt_id,
@@ -946,9 +1299,11 @@ class FlowBrowserApiService:
                         if input_dir.is_dir() and not any(input_dir.iterdir()):
                             input_dir.rmdir()
 
-            updated = self._apply_driver_result(task_row, result, raw_output_dir)
+            updated, fresh_stage = self._apply_driver_result(
+                task_row, result, raw_output_dir, allow_video_stage=True
+            )
             http_status = 200 if updated["status"] in TERMINAL_TASK_STATES else 202
-            return http_status, self._serialize_task(updated)
+            return http_status, self._serialize_task(updated, flow_video_stage=fresh_stage)
 
     # -- GET /tasks/{attemptId} --
 
@@ -1016,9 +1371,9 @@ class FlowBrowserApiService:
                 )
                 return 200, self._serialize_task(updated)
 
-            # 即使取消期间驱动发现已经生成出成品，也诚实按真实状态入库，绝不丢弃或重发。
+            # 即使取消期间驱动发现已经生成出成品，也诚实按真实状态入库，绝不丢弃或重发；取消路径绝不透传视频阶段信号。
             _ = req_data
-            updated = self._apply_driver_result(fresh, result, raw_output_dir)
+            updated, _ = self._apply_driver_result(fresh, result, raw_output_dir, allow_video_stage=False)
             return 200, self._serialize_task(updated)
 
     # -- GET /tasks/{attemptId}/media --
@@ -1233,20 +1588,26 @@ class FlowBrowserApiService:
             )
             return self._serialize_task(updated)
 
-        updated = self._apply_driver_result(row, result, raw_output_dir)
-        return self._serialize_task(updated)
+        updated, fresh_stage = self._apply_driver_result(
+            row, result, raw_output_dir, allow_video_stage=True
+        )
+        return self._serialize_task(updated, flow_video_stage=fresh_stage)
 
     def _apply_driver_result(
         self,
         row: dict[str, Any],
         result: UiTaskResult,
         raw_output_dir: pathlib.Path,
-    ) -> dict[str, Any]:
+        *,
+        allow_video_stage: bool = False,
+    ) -> tuple[dict[str, Any], str | None]:
         attempt_id = row["task_id"]
         channel = row["kind"]
         state = result.state if result.state in VALID_TASK_STATES else "unknown"
         opaque_task_id = _parse_opaque_id(result.task_id)
+        existing_task_id = _parse_opaque_id(row["external_id"])
         code = _normalize_code(result.code)
+        balance_overlap = bool(row["external_meta"].get("balanceOverlap"))
 
         meta_patch: dict[str, Any] = {}
         if code is not None:
@@ -1270,14 +1631,20 @@ class FlowBrowserApiService:
         if download_option is not None:
             meta_patch["downloadOption"] = download_option
 
-        delta = _parse_finite_number(result.observed_balance_delta)
-        if delta is not None:
-            meta_patch["observedBalanceDelta"] = delta
+        if balance_overlap:
+            # 同积分池多镜在途交叠：保留真实原始观测快照，仅抑制单笔余额差额与推算花费并清除旧差。
+            meta_patch["balanceOverlap"] = True
+            for suppressed_key in OVERLAP_SUPPRESSED_META_KEYS:
+                meta_patch[suppressed_key] = None
         else:
-            before = meta_patch.get("observedBalanceBefore", row["external_meta"].get("observedBalanceBefore"))
-            after = meta_patch.get("observedBalanceAfter", row["external_meta"].get("observedBalanceAfter"))
-            if isinstance(before, (int, float)) and isinstance(after, (int, float)):
-                meta_patch["observedBalanceDelta"] = round(after - before, 6)
+            delta = _parse_finite_number(result.observed_balance_delta)
+            if delta is not None:
+                meta_patch["observedBalanceDelta"] = delta
+            else:
+                before = meta_patch.get("observedBalanceBefore", row["external_meta"].get("observedBalanceBefore"))
+                after = meta_patch.get("observedBalanceAfter", row["external_meta"].get("observedBalanceAfter"))
+                if isinstance(before, (int, float)) and isinstance(after, (int, float)):
+                    meta_patch["observedBalanceDelta"] = round(after - before, 6)
 
         local_file: pathlib.Path | None = None
         file_sha256: str | None = None
@@ -1306,7 +1673,22 @@ class FlowBrowserApiService:
                     state = "unknown" if row.get("file_sha256") else "failed"
                     meta_patch["code"] = "MEDIA_UNAVAILABLE"
 
-        return self.ledger.update(
+        # 仅本次新观测、flow_video、submitted、真实同一 taskId 且无错误冲突时才透传阶段信号；绝不写入账本沿用过期标记。
+        same_task_id = opaque_task_id is not None and (existing_task_id is None or opaque_task_id == existing_task_id)
+        effective_code = meta_patch.get("code")
+        fresh_stage = (
+            _normalize_flow_video_stage(
+                getattr(result, "flow_video_stage", None),
+                channel=channel,
+                state=state,
+                task_id=opaque_task_id,
+                code=effective_code,
+            )
+            if (allow_video_stage and same_task_id and result.not_submitted is not True)
+            else None
+        )
+
+        updated = self.ledger.update(
             attempt_id,
             status=state,
             external_id=opaque_task_id,
@@ -1315,6 +1697,7 @@ class FlowBrowserApiService:
             file_sha256=file_sha256,
             error=meta_patch.get("code") if state in ("failed", "unknown", "auth_required") else None,
         )
+        return updated, fresh_stage
 
     def _ingest_verified_media(
         self,
@@ -1428,11 +1811,16 @@ class FlowBrowserApiService:
         self.cleanup_expired_artifacts()
 
     @staticmethod
-    def _serialize_task(row: dict[str, Any]) -> dict[str, Any]:
+    def _serialize_task(
+        row: dict[str, Any],
+        *,
+        flow_video_stage: str | None = None,
+    ) -> dict[str, Any]:
         meta = row["external_meta"]
         raw_status = row["status"]
         # `submitting` / `prepared` 是侧车内部落账态，对外一律映射为 `unknown`（绝不向 Frame 暴露未落定细节）
         public_state = raw_status if raw_status in VALID_TASK_STATES else "unknown"
+        balance_overlap = bool(meta.get("balanceOverlap"))
         payload: dict[str, Any] = {
             "attemptId": row["task_id"],
             "channel": row["kind"],
@@ -1443,6 +1831,7 @@ class FlowBrowserApiService:
         if opaque_task_id is not None:
             payload["taskId"] = opaque_task_id
         # 旧驱动会把报价或账户余额差写进 creditsSpent；现有账本没有逐单扣费来源。
+        # 同积分池交叠（balanceOverlap=True）保留原始余额观测，但严禁输出单笔 observedBalanceDelta。
         for key in (
             "creditsQuoted",
             "observedBalanceBefore",
@@ -1452,15 +1841,28 @@ class FlowBrowserApiService:
             "contentType",
             "notSubmitted",
         ):
+            if balance_overlap and key == "observedBalanceDelta":
+                continue
             val = meta.get(key)
             if val is not None:
                 payload[key] = val
+        if balance_overlap:
+            payload["balanceOverlap"] = True
         download_option = _normalize_download_option(meta.get("downloadOption"), channel=row["kind"])
         if download_option is not None:
             payload["downloadOption"] = download_option
         code = _normalize_code(meta.get("code"))
         if code is not None:
             payload["code"] = code
+        verified_stage = _normalize_flow_video_stage(
+            flow_video_stage,
+            channel=row["kind"],
+            state=public_state,
+            task_id=opaque_task_id,
+            code=code,
+        )
+        if verified_stage is not None:
+            payload["flowVideoStage"] = verified_stage
         if row["status"] == "succeeded" and row["file_sha256"]:
             payload["mediaSha256"] = row["file_sha256"]
         return payload
@@ -1704,6 +2106,17 @@ class _FlowUdsRequestHandler(http.server.BaseHTTPRequestHandler):
                     raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
                 body = self._read_json(MAX_QUOTE_BODY_BYTES)
                 status, reply = self.server.service.handle_quote(body)
+                self._send_json(status, reply)
+                return
+            if method == "POST" and route == "/quotes/batch":
+                ctype = (self.headers.get("Content-Type") or "application/json").split(";", 1)[0].strip().lower()
+                if ctype != "application/json" or self.headers.get("X-Frame-Metadata-Length") is not None:
+                    length = self._content_length(MAX_QUOTE_BATCH_BODY_BYTES)
+                    if length > 0:
+                        self._drain_stream(length)
+                    raise ApiHttpError(400, "INVALID_INPUT", not_submitted=True)
+                body = self._read_json(MAX_QUOTE_BATCH_BODY_BYTES)
+                status, reply = self.server.service.handle_quote_batch(body)
                 self._send_json(status, reply)
                 return
             if method == "POST" and route == "/tasks":

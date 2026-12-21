@@ -2991,6 +2991,852 @@ class FlowBrowserApiTests(unittest.TestCase):
                 self.assertNotIn("LEAK_UNEXPECTED_HINT", raw_t.decode("utf-8"))
         self.driver.submit_handler = None
 
+    def test_quote_batch_six_same_spec_pure_text_video_single_read_independent_claim_and_no_cross_proposal_cache(self) -> None:
+        """Same-spec 6-shot pure-text flow_video x1 reads webpage once, freezes independent quoteId/digest/single-claim, and never caches across proposals."""
+        live_price = {"credits": 60, "balance": 24000}
+
+        def priced_driver_quote(req: api.UiQuoteRequest) -> api.UiQuoteResult:
+            return api.UiQuoteResult(
+                channel=req.channel,
+                credits=live_price["credits"],
+                unit=contract.VIDEO_CREDIT_UNIT,
+                output_count=1,
+                parameters={**req.parameters, "outputCount": 1},
+                quote_id="qt-driver-fixed-should-not-share",
+                observed_balance=live_price["balance"],
+                expires_at="2026-12-03T18:00:00Z",
+            )
+
+        self.driver.quote_handler = priced_driver_quote
+        self.driver.quote_calls.clear()
+        self.driver.submit_calls.clear()
+        secret_prompts = [
+            f"SECRET_SLEEP_EIGHT_HOURS_SHOT_{idx}: 深夜卧室窗帘轻拂镜头{idx}"
+            for idx in range(1, 7)
+        ]
+        base_params = {
+            "durationSeconds": 15,
+            "aspectRatio": "16:9",
+            "resolution": "720p",
+            "audioMode": "native",
+            "hdMaxCredits": 5,
+        }
+        batch_items = [
+            {
+                "itemId": f"q-{idx}",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": prompt,
+                "parameters": dict(base_params),
+                "outputCount": 1,
+            }
+            for idx, prompt in enumerate(secret_prompts)
+        ]
+
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf):
+            st_batch, _, raw_batch = uds_request(
+                self.socket_path,
+                "POST",
+                "/quotes/batch",
+                {"items": batch_items},
+            )
+        self.assertEqual(st_batch, 200)
+        self.assertEqual(len(self.driver.quote_calls), 1, "同规格6镜纯文本 flow_video x1 必须只触发1次网页实测")
+
+        parsed = json.loads(raw_batch)
+        quotes = parsed["quotes"]
+        self.assertEqual(len(quotes), 6)
+        self.assertEqual([q["itemId"] for q in quotes], [f"q-{i}" for i in range(6)])
+        self.assertEqual(parsed["diagnostics"]["itemCount"], 6)
+        self.assertEqual(parsed["diagnostics"]["groupCount"], 1)
+        self.assertEqual(parsed["diagnostics"]["driverCalls"], 1)
+        self.assertEqual(parsed["diagnostics"]["sharedHits"], 5)
+        self.assertIsInstance(parsed["diagnostics"]["durationMs"], int)
+        self.assertGreaterEqual(parsed["diagnostics"]["durationMs"], 0)
+
+        # 低成本耗时诊断输出到 stderr，绝不泄漏任何 prompt 内容。
+        diag_log = err_buf.getvalue()
+        self.assertIn("[flow-browser-api] quote_batch status=ok items=6 groups=1 driver_calls=1 shared=5 duration_ms=", diag_log)
+        for prompt in secret_prompts:
+            self.assertNotIn(prompt, diag_log)
+            self.assertNotIn("SECRET_SLEEP_EIGHT_HOURS", diag_log)
+            self.assertNotIn(prompt, raw_batch.decode("utf-8"))
+
+        # 每镜独立 quoteId、独立 inputDigest、完整冻结价与有效期。
+        quote_ids = [q["quoteId"] for q in quotes]
+        digests = [q["inputDigest"] for q in quotes]
+        self.assertEqual(len(set(quote_ids)), 6, "即使驱动返回固定 quote_id，6镜也必须拥有互不相同的不可复用 quoteId")
+        self.assertEqual(len(set(digests)), 6, "不同 prompt 必须生成独立 inputDigest")
+        for idx, (q, prompt) in enumerate(zip(quotes, secret_prompts, strict=True)):
+            expected_params = {**base_params, "modelId": "omni-flash-1.2", "outputCount": 1}
+            expected_digest = api.compute_input_digest(
+                channel="flow_video",
+                model_id="omni-flash-1.2",
+                prompt=prompt,
+                parameters=expected_params,
+            )
+            self.assertEqual(q["inputDigest"], expected_digest)
+            self.assertEqual(q["credits"], 60)
+            self.assertEqual(q["unit"], contract.VIDEO_CREDIT_UNIT)
+            self.assertEqual(q["outputCount"], 1)
+            self.assertEqual(q["observedBalance"], 24000)
+            self.assertEqual(q["expiresAt"], "2026-12-03T18:00:00Z")
+            self.assertEqual(q["parameters"], expected_params, f"shot {idx} parameters mismatch")
+
+        # 跨镜串用 quoteId 必须报 QUOTE_MISMATCH，不提交不认领。
+        st_mismatch, _, raw_mismatch = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-batch-mismatch",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": secret_prompts[1],
+                "parameters": quotes[1]["parameters"],
+                "outputCount": 1,
+                "quoteId": quotes[0]["quoteId"],
+                "maxCredits": 60,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_mismatch, 422)
+        self.assertEqual(json.loads(raw_mismatch)["code"], "QUOTE_MISMATCH")
+        self.assertEqual(len(self.driver.submit_calls), 0)
+
+        # 镜 0 使用自己的 quoteId 正常认领并提交；另一 attempt 复用同一 quoteId 必须 409 CONFLICT。
+        st_ok0, _, _ = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-batch-shot-0",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": secret_prompts[0],
+                "parameters": quotes[0]["parameters"],
+                "outputCount": 1,
+                "quoteId": quotes[0]["quoteId"],
+                "maxCredits": 60,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_ok0, 200)
+        st_dup_claim, _, raw_dup_claim = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-batch-shot-0-reuse",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": secret_prompts[0],
+                "parameters": quotes[0]["parameters"],
+                "outputCount": 1,
+                "quoteId": quotes[0]["quoteId"],
+                "maxCredits": 60,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_dup_claim, 409)
+        self.assertEqual(json.loads(raw_dup_claim)["code"], "CONFLICT")
+
+        # 其余 5 镜分别用各自 quoteId 独立认领，全部成功且仍保留生成前原有实时复验/预算检查（如低于冻结价直接 PRICE_EXCEEDED）。
+        st_low_budget, _, raw_low_budget = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-batch-shot-1-low-budget",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": secret_prompts[1],
+                "parameters": quotes[1]["parameters"],
+                "outputCount": 1,
+                "quoteId": quotes[1]["quoteId"],
+                "maxCredits": 55,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_low_budget, 422)
+        self.assertEqual(json.loads(raw_low_budget)["code"], "PRICE_EXCEEDED")
+
+        for idx in range(1, 6):
+            st_ok, _, _ = uds_request(
+                self.socket_path,
+                "POST",
+                "/tasks",
+                {
+                    "attemptId": f"att-batch-shot-{idx}",
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": secret_prompts[idx],
+                    "parameters": quotes[idx]["parameters"],
+                    "outputCount": 1,
+                    "quoteId": quotes[idx]["quoteId"],
+                    "maxCredits": 60,
+                    "unit": contract.VIDEO_CREDIT_UNIT,
+                },
+            )
+            self.assertEqual(st_ok, 200)
+        self.assertEqual(len(self.driver.submit_calls), 6)
+
+        # 严禁跨提案缓存：网页实时价格变为 75 后，下一提案同规格 6 镜必须重新实测并冻结新价 75。
+        live_price["credits"] = 75
+        live_price["balance"] = 23640
+        st_batch2, _, raw_batch2 = uds_request(
+            self.socket_path,
+            "POST",
+            "/quotes/batch",
+            {"items": batch_items},
+        )
+        self.assertEqual(st_batch2, 200)
+        self.assertEqual(len(self.driver.quote_calls), 2, "下一提案绝不能复用上一提案报价缓存")
+        quotes2 = json.loads(raw_batch2)["quotes"]
+        self.assertTrue(all(q["credits"] == 75 for q in quotes2))
+        self.assertTrue(all(q["observedBalance"] == 23640 for q in quotes2))
+        self.assertTrue(set(q["quoteId"] for q in quotes2).isdisjoint(set(quote_ids)))
+        self.driver.quote_handler = None
+
+    def test_quote_batch_does_not_share_across_specs_media_music_non_x1_or_drifted_driver_result(self) -> None:
+        """Different specs, images, source videos, videoMode, music, outputCount!=1, and non-x1 page results never share quotes."""
+        self.driver.quote_handler = None
+        self.driver.quote_calls.clear()
+        sha_img = "1" * 64
+        sha_vid = "2" * 64
+
+        # 1) 异规格不复用，且即使在列表中被异规格/媒体隔开，同规格纯文本 x1 仍正确按规格分组。
+        mixed_items = [
+            # 组 A: 15s 16:9 native hd=5 (共 2 镜 -> 1 次读价)
+            {"itemId": "a1", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "组A第1镜",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native", "hdMaxCredits": 5}, "outputCount": 1},
+            # 异时长: 8s 16:9 native hd=0 (1 次读价)
+            {"itemId": "b1", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "8秒规格",
+             "parameters": {"durationSeconds": 8, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native", "hdMaxCredits": 0}, "outputCount": 1},
+            # 异画幅: 15s 9:16 native hd=5 (1 次读价)
+            {"itemId": "c1", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "竖屏规格",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "9:16", "resolution": "720p", "audioMode": "native", "hdMaxCredits": 5}, "outputCount": 1},
+            # 异音轨: 15s 16:9 none hd=5 (1 次读价)
+            {"itemId": "d1", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "无声规格",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "none", "hdMaxCredits": 5}, "outputCount": 1},
+            # 异高清预算: 15s 16:9 native hd=0 (1 次读价)
+            {"itemId": "e1", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "零高清预算规格",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native", "hdMaxCredits": 0}, "outputCount": 1},
+            # 异高清预算缺省: 15s 16:9 native (无 hdMaxCredits，1 次读价)
+            {"itemId": "f1", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "缺省高清预算规格",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"}, "outputCount": 1},
+            # 同规格组 A 第 2 镜（应命中组 A 共享，0 次额外读价）
+            {"itemId": "a2", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "组A第2镜",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native", "hdMaxCredits": 5}, "outputCount": 1},
+            # 2 镜相同参考图：绝不复用 (2 次读价)
+            {"itemId": "img1", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "参考图第1镜",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
+                            "imageInputs": [{"role": "reference", "sha256": sha_img}]}, "outputCount": 1},
+            {"itemId": "img2", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "参考图第2镜",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
+                            "imageInputs": [{"role": "reference", "sha256": sha_img}]}, "outputCount": 1},
+            # 2 镜相同源视频 edit：绝不复用 (2 次读价)
+            {"itemId": "sv1", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "源视频编辑1",
+             "parameters": {"durationSeconds": 10, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
+                            "videoMode": "edit", "sourceVideoSha256": sha_vid}, "outputCount": 1},
+            {"itemId": "sv2", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "源视频编辑2",
+             "parameters": {"durationSeconds": 10, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native",
+                            "videoMode": "edit", "sourceVideoSha256": sha_vid}, "outputCount": 1},
+            # 2 首相同规格音乐：绝不复用 (2 次读价)
+            {"itemId": "m1", "channel": "flow_music", "modelId": "flow-lyria", "prompt": "音乐第1首",
+             "parameters": {"format": "wav", "durationSeconds": 30}, "outputCount": 1},
+            {"itemId": "m2", "channel": "flow_music", "modelId": "flow-lyria", "prompt": "音乐第2首",
+             "parameters": {"format": "wav", "durationSeconds": 30}, "outputCount": 1},
+            # 2 镜非 x1 (outputCount=2)：绝不复用 (2 次读价)
+            {"itemId": "x2a", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "双份输出1",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"}, "outputCount": 2},
+            {"itemId": "x2b", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "双份输出2",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"}, "outputCount": 2},
+        ]
+        st, _, raw = uds_request(self.socket_path, "POST", "/quotes/batch", {"items": mixed_items})
+        self.assertEqual(st, 200)
+        body = json.loads(raw)
+        self.assertEqual(len(body["quotes"]), len(mixed_items))
+        self.assertEqual([q["itemId"] for q in body["quotes"]], [i["itemId"] for i in mixed_items])
+        # 15 项中仅 a2 共享 a1，因此应执行 14 次 driver.quote，sharedHits = 1。
+        self.assertEqual(len(self.driver.quote_calls), 14)
+        self.assertEqual(body["diagnostics"]["driverCalls"], 14)
+        self.assertEqual(body["diagnostics"]["sharedHits"], 1)
+        self.assertEqual(len({q["quoteId"] for q in body["quotes"]}), len(mixed_items))
+
+        # 2) 若页面实测对 x1 请求返回非 x1（例如 output_count=2），绝不将结果共享给同规格后续项。
+        self.driver.quote_calls.clear()
+        self.driver.quote_handler = lambda req: api.UiQuoteResult(
+            channel=req.channel,
+            credits=120,
+            unit=contract.VIDEO_CREDIT_UNIT,
+            output_count=2,
+            parameters={**req.parameters, "outputCount": 2},
+            observed_balance=1000,
+            expires_at="2026-12-03T18:00:00Z",
+        )
+        two_same = [
+            {"itemId": "nx1", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "页面返回双份1",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"}, "outputCount": 1},
+            {"itemId": "nx2", "channel": "flow_video", "modelId": "omni-flash-1.2", "prompt": "页面返回双份2",
+             "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"}, "outputCount": 1},
+        ]
+        st_nx, _, raw_nx = uds_request(self.socket_path, "POST", "/quotes/batch", {"items": two_same})
+        self.assertEqual(st_nx, 200)
+        self.assertEqual(len(self.driver.quote_calls), 2, "页面实测非 x1 时不得共享复用")
+        self.assertEqual(json.loads(raw_nx)["diagnostics"]["sharedHits"], 0)
+        self.driver.quote_handler = None
+
+    def test_quote_batch_prevalidation_error_propagation_and_sanitized_error_diagnostics(self) -> None:
+        """Malformed batch payloads fail before touching driver; driver/business errors are never swallowed and never leak prompts."""
+        self.driver.quote_handler = None
+        self.driver.quote_calls.clear()
+        valid_item = {
+            "itemId": "ok-1",
+            "channel": "flow_video",
+            "modelId": "omni-flash-1.2",
+            "prompt": "合法第1镜",
+            "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+            "outputCount": 1,
+        }
+        # 1) 畸形与前置校验失败：0 次 driver.quote
+        bad_payloads: list[tuple[dict[str, Any], int, str]] = [
+            ({}, 400, "INVALID_INPUT"),
+            ({"items": []}, 400, "INVALID_INPUT"),
+            ({"items": [valid_item], "extra": 1}, 400, "INVALID_INPUT"),
+            ({"items": [{**valid_item, "itemId": "bad id!"}]}, 400, "INVALID_INPUT"),
+            ({"items": [valid_item, {**valid_item, "prompt": "重复 itemId"}]}, 400, "INVALID_INPUT"),
+            ({"items": [valid_item, {**valid_item, "itemId": "bad-2", "images": []}]}, 400, "INVALID_INPUT"),
+            ({"items": [valid_item, {**valid_item, "itemId": "bad-dur", "parameters": {**valid_item["parameters"], "durationSeconds": 12}}]}, 422, "CAPABILITY_UNAVAILABLE"),
+        ]
+        for payload, expected_status, expected_code in bad_payloads:
+            st, _, raw = uds_request(self.socket_path, "POST", "/quotes/batch", payload)
+            self.assertEqual(st, expected_status)
+            self.assertEqual(json.loads(raw)["code"], expected_code)
+        self.assertEqual(len(self.driver.quote_calls), 0, "任一项前置校验失败都不应触发网页读价")
+
+        # 2) 驱动业务错与未知异常不吞错，且 stderr 诊断绝不泄漏 prompt 或异常原文。
+        secret_prompt = "BATCH_ERR_SECRET_PROMPT_XYZ"
+        self.driver.quote_handler = lambda _req: (_ for _ in ()).throw(
+            api.UiDriverError("QUOTE_UNAVAILABLE", not_submitted=True)
+        )
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf):
+            st_u, _, raw_u = uds_request(
+                self.socket_path,
+                "POST",
+                "/quotes/batch",
+                {
+                    "items": [
+                        {**valid_item, "itemId": "e-1", "prompt": f"{secret_prompt}-1"},
+                        {**valid_item, "itemId": "e-2", "prompt": f"{secret_prompt}-2"},
+                    ]
+                },
+            )
+        self.assertEqual(st_u, 422)
+        self.assertEqual(json.loads(raw_u)["code"], "QUOTE_UNAVAILABLE")
+        self.assertIn("quote_batch status=error code=QUOTE_UNAVAILABLE", err_buf.getvalue())
+        self.assertNotIn(secret_prompt, err_buf.getvalue())
+        self.assertNotIn(secret_prompt, raw_u.decode("utf-8"))
+
+        self.driver.quote_handler = lambda _req: (_ for _ in ()).throw(
+            RuntimeError("RAW_CRASH_SECRET_TOKEN_123")
+        )
+        err_buf2 = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf2):
+            st_boom, _, raw_boom = uds_request(
+                self.socket_path,
+                "POST",
+                "/quotes/batch",
+                {
+                    "items": [
+                        {**valid_item, "itemId": "b-1", "prompt": f"{secret_prompt}-3"},
+                        {**valid_item, "itemId": "b-2", "prompt": f"{secret_prompt}-4"},
+                    ]
+                },
+            )
+        self.assertEqual(st_boom, 503)
+        self.assertEqual(json.loads(raw_boom)["code"], "BROWSER_UNAVAILABLE")
+        self.assertIn("context=handle_quote_batch", err_buf2.getvalue())
+        self.assertNotIn("RAW_CRASH_SECRET_TOKEN_123", err_buf2.getvalue())
+        self.assertNotIn(secret_prompt, err_buf2.getvalue())
+        self.driver.quote_handler = None
+
+    def test_flow_video_stage_fresh_signal_propagation_and_invalidation_gates(self) -> None:
+        """flowVideoStage propagates ONLY on fresh submit/query video submitted observations with same taskId and zero error/conflict; never persists stale stage."""
+        def staged_result(base: api.UiTaskResult, stage: Any) -> api.UiTaskResult:
+            return api.UiTaskResult(**{**base.__dict__, "flow_video_stage": stage})
+
+        def quote_video(prompt: str) -> dict[str, Any]:
+            st, _, raw = uds_request(
+                self.socket_path,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": prompt,
+                    "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native"},
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st, 200)
+            return json.loads(raw)
+
+        # 1) 新 submit 返回 generating_bound；账本绝不持久化 flowVideoStage。
+        q1 = quote_video("阶段信号测试镜1")
+        self.driver.submit_handler = lambda _req: staged_result(
+            api.UiTaskResult(state="submitted", task_id="card-stage-1", credits_quoted=20, not_submitted=False),
+            "generating_bound",
+        )
+        st_sub, _, raw_sub = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-stage-1",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "阶段信号测试镜1",
+                "parameters": q1["parameters"],
+                "outputCount": 1,
+                "quoteId": q1["quoteId"],
+                "maxCredits": 20,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_sub, 202)
+        sub_body = json.loads(raw_sub)
+        self.assertEqual(sub_body["state"], "submitted")
+        self.assertEqual(sub_body["taskId"], "card-stage-1")
+        self.assertEqual(sub_body.get("flowVideoStage"), "generating_bound")
+        self.assertNotIn("flowVideoStage", self.ledger.get("att-stage-1")["external_meta"])
+
+        # 2) 新 query 同一 taskId 切换为 download_pending -> 准确透传。
+        self.driver.query_handler = lambda _req: staged_result(
+            api.UiTaskResult(state="submitted", task_id="card-stage-1", credits_quoted=20, not_submitted=False),
+            "download_pending",
+        )
+        st_q1, _, raw_q1 = uds_request(self.socket_path, "GET", "/tasks/att-stage-1")
+        self.assertEqual(st_q1, 200)
+        self.assertEqual(json.loads(raw_q1).get("flowVideoStage"), "download_pending")
+
+        # 3) 失效边界矩阵：无信号/老驱动、异常、未知枚举、无 taskId、taskId 冲突、带错误码、queued/unknown、取消路径均不得透传或沿用旧标记。
+        invalidation_cases: list[tuple[str, Any]] = [
+            ("无信号老驱动", lambda _req: api.UiTaskResult(state="submitted", task_id="card-stage-1", not_submitted=False)),
+            ("未知枚举", lambda _req: staged_result(api.UiTaskResult(state="submitted", task_id="card-stage-1", not_submitted=False), "rendering_hd")),
+            ("空字符串", lambda _req: staged_result(api.UiTaskResult(state="submitted", task_id="card-stage-1", not_submitted=False), "")),
+            ("本次无taskId", lambda _req: staged_result(api.UiTaskResult(state="submitted", task_id=None, not_submitted=False), "generating_bound")),
+            ("有错误码", lambda _req: staged_result(api.UiTaskResult(state="submitted", task_id="card-stage-1", code="RATE_LIMITED", not_submitted=False), "generating_bound")),
+            ("非submitted_queued", lambda _req: staged_result(api.UiTaskResult(state="queued", task_id="card-stage-1", not_submitted=False), "generating_bound")),
+            ("非submitted_unknown", lambda _req: staged_result(api.UiTaskResult(state="unknown", task_id="card-stage-1", not_submitted=False), "download_pending")),
+            ("驱动抛错", lambda _req: (_ for _ in ()).throw(api.UiDriverError("RATE_LIMITED"))),
+        ]
+        for label, handler in invalidation_cases:
+            with self.subTest(case=label):
+                self.driver.query_handler = handler
+                st_inv, _, raw_inv = uds_request(self.socket_path, "GET", "/tasks/att-stage-1")
+                self.assertEqual(st_inv, 200)
+                self.assertNotIn("flowVideoStage", json.loads(raw_inv), f"{label} 不应透传或沿用 flowVideoStage")
+
+        # 4) taskId 冲突（原 card-stage-1，新观测 card-OTHER）不得透传 flowVideoStage。
+        self.driver.query_handler = lambda _req: staged_result(
+            api.UiTaskResult(state="submitted", task_id="card-OTHER", not_submitted=False),
+            "generating_bound",
+        )
+        st_conf, _, raw_conf = uds_request(self.socket_path, "GET", "/tasks/att-stage-1")
+        self.assertEqual(st_conf, 200)
+        self.assertNotIn("flowVideoStage", json.loads(raw_conf))
+
+        # 5) 取消路径即使驱动返回 submitted + generating_bound，也绝不透传 flowVideoStage。
+        self.driver.cancel_handler = lambda _req: staged_result(
+            api.UiTaskResult(state="submitted", task_id="card-OTHER", not_submitted=False),
+            "generating_bound",
+        )
+        st_can, _, raw_can = uds_request(self.socket_path, "POST", "/tasks/att-stage-1/cancel", {})
+        self.assertEqual(st_can, 200)
+        self.assertNotIn("flowVideoStage", json.loads(raw_can))
+
+        # 6) 终态 succeeded 及终态缓存重查均不得带 flowVideoStage。
+        def finish_video(req: api.UiQueryRequest) -> Any:
+            dest = req.output_dir / "done.mp4"
+            shutil.copy2(self.video_file, dest)
+            return staged_result(
+                api.UiTaskResult(state="succeeded", task_id="card-OTHER", media_path=dest, credits_quoted=20),
+                "download_pending",
+            )
+
+        self.driver.query_handler = finish_video
+        st_done, _, raw_done = uds_request(self.socket_path, "GET", "/tasks/att-stage-1")
+        self.assertEqual(st_done, 200)
+        done_body = json.loads(raw_done)
+        self.assertEqual(done_body["state"], "succeeded")
+        self.assertNotIn("flowVideoStage", done_body)
+        st_cached, _, raw_cached = uds_request(self.socket_path, "GET", "/tasks/att-stage-1")
+        self.assertEqual(st_cached, 200)
+        self.assertNotIn("flowVideoStage", json.loads(raw_cached))
+
+        # 7) 非 flow_video（flow_music）即使驱动塞了 flow_video_stage 也绝不透传。
+        st_qm, _, raw_qm = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "音乐不透传视频阶段",
+                "parameters": {"format": "wav", "durationSeconds": 30},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_qm, 200)
+        qm = json.loads(raw_qm)
+        self.driver.submit_handler = lambda _req: staged_result(
+            api.UiTaskResult(state="submitted", task_id="song-1", credits_quoted=10, not_submitted=False),
+            "generating_bound",
+        )
+        st_m, _, raw_m = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-stage-music-1",
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "音乐不透传视频阶段",
+                "parameters": qm["parameters"],
+                "outputCount": 1,
+                "quoteId": qm["quoteId"],
+                "maxCredits": 10,
+                "unit": contract.MUSIC_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_m, 202)
+        self.assertNotIn("flowVideoStage", json.loads(raw_m))
+
+        self.driver.submit_handler = None
+        self.driver.query_handler = None
+        self.driver.cancel_handler = None
+
+    def test_in_flight_balance_overlap_marks_both_sides_without_truncation_survives_restart_and_preserves_single_task(self) -> None:
+        """Same-pool active overlap marks both sides without LIMIT truncation, preserves raw observations while suppressing delta, survives restart, and never lets legacy unknown or independent Flow Music pollute other pools."""
+        def quote_video(prompt: str, *, balance: int = 1000) -> dict[str, Any]:
+            self.driver.quote_handler = lambda req: api.UiQuoteResult(
+                channel=req.channel,
+                credits=60,
+                unit=contract.VIDEO_CREDIT_UNIT,
+                output_count=1,
+                parameters={**req.parameters, "outputCount": 1},
+                observed_balance=balance,
+                expires_at="2026-12-03T18:00:00Z",
+            )
+            st, _, raw = uds_request(
+                self.socket_path,
+                "POST",
+                "/quote",
+                {
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": prompt,
+                    "parameters": {"durationSeconds": 15, "aspectRatio": "16:9", "resolution": "720p", "audioMode": "native", "hdMaxCredits": 5},
+                    "outputCount": 1,
+                },
+            )
+            self.assertEqual(st, 200)
+            return json.loads(raw)
+
+        # 0) 反例 A：模拟生产账本 2026-12-03 遗留的旧版无标记长期 flow_video unknown 单。
+        # 启动/重开绝不回写该历史单，且它不重置不重发、绝不污染后续新视频单或音乐单（不依赖年龄解锁）。
+        legacy_unknown_id = "att-legacy-2026-12-03-unknown"
+        self.ledger.create_or_get(
+            task_id=legacy_unknown_id,
+            kind="flow_video",
+            idempotency_key=f"flow-attempt:{legacy_unknown_id}",
+            request={"attemptId": legacy_unknown_id, "modelId": "omni-flash-1.2", "parameters": {}},
+            external_meta={"unit": contract.VIDEO_CREDIT_UNIT, "creditsQuoted": 24, "observedBalanceBefore": 25050},
+        )
+        self.ledger.update(legacy_unknown_id, status="unknown", external_id="tile-legacy-20261203")
+        with sqlite3.connect(self.state_dir / "tasks.db") as conn:
+            conn.execute(
+                "UPDATE external_tasks SET created_at = ?, updated_at = ? WHERE task_id = ?",
+                ("2026-12-03T08:00:00Z", "2026-12-03T08:05:00Z", legacy_unknown_id),
+            )
+            conn.commit()
+            legacy_snapshot_before = conn.execute(
+                "SELECT status, external_meta_json, updated_at FROM external_tasks WHERE task_id = ?",
+                (legacy_unknown_id,),
+            ).fetchone()
+
+        # 构造新服务实例模拟重启：不得回写历史 unknown 单。
+        api.FlowBrowserApiService(
+            ledger=TaskLedger(self.state_dir / "tasks.db"),
+            driver=FakeUiDriver(self.video_file, self.wav_file),
+            media_root=self.media_root,
+        )
+        with sqlite3.connect(self.state_dir / "tasks.db") as conn:
+            legacy_snapshot_after_boot = conn.execute(
+                "SELECT status, external_meta_json, updated_at FROM external_tasks WHERE task_id = ?",
+                (legacy_unknown_id,),
+            ).fetchone()
+        self.assertEqual(legacy_snapshot_after_boot, legacy_snapshot_before, "启动时不得回写无关历史 unknown 单")
+
+        # 1) 非重叠单笔基线（存在旧版长期 unknown 时仍不受污染）：完整保留余额快照、余额差与独立报价。
+        q_solo = quote_video("非重叠单笔1", balance=1000)
+        def solo_submit(req: api.UiSubmitRequest) -> api.UiTaskResult:
+            dest = req.output_dir / "solo.mp4"
+            shutil.copy2(self.video_file, dest)
+            return api.UiTaskResult(
+                state="succeeded",
+                task_id="card-solo-1",
+                credits_quoted=60,
+                observed_balance_before=1000,
+                download_balance_before=940,
+                observed_balance_after=935,
+                download_option="1080p_credits",
+                media_path=dest,
+            )
+
+        self.driver.submit_handler = solo_submit
+        st_solo, _, raw_solo = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-solo-before",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "非重叠单笔1",
+                "parameters": q_solo["parameters"],
+                "outputCount": 1,
+                "quoteId": q_solo["quoteId"],
+                "maxCredits": 60,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_solo, 200)
+        solo_body = json.loads(raw_solo)
+        self.assertNotIn("balanceOverlap", solo_body, "旧版长期 unknown 绝不能污染新单")
+        self.assertEqual(solo_body["creditsQuoted"], 60)
+        self.assertEqual(solo_body["observedBalanceBefore"], 1000)
+        self.assertEqual(solo_body["downloadBalanceBefore"], 940)
+        self.assertEqual(solo_body["observedBalanceAfter"], 935)
+        self.assertEqual(solo_body["observedBalanceDelta"], -65)
+        self.assertEqual(solo_body["downloadOption"], "1080p_credits")
+
+        # 2) 反例 B：独立 Flow Music 与在途 Flow Video 并行 -> 不同积分池互不污染！
+        q_a = quote_video("交叠前一单A", balance=2000)
+        self.driver.submit_handler = lambda _req: api.UiTaskResult(
+            state="submitted",
+            task_id="card-ov-a",
+            credits_quoted=60,
+            observed_balance_before=2000,
+            observed_balance_delta=-60,
+            not_submitted=False,
+            flow_video_stage="generating_bound",
+        )
+        st_a, _, raw_a = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-ov-a",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "交叠前一单A",
+                "parameters": q_a["parameters"],
+                "outputCount": 1,
+                "quoteId": q_a["quoteId"],
+                "maxCredits": 60,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_a, 202)
+        a_sub = json.loads(raw_a)
+        self.assertNotIn("balanceOverlap", a_sub)
+        self.assertEqual(a_sub.get("flowVideoStage"), "generating_bound")
+
+        # 在 flow_video 镜 A 在途（submitted）期间提交并完成一首 flow_music：独立余额池，双方都不得打标 balanceOverlap！
+        self.driver.quote_handler = None
+        st_qm, _, raw_qm = uds_request(
+            self.socket_path,
+            "POST",
+            "/quote",
+            {
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "并行独立音乐",
+                "parameters": {"format": "wav", "durationSeconds": 30},
+                "outputCount": 1,
+            },
+        )
+        self.assertEqual(st_qm, 200)
+        qm = json.loads(raw_qm)
+        self.driver.submit_handler = lambda req: api.UiTaskResult(
+            state="succeeded",
+            task_id="song-parallel-1",
+            credits_quoted=10,
+            observed_balance_before=600,
+            observed_balance_after=590,
+            media_path=shutil.copy2(self.wav_file, req.output_dir / "parallel.wav"),
+        )
+        st_m, _, raw_m = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-music-parallel",
+                "channel": "flow_music",
+                "modelId": "flow-lyria",
+                "prompt": "并行独立音乐",
+                "parameters": qm["parameters"],
+                "outputCount": 1,
+                "quoteId": qm["quoteId"],
+                "maxCredits": 10,
+                "unit": contract.MUSIC_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_m, 200)
+        m_body = json.loads(raw_m)
+        self.assertNotIn("balanceOverlap", m_body, "独立 Flow Music 不得被在途 Flow Video 污染")
+        self.assertEqual(m_body["observedBalanceBefore"], 600)
+        self.assertEqual(m_body["observedBalanceAfter"], 590)
+        self.assertEqual(m_body["observedBalanceDelta"], -10)
+        self.assertNotIn("balanceOverlap", self.ledger.get("att-ov-a")["external_meta"], "独立 Music 并行不得反标 Video 交叠")
+
+        # 3) 超出 LIMIT 20 截断检验 + 同池真实交叠中转 unknown 并崩溃重开：
+        # 写入 25 条更新的终态记录，确保若错误使用 list_tasks(limit=20) 会漏掉 att-ov-a！
+        for idx in range(25):
+            tid = f"att-filler-term-{idx:02d}"
+            self.ledger.create_or_get(
+                task_id=tid,
+                kind="flow_video",
+                idempotency_key=f"flow-attempt:{tid}",
+                request={"attemptId": tid, "modelId": "omni-flash-1.2", "parameters": {}},
+                external_meta={"unit": contract.VIDEO_CREDIT_UNIT, "creditsQuoted": 60},
+            )
+            self.ledger.update(tid, status="succeeded", external_id=f"tile-filler-{idx:02d}")
+
+        # 同池提交镜 B 并在 driver.submit 点击中途崩溃转 unknown：
+        # 提交前同事务必须已给镜 A（前一单）和镜 B（新单）双方落盘标记 balanceOverlap=True，清除旧差但保留原始观测！
+        q_b = quote_video("交叠后一单B", balance=1940)
+        self.driver.submit_handler = lambda _req: (_ for _ in ()).throw(RuntimeError("simulated crash during submit"))
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            st_b, _, raw_b = uds_request(
+                self.socket_path,
+                "POST",
+                "/tasks",
+                {
+                    "attemptId": "att-ov-b",
+                    "channel": "flow_video",
+                    "modelId": "omni-flash-1.2",
+                    "prompt": "交叠后一单B",
+                    "parameters": q_b["parameters"],
+                    "outputCount": 1,
+                    "quoteId": q_b["quoteId"],
+                    "maxCredits": 60,
+                    "unit": contract.VIDEO_CREDIT_UNIT,
+                },
+            )
+        self.assertEqual(st_b, 202)
+        b_crash_body = json.loads(raw_b)
+        self.assertEqual(b_crash_body["state"], "unknown")
+        self.assertIs(b_crash_body.get("balanceOverlap"), True)
+        self.assertEqual(b_crash_body["observedBalanceBefore"], 1940, "不删原始观测快照")
+        self.assertNotIn("observedBalanceDelta", b_crash_body)
+        self.assertNotIn("creditsSpent", b_crash_body)
+
+        # 交错期间镜 A 也转 unknown 后再模拟容器重启：双方必须保留 balanceOverlap=True，且历史 unknown 单仍纹丝未动！
+        self.driver.query_handler = lambda _req: api.UiTaskResult(state="unknown", task_id="card-ov-a", code="MEDIA_UNAVAILABLE")
+        st_a_unk, _, raw_a_unk = uds_request(self.socket_path, "GET", "/tasks/att-ov-a")
+        self.assertEqual(st_a_unk, 200)
+        a_unk_body = json.loads(raw_a_unk)
+        self.assertEqual(a_unk_body["state"], "unknown")
+        self.assertIs(a_unk_body.get("balanceOverlap"), True)
+        self.assertNotIn("observedBalanceDelta", a_unk_body)
+
+        restarted_driver = FakeUiDriver(self.video_file, self.wav_file)
+        def finish_overlapped(req: api.UiQueryRequest) -> api.UiTaskResult:
+            dest = req.output_dir / f"{req.attempt_id}.mp4"
+            shutil.copy2(self.video_file, dest)
+            return api.UiTaskResult(
+                state="succeeded",
+                task_id=req.task_id or f"card-{req.attempt_id}",
+                credits_quoted=60,
+                credits_spent=125,
+                observed_balance_before=2000,
+                download_balance_before=1880,
+                observed_balance_after=1875,
+                observed_balance_delta=-125,
+                download_option="1080p_credits",
+                media_path=dest,
+            )
+
+        restarted_driver.query_handler = finish_overlapped
+        restarted_service = api.FlowBrowserApiService(
+            ledger=TaskLedger(self.state_dir / "tasks.db"),
+            driver=restarted_driver,
+            media_root=self.media_root,
+            clock=lambda: "2026-12-03T17:55:00Z",
+        )
+        for aid in ("att-ov-a", "att-ov-b"):
+            st_done, done_body = restarted_service.handle_get_task(aid)
+            self.assertEqual(st_done, 200)
+            self.assertEqual(done_body["state"], "succeeded")
+            self.assertIs(done_body.get("balanceOverlap"), True, f"{aid} 重启后必须保持交叠隔离标记")
+            self.assertEqual(done_body["creditsQuoted"], 60, f"{aid} 必须保留真实独立报价")
+            self.assertEqual(done_body["downloadOption"], "1080p_credits")
+            self.assertEqual(done_body["observedBalanceBefore"], 2000, f"{aid} 保留真实原始观测 before")
+            self.assertEqual(done_body["downloadBalanceBefore"], 1880, f"{aid} 保留真实原始观测 downloadBefore")
+            self.assertEqual(done_body["observedBalanceAfter"], 1875, f"{aid} 保留真实原始观测 after")
+            self.assertNotIn("observedBalanceDelta", done_body, f"{aid} 禁止输出被污染的单笔余额差")
+            self.assertNotIn("creditsSpent", done_body, f"{aid} 禁止输出推算花费")
+
+        # 确认 2026-12-03 历史 unknown 单全程未被重置、重发或回写。
+        with sqlite3.connect(self.state_dir / "tasks.db") as conn:
+            legacy_snapshot_final = conn.execute(
+                "SELECT status, external_meta_json, updated_at FROM external_tasks WHERE task_id = ?",
+                (legacy_unknown_id,),
+            ).fetchone()
+        self.assertEqual(legacy_snapshot_final, legacy_snapshot_before)
+
+        # 4) 交叠任务全部结清后，即使 2026-12-03 历史 unknown 仍在库中，下一笔非重叠单笔 C 恢复正常余额差观测。
+        q_after = quote_video("交叠结束后单笔C", balance=1875)
+        self.driver.submit_handler = lambda req: api.UiTaskResult(
+            state="succeeded",
+            task_id="card-solo-after",
+            credits_quoted=60,
+            observed_balance_before=1875,
+            observed_balance_after=1815,
+            media_path=shutil.copy2(self.video_file, req.output_dir / "after.mp4"),
+        )
+        st_after, _, raw_after = uds_request(
+            self.socket_path,
+            "POST",
+            "/tasks",
+            {
+                "attemptId": "att-solo-after",
+                "channel": "flow_video",
+                "modelId": "omni-flash-1.2",
+                "prompt": "交叠结束后单笔C",
+                "parameters": q_after["parameters"],
+                "outputCount": 1,
+                "quoteId": q_after["quoteId"],
+                "maxCredits": 60,
+                "unit": contract.VIDEO_CREDIT_UNIT,
+            },
+        )
+        self.assertEqual(st_after, 200)
+        after_body = json.loads(raw_after)
+        self.assertNotIn("balanceOverlap", after_body)
+        self.assertEqual(after_body["observedBalanceBefore"], 1875)
+        self.assertEqual(after_body["observedBalanceAfter"], 1815)
+        self.assertEqual(after_body["observedBalanceDelta"], -60)
+
+        self.driver.quote_handler = None
+        self.driver.submit_handler = None
+        self.driver.query_handler = None
+
 
 if __name__ == "__main__":
     unittest.main()
