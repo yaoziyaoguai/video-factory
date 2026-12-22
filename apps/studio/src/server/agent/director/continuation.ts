@@ -28,8 +28,20 @@ import {
   type RequestRow,
 } from "../conversation-store.js";
 import { AgentToolError } from "../errors.js";
-import { parseFinishingQcReceipt, type FinishingQcReceipt } from "../finishing-qc.js";
-import { attemptOutput, attemptsFor, operationsFor, snapshotFor, type RunRow } from "../production-store.js";
+import {
+  formatFfmpegMemoryGuardResubmitBlockedMessage,
+  type FfmpegMemoryGuardReceipt,
+} from "../ffmpeg-memory-guard.js";
+import { isUnverifiedRecoveryQcReceipt, parseFinishingQcReceipt, type FinishingQcReceipt } from "../finishing-qc.js";
+import {
+  attemptOutput,
+  attemptsFor,
+  findRunFfmpegMemoryGuardReceipt,
+  iterateFfmpegMemoryGuardRunsForWork,
+  operationsFor,
+  snapshotFor,
+  type RunRow,
+} from "../production-store.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "../util.js";
 import { effectiveRequestedDurationSeconds, readInstructionFacts, type InstructionFacts } from "../instruction-facts.js";
 import { resolveRealUserLipAuthorization } from "../lip-contract.js";
@@ -42,6 +54,7 @@ import {
   type DeliveryQcReport,
 } from "../qc/delivery-qc.js";
 import type { TimeRangeMs } from "./review-intent.js";
+import { resolveContinuationCutConstraintTexts } from "./turn-work-scope.js";
 
 // 明确全权委托完整成片的持久主动接续状态机。
 // 原则：
@@ -253,16 +266,23 @@ export interface ContinuationQcFrameAuth {
 /** 供 executor / pi-tools 核验交付前 QC 阶段是否有权抽取真实视频帧或读取转写（严格基于真实源用户消息，fail-closed）。 */
 export function resolveContinuationQcFrameAuth(
   db: AgentDatabase,
-  cont: Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id" | "source_message_id">,
+  cont: Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id" | "source_message_id">
+    & Partial<Pick<ContinuationRow, "source_request_id" | "source_message_seq">>,
 ): ContinuationQcFrameAuth {
   const source = readSourceMessageFacts(db, cont);
-  const text = source?.sourceMessage.text ?? "";
+  const cutResolution = source ? resolveContinuationCutConstraintTexts(db, cont) : { status: "invalid_source" as const };
+  if (cutResolution.status === "corrupt") {
+    throw new AgentToolError("TARGET_SCOPE_MISMATCH", "同轮源请求或作品归属记录冲突或损坏，无法核实交付质检切点边界。");
+  }
+  const sourceValid = Boolean(source && cutResolution.status === "ok");
+  const text = sourceValid ? source!.sourceMessage.text : "";
   const constraints = resolveDeliveryQcConstraints(
     db,
     { ownerId: cont.owner_id, conversationId: cont.conversation_id, workId: cont.work_id },
     text,
+    cutResolution.status === "ok" ? { cutConstraintTexts: cutResolution.texts } : undefined,
   );
-  if (!source?.facts?.delegated) {
+  if (!sourceValid || !source?.facts?.delegated) {
     return {
       visualAllowed: false,
       transcriptAllowed: false,
@@ -1182,6 +1202,7 @@ export function mapContinuationToAutoEditDetail(
     reason === "run_failed"
     || reason === "run_has_unknown_attempt"
     || reason === "missing_model_binding"
+    || reason === "ffmpeg_memory_guard"
   ) {
     return { autoEdit: "failed" };
   }
@@ -1276,25 +1297,43 @@ function cancelContinuationRowAndNotify(
   now: string,
   row: Pick<ContinuationRow, "id" | "owner_id" | "proposal_id" | "state" | "delivery_run_id" | "cancel_reason" | "continuation_request_id"> & Partial<Pick<ContinuationRow, "delegation_json" | "run_id">>,
   reason: string,
+  overrideDelegationJson?: string,
 ): void {
   const prev = mapContinuationToAutoEditDetail(row);
+  const stopQc = (raw: string | undefined): string | undefined => {
+    if (!raw) return undefined;
+    const del = parseDelegationPayload(raw);
+    if (!del?.deliveryQc) return raw;
+    return canonicalJson({
+      ...del,
+      deliveryQc: {
+        ...del.deliveryQc,
+        active: false,
+        phase: "done" as const,
+        status: reason === "ffmpeg_memory_guard" ? ("stopped_no_progress" as const) : ("stopped_by_user" as const),
+        stopReason: reason,
+      },
+    });
+  };
   if (isLocalQcContinuationId(row.id)) {
     const rootRunId = (row.delegation_json ? parseDelegationPayload(row.delegation_json)?.localQcRootRunId : undefined) ?? row.run_id;
     const full = rootRunId ? readLocalQcContinuationForRoot(db, rootRunId) : undefined;
     if (full) {
-      const del = JSON.parse(full.delegation_json) as ContinuationDelegationPayload;
-      if (del.deliveryQc) {
-        del.deliveryQc = { ...del.deliveryQc, active: false, phase: "done", status: "stopped_by_user", stopReason: reason };
-      }
       updateStoredContinuation(db, now, full, {
         state: "cancelled",
         cancel_reason: reason,
-        delegation_json: canonicalJson(del),
+        delegation_json: overrideDelegationJson ?? stopQc(full.delegation_json) ?? full.delegation_json,
       });
     }
   } else {
-    stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=?")
-      .run(reason, now, row.id);
+    const nextDel = overrideDelegationJson ?? (reason === "ffmpeg_memory_guard" ? stopQc(row.delegation_json) : undefined);
+    if (nextDel !== undefined) {
+      stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, delegation_json=?, updated_at=? WHERE id=?")
+        .run(reason, nextDel, now, row.id);
+    } else {
+      stmt(db, "UPDATE director_continuations SET state='cancelled', cancel_reason=?, updated_at=? WHERE id=?")
+        .run(reason, now, row.id);
+    }
     const next = mapContinuationToAutoEditDetail({
       state: "cancelled",
       delivery_run_id: row.delivery_run_id,
@@ -1331,6 +1370,185 @@ export function cancelContinuationForRun(db: AgentDatabase, now: string, runId: 
   return true;
 }
 
+export interface RootUserDelegation {
+  sourceRequestId: string;
+  sourceMessageId: string;
+}
+
+type RequestDelegationResolution =
+  | { kind: "resolved"; delegation: RootUserDelegation }
+  | { kind: "unresolved_continuation" }
+  | { kind: "none" };
+
+function delegationOf(cont: Pick<ContinuationRow, "source_request_id" | "source_message_id">): RootUserDelegation {
+  return { sourceRequestId: cont.source_request_id, sourceMessageId: cont.source_message_id };
+}
+
+function listActiveContinuationsForScope(
+  db: AgentDatabase,
+  ownerId: string,
+  conversationId: string,
+  workId?: string,
+): ContinuationRow[] {
+  const active = (workId
+    ? stmt(db, `SELECT * FROM director_continuations WHERE conversation_id = ? AND owner_id = ? AND work_id = ? AND state IN ('armed_on_proposal', 'waiting_for_run', 'enqueued', 'running')`)
+        .all(conversationId, ownerId, workId)
+    : stmt(db, `SELECT * FROM director_continuations WHERE conversation_id = ? AND owner_id = ? AND state IN ('armed_on_proposal', 'waiting_for_run', 'enqueued', 'running')`)
+        .all(conversationId, ownerId)) as ContinuationRow[];
+  const localReqs = stmt(db, `
+    SELECT id FROM requests
+    WHERE conversation_id = ? AND owner_id = ? AND state IN ('queued', 'running') AND command_id LIKE 'qc_cont:%'
+  `).pluck().all(conversationId, ownerId) as string[];
+  for (const reqId of localReqs) {
+    const localCont = findLocalQcContinuationByRequestId(db, reqId);
+    if (
+      localCont
+      && (!workId || localCont.work_id === workId)
+      && (localCont.state === "enqueued" || localCont.state === "running" || localCont.state === "waiting_for_run")
+    ) {
+      active.push(localCont);
+    }
+  }
+  return active;
+}
+
+function resolveRequestDelegation(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  request: { requestId: string; messageId?: string | null },
+  visited: Set<string>,
+): RequestDelegationResolution {
+  if (!request.requestId) return { kind: "none" };
+  if (visited.has(`req:${request.requestId}`)) return { kind: "unresolved_continuation" };
+  visited.add(`req:${request.requestId}`);
+
+  const activeCont = getContinuationForRequest(db, request.requestId);
+  if (activeCont && activeCont.owner_id === scope.ownerId && activeCont.conversation_id === scope.conversationId) {
+    return { kind: "resolved", delegation: delegationOf(activeCont) };
+  }
+
+  const req = getRequestRow(db, scope.ownerId, request.requestId);
+  if (req && req.conversation_id === scope.conversationId) {
+    if (req.command_id.startsWith("cont:") || req.command_id.startsWith("cont-qc:")) {
+      const contId = req.command_id.startsWith("cont:") ? req.command_id.slice(5) : (req.command_id.split(":")[1] ?? "");
+      const row = contId && hasContinuationTable(db)
+        ? (stmt(db, "SELECT source_request_id, source_message_id FROM director_continuations WHERE id = ? AND owner_id = ? AND conversation_id = ? LIMIT 1")
+            .get(contId, scope.ownerId, scope.conversationId) as Pick<ContinuationRow, "source_request_id" | "source_message_id"> | undefined)
+        : undefined;
+      return row ? { kind: "resolved", delegation: delegationOf(row) } : { kind: "unresolved_continuation" };
+    }
+    if (req.command_id.startsWith(LOCAL_QC_CMD_PREFIX)) {
+      const rootRunId = req.command_id.split(":")[1];
+      const rootRun = rootRunId
+        ? (stmt(db, "SELECT * FROM production_runs WHERE id = ? AND owner_id = ? AND conversation_id = ? LIMIT 1")
+            .get(rootRunId, scope.ownerId, scope.conversationId) as RunRow | undefined)
+        : undefined;
+      const origin = rootRun ? resolveRootUserDelegationForRun(db, rootRun, visited) : null;
+      return origin ? { kind: "resolved", delegation: origin } : { kind: "unresolved_continuation" };
+    }
+  }
+
+  const messageId = request.messageId ?? req?.message_id ?? null;
+  return messageId
+    ? { kind: "resolved", delegation: { sourceRequestId: request.requestId, sourceMessageId: messageId } }
+    : { kind: "none" };
+}
+
+/** 解析当前请求对应的真实源用户委托；续剪/QC 请求仅回溯真实原委托并做环检，解析失败绝不回退自身。 */
+export function resolveRootUserDelegationForRequest(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  request: { requestId: string; messageId?: string | null },
+  visited = new Set<string>(),
+): RootUserDelegation | null {
+  const res = resolveRequestDelegation(db, scope, request, visited);
+  return res.kind === "resolved" ? res.delegation : null;
+}
+
+/** 复用快照 requestSource 与既有接续绑定解析运行所属真实源用户委托（不沿 remix_of_run_id 跨新轮继承旧委托）。 */
+export function resolveRootUserDelegationForRun(
+  db: AgentDatabase,
+  run: Pick<RunRow, "id" | "owner_id" | "conversation_id" | "work_id" | "snapshot_id" | "proposal_id" | "source_request_id">,
+  visited = new Set<string>(),
+): RootUserDelegation | null {
+  if (visited.has(`run:${run.id}`)) return null;
+  visited.add(`run:${run.id}`);
+
+  if (run.proposal_id !== null) {
+    const cont = hasContinuationTable(db) ? (getContinuationForRun(db, run.id) ?? getContinuationForProposal(db, run.proposal_id)) : undefined;
+    if (cont && cont.owner_id === run.owner_id && cont.conversation_id === run.conversation_id) return delegationOf(cont);
+    const inv = stmt(db, "SELECT request_id FROM tool_invocations WHERE owner_id = ? AND proposal_id = ? AND state = 'committed' ORDER BY created_at ASC LIMIT 1")
+      .get(run.owner_id, run.proposal_id) as { request_id: string } | undefined;
+    return inv ? resolveRootUserDelegationForRequest(db, { ownerId: run.owner_id, conversationId: run.conversation_id }, { requestId: inv.request_id }, visited) : null;
+  }
+
+  let reqSource: { requestId?: string; messageId?: string } | undefined;
+  try {
+    const snap = snapshotFor(db, run as RunRow);
+    if (snap.kind === "local") reqSource = snap.spec.requestSource;
+  } catch { /* 忽略异常快照，回退 source_request_id */ }
+  const reqId = reqSource?.requestId || run.source_request_id;
+  if (reqId) {
+    const resolved = resolveRootUserDelegationForRequest(
+      db,
+      { ownerId: run.owner_id, conversationId: run.conversation_id },
+      { requestId: reqId, messageId: reqSource?.messageId ?? null },
+      visited,
+    );
+    if (resolved) return resolved;
+  }
+  const byDelivery = hasContinuationTable(db)
+    ? (stmt(db, "SELECT source_request_id, source_message_id FROM director_continuations WHERE delivery_run_id = ? AND owner_id = ? AND conversation_id = ? LIMIT 1")
+        .get(run.id, run.owner_id, run.conversation_id) as Pick<ContinuationRow, "source_request_id" | "source_message_id"> | undefined)
+    : undefined;
+  return byDelivery ? delegationOf(byDelivery) : null;
+}
+
+/** 流式逐行核对同作品 + 同一源用户委托是否已发生 Linux 本地 ffmpeg 内存熔断（无 LIMIT 截断、无 LIKE 证据；断链续剪保守阻断）。 */
+export function findSameDelegationFfmpegMemoryGuardTrip(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string; workId: string },
+  request: { requestId: string; messageId?: string | null },
+): { run: RunRow; receipt: FfmpegMemoryGuardReceipt; delegation: RootUserDelegation | null } | null {
+  const resolved = resolveRequestDelegation(db, scope, request, new Set<string>());
+  if (resolved.kind === "none") return null;
+  for (const { run, receipt } of iterateFfmpegMemoryGuardRunsForWork(db, scope)) {
+    if (resolved.kind === "unresolved_continuation") return { run, receipt, delegation: null };
+    const origin = resolveRootUserDelegationForRun(db, run);
+    if (origin && origin.sourceRequestId === resolved.delegation.sourceRequestId && origin.sourceMessageId === resolved.delegation.sourceMessageId) {
+      return { run, receipt, delegation: resolved.delegation };
+    }
+  }
+  return null;
+}
+
+function hasContinuationMemoryGuardTrip(
+  db: AgentDatabase,
+  cont: Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id" | "source_request_id" | "source_message_id">,
+): boolean {
+  return Boolean(findSameDelegationFfmpegMemoryGuardTrip(
+    db,
+    { ownerId: cont.owner_id, conversationId: cont.conversation_id, workId: cont.work_id },
+    { requestId: cont.source_request_id, messageId: cont.source_message_id },
+  ));
+}
+
+/** 某运行因 Linux 本地 ffmpeg 内存熔断终结时，复用既有取消步骤中止同作品同源委托下仍活跃的自动续剪/QC。 */
+export function cancelContinuationsOnFfmpegMemoryGuard(db: AgentDatabase, now: string, run: RunRow): number {
+  if (!hasContinuationTable(db) || run.state !== "failed" || !findRunFfmpegMemoryGuardReceipt(db, run.id)) return 0;
+  const origin = resolveRootUserDelegationForRun(db, run);
+  let cancelled = 0;
+  for (const row of listActiveContinuationsForScope(db, run.owner_id, run.conversation_id, run.work_id)) {
+    const matched = row.run_id === run.id
+      || row.delivery_run_id === run.id
+      || (origin !== null && row.source_request_id === origin.sourceRequestId && row.source_message_id === origin.sourceMessageId);
+    if (!matched) continue;
+    cancelContinuationRowAndNotify(db, now, row, "ffmpeg_memory_guard");
+    cancelled += 1;
+  }
+  return cancelled;
+}
+
 /**
  * 新用户消息落库时（conversation-store.insertMessage 同事务内）调用：
  * 与绑定/排队/启动/执行前/重启回查共用同一份消息事实与 classifyUserMessageForContinuation 判定。
@@ -1344,24 +1562,7 @@ export function handleUserMessageForContinuations(
   } & ContinuationUserMessageFact,
 ): void {
   if (!hasContinuationTable(db)) return;
-  const active = stmt(db, `
-    SELECT * FROM director_continuations
-    WHERE conversation_id = ? AND owner_id = ?
-      AND state IN ('armed_on_proposal', 'waiting_for_run', 'enqueued', 'running')
-  `).all(input.conversationId, input.ownerId) as ContinuationRow[];
-
-  // 同步核查在途的纯本地交付 QC 排队/执行请求
-  const localReqs = stmt(db, `
-    SELECT id FROM requests
-    WHERE conversation_id = ? AND owner_id = ? AND state IN ('queued', 'running')
-      AND command_id LIKE 'qc_cont:%'
-  `).pluck().all(input.conversationId, input.ownerId) as string[];
-  for (const reqId of localReqs) {
-    const localCont = findLocalQcContinuationByRequestId(db, reqId);
-    if (localCont && (localCont.state === "enqueued" || localCont.state === "running" || localCont.state === "waiting_for_run")) {
-      active.push(localCont);
-    }
-  }
+  const active = listActiveContinuationsForScope(db, input.ownerId, input.conversationId);
   if (active.length === 0) return;
 
   for (const cont of active) {
@@ -1472,6 +1673,10 @@ export function enqueueContinuationOnRunTerminal(
   if (!hasContinuationTable(db)) return null;
   if (run.state === "cancelled") {
     cancelContinuationForRun(db, now, run.id, "run_cancelled");
+    return null;
+  }
+  if (run.state === "failed" && findRunFfmpegMemoryGuardReceipt(db, run.id)) {
+    cancelContinuationForRun(db, now, run.id, "ffmpeg_memory_guard");
     return null;
   }
   if (run.state !== "succeeded" && run.state !== "failed") {
@@ -1687,6 +1892,10 @@ export function resolveQueuedContinuationForClaim(
     cancelContinuationRowAndNotify(db, now, cont, evaluation.reason);
     return "cancelled";
   }
+  if (hasContinuationMemoryGuardTrip(db, cont)) {
+    cancelContinuationRowAndNotify(db, now, cont, "ffmpeg_memory_guard");
+    return "cancelled";
+  }
   if (evaluation.effect === "defer") {
     return "defer";
   }
@@ -1801,6 +2010,10 @@ export function reconcileDirectorContinuations(db: AgentDatabase, clock: AgentCl
         cancelContinuationRowAndNotify(db, now, cont, evaluation.reason);
         continue;
       }
+      if (hasContinuationMemoryGuardTrip(db, cont)) {
+        cancelContinuationRowAndNotify(db, now, cont, "ffmpeg_memory_guard");
+        continue;
+      }
       // 即便存在 defer，也唤醒队列：claimNextRequest 会把该接续顺延到待执行普通用户请求之后，绝不死锁。
       toKick.add(cont.conversation_id);
     }
@@ -1815,6 +2028,10 @@ export function reconcileDirectorContinuations(db: AgentDatabase, clock: AgentCl
       const evaluation = evaluateLaterUserMessages(db, cont);
       if (evaluation.effect === "cancel") {
         cancelContinuationRowAndNotify(db, now, cont, evaluation.reason);
+        continue;
+      }
+      if (hasContinuationMemoryGuardTrip(db, cont)) {
+        cancelContinuationRowAndNotify(db, now, cont, "ffmpeg_memory_guard");
         continue;
       }
       toKick.add(cont.conversation_id);
@@ -1858,6 +2075,10 @@ export function startContinuationTurn(db: AgentDatabase, now: string, requestId:
   const evaluation = evaluateLaterUserMessages(db, row, contSeq !== undefined ? { ignoreQueuedAfterSeq: contSeq } : undefined);
   if (evaluation.effect === "cancel") {
     cancelContinuationRowAndNotify(db, now, row, evaluation.reason);
+    return null;
+  }
+  if (hasContinuationMemoryGuardTrip(db, row)) {
+    cancelContinuationRowAndNotify(db, now, row, "ffmpeg_memory_guard");
     return null;
   }
   if (evaluation.effect === "defer") {
@@ -1925,9 +2146,13 @@ export function finishContinuationTurn(
         constraintErrorReason = "constraint_verification_failed";
       }
     }
+    const curAttemptId = curRunId ? getSucceededRenderAttemptId(db, curRunId) : null;
+    const curReceipt = curAttemptId ? parseFinishingQcReceipt(attemptOutput(db, curAttemptId)?.detail) : null;
+    const curUnverifiedRecovery = isUnverifiedRecoveryQcReceipt(curReceipt);
     if (
       outcome === "completed"
       && nextState === "completed"
+      && !curUnverifiedRecovery
       && frameAuth?.visualAllowed
       && frameEval
       && !frameEval.verified
@@ -1937,11 +2162,12 @@ export function finishContinuationTurn(
     }
     const nextStatus: ContinuationDeliveryQcState["status"] = outcome === "stopped"
       ? "stopped_by_user"
-      : frameEval?.verified
+      : (!curUnverifiedRecovery && frameEval?.verified)
         ? "verified_with_frames"
         : "delivered_with_disclosures";
     const resolvedStopReason = cancelReason
       ?? constraintErrorReason
+      ?? (curUnverifiedRecovery ? "recovery_evidence_unverified" : undefined)
       ?? (frameEval && !frameEval.verified ? frameEval.reason : undefined);
     const nextQc: ContinuationDeliveryQcState = {
       ...del.deliveryQc,
@@ -2146,7 +2372,12 @@ export function requireLiveContinuation(
   const row = getContinuationForRequest(db, requestId);
   if (!row) return null;
   if (row.state !== "running") {
-    throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续已被取消或已结束，不能继续执行。");
+    throw new AgentToolError(
+      "AUTHORIZATION_REQUIRED",
+      row.cancel_reason === "ffmpeg_memory_guard"
+        ? formatFfmpegMemoryGuardResubmitBlockedMessage()
+        : "自动接续已被取消或已结束，不能继续执行。",
+    );
   }
   const contSeq = continuationRequestQueueSeq(db, row);
   const evaluation = evaluateLaterUserMessages(db, row, contSeq !== undefined ? { ignoreQueuedAfterSeq: contSeq } : undefined);
@@ -2157,7 +2388,7 @@ export function requireLiveContinuation(
   return row;
 }
 
-function resolveContinuationAllowSet(
+export function resolveContinuationAllowSet(
   db: AgentDatabase,
   cont: Pick<ContinuationRow, "run_id" | "delivery_run_id" | "delegation_json">,
   includeDeliveryRun: boolean,
@@ -2637,6 +2868,9 @@ export function assertContinuationToolAllowed(
       if (deliveryQc?.pendingPatchRunId) {
         throw new AgentToolError("RUN_BUSY", "本轮交付前复查已提交过一次局部修复渲染，请等待新版本渲染并完成复校后再决定下一步。");
       }
+      if (hasContinuationMemoryGuardTrip(db, cont)) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", formatFfmpegMemoryGuardResubmitBlockedMessage());
+      }
       return cont;
     }
     if (action !== "direct") {
@@ -2650,6 +2884,9 @@ export function assertContinuationToolAllowed(
     if (!options?.workId || options.workId !== cont.work_id) {
       throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续严格绑定原作品，不能跨作品操作。");
     }
+    if (hasContinuationMemoryGuardTrip(db, cont)) {
+      throw new AgentToolError("AUTHORIZATION_REQUIRED", formatFfmpegMemoryGuardResubmitBlockedMessage());
+    }
     return cont;
   }
 
@@ -2657,6 +2894,9 @@ export function assertContinuationToolAllowed(
   // 普通续剪不允许覆盖或继承既有运行且仅允许一次提交；交付前 QC 阶段允许基于当前交付运行续版（保留历史版本）且每轮至多 1 次局改。
   if (!options?.workId || options.workId !== cont.work_id) {
     throw new AgentToolError("TARGET_SCOPE_MISMATCH", "自动接续严格绑定原作品，不能跨作品操作。");
+  }
+  if (hasContinuationMemoryGuardTrip(db, cont)) {
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", formatFfmpegMemoryGuardResubmitBlockedMessage());
   }
   if (options.renderPurpose !== "draft") {
     throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续仅允许生成本地剪辑草稿（purpose=\"draft\"），不能绕过正式审阅认可。");
@@ -3046,10 +3286,20 @@ export function findDeliveryQcContinuationForRun(
   if (!source?.facts?.delegated) return null;
   const explicitMsgWork = explicitWorkIdFromMessageRow(source.sourceMessage);
   if (explicitMsgWork !== null && explicitMsgWork !== rootRun.work_id) return null;
+  const cutResolution = resolveContinuationCutConstraintTexts(db, {
+    owner_id: rootRun.owner_id,
+    conversation_id: rootRun.conversation_id,
+    work_id: rootRun.work_id,
+    source_request_id: reqSource.requestId,
+    source_message_id: reqSource.messageId,
+    source_message_seq: source.sourceMessage.created_seq,
+  });
+  if (cutResolution.status !== "ok") return null;
   const constraints = resolveDeliveryQcConstraints(
     db,
     { ownerId: rootRun.owner_id, conversationId: rootRun.conversation_id, workId: rootRun.work_id },
     source.sourceMessage.text,
+    { cutConstraintTexts: cutResolution.texts },
   );
   if (constraints.watchOnly || constraints.confirmFirst || constraints.forbidsLocalCheck) return null;
 
@@ -3226,6 +3476,40 @@ function formatUnverifiedDisclosure(report: DeliveryQcReport | null | undefined)
   return `未核范围披露：${items.join("；")}。`;
 }
 
+function formatRecoveryPendingItems(receipt: FinishingQcReceipt | null | undefined): string {
+  const items = new Set(receipt?.recoveryEvidence?.unverifiedEvidence ?? ["finishing_qc", "lip_sync", "music"]);
+  const hasLip = items.has("lip_sync");
+  const hasMusic = items.has("music");
+  if (hasLip && hasMusic) return "口型和配乐";
+  if (hasLip) return "口型和终剪细节";
+  if (hasMusic) return "配乐和终剪细节";
+  return "终剪细节";
+}
+
+function formatRecoveryPendingNotice(
+  title: string,
+  revisionNumber: number | null,
+  receipt: FinishingQcReceipt | null | undefined,
+  lastUsable: ContinuationDeliveryQcVersion | null,
+): string {
+  const pendingItems = formatRecoveryPendingItems(receipt);
+  const blockingNote = receipt && receipt.blockingCodes.length > 0 ? "，且基础检查存在阻断项" : "";
+  const preserved = lastUsable
+    ? `此前可用版本（修订 #${lastUsable.revisionNumber ?? 1}）已保留。`
+    : "";
+  return `“${title}”已找回修订 #${revisionNumber ?? 1}，因缺少原质检收据，${pendingItems}仍待核${blockingNote}。${preserved}`;
+}
+
+function formatRecoveryUnverifiedDisclosure(
+  receipt: FinishingQcReceipt | null | undefined,
+  report: DeliveryQcReport | null | undefined,
+): string {
+  if (!isUnverifiedRecoveryQcReceipt(receipt)) {
+    return formatUnverifiedDisclosure(report);
+  }
+  return `因缺少原质检收据，${formatRecoveryPendingItems(receipt)}仍待核。${formatUnverifiedDisclosure(report)}`;
+}
+
 /**
  * 交付前成片渲染终态钩子（由 ProductionWorker.refresh 在运行落入终态的同一 SQLite 事务内调用）：
  * - 读取真实解码回看报告（FinishingQcReceipt.deliveryQc）；
@@ -3287,6 +3571,26 @@ export function enqueueDeliveryQcOnRunTerminal(
     qc.checkedRunIds.push(run.id);
     persistQc("cancelled", { cancelReason: "run_cancelled" });
     return { enqueued: null };
+  }
+
+  if (run.state === "failed") {
+    const memoryGuardReceipt = findRunFfmpegMemoryGuardReceipt(db, run.id);
+    if (memoryGuardReceipt) {
+      qc.active = false;
+      qc.phase = "done";
+      qc.status = "stopped_no_progress";
+      qc.stopReason = "ffmpeg_memory_guard";
+      qc.checkedRunIds.push(run.id);
+      delegation.deliveryQc = qc;
+      cancelContinuationRowAndNotify(db, now, cont, "ffmpeg_memory_guard", canonicalJson(delegation));
+      const preserved = formatPreservedVersionHint(qc.lastUsableVersion);
+      return {
+        enqueued: null,
+        deliveryNotice: preserved
+          ? `“${run.title}”局部修复渲染因宿主内存持续危急已停止（本轮禁止自动重试）。${preserved}请精简素材规模或稍后在新消息中重新发起。`
+          : `“${run.title}”未完成：${memoryGuardReceipt.userMessage}`,
+      };
+    }
   }
 
   const conv = getConversation(db, cont.owner_id, cont.conversation_id);
@@ -3399,8 +3703,33 @@ export function enqueueDeliveryQcOnRunTerminal(
   // 读取解码后的交付质检回执
   const succeededAttempt = attempts.filter(a => a.state === "succeeded").at(-1);
   const receipt = succeededAttempt ? parseFinishingQcReceipt(attemptOutput(db, succeededAttempt.id)?.detail) : null;
+  const unverifiedRecovery = isUnverifiedRecoveryQcReceipt(receipt);
   const report = receipt?.deliveryQc ?? null;
   if (!report) {
+    if (unverifiedRecovery) {
+      const outRefNoReport = outputRevisions[0] ?? null;
+      let revNo: number | null = null;
+      if (outRefNoReport) {
+        const revRow = stmt(db, "SELECT revision_number FROM artifact_revisions WHERE id = ?")
+          .get(outRefNoReport.revisionId) as { revision_number: number } | undefined;
+        revNo = revRow?.revision_number ?? null;
+      }
+      qc.active = false;
+      qc.phase = "done";
+      qc.status = "delivered_with_disclosures";
+      qc.stopReason = "recovery_evidence_unverified";
+      qc.checkedRunIds.push(run.id);
+      qc.currentRunId = run.id;
+      qc.currentArtifactId = outRefNoReport?.artifactId ?? null;
+      qc.currentRevisionId = outRefNoReport?.revisionId ?? null;
+      qc.currentRevisionNumber = revNo;
+      qc.pendingPatchRunId = null;
+      persistQc("completed");
+      return {
+        enqueued: null,
+        deliveryNotice: formatRecoveryPendingNotice(run.title, revNo, receipt, qc.lastUsableVersion),
+      };
+    }
     return { enqueued: null };
   }
 
@@ -3413,8 +3742,10 @@ export function enqueueDeliveryQcOnRunTerminal(
   }
 
   const blockingCount = report.actionableDefects.filter(d => d.severity === "blocking").length;
+  // 崩溃恢复缺失原终剪旁路收据时绝不得视为已证实可用版本，防止覆盖既有已证实前版 lastUsableVersion。
   const technicallyPlayable = Boolean(
     receipt
+    && !unverifiedRecovery
     && receipt.blockingCodes.length === 0
     && receipt.faststart
     && (receipt.durationMs ?? 0) > 0,
@@ -3489,7 +3820,21 @@ export function enqueueDeliveryQcOnRunTerminal(
       const blockedSummary = report.blockedDefects.slice(0, 3).map(d => `${d.message}${d.blockedReason ? `（${d.blockedReason}）` : ""}`).join("；");
       return {
         enqueued: null,
-        deliveryNotice: `“${run.title}”成片已生成并完成交付前本机解码回看，但检测到受用户锁点/已认可内容约束未自动改动的问题：${blockedSummary}。${formatPreservedVersionHint(qc.lastUsableVersion)}${formatUnverifiedDisclosure(report)}`,
+        deliveryNotice: `“${run.title}”成片已生成并完成交付前本机解码回看，但检测到受用户锁点/已认可内容约束未自动改动的问题：${blockedSummary}。${formatPreservedVersionHint(qc.lastUsableVersion)}${formatRecoveryUnverifiedDisclosure(receipt, report)}`,
+      };
+    }
+
+    // 1a-recovery) 崩溃恢复缺失原终剪旁路收据：即使本机解码无检出缺陷、基础补测通过或已获看帧授权，
+    // 亦绝不得标 verified_local_clean / verified_after_patch / verified_with_frames，不得覆盖前版、不得发新单、不得宣称交付通过。
+    if (unverifiedRecovery) {
+      qc.active = false;
+      qc.phase = "done";
+      qc.status = "delivered_with_disclosures";
+      qc.stopReason = "recovery_evidence_unverified";
+      persistQc("completed");
+      return {
+        enqueued: null,
+        deliveryNotice: formatRecoveryPendingNotice(run.title, ver.revisionNumber, receipt, qc.lastUsableVersion),
       };
     }
 
@@ -3572,7 +3917,26 @@ export function enqueueDeliveryQcOnRunTerminal(
     return { enqueued: null };
   }
 
-  // 2) 存在可操作缺陷：检测同因无进展 / 振荡停止
+  // 2) 恢复缺失原旁路收据时，若可操作项仅来自视觉复核或因缺少原收据导致的 lip_sync_receipt_missing（非真实音画损坏/黑帧/静音缺陷），
+  // 绝不因缺收据反复发新单、绝不标 verified_with_frames、不误判同因停机、不覆盖前版，直接输出简明待核通知；真实音画缺陷仍照常检出。
+  const onlyMissingRecoveryOrVisualEvidence = unverifiedRecovery && report.actionableDefects.every(
+    d => d.code === "subject_identity_review"
+      || d.code === "lip_sync_visual_review"
+      || (d.code === "lip_sync_risk" && d.evidence === "lip_sync_receipt_missing"),
+  );
+  if (onlyMissingRecoveryOrVisualEvidence) {
+    qc.active = false;
+    qc.phase = "done";
+    qc.status = "delivered_with_disclosures";
+    qc.stopReason = "recovery_evidence_unverified";
+    persistQc("completed");
+    return {
+      enqueued: null,
+      deliveryNotice: formatRecoveryPendingNotice(run.title, ver.revisionNumber, receipt, qc.lastUsableVersion),
+    };
+  }
+
+  // 3) 存在可操作缺陷：检测同因无进展 / 振荡停止
   // 注意：subject_identity_review 不计入 defectSignature，因此修错人后的新版（sig === ""）不会被误判同因，
   // 会先让新版抽帧复核；仅当客观缺陷签名重复，或新版与此前已视觉复核版本媒体字节完全相同（无实质变化）时才判同因停止。
   const sig = report.defectSignature;
@@ -3581,6 +3945,7 @@ export function enqueueDeliveryQcOnRunTerminal(
     outputBlobDigest
     && qc.round >= 1
     && (qc.visualInspectedRunIds ?? []).some(prevRunId => {
+      if (prevRunId === run.id) return false;
       const prevAtt = attemptsFor(db, prevRunId).filter(a => a.state === "succeeded").at(-1);
       return prevAtt ? attemptOutput(db, prevAtt.id)?.digest === outputBlobDigest : false;
     }),
@@ -3594,11 +3959,11 @@ export function enqueueDeliveryQcOnRunTerminal(
     const defectSummary = report.actionableDefects.slice(0, 3).map(d => d.message).join("；");
     return {
       enqueued: null,
-      deliveryNotice: `“${run.title}”交付前复校检测到同因缺陷无新进展，已停止自动局改：${defectSummary}。${formatPreservedVersionHint(qc.lastUsableVersion)}${formatUnverifiedDisclosure(report)}未触发任何额外付费生成。`,
+      deliveryNotice: `“${run.title}”交付前复校检测到同因缺陷无新进展，已停止自动局改：${defectSummary}。${formatPreservedVersionHint(qc.lastUsableVersion)}${formatRecoveryUnverifiedDisclosure(receipt, report)}未触发任何额外付费生成。`,
     };
   }
 
-  // 3) 有真实新缺陷或首次检出缺陷 -> 唤醒现有 Pi 自主回看与局部修复（不设正常总轮次上限）
+  // 4) 有真实新缺陷或首次检出缺陷 -> 唤醒现有 Pi 自主回看与局部修复（不设正常总轮次上限）
   const onlyVisualReview = report.actionableDefects.every(
     d => d.code === "subject_identity_review" || d.code === "lip_sync_visual_review",
   );
@@ -3659,7 +4024,7 @@ export function enqueueDeliveryQcOnRunTerminal(
     ? (inspectPlan.recommendedTimesMs.length > 0
         ? [
             ...planDisclosureLines,
-            `当前已获画面核查授权：请调用 read_artifact(artifactId="${ver.artifactId ?? ""}", revisionId="${ver.revisionId ?? ""}", frameTimesMs=${JSON.stringify(inspectPlan.recommendedTimesMs)}) 查看真实缺口对应帧（及允许清单内的参考图/备选素材帧），判断是否存在错人、服装漂移、损坏画面或口型异常。`,
+            `当前已获画面核查授权：请调用 read_artifact(artifactId="${ver.artifactId ?? ""}", revisionId="${ver.revisionId ?? ""}", frameTimesMs=${JSON.stringify(inspectPlan.recommendedTimesMs)}) 查看真实缺口对应帧（参考图可按允许清单对照；若需查看允许清单或本批成功备选原片视频，须显式传入备选源时刻 frameTimesMs 并严格按原委托授权查看，严禁越权或查看非当前成片），判断是否存在错人、服装漂移、损坏画面或口型异常。`,
           ]
         : [
             ...planDisclosureLines,

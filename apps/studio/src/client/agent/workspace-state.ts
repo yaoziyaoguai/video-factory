@@ -228,32 +228,56 @@ export function saveComposerDraft(conversationId: string, draft: DraftState, own
   }
 }
 
+export function sanitizeDraftState(
+  parsed: Partial<DraftState>,
+  conversationId: string,
+  ownerId?: string,
+): DraftState | null {
+  if (typeof parsed.text !== "string") return null;
+  const draftSendId = typeof parsed.draftSendId === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(parsed.draftSendId)
+    ? parsed.draftSendId : undefined;
+  if (draftSendId !== undefined && (wasDraftAccepted(draftSendScope(conversationId, draftSendId, ownerId), draftSendId, ownerId)
+    || (conversationId === "new" && welcomeConversation(draftSendId, ownerId) !== null))) return null;
+  const picks = Array.isArray(parsed.librarySelections)
+    ? parsed.librarySelections.filter(pick => typeof pick?.label === "string" && isValidStoredLibrarySelection(pick.selection))
+    : [];
+  return {
+    text: parsed.text,
+    ...(draftSendId ? { draftSendId } : {}),
+    targetArtifactId: typeof parsed.targetArtifactId === "string" ? parsed.targetArtifactId : null,
+    targetRevisionId: typeof parsed.targetRevisionId === "string" ? parsed.targetRevisionId : null,
+    targetWorkId: typeof parsed.targetWorkId === "string" ? parsed.targetWorkId : null,
+    targetSegment: parsed.targetSegment && typeof parsed.targetSegment === "object"
+      && typeof parsed.targetSegment.runId === "string" && typeof parsed.targetSegment.segmentId === "string"
+      ? { runId: parsed.targetSegment.runId, segmentId: parsed.targetSegment.segmentId } : null,
+    ...(typeof parsed.targetLabel === "string" ? { targetLabel: parsed.targetLabel } : {}),
+    ...(typeof parsed.targetTimeSec === "number" && Number.isFinite(parsed.targetTimeSec) ? { targetTimeSec: parsed.targetTimeSec } : {}),
+    ...(typeof parsed.proposalId === "string" && typeof parsed.proposalDigest === "string"
+      ? { proposalId: parsed.proposalId, proposalDigest: parsed.proposalDigest } : {}),
+    ...(picks.length ? { librarySelections: picks } : {}),
+  };
+}
+
+export function hasDraftContent(draft: DraftState | null | undefined): boolean {
+  if (!draft) return false;
+  return Boolean(
+    draft.text.trim()
+    || draft.targetArtifactId
+    || draft.targetRevisionId
+    || draft.targetWorkId
+    || draft.targetSegment
+    || draft.targetLabel
+    || (typeof draft.targetTimeSec === "number" && Number.isFinite(draft.targetTimeSec))
+    || draft.proposalId
+    || draft.librarySelections?.length,
+  );
+}
+
 export function loadDraftText(conversationId: string, ownerId?: string): DraftState | null {
   try {
     const raw = window.localStorage.getItem(draftStorageKey(conversationId, ownerId));
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<DraftState>;
-    if (typeof parsed.text !== "string") return null;
-    const draftSendId = typeof parsed.draftSendId === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(parsed.draftSendId) ? parsed.draftSendId : undefined;
-    if (draftSendId !== undefined && (wasDraftAccepted(draftSendScope(conversationId, draftSendId, ownerId), draftSendId, ownerId)
-      || (conversationId === "new" && welcomeConversation(draftSendId, ownerId) !== null))) return null;
-    const picks = Array.isArray(parsed.librarySelections)
-      ? parsed.librarySelections.filter(pick => typeof pick?.label === "string" && isValidStoredLibrarySelection(pick.selection))
-      : [];
-    return {
-      text: parsed.text,
-      ...(draftSendId ? { draftSendId } : {}),
-      targetArtifactId: typeof parsed.targetArtifactId === "string" ? parsed.targetArtifactId : null,
-      targetRevisionId: typeof parsed.targetRevisionId === "string" ? parsed.targetRevisionId : null,
-      targetWorkId: typeof parsed.targetWorkId === "string" ? parsed.targetWorkId : null,
-      targetSegment: parsed.targetSegment && typeof parsed.targetSegment === "object"
-        && typeof parsed.targetSegment.runId === "string" && typeof parsed.targetSegment.segmentId === "string"
-        ? { runId: parsed.targetSegment.runId, segmentId: parsed.targetSegment.segmentId } : null,
-      ...(typeof parsed.targetLabel === "string" ? { targetLabel: parsed.targetLabel } : {}),
-      ...(typeof parsed.targetTimeSec === "number" && Number.isFinite(parsed.targetTimeSec) ? { targetTimeSec: parsed.targetTimeSec } : {}),
-      ...(typeof parsed.proposalId === "string" && typeof parsed.proposalDigest === "string" ? { proposalId: parsed.proposalId, proposalDigest: parsed.proposalDigest } : {}),
-      ...(picks.length ? { librarySelections: picks } : {}),
-    };
+    return sanitizeDraftState(JSON.parse(raw) as Partial<DraftState>, conversationId, ownerId);
   } catch {
     return null;
   }

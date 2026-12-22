@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { prepareRenderProjectArguments } from "./render-project-args.js";
 import { InMemoryCredentialStore, fauxProvider, getCurrentTools, type FauxProviderHandle, type Model } from "@earendil-works/pi-ai";
 import { findNativeTextModel, thinkingCapabilityOf } from "./text-model.js";
 import { AgentError } from "./errors.js";
@@ -707,6 +708,9 @@ export class PiRuntimeHost {
     const businessToolNames = new Set(
       [...effectiveToolNames, ...internalDomainToolNames].filter(name => !(CREATIVE_TOOL_NAMES as readonly string[]).includes(name)),
     );
+    const businessToolByName = new Map(
+      customToolList.filter(tool => businessToolNames.has(tool.name)).map(tool => [tool.name, tool]),
+    );
     const beforeToolCall = session.agent.beforeToolCall;
     session.agent.beforeToolCall = async (context, signal) => {
       if (turnHooks?.isContinuationTurn?.()) {
@@ -757,8 +761,15 @@ export class PiRuntimeHost {
           return { block: true, reason: "当前顺序硬切受限通道不允许调用该工具。" };
         }
       }
-      if (businessToolNames.has(context.toolCall.name) && !isDeepStrictEqual(context.toolCall.arguments, context.args)) {
-        return { block: true, reason: "工具参数不符合严格类型合同，不能隐式转换或删除字段。请按声明重新提供。" };
+      if (businessToolNames.has(context.toolCall.name)) {
+        const tool = businessToolByName.get(context.toolCall.name);
+        // 仅对白名单可信纯函数 prepareArguments 做严格等值比较，其余保持原语义，严禁 Ajv 隐式转换或删字段。
+        const expectedArgs = tool?.prepareArguments === prepareRenderProjectArguments
+          ? prepareRenderProjectArguments(context.toolCall.arguments)
+          : context.toolCall.arguments;
+        if (!isDeepStrictEqual(expectedArgs, context.args)) {
+          return { block: true, reason: "工具参数不符合严格类型合同，不能隐式转换或删除字段。请按声明重新提供。" };
+        }
       }
       return beforeToolCall?.(context, signal);
     };

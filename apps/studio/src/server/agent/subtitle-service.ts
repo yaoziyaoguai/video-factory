@@ -6,6 +6,7 @@ import type {
   CreateSubtitleTrack,
   CreationBinding,
   MediaContent,
+  MessageReferences,
   OperationSpec,
   RenderSubtitles,
   RevisionRef,
@@ -14,7 +15,9 @@ import type {
   SubtitleCues,
   SubtitleReceipt,
   SubtitleTrack,
+  Target,
   ToolRenderProject,
+  UploadAttachment,
 } from "../../shared/agent/generated/contracts.js";
 import { speechText } from "../../shared/agent/markdown.js";
 import {
@@ -31,6 +34,7 @@ import {
   nextSeq,
   requireActiveConversation,
   storeCommandReceipt,
+  type MessageRow,
 } from "./conversation-store.js";
 import {
   getWorkRow,
@@ -44,8 +48,15 @@ import {
   type WorkRow,
 } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
+import { extractAuthoritativeTurnInlineScript } from "./director/inline-script.js";
+import {
+  hasCorruptOrConflictingWorkBinding,
+  resolveAuthoritativeTurnUserMessages,
+  verifyArtifactTargetWorkId,
+} from "./director/turn-work-scope.js";
 import { AgentError } from "./errors.js";
 import { insertEvent } from "./event-log.js";
+import { hasExtendedInstructionFacts, readInstructionFacts } from "./instruction-facts.js";
 import { probeVideoFile } from "./media-probe.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import { snapshotFor, type RunRow } from "./production-store.js";
@@ -803,6 +814,246 @@ function resolveVerifiedPaidSpeechSource(
   };
 }
 
+function restoreVerbatimInlineScript(
+  messages: readonly MessageRow[],
+  extracted: string,
+): string {
+  const target = extracted.replace(/\r\n?/g, "\n");
+  for (const msg of messages) {
+    const raw = msg.text.replace(/\r\n?/g, "\n");
+    if (raw.includes(target)) return target;
+    let nfkc = "";
+    const rawStarts: number[] = [];
+    const rawEnds: number[] = [];
+    for (let i = 0; i < raw.length; ) {
+      const cp = raw.codePointAt(i)!;
+      const step = cp > 0xffff ? 2 : 1;
+      const piece = raw.slice(i, i + step).normalize("NFKC");
+      nfkc += piece;
+      for (let k = 0; k < piece.length; k++) {
+        rawStarts.push(i);
+        rawEnds.push(i + step);
+      }
+      i += step;
+    }
+    const pos = nfkc.indexOf(target);
+    if (pos >= 0 && pos + target.length <= rawEnds.length) {
+      const restored = raw.slice(rawStarts[pos]!, rawEnds[pos + target.length - 1]!).trim();
+      if (restored.normalize("NFKC") === target.normalize("NFKC")) {
+        return restored;
+      }
+    }
+  }
+  return extracted;
+}
+
+function parseStoredJsonSafe(raw: string): unknown | undefined {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * 复用既有权威回合消息/作品边界检查、本轮冻结指令事实（requiresSubtitles / subtitleGoal）与唯一 inline-script 提取：
+ * - 允许合法目标作品复用先前在别的作品用过的共享上传（work_id=null），私有来源（含旧 run 归属）严格不可跨作；
+ * - 支持同轮附带音频（含配音+主题乐）及前序上传后本轮空附件委托（uploads_json=[]、refs=[]）；
+ * - 绝不凭文件名赋权、绝不构造假句或重复词典解析正文；
+ * - 严格禁止跨作品、多稿冲突、显式音频引用错配、排队未消费插话、自动接续、停手与损坏事实；
+ * - 最终仅在真实 ASR 与新稿达到高置信逐句强锚点匹配时才校准（主题乐或弱匹配保守保留原 ASR）。
+ */
+function resolveVerifiedUploadedSpeechScript(
+  db: AgentDatabase,
+  scope: Scope,
+  work: WorkRow,
+  media: {
+    artifact: ArtifactRow;
+    row: ArtifactRevisionRow;
+    content: MediaContent;
+    duration: number;
+  },
+  request?: { id: string; actionSourceMessageId?: string },
+): string | null {
+  if (!request?.id) return null;
+  if (
+    !media.content.mimeType.startsWith("audio/") ||
+    media.content.dub ||
+    !media.content.upload ||
+    media.duration <= 0
+  ) {
+    return null;
+  }
+  if (
+    media.artifact.owner_id !== scope.ownerId ||
+    media.artifact.conversation_id !== scope.conversationId
+  ) {
+    return null;
+  }
+  const sourceWorkBinding = verifyArtifactTargetWorkId(db, scope, media.artifact.id, media.row.id);
+  if (hasCorruptOrConflictingWorkBinding(work.id, [sourceWorkBinding])) {
+    return null;
+  }
+  const originKind = db
+    .prepare("SELECT origin_kind FROM artifact_revisions WHERE id=?")
+    .pluck()
+    .get(media.row.id);
+  if (originKind !== "user_upload") return null;
+
+  const activeBlob = db
+    .prepare(
+      "SELECT 1 FROM production_blobs WHERE id=? AND owner_id=? AND conversation_id=? AND purged_at IS NULL",
+    )
+    .get(media.content.blobId, scope.ownerId, scope.conversationId);
+  if (!activeBlob) return null;
+
+  const turn = resolveAuthoritativeTurnUserMessages(db, scope, work.id, {
+    requestId: request.id,
+    ...(request.actionSourceMessageId ? { actionSourceMessageId: request.actionSourceMessageId } : {}),
+  });
+  if (
+    !turn.ok ||
+    turn.isContinuation ||
+    !turn.request ||
+    turn.request.state !== "running" ||
+    turn.request.stop_requested !== 0 ||
+    turn.request.delivery_closed !== 0 ||
+    turn.messages.length === 0 ||
+    turn.newerUnconsumed.length > 0
+  ) {
+    return null;
+  }
+  if (
+    !request.actionSourceMessageId &&
+    (turn.messages.length !== 1 || turn.messages[0]!.id !== turn.request.message_id)
+  ) {
+    return null;
+  }
+
+  const inputKey = `${media.artifact.id}:${media.row.id}`;
+  const explicitAudioKeys = new Set<string>();
+  const addTargetAudioKey = (rawTargetJson: string | null) => {
+    if (!rawTargetJson) return;
+    const target = parseStoredJsonSafe(rawTargetJson) as Partial<Target> | undefined;
+    if (!target || typeof target.artifactId !== "string") return;
+    const targetArt = getArtifactRow(db, scope.ownerId, target.artifactId);
+    const revId = typeof target.revisionId === "string" ? target.revisionId : targetArt?.head_revision_id;
+    if (!targetArt || targetArt.conversation_id !== scope.conversationId || !revId) return;
+    const targetRev = getRevisionRow(db, target.artifactId, revId);
+    if (!targetRev) return;
+    const targetContent = rowToArtifactRevision(targetRev).content;
+    if (targetContent.format === "media" && targetContent.mimeType.startsWith("audio/")) {
+      explicitAudioKeys.add(`${target.artifactId}:${revId}`);
+    }
+  };
+  addTargetAudioKey(turn.request.target_json);
+
+  const referencedMarkdownNorms: string[] = [];
+  let hasSubtitleRequest = false;
+
+  for (const msg of turn.messages) {
+    if (
+      msg.kind !== "chat" ||
+      msg.feedback_json !== null ||
+      msg.review_confirmation_json !== null
+    ) {
+      return null;
+    }
+
+    const facts = readInstructionFacts(msg);
+    if (!facts || facts.pureStatusInquiry) return null;
+    if (hasExtendedInstructionFacts(facts) && (facts.explicitStopOrCancel || facts.watchOnly)) {
+      return null;
+    }
+    if (turn.messages.length > 1 && msg.id === request.actionSourceMessageId && !facts.requiresSubtitles && facts.explicitInstructionChange) {
+      return null;
+    }
+    if (facts.requiresSubtitles || facts.subtitleGoal === "positive") {
+      hasSubtitleRequest = true;
+    }
+
+    addTargetAudioKey(msg.target_json);
+
+    if (msg.uploads_json !== null) {
+      const parsedUploads = parseStoredJsonSafe(msg.uploads_json);
+      if (!Array.isArray(parsedUploads)) return null;
+      for (const rawUpload of parsedUploads as Partial<UploadAttachment>[]) {
+        const upArtId = rawUpload?.source?.artifactId;
+        const upRevId = rawUpload?.source?.revisionId;
+        const upBlobId = rawUpload?.blobId;
+        const upMime = rawUpload?.mimeType;
+        if (typeof upArtId !== "string" || typeof upRevId !== "string" || typeof upBlobId !== "string" || typeof upMime !== "string") {
+          return null;
+        }
+        const upArt = getArtifactRow(db, scope.ownerId, upArtId);
+        const upRev = upArt && upArt.conversation_id === scope.conversationId
+          ? getRevisionRow(db, upArtId, upRevId)
+          : undefined;
+        if (!upArt || !upRev) return null;
+        const upContent = rowToArtifactRevision(upRev).content;
+        const isAudioUpload =
+          upMime.startsWith("audio/") ||
+          (upContent.format === "media" && upContent.mimeType.startsWith("audio/"));
+        if (!isAudioUpload) continue;
+        if (upContent.format !== "media" || upContent.blobId !== upBlobId || upContent.mimeType !== upMime) {
+          return null;
+        }
+        explicitAudioKeys.add(`${upArtId}:${upRevId}`);
+      }
+    }
+
+    const parsedRefs = parseStoredJsonSafe(msg.references_json);
+    if (!parsedRefs || typeof parsedRefs !== "object" || Array.isArray(parsedRefs)) return null;
+    const refArtifacts = (parsedRefs as Partial<MessageReferences>).artifacts;
+    if (refArtifacts !== undefined && !Array.isArray(refArtifacts)) return null;
+    for (const ref of refArtifacts ?? []) {
+      if (!ref || typeof ref.artifactId !== "string" || typeof ref.revisionId !== "string") {
+        return null;
+      }
+      const refArt = getArtifactRow(db, scope.ownerId, ref.artifactId);
+      const refRev = refArt && refArt.conversation_id === scope.conversationId
+        ? getRevisionRow(db, ref.artifactId, ref.revisionId)
+        : undefined;
+      if (!refArt || !refRev) continue;
+      const refContent = rowToArtifactRevision(refRev).content;
+      if (refContent.format === "media" && refContent.mimeType.startsWith("audio/")) {
+        explicitAudioKeys.add(`${ref.artifactId}:${ref.revisionId}`);
+      } else if (refContent.format === "markdown") {
+        const refNorm = normalizeSubtitleText(speechText(refContent));
+        if (refNorm) referencedMarkdownNorms.push(refNorm);
+      } else if (
+        refContent.format === "subtitles" &&
+        (refContent.source.artifactId !== media.artifact.id ||
+          refContent.source.revisionId !== media.row.id)
+      ) {
+        return null;
+      }
+    }
+  }
+
+  // 本轮无明确同步字幕冻结事实时退回原路径。
+  if (!hasSubtitleRequest) return null;
+
+  // 若本轮显式上传/引用了音频，则目标音频必须在其中（禁止显式引用硬冲突/错配旧源）；
+  // 若本轮空附件（前序已上传配音+主题乐），目标音频已在上文核验为同会话同作品真实 user_upload，
+  // 后续由强锚点逐句 ASR 校验区分真实配音与主题乐。
+  if (explicitAudioKeys.size > 0 && !explicitAudioKeys.has(inputKey)) {
+    return null;
+  }
+
+  const extractedScript = extractAuthoritativeTurnInlineScript(turn.messages.map((m) => m.text));
+  if (!extractedScript) return null;
+  const rawScript = restoreVerbatimInlineScript(turn.messages, extractedScript);
+
+  const rawScriptNorm = normalizeSubtitleText(rawScript);
+  if (!rawScriptNorm || referencedMarkdownNorms.some((norm) => norm !== rawScriptNorm)) {
+    return null;
+  }
+
+  return reviewedNarration(db, work, rawScript);
+}
+
 function applySpeechCalibrationNotice(
   group: StoredReviewGroup,
   reviewNotice?: string,
@@ -938,6 +1189,7 @@ async function alignMedia(
   shortAudioReference?: string,
   paidSpeechScript?: string,
   reusableAsrWords?: SpeechBoundary[] | null,
+  requireStrongAnchor = false,
 ): Promise<
   Pick<SubtitleTrack, "alignment" | "words" | "cues"> & {
     reviewNotice?: string;
@@ -953,9 +1205,10 @@ async function alignMedia(
         approvedText ?? content.dub.text,
       ),
     };
+  const calOptions = requireStrongAnchor ? { requireStrongAnchor: true } : undefined;
   if (paidSpeechScript && reusableAsrWords && reusableAsrWords.length > 0) {
     const timing: SpeechTiming = { words: reusableAsrWords, starts: [], ends: [] };
-    const calibrated = calibratePaidSpeechSubtitles(timing, duration, paidSpeechScript);
+    const calibrated = calibratePaidSpeechSubtitles(timing, duration, paidSpeechScript, calOptions);
     return {
       alignment: "local_asr" as const,
       words: reusableAsrWords,
@@ -967,7 +1220,7 @@ async function alignMedia(
   if (video && !video.hasAudio) throw new AgentError("INVALID_INPUT", "这段视频没有可识别的声音轨。");
   const timing = await transcribeSource(file, signal, undefined, video?.audioLeadMs);
   if (paidSpeechScript) {
-    const calibrated = calibratePaidSpeechSubtitles(timing, duration, paidSpeechScript);
+    const calibrated = calibratePaidSpeechSubtitles(timing, duration, paidSpeechScript, calOptions);
     return {
       alignment: "local_asr" as const,
       words: timing.words,
@@ -1846,7 +2099,12 @@ export async function createSubtitle(
   ownerId: string,
   workId: string,
   input: CreateSubtitleTrack,
-  request?: { id: string; check: () => void; subtitleReference?: string },
+  request?: {
+    id: string;
+    check: () => void;
+    subtitleReference?: string;
+    actionSourceMessageId?: string;
+  },
   signal?: AbortSignal,
 ) {
   validateSubtitleCommand("CreateSubtitleTrack", input);
@@ -1899,8 +2157,16 @@ export async function createSubtitle(
     !alignmentMedia.dub?.boundaries.length && eligibleShortAudioReference === undefined
       ? resolveVerifiedPaidSpeechSource(db, scope, work, media)
       : null;
-  // 若该付费配音在本作品已有未认可的用户手工校对稿，直接保留人工改稿，不再重复跑 ASR 也不覆盖。
-  if (verifiedPaidSpeech && findManualUnapprovedSubtitleForSource(db, scope, work, input.source)) {
+  const verifiedUploadedSpeechScript =
+    !alignmentMedia.dub?.boundaries.length &&
+    eligibleShortAudioReference === undefined &&
+    verifiedPaidSpeech === null
+      ? resolveVerifiedUploadedSpeechScript(db, scope, work, media, request)
+      : null;
+  const calibrationScript = verifiedPaidSpeech?.frozenScript ?? verifiedUploadedSpeechScript ?? undefined;
+  const requireStrongAnchor = verifiedPaidSpeech === null && verifiedUploadedSpeechScript !== null;
+  // 若该配音在本作品已有未认可的用户手工校对稿，直接保留人工改稿，不再重复跑 ASR 也不覆盖。
+  if (calibrationScript && findManualUnapprovedSubtitleForSource(db, scope, work, input.source)) {
     return db.transaction(() => {
       const again = checkCommandReceipt<SubtitleReceipt>(db, key, commandBody);
       if (again.kind === "replay") return hydrateSubtitleReceiptCueCount(db, scope, again.receipt);
@@ -1914,7 +2180,7 @@ export async function createSubtitle(
       throw new AgentError("STALE_REVISION", "作品已有新版本，请刷新后再生成字幕。");
     })();
   }
-  const reusableAsrWords = verifiedPaidSpeech
+  const reusableAsrWords = calibrationScript
     ? findReusableAsrWordsForSource(db, scope, work, input.source, media.duration)
     : null;
   const timing = await alignMedia(
@@ -1926,8 +2192,9 @@ export async function createSubtitle(
       : undefined,
     signal,
     eligibleShortAudioReference,
-    verifiedPaidSpeech?.frozenScript,
+    calibrationScript,
     reusableAsrWords,
+    requireStrongAnchor,
   );
   const { reviewNotice, ...trackTiming } = timing;
   const track: SubtitleTrack = {

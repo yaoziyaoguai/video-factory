@@ -11,10 +11,13 @@ import type {
   RevisionRef,
   SpeechBoundary,
   SubtitleTrack,
+  Target,
+  UploadAttachment,
 } from "../src/shared/agent/generated/contracts.js";
 import { getArtifactRow, getRevisionRow, insertRevision, rowToArtifactRevision } from "../src/server/agent/artifact-store.js";
-import { nextSeq } from "../src/server/agent/conversation-store.js";
+import { emptyReferences, insertMessage, insertQueuedRequest, nextQueueSeq, nextSeq } from "../src/server/agent/conversation-store.js";
 import { createWork, parseCreationState, recordWorkReviewConfirmation, requireWork } from "../src/server/agent/creative-work.js";
+import { buildInstructionFacts, readInstructionFacts } from "../src/server/agent/instruction-facts.js";
 import {
   calibratePaidSpeechSubtitles,
   canonicalizeSpeechForCalibration,
@@ -488,6 +491,101 @@ async function setupPaidSpeechEnv(t: TestContext) {
     return { artifactId: artId, revisionId: rev.id };
   };
 
+  const makeUploadAttachment = (ref: RevisionRef, fileName?: string): UploadAttachment => {
+    const rev = getRevisionRow(db, ref.artifactId, ref.revisionId)!;
+    const content = rowToArtifactRevision(rev).content as MediaContent;
+    return {
+      source: ref,
+      blobId: content.blobId,
+      mimeType: content.mimeType as UploadAttachment["mimeType"],
+      durationMs: content.durationMs,
+      facts: {
+        fileName: fileName ?? content.upload?.fileName ?? "audio.mp3",
+        sizeBytes: content.upload?.sizeBytes ?? 2048,
+        rights: "owned_or_licensed",
+      },
+    };
+  };
+
+  const seedUploadedVideo = async (tag: string, durationMs = 15000): Promise<UploadAttachment> => {
+    const now = clock();
+    const file = path.join(root, `upload-${tag}.mp4`);
+    await writeFile(file, `MP4-${tag}`);
+    const blob = await blobs.persistFromFileAsync(owner, conversationId, file, "video/mp4", durationMs);
+    const artId = newAgentId("art");
+    db.prepare(
+      "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,'video',NULL,0,?,?,?)",
+    ).run(artId, conversationId, owner, `clip-${tag}`, nextSeq(db, "artifacts", conversationId), now, now);
+    const content: MediaContent = {
+      format: "media",
+      blobId: blob.id,
+      mimeType: "video/mp4",
+      durationMs,
+      upload: { fileName: `${tag}.mp4`, sizeBytes: 4096, rights: "owned_or_licensed" },
+    };
+    const rev = insertRevision(db, now, getArtifactRow(db, owner, artId)!, null, { title: `clip-${tag}`, kind: "video", content }, null, "user_upload");
+    return makeUploadAttachment({ artifactId: artId, revisionId: rev.id }, `${tag}.mp4`);
+  };
+
+  const seedTurnRequest = (options: {
+    text: string;
+    uploads?: UploadAttachment[];
+    refArtifacts?: RevisionRef[];
+    target?: Target | null;
+    stopRequested?: boolean;
+    extraUserText?: string;
+  }): { requestId: string; messageId: string; extraMessageId?: string } => {
+    const now = clock();
+    const requestId = newAgentId("req");
+    const messageId = newAgentId("msg");
+    insertQueuedRequest(db, now, {
+      id: requestId,
+      conversationId,
+      ownerId: owner,
+      commandId: `cmd-req-${requestId}`,
+      text: options.text,
+      target: options.target ?? null,
+      skillId: null,
+      modelId: null,
+      queueSeq: nextQueueSeq(db, conversationId),
+      messageId,
+    });
+    db.prepare("UPDATE requests SET state='running', execution_epoch=1, stop_requested=? WHERE id=?")
+      .run(options.stopRequested ? 1 : 0, requestId);
+    insertMessage(db, now, {
+      id: messageId,
+      conversationId,
+      ownerId: owner,
+      requestId,
+      role: "user",
+      kind: "chat",
+      state: "running",
+      text: options.text,
+      target: options.target ?? null,
+      references: { ...emptyReferences(), artifacts: options.refArtifacts ?? [] },
+      createdSeq: nextSeq(db, "messages", conversationId),
+      ...(options.uploads ? { uploads: options.uploads } : {}),
+    });
+    let extraMessageId: string | undefined;
+    if (options.extraUserText !== undefined) {
+      extraMessageId = newAgentId("msg");
+      insertMessage(db, clock(), {
+        id: extraMessageId,
+        conversationId,
+        ownerId: owner,
+        requestId,
+        role: "user",
+        kind: "chat",
+        state: "running",
+        text: options.extraUserText,
+        target: null,
+        references: emptyReferences(),
+        createdSeq: nextSeq(db, "messages", conversationId),
+      });
+    }
+    return { requestId, messageId, ...(extraMessageId !== undefined ? { extraMessageId } : {}) };
+  };
+
   const readTrack = (ref: RevisionRef): SubtitleTrack => {
     const row = getRevisionRow(db, ref.artifactId, ref.revisionId);
     assert.ok(row);
@@ -516,6 +614,9 @@ async function setupPaidSpeechEnv(t: TestContext) {
     callCount,
     seedPaidSpeechOutput,
     seedNonPaidAudio,
+    makeUploadAttachment,
+    seedUploadedVideo,
+    seedTurnRequest,
     readTrack,
     makeInput,
   };
@@ -904,4 +1005,374 @@ test("B3 时刻、倍数与单位归一：八点半=08:30=八点三十分≠8.5�
   const g3WrongRes = calibratePaidSpeechSubtitles(g3WrongTiming, Math.max(4000, (g3WrongTiming.ends.at(-1) ?? 0) + 400), g3Script);
   assert.ok(g3WrongRes.reviewNotice, "错误时刻 九点三十五 对 09:25 必须显式报冲突");
   assert.match(g3WrongRes.reviewNotice!, /九点三十五|09:25/);
+});
+
+// 100% 合成约 1 分钟虚构产品测试旁白（用于验证品牌/单位错、时间数字冲突与句末额外1字碎词治理）
+const UPLOAD_SYNTHETIC_SENTENCES: readonly string[] = [
+  "欢迎了解青岚智造的云汐净水系统。",
+  "机身搭载双核滤芯，每日08:30自动启动循环自洁。",
+  "单次精滤可稳定输出300毫升直饮温水。",
+  "每批滤材微孔精度严格控制在500毫克级配标准内。",
+  "高负荷模式下瞬时加热功率达到15千瓦。",
+  "过去五年，团队累计完成超过120次极限耐候测试。",
+  "这套方案不依赖化学添加剂，确保全家日常饮水更安心。",
+  "感谢大家观看本期青岚智造产品演示。",
+];
+const UPLOAD_SYNTHETIC_SCRIPT = UPLOAD_SYNTHETIC_SENTENCES.join("");
+
+function buildUploadSyntheticTiming(options?: {
+  trailingWords?: string[];
+  stickyTailChar?: string;
+}): SpeechTiming {
+  const segs: Array<{ tokens: string[]; startMs: number; stepMs: number }> = [
+    // 品牌同音错：青岚智造 -> 清蓝制造，云汐 -> 云溪
+    { tokens: ["欢迎", "了解", "清蓝", "制造", "的", "云溪", "净水", "系统"], startMs: 180, stepMs: 220 },
+    // 时刻冲突：08:30 -> 09:30
+    { tokens: ["机身", "搭载", "双核", "滤芯", "每日", "09:30", "自动", "启动", "循环", "自洁"], startMs: 7200, stepMs: 210 },
+    // 单位同音错：300毫升 -> 300豪生
+    { tokens: ["单次", "精滤", "可", "稳定", "输出", "300", "豪生", "直饮", "温水"], startMs: 14800, stepMs: 220 },
+    // 单位量级冲突：500毫克 -> 500克
+    { tokens: ["每批", "滤材", "微孔", "精度", "严格", "控制", "在", "500", "克", "级配", "标准", "内"], startMs: 22600, stepMs: 210 },
+    // 单位量级冲突：15千瓦 -> 15瓦
+    { tokens: ["高负荷", "模式", "下", "瞬时", "加热", "功率", "达到", "15", "瓦"], startMs: 31200, stepMs: 220 },
+    // 含“过去五年”正文词，检验不被误判为历史对比
+    { tokens: ["过去", "五年", "团队", "累计", "完成", "超过", "一百二十", "次", "极限", "耐候", "测试"], startMs: 39400, stepMs: 210 },
+    { tokens: ["这套", "方案", "不", "依赖", "化学", "添加剂", "确保", "全家", "日常", "饮水", "更", "安心"], startMs: 47800, stepMs: 200 },
+    // 末句（可选黏在末词的 1 个额外碎字）
+    {
+      tokens: [
+        "感谢", "大家", "观看", "本期", "清蓝", "制造", "产品",
+        options?.stickyTailChar ? `演示${options.stickyTailChar}` : "演示",
+      ],
+      startMs: 54200,
+      stepMs: 200,
+    },
+  ];
+  if (options?.trailingWords?.length) {
+    segs.push({ tokens: options.trailingWords, startMs: 58300, stepMs: 220 });
+  }
+  return synthesizeAsrTiming(segs);
+}
+
+test("calibratePaidSpeechSubtitles：强对齐下的品牌/单位错修正、单位与时间冲突提示及句末额外1字碎词不冒充正文", () => {
+  // 1) 句末多出独立 1 字 ASR 尾词“啊”：绝不冒充正文 cue、末 cue 不越界拉长、必须给出单位/时间/尾部碎词审阅提示
+  const tail1Timing = buildUploadSyntheticTiming({ trailingWords: ["啊"] });
+  const tail1Res = calibratePaidSpeechSubtitles(tail1Timing, 60000, UPLOAD_SYNTHETIC_SCRIPT);
+  assert.equal(tail1Res.calibrated, true);
+  assert.equal(tail1Res.cues.map((c) => c.text).join(""), UPLOAD_SYNTHETIC_SCRIPT, "应修好品牌与单位错且不带未匹配尾字进正文");
+  const lastCue = tail1Res.cues.at(-1)!;
+  assert.ok(!lastCue.text.includes("啊"), "未匹配 ASR 尾字绝不可冒充正文");
+  assert.ok(lastCue.endMs <= 58300, `末条字幕结束时间不应越界吞入未匹配尾词区间: ${lastCue.endMs}`);
+  assert.ok(tail1Res.reviewNotice, "必须输出单位/时间冲突与尾部碎词审阅提示");
+  assert.match(tail1Res.reviewNotice!, /09:30.*08:30/);
+  assert.match(tail1Res.reviewNotice!, /500克.*500毫克/);
+  assert.match(tail1Res.reviewNotice!, /15瓦.*15千瓦/);
+  assert.match(tail1Res.reviewNotice!, /尾部.*碎词.*啊|末尾.*啊/);
+
+  // 2) 句末额外 1 字黏在最后一个 ASR 词内（“演示嗯”）：正文不含“嗯”且必须有尾部碎词提示
+  const stickyTiming = buildUploadSyntheticTiming({ stickyTailChar: "嗯" });
+  const stickyRes = calibratePaidSpeechSubtitles(stickyTiming, 60000, UPLOAD_SYNTHETIC_SCRIPT);
+  assert.equal(stickyRes.calibrated, true);
+  assert.equal(stickyRes.cues.map((c) => c.text).join(""), UPLOAD_SYNTHETIC_SCRIPT);
+  assert.match(stickyRes.reviewNotice ?? "", /尾部.*碎词.*嗯|末尾.*嗯/);
+
+  // 3) 尾部多出实质额外内容（>= 3 字“下期再见哦”）：绝不静默丢弃，保守保留真实转写并提示
+  const extraPhraseTiming = buildUploadSyntheticTiming({ trailingWords: ["下期", "再见", "哦"] });
+  const extraPhraseRes = calibratePaidSpeechSubtitles(extraPhraseTiming, 60000, UPLOAD_SYNTHETIC_SCRIPT);
+  assert.ok(
+    extraPhraseRes.cues.map((c) => c.text).join("").includes("下期再见"),
+    "尾部多出实质短语绝不可静默截断丢弃",
+  );
+  assert.ok(extraPhraseRes.reviewNotice);
+});
+
+test("createSubtitle 端到端：前序上传两音频(配音+主题乐)后空附件委托、同轮双音频、人工稿/已认可保护与幂等", async (t) => {
+  const fx = await setupPaidSpeechEnv(t);
+  const timing = buildUploadSyntheticTiming({ trailingWords: ["啊"] });
+  await fx.setTiming(timing);
+
+  // 1) 真实生产形态：前序回合在本会话上传两个音频（配音与主题曲），本轮委托 uploads=[]、refs=[]、target=null、review=null、requiresSubtitles=true
+  //    刻意将主题曲命名为 voice_final.mp3、配音命名为 track_a.mp3，确认绝不凭文件名赋权或误把主题乐当旁白。
+  const uploadedVoice = await fx.seedNonPaidAudio("track_a", "user_upload", 60000, null);
+  const themeSong = await fx.seedNonPaidAudio("voice_final", "user_upload", 60000, null);
+  const videoClip = await fx.seedUploadedVideo("broll-1");
+  fx.seedTurnRequest({
+    text: "先上传本片素材、配音音频与背景主题曲，稍后给新稿。",
+    uploads: [
+      videoClip,
+      fx.makeUploadAttachment(uploadedVoice, "track_a.mp3"),
+      fx.makeUploadAttachment(themeSong, "voice_final.mp3"),
+    ],
+  });
+
+  const turnText = `请用之前上传的配音和主题曲制作全片并生成同步字幕。\n\n配音稿：\n${UPLOAD_SYNTHETIC_SCRIPT}`;
+  assert.equal(buildInstructionFacts(turnText).requiresSubtitles, true, "测试夹具必须与真实委托一致（requiresSubtitles=true）");
+  const turn = fx.seedTurnRequest({
+    text: turnText,
+    uploads: [],
+    refArtifacts: [],
+    target: null,
+  });
+
+  // 1a) 对真实配音调用 createSubtitle（仅传 request.id）：高置信逐句强锚点相符 -> 校准成功、修好品牌与单位错、省略末碎字并给审阅提示
+  const r1 = await createSubtitle(
+    fx.db, fx.blobs, fx.clock, fx.owner, fx.workId,
+    fx.makeInput("cmd-up-cal-1", uploadedVoice),
+    { id: turn.requestId, check: () => {} },
+  );
+  assert.equal(await fx.callCount(), 1);
+  const track1 = fx.readTrack(r1.artifact);
+  assert.equal(track1.alignment, "local_asr");
+  assert.equal(track1.cues.map((c) => c.text).join(""), UPLOAD_SYNTHETIC_SCRIPT);
+  assert.equal((rowToArtifactRevision(getRevisionRow(fx.db, uploadedVoice.artifactId, uploadedVoice.revisionId)!).content as MediaContent).dub, undefined);
+
+  const work1 = requireWork(fx.db, fx.owner, fx.conversationId, fx.workId);
+  const subGroup = parseCreationState(work1).groups.find((g) =>
+    g.items.some((i) => i.draft?.kind === "artifact_revision" && i.draft.revisionId === r1.artifact.revisionId),
+  )!;
+  assert.match(subGroup.nextIntent ?? "", new RegExp(`^${SPEECH_CALIBRATION_NOTICE_PREFIX}`));
+  assert.match(subGroup.nextIntent ?? "", /500克.*500毫克/);
+  assert.match(subGroup.nextIntent ?? "", /啊/);
+  assert.throws(
+    () => resolvedSubtitle(fx.db, fx.scope, fx.workId, { track: r1.artifact, mode: "burn_in" }),
+    /尚未认可/,
+  );
+
+  // 1b) 对同会话前序上传的主题曲（唱词/无关人声）调用 createSubtitle：绝不当作旁白校准，保守留原 ASR 待核
+  await fx.setTiming(synthesizeAsrTiming([
+    { tokens: ["清晨", "的", "海风", "吹过", "山谷", "远方", "歌声", "缓缓", "回响"], startMs: 300, stepMs: 240 },
+    { tokens: ["星光", "点亮", "整片", "夜空", "梦境", "随", "旋律", "起舞"], startMs: 5200, stepMs: 240 },
+  ]));
+  const themeReceipt = await createSubtitle(
+    fx.db, fx.blobs, fx.clock, fx.owner, fx.workId,
+    fx.makeInput("cmd-up-theme-song", themeSong),
+    { id: turn.requestId, check: () => {} },
+  );
+  const themeText = fx.readTrack(themeReceipt.artifact).cues.map((c) => c.text).join("");
+  assert.ok(themeText.includes("海风") && !themeText.includes("青岚智造"), "主题乐绝不得套用旁白新稿");
+
+  // 恢复配音 timing 验证幂等、复用 track.words 与人工稿保护
+  await fx.setTiming(timing);
+  const callsAfterTheme = await fx.callCount();
+  const replayed = await createSubtitle(
+    fx.db, fx.blobs, fx.clock, fx.owner, fx.workId,
+    fx.makeInput("cmd-up-cal-1", uploadedVoice),
+    { id: turn.requestId, check: () => {} },
+  );
+  assert.deepEqual(replayed, r1);
+  assert.equal(await fx.callCount(), callsAfterTheme);
+
+  // 2) 同轮重校复用既有未手改 track.words（0 次重跑 Whisper），原地升版 v1->v2
+  const r2 = await createSubtitle(
+    fx.db, fx.blobs, fx.clock, fx.owner, fx.workId,
+    fx.makeInput("cmd-up-cal-2", uploadedVoice),
+    { id: turn.requestId, check: () => {} },
+  );
+  assert.equal(await fx.callCount(), callsAfterTheme, "同源已有未手改 local_asr 词边界应复用，不重跑 ASR");
+  assert.equal(r2.artifact.artifactId, r1.artifact.artifactId);
+  assert.equal(r2.revisionNumber, 2);
+
+  // 3) 同轮同时上传配音 + 主题曲两种音频：配音可校准，未在本轮显式列表中的旧音频仍被硬冲突拦回原 ASR
+  const sameTurnVoice = await fx.seedNonPaidAudio("same-turn-voice", "user_upload", 60000, null);
+  const sameTurnMusic = await fx.seedNonPaidAudio("same-turn-bgm", "user_upload", 60000, null);
+  const staleOldVoice = await fx.seedNonPaidAudio("stale-old-voice", "user_upload", 60000, null);
+  const sameTurn = fx.seedTurnRequest({
+    text: `请结合本轮上传的配音和主题曲制作全片并生成同步字幕。\n\n配音稿：\n${UPLOAD_SYNTHETIC_SCRIPT}`,
+    uploads: [
+      fx.makeUploadAttachment(sameTurnVoice, "audio_1.mp3"),
+      fx.makeUploadAttachment(sameTurnMusic, "audio_2.mp3"),
+    ],
+  });
+  const sameTurnRes = await createSubtitle(
+    fx.db, fx.blobs, fx.clock, fx.owner, fx.workId,
+    fx.makeInput("cmd-same-turn-voice", sameTurnVoice),
+    { id: sameTurn.requestId, check: () => {} },
+  );
+  assert.equal(fx.readTrack(sameTurnRes.artifact).cues.map((c) => c.text).join(""), UPLOAD_SYNTHETIC_SCRIPT);
+  const staleRes = await createSubtitle(
+    fx.db, fx.blobs, fx.clock, fx.owner, fx.workId,
+    fx.makeInput("cmd-same-turn-stale", staleOldVoice),
+    { id: sameTurn.requestId, check: () => {} },
+  );
+  assert.ok(fx.readTrack(staleRes.artifact).cues.map((c) => c.text).join("").includes("清蓝"), "本轮显式上传新音频时不得串用到列表外旧音频");
+
+  // 4) 用户手工校对保存 v3 后：保留人工稿、0 次重跑 ASR、不覆盖
+  const manualV3 = editSubtitles(
+    fx.db, fx.clock, getArtifactRow(fx.db, fx.owner, r2.artifact.artifactId)!,
+    {
+      commandId: "cmd-up-manual-v3",
+      expectedRevision: r2.revisionNumber,
+      baseRevisionId: r2.artifact.revisionId,
+      stylePreset: "clean_bottom",
+      cues: [{ id: "cue-1", startMs: 180, endMs: 3200, text: "人工校对确认后的上传配音字幕。" }],
+    },
+  );
+  const callsBeforeManual = await fx.callCount();
+  const afterManual = await createSubtitle(
+    fx.db, fx.blobs, fx.clock, fx.owner, fx.workId,
+    fx.makeInput("cmd-up-after-manual", uploadedVoice),
+    { id: turn.requestId, check: () => {} },
+  );
+  assert.equal(await fx.callCount(), callsBeforeManual, "已有未认可用户手改稿时应短路保留且不重跑 ASR");
+  assert.equal(afterManual.artifact.revisionId, manualV3.artifact.revisionId);
+
+  // 5) 已认可旧字幕：保持不可变，新轮重校新建未认可草稿且绝不伪造批准
+  const approvedVoice = await fx.seedNonPaidAudio("approved-voice", "user_upload", 60000, null);
+  const oldSub = registerSubtitle(
+    fx.db, fx.clock(), fx.scope, requireWork(fx.db, fx.owner, fx.conversationId, fx.workId),
+    approvedVoice,
+    {
+      format: "subtitles",
+      source: approvedVoice,
+      alignment: "local_asr",
+      stylePreset: "clean_bottom",
+      words: timing.words,
+      cues: [{ id: "old-1", startMs: 180, endMs: 3000, text: "已认可旧字幕。" }],
+    },
+    "req-old-up",
+  );
+  const oldRev = getRevisionRow(fx.db, oldSub.artifact.artifactId, oldSub.artifact.revisionId)!;
+  const oldBind = JSON.parse(oldRev.creation_binding_json!) as { groupId: string; itemId: string };
+  recordWorkReviewConfirmation(
+    fx.db, fx.clock(), fx.scope,
+    {
+      workId: fx.workId,
+      groupId: oldBind.groupId,
+      action: "approve",
+      items: [{ itemId: oldBind.itemId, source: { kind: "artifact_revision", ...oldSub.artifact, digest: oldRev.digest } }],
+    },
+    { kind: "pi_tool", sourceId: "approve-old-up-sub" },
+  );
+  const turn2 = fx.seedTurnRequest({
+    text: `请给这条上传配音重新生成同步字幕。\n\n配音稿：\n${UPLOAD_SYNTHETIC_SCRIPT}`,
+    uploads: [],
+  });
+  const callsBeforeApproved = await fx.callCount();
+  const freshAfterApproved = await createSubtitle(
+    fx.db, fx.blobs, fx.clock, fx.owner, fx.workId,
+    fx.makeInput("cmd-up-after-approved", approvedVoice),
+    { id: turn2.requestId, check: () => {} },
+  );
+  assert.equal(await fx.callCount(), callsBeforeApproved, "应只读复用已认可未手改同源 track.words");
+  assert.notEqual(freshAfterApproved.artifact.artifactId, oldSub.artifact.artifactId, "不得覆盖已认可旧字幕");
+  assert.equal(fx.readTrack(oldSub.artifact).cues[0]!.text, "已认可旧字幕。");
+  assert.equal(fx.readTrack(freshAfterApproved.artifact).cues.map((c) => c.text).join(""), UPLOAD_SYNTHETIC_SCRIPT);
+});
+
+test("createSubtitle 上传配音新稿校准隔离：无字幕请求/旧新冲突/多稿/错绑定/跨作品/停手/插话/弱锚点保守退回", async (t) => {
+  const fx = await setupPaidSpeechEnv(t);
+  const timing = buildUploadSyntheticTiming({ trailingWords: ["啊"] });
+  await fx.setTiming(timing);
+
+  const assertFallbackRawAsr = async (
+    label: string,
+    source: RevisionRef,
+    requestId: string,
+    extra?: { targetWorkId?: string; actionSourceMessageId?: string },
+  ) => {
+    const receipt = await createSubtitle(
+      fx.db, fx.blobs, fx.clock, fx.owner, extra?.targetWorkId ?? fx.workId,
+      fx.makeInput(`cmd-neg-${label}`, source, extra?.targetWorkId ?? fx.workId),
+      { id: requestId, check: () => {}, ...(extra?.actionSourceMessageId ? { actionSourceMessageId: extra.actionSourceMessageId } : {}) },
+    );
+    const joined = fx.readTrack(receipt.artifact).cues.map((c) => c.text).join("");
+    assert.ok(joined.includes("清蓝"), `[${label}] 应保守退回原始 ASR 而非套用新稿: ${joined}`);
+  };
+
+  // 1) 未要求同步字幕 / 明确不要字幕
+  const v1 = await fx.seedNonPaidAudio("neg-nosub", "user_upload", 60000, null);
+  const tNoSub = fx.seedTurnRequest({
+    text: `先帮我收好这条新配音，不要字幕，配音稿如下：\n${UPLOAD_SYNTHETIC_SCRIPT}`,
+    uploads: [fx.makeUploadAttachment(v1)],
+  });
+  await assertFallbackRawAsr("no-subtitle-request", v1, tNoSub.requestId);
+
+  // 2) 旧新稿冲突 / 多版本对照
+  const v2 = await fx.seedNonPaidAudio("neg-conflict", "user_upload", 60000, null);
+  const tConflict = fx.seedTurnRequest({
+    text: `请对照旧稿和新稿做同步字幕。\n\n旧稿\n旧版本文案内容。\n\n配音稿\n${UPLOAD_SYNTHETIC_SCRIPT}`,
+    uploads: [fx.makeUploadAttachment(v2)],
+  });
+  await assertFallbackRawAsr("old-new-conflict", v2, tConflict.requestId);
+
+  // 3) 多稿硬冲突：references_json 同时引用另一份不同 markdown 脚本
+  const v3 = await fx.seedNonPaidAudio("neg-multi-script", "user_upload", 60000, null);
+  const altArtId = newAgentId("art");
+  const now = fx.clock();
+  fx.db.prepare(
+    "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,'script',?,0,?,?,?)",
+  ).run(altArtId, fx.conversationId, fx.owner, "另一版文稿", fx.workId, nextSeq(fx.db, "artifacts", fx.conversationId), now, now);
+  const altRev = insertRevision(
+    fx.db, now, getArtifactRow(fx.db, fx.owner, altArtId)!, null,
+    { kind: "script", title: "另一版文稿", content: { format: "markdown", text: "完全不同的一版旧旁白文稿。" } },
+    null, "delivered",
+  );
+  const tMultiScript = fx.seedTurnRequest({
+    text: `请按配音生成同步字幕。\n\n配音稿：\n${UPLOAD_SYNTHETIC_SCRIPT}`,
+    uploads: [],
+    refArtifacts: [{ artifactId: altArtId, revisionId: altRev.id }],
+  });
+  await assertFallbackRawAsr("multi-script-ref-conflict", v3, tMultiScript.requestId);
+
+  // 4) 绑定错配：本轮显式上传的是 v4b，但 createSubtitle 传入旧音频 v4a
+  const v4a = await fx.seedNonPaidAudio("neg-old-audio", "user_upload", 60000, null);
+  const v4b = await fx.seedNonPaidAudio("neg-new-audio", "user_upload", 60000, null);
+  const tMismatch = fx.seedTurnRequest({
+    text: `请按新上传的配音生成同步字幕。\n\n配音稿：\n${UPLOAD_SYNTHETIC_SCRIPT}`,
+    uploads: [fx.makeUploadAttachment(v4b)],
+  });
+  await assertFallbackRawAsr("mismatched-audio", v4a, tMismatch.requestId);
+
+  // 5) 跨作品：消息 target 指向其他作品，却对本作品调 createSubtitle
+  const otherWork = createWork(fx.db, fx.clock(), fx.scope, "另一件作品");
+  const v5 = await fx.seedNonPaidAudio("neg-cross-work", "user_upload", 60000, null);
+  const tCrossWork = fx.seedTurnRequest({
+    text: `请给这条上传配音生成同步字幕。\n\n配音稿：\n${UPLOAD_SYNTHETIC_SCRIPT}`,
+    uploads: [],
+    target: { artifactId: v5.artifactId, revisionId: v5.revisionId, workId: otherWork.id },
+  });
+  await assertFallbackRawAsr("cross-work-target", v5, tCrossWork.requestId);
+
+  // 6) 中途停手（stop_requested=1）与同请求未绑定插话 steering
+  const v6 = await fx.seedNonPaidAudio("neg-stopped", "user_upload", 60000, null);
+  const tStopped = fx.seedTurnRequest({
+    text: `请生成同步字幕。\n\n配音稿：\n${UPLOAD_SYNTHETIC_SCRIPT}`,
+    uploads: [],
+    stopRequested: true,
+  });
+  await assertFallbackRawAsr("stop-requested", v6, tStopped.requestId);
+
+  const v7 = await fx.seedNonPaidAudio("neg-steering", "user_upload", 60000, null);
+  const tSteering = fx.seedTurnRequest({
+    text: `请生成同步字幕。\n\n配音稿：\n${UPLOAD_SYNTHETIC_SCRIPT}`,
+    uploads: [],
+    extraUserText: "等一下先别按这版新稿做字幕",
+  });
+  await assertFallbackRawAsr("steering-ambiguous", v7, tSteering.requestId);
+  await assertFallbackRawAsr("steering-stale-action-msg", v7, tSteering.requestId, { actionSourceMessageId: tSteering.messageId });
+
+  // 7) 强锚点不够（仅单句短音频，未达长稿高置信逐句强锚点）：只留原 ASR 待核 + 审阅提示
+  await fx.setTiming(synthesizeAsrTiming([
+    { tokens: ["欢迎", "了解", "清蓝", "制造", "的", "云溪", "净水", "系统"], startMs: 180, stepMs: 220 },
+  ]));
+  const vWeak = await fx.seedNonPaidAudio("neg-weak-anchor", "user_upload", 6000, null);
+  const tWeak = fx.seedTurnRequest({
+    text: "请给这条上传配音生成同步字幕。\n\n配音稿：\n欢迎了解青岚智造的云汐净水系统。",
+    uploads: [],
+  });
+  assert.equal(
+    readInstructionFacts(fx.db.prepare("SELECT text, instruction_facts_json FROM messages WHERE id=?").get(tWeak.messageId) as { text: string; instruction_facts_json: string | null })?.requiresSubtitles,
+    true,
+  );
+  const rWeak = await createSubtitle(
+    fx.db, fx.blobs, fx.clock, fx.owner, fx.workId,
+    fx.makeInput("cmd-neg-weak", vWeak),
+    { id: tWeak.requestId, check: () => {} },
+  );
+  const weakJoined = fx.readTrack(rWeak.artifact).cues.map((c) => c.text).join("");
+  assert.ok(weakJoined.includes("清蓝") && !weakJoined.includes("青岚智造"), "强锚点不够时只留原 ASR 待核");
+  const weakGroup = parseCreationState(requireWork(fx.db, fx.owner, fx.conversationId, fx.workId)).groups.find((g) =>
+    g.items.some((i) => i.draft?.kind === "artifact_revision" && i.draft.revisionId === rWeak.artifact.revisionId),
+  )!;
+  assert.match(weakGroup.nextIntent ?? "", new RegExp(`^${SPEECH_CALIBRATION_NOTICE_PREFIX}`));
 });

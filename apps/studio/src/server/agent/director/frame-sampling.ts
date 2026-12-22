@@ -6,7 +6,9 @@ import {
   grayFrameMad,
   grayMeanLuma,
   scanShotBoundaries,
+  tryReuseExactBoundaryScan,
   type DecodedScanFrame,
+  type ReusableBoundaryScan,
 } from "./cut-boundaries.js";
 import type { TimeRangeMs } from "./review-intent.js";
 
@@ -322,11 +324,17 @@ export interface ShotSelectionFrameOptions {
   suspectRangesMs?: readonly TimeRangeMs[];
   suspectTimesMs?: readonly number[];
   explicitTimesMs?: readonly number[];
+  /** 已核对的计划时间窗中点。 */
+  preferredTimesMs?: readonly number[];
   maxFrames?: number;
   minSpacingMs?: number;
   suspectSpacingMs?: number;
   dedupeDeltaThreshold?: number;
   dedupeLumaThreshold?: number;
+  /** 仅限同次单候选处理的瞬态边界扫描交接；仅在全片且严格可证等价时复用，否则回退原生扫描。 */
+  reusableBoundaryScan?: ReusableBoundaryScan;
+  /** 与 reusableBoundaryScan 配对核验素材身份的可选摘要。 */
+  blobDigest?: string;
   signal?: AbortSignal;
 }
 
@@ -402,6 +410,7 @@ export async function planShotSelectionFrames(
     shotIndex?: number;
     frame: DecodedScanFrame | null;
     preserveContrast?: boolean;
+    plannedRepresentative?: boolean;
   }
 
   const allDecoded: DecodedScanFrame[] = [];
@@ -422,7 +431,27 @@ export async function planShotSelectionFrames(
     candidates.push({ timeMs: safePt, role: "explicit", reason: "显式指定时刻", priority: 100, frame: null });
   }
 
+  for (const t of options.preferredTimesMs ?? []) {
+    if (
+      !Number.isInteger(t)
+      || t < 0
+      || t > lastFrameMs
+      || t >= facts.videoDurationMs
+      || !isInsideRanges(t, clampedRanges)
+    ) {
+      continue;
+    }
+    candidates.push({ timeMs: t, role: "shot_anchor", reason: "计划源窗代表帧", priority: 90, frame: null, plannedRepresentative: true });
+  }
+
   // 2) 对每个授权区间执行真实 FFmpeg 低清扫描，识别镜头、硬切与帧间突变疑点。
+  // 仅当未设限定/多段授权区间与显式单点、且全片单段范围与同次精确扫描严格可证等价时，才复用瞬态解码结果。
+  const canConsiderBoundaryReuse = Boolean(
+    options.reusableBoundaryScan
+    && !options.authorizedRanges?.length
+    && !options.explicitTimesMs?.length
+    && clampedRanges.length === 1,
+  );
   for (const range of clampedRanges) {
     if (options.signal?.aborted) throw createAbortError(options.signal);
     const spanMs = range.endMs - range.startMs;
@@ -439,7 +468,18 @@ export async function planShotSelectionFrames(
       continue;
     }
 
-    const { frames, analysis } = await scanShotBoundaries(file, range, facts.videoDurationMs, {
+    const reused = canConsiderBoundaryReuse && range.startMs === 0 && range.endMs === lastFrameMs
+      ? tryReuseExactBoundaryScan(options.reusableBoundaryScan, {
+          file,
+          ...(options.blobDigest !== undefined ? { blobDigest: options.blobDigest } : {}),
+          range,
+          durationMs: facts.videoDurationMs,
+          frameRate: facts.frameRate,
+          maxCoarseFrames: 180,
+        })
+      : null;
+
+    const { frames, analysis } = reused ?? await scanShotBoundaries(file, range, facts.videoDurationMs, {
       isScoped: false,
       frameRate: facts.frameRate,
       padOutsideScope: false,
@@ -605,7 +645,7 @@ export async function planShotSelectionFrames(
 
   for (const cand of candidates) {
     if (kept.length >= maxFrames) break;
-    const spacing = cand.role === "explicit"
+    const spacing = cand.role === "explicit" || cand.plannedRepresentative
       ? 1
       : cand.role === "suspect"
         ? suspectSpacingMs
@@ -614,7 +654,7 @@ export async function planShotSelectionFrames(
       continue;
     }
 
-    if (cand.role !== "explicit" && cand.frame && kept.length > 0) {
+    if (cand.role !== "explicit" && !cand.plannedRepresentative && cand.frame && kept.length > 0) {
       const isDuplicate = kept.some(item => {
         if (!item.frame) return false;
         // 疑点加密帧（硬切前后/异常区间/高突变点）只要附近尚未取过帧，即使静态色块相似也须保留切点对照，只对邻近同质重复帧去重。

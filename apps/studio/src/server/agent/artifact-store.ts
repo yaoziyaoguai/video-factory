@@ -8,10 +8,11 @@ import {
   validateTimeAnchors,
   validateVisualPatches,
 } from "./finishing-transforms.js";
+import { validateDataCardsTiming } from "./finishing-cards.js";
 import { validateMusicTiming } from "./music-timeline.js";
 import { isFramingPreset } from "../../shared/agent/edit-assembly.js";
 import type { AgentDatabase } from "./db.js";
-import { resolveRenderCanvas } from "./render-inputs.js";
+import { resolveRenderCanvas, validateOperationDag } from "./render-inputs.js";
 import { AgentError } from "./errors.js";
 import { insertEvent } from "./event-log.js";
 import type { RequestRow } from "./conversation-store.js";
@@ -1572,12 +1573,8 @@ export function normalizeOperationInputs(
     if (!artifact || artifact.conversation_id !== scope.conversationId) throw new AgentError("INVALID_INPUT", "输入来源不存在或不属于当前会话。");
     revisions.set(`${source.artifactId}:${source.revisionId}`, source.digest);
   }
-  const operations = new Map(operationRequests.map(op => [op.operationId, op]));
-  if (operations.size !== operationRequests.length) throw new AgentError("INVALID_INPUT", "操作 ID 不能重复。");
-  if (new Set(operationRequests.map(op => op.outputSlot)).size !== operationRequests.length) throw new AgentError("INVALID_INPUT", "输出槽位不能重复。");
+  const { byId: operations, topoOrder } = validateOperationDag(operationRequests);
   const used = new Set<string>();
-  const visited = new Set<string>();
-  const visiting = new Set<string>();
   const trusted = new Map<string, TrustedOperationInput[]>();
   const textCodepoints = new Map<string, number>();
   const operationSources = new Map<string, MediaProvenance[]>();
@@ -1597,9 +1594,6 @@ export function normalizeOperationInputs(
     return (db.prepare("SELECT duration_ms FROM production_blobs WHERE id=?").get(blobId) as { duration_ms: number | null } | undefined)?.duration_ms ?? 0;
   };
   const visit = (id: string): void => {
-    if (visited.has(id)) return;
-    if (visiting.has(id)) throw new AgentError("INVALID_INPUT", "操作依赖不能循环。");
-    visiting.add(id);
     const op = operations.get(id)!;
     const facts: TrustedOperationInput[] = [];
     const sources: MediaProvenance[][] = [];
@@ -1820,7 +1814,6 @@ export function normalizeOperationInputs(
         facts.push(producer.kind === "image"
           ? { kind: "operation_output", producerKind: "image", producerAspectRatio: producer.parameters.aspectRatio }
           : { kind: "operation_output", producerKind: producer.kind });
-        visit(producer.operationId);
         if (op.kind === "render" && !codeParameters) sources.push(operationSources.get(producer.operationId)!);
         if (op.kind === "render" && !codeParameters) {
           durations.push(image ? 0 : durationBounds.get(producer.operationId) ?? 0);
@@ -1833,11 +1826,15 @@ export function normalizeOperationInputs(
     const frozenClock = frozenParameters?.assembly === "timed_narrated_concat" || frozenParameters?.assembly === "mixed_concat"
       ? cutClock(frozenParameters.segments, frozenParameters.fps)
       : null;
+    const timelineErrors: string[] = [];
     if (timelineParameters) {
       // 视频裁切必须落在源文件真实时长内；图片只接受实际可解码的图片。
+      // 同一既有时点内收集本操作全部确定的时间线问题，单错保原样，多错一次汇总交还 Pi。
       const seconds = (ms: number) => `${(ms / 1000).toFixed(ms % 100 === 0 ? 1 : 3)}s`;
       for (const [order, segment] of timelineParameters.segments.entries()) {
         if (segment.kind !== "video") continue;
+        const segId = timelineParameters.segmentIds?.[order];
+        const segLabel = segId ? `第 ${order + 1} 段（${segId}）` : `第 ${order + 1} 段`;
         const available = durations[segment.inputSlot] ?? 0;
         const mixedSeg = mixedParameters?.segments[order];
         const maybeAnchors = mixedSeg?.kind === "video" ? mixedSeg.timeAnchors : undefined;
@@ -1853,34 +1850,45 @@ export function normalizeOperationInputs(
           || ("originalGain" in segment && segment.originalGain === 0);
         const usesBaseAudio = !segSilent || Boolean(picSource) || !maybeAnchors;
         if (usesBaseAudio && available < segment.startMs + segment.durationMs) {
-          throw new AgentError("INVALID_INPUT", `片段从 ${seconds(segment.startMs)} 起取 ${seconds(segment.durationMs)}，超出该视频可用时长 ${seconds(available)}。`);
+          timelineErrors.push(`${segLabel}片段从 ${seconds(segment.startMs)} 起取 ${seconds(segment.durationMs)}，超出该视频可用时长 ${seconds(available)}。`);
         }
         const picSlot = picSource ? picSource.inputSlot : segment.inputSlot;
         const picStartMs = picSource ? picSource.startMs : segment.startMs;
         const picAvailable = durations[picSlot] ?? 0;
         if (maybeAnchors && frozenParameters?.assembly === "mixed_concat" && frozenClock) {
-          validateTimeAnchors(maybeAnchors, segment.durationMs, frozenParameters.fps, {
-            sourceAvailableMs: Math.max(0, picAvailable - picStartMs),
-            segmentStartMs: frozenClock[order]!.start,
-            expectedFrames: frozenClock[order]!.frames,
-            label: `第 ${order + 1} 段`,
-          });
+          try {
+            validateTimeAnchors(maybeAnchors, segment.durationMs, frozenParameters.fps, {
+              sourceAvailableMs: Math.max(0, picAvailable - picStartMs),
+              segmentStartMs: frozenClock[order]!.start,
+              expectedFrames: frozenClock[order]!.frames,
+              label: `第 ${order + 1} 段`,
+            });
+          } catch (error) {
+            if (error instanceof AgentError) timelineErrors.push(error.message);
+            else throw error;
+          }
         } else if (picSource) {
           if (picAvailable < picStartMs + segment.durationMs) {
-            throw new AgentError("INVALID_INPUT", `覆盖画面从 ${seconds(picStartMs)} 起取 ${seconds(segment.durationMs)}，超出该视频可用时长 ${seconds(picAvailable)}。`);
+            timelineErrors.push(`${segLabel}覆盖画面从 ${seconds(picStartMs)} 起取 ${seconds(segment.durationMs)}，超出该视频可用时长 ${seconds(picAvailable)}。`);
           }
         }
       }
       if (frozenParameters?.assembly === "mixed_concat" && frozenParameters.visualPatches) {
         for (const slot of collectVisualPatchSlots(frozenParameters.visualPatches)) {
           if (slotVerified[slot] === false) {
-            throw new AgentError("INVALID_INPUT", "图片贴片输入不可读或不是有效图片。");
+            timelineErrors.push("图片贴片输入不可读或不是有效图片。");
+            break;
           }
         }
-        validateVisualPatches(frozenParameters.visualPatches, frozenParameters.width, frozenParameters.height, timedTargetMs, {
-          availableImageSlots: imageSlots,
-          fps: frozenParameters.fps,
-        });
+        try {
+          validateVisualPatches(frozenParameters.visualPatches, frozenParameters.width, frozenParameters.height, timedTargetMs, {
+            availableImageSlots: imageSlots,
+            fps: frozenParameters.fps,
+          });
+        } catch (error) {
+          if (error instanceof AgentError) timelineErrors.push(error.message);
+          else throw error;
+        }
       }
       const narration = narrationSlot === undefined ? 0 : durations[narrationSlot] ?? 0;
       const narrationStart = mixedParameters?.narration?.timelineStartMs ?? 0;
@@ -1888,7 +1896,7 @@ export function normalizeOperationInputs(
       // （如配音 120s），不是“已知超长”。待生成提案放行并披露固定长短策略，
       // 实际长度生成后由渲染期探测处理（超长则保留音频与费用事实并如实失败）。
       if (narrationSlot !== undefined && slotVerified[narrationSlot] === true && narrationStart + narration > timedTargetMs) {
-        throw new AgentError("INVALID_INPUT", `旁白约 ${(narration / 1000).toFixed(1)}s，超过画面总长 ${(timedTargetMs / 1000).toFixed(1)}s；本策略不加速、不剪词、不延长画面，请修改方案。`);
+        timelineErrors.push(`旁白约 ${(narration / 1000).toFixed(1)}s，超过画面总长 ${(timedTargetMs / 1000).toFixed(1)}s；本策略不加速、不剪词、不延长画面，请修改方案。`);
       }
     }
     let normalizedMixed: Extract<RenderParameters, { assembly: "mixed_concat" }> | null = null;
@@ -1900,36 +1908,62 @@ export function normalizeOperationInputs(
     if (frozenParameters?.assembly === "mixed_concat") {
       const mixedParameters = frozenParameters;
       if (mixedParameters.narration && mixedParameters.narration.timelineStartMs >= timedTargetMs) {
-        throw new AgentError("INVALID_INPUT", "配音开始位置必须在画面时长内，且完整配音不能超出画面。");
+        timelineErrors.push("配音开始位置必须在画面时长内，且完整配音不能超出画面。");
+      }
+      if (mixedParameters.dataCards) {
+        validateDataCardsTiming(mixedParameters.dataCards, {
+          durationMs: timedTargetMs,
+          fps: mixedParameters.fps,
+        });
       }
       if (mixedParameters.music) {
         const music = mixedParameters.music;
-        validateMusicTiming(music, timedTargetMs);
+        try {
+          validateMusicTiming(music, timedTargetMs);
+        } catch (error) {
+          if (error instanceof AgentError) timelineErrors.push(error.message);
+          else throw error;
+        }
         const musicAudible = isAudibleMixedMusic(music);
         const fact = facts[music.inputSlot]!;
         if (fact.kind === "operation_output" && fact.producerKind === "music") {
-          if (music.candidateId !== undefined) throw new AgentError("INVALID_INPUT", "本次新生成的音乐不关联素材库候选。");
+          if (music.candidateId !== undefined) timelineErrors.push("本次新生成的音乐不关联素材库候选。");
           sources[music.inputSlot] = [];
         } else {
           const blobId = fact.kind === "blob" ? fact.blobId
             : fact.kind === "artifact_revision" && fact.content.format === "media" ? fact.content.blobId : null;
-          if (!blobId) throw new AgentError("INVALID_INPUT", "音乐槽必须引用本会话已登记的音频文件或独立音乐生成输出。");
-          // candidateId 只在音乐来自素材库已采用文件时给出；本地已登记音频（如程序音乐或 Flow Music）不带，
-          // 来源事实由所引用的音频对象自身携带，不伪造外部候选。
-          const source = music.candidateId === undefined ? null : readAdoptedAudioSource(db, scope, music.candidateId, blobId);
-          if (music.sourceStartMs + music.sourceDurationMs > durations[music.inputSlot]!) {
-            throw new AgentError("INVALID_INPUT", "音乐选区超出实际音频时长。");
-          }
-          if (source) {
-            const frozenSource = { ...source,
-              ...(source.attributionText ? { attributionText: `${source.attributionText}\n本视频对音乐进行了选段、音量调整与混音。` } : {}) };
-            musicSources.set(id, frozenSource);
-            sources[music.inputSlot] = musicAudible ? [frozenSource] : [];
+          if (!blobId) {
+            timelineErrors.push("音乐槽必须引用本会话已登记的音频文件或独立音乐生成输出。");
           } else {
-            sources[music.inputSlot] = musicAudible ? sources[music.inputSlot]! : [];
+            // candidateId 只在音乐来自素材库已采用文件时给出；本地已登记音频（如程序音乐或 Flow Music）不带，
+            // 来源事实由所引用的音频对象自身携带，不伪造外部候选。
+            const source = music.candidateId === undefined ? null : readAdoptedAudioSource(db, scope, music.candidateId, blobId);
+            if (music.sourceStartMs + music.sourceDurationMs > durations[music.inputSlot]!) {
+              timelineErrors.push("音乐选区超出实际音频时长。");
+            }
+            if (source) {
+              const frozenSource = { ...source,
+                ...(source.attributionText ? { attributionText: `${source.attributionText}\n本视频对音乐进行了选段、音量调整与混音。` } : {}) };
+              musicSources.set(id, frozenSource);
+              sources[music.inputSlot] = musicAudible ? [frozenSource] : [];
+            } else {
+              sources[music.inputSlot] = musicAudible ? sources[music.inputSlot]! : [];
+            }
           }
         }
       }
+    }
+    if (timelineErrors.length === 1) {
+      throw new AgentError("INVALID_INPUT", timelineErrors[0]!);
+    }
+    if (timelineErrors.length > 1) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        `时间线校验发现 ${timelineErrors.length} 处问题，请一次修正：\n${timelineErrors.map((e, i) => `${i + 1}. ${e}`).join("\n")}`,
+      );
+    }
+    if (frozenParameters?.assembly === "mixed_concat") {
+      const mixedParameters = frozenParameters;
       normalizedMixed = { ...mixedParameters,
         segments: mixedParameters.segments.map(segment => {
           if (segment.kind === "image") return segment;
@@ -2029,9 +2063,8 @@ export function normalizeOperationInputs(
       }
     }
     trusted.set(id, facts);
-    visiting.delete(id); visited.add(id);
   };
-  for (const op of operationRequests) visit(op.operationId);
+  for (const op of topoOrder) visit(op.operationId);
   return { validation: { trusted, textCodepoints, ...(probes ? { renderFileProbes: probes } : {}) }, renderParameters, musicSources,
     durationBounds, durationVerified, hasUnusedRevisions: used.size !== revisions.size };
 }

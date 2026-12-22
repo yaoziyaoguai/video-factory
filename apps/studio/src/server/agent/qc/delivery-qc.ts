@@ -21,6 +21,12 @@ import {
   type SignalInterval,
   type VideoFileFacts,
 } from "../media-probe.js";
+import {
+  aggregateExplicitCutConstraints,
+  type ExplicitCutConstraints,
+} from "../cut-point-constraints.js";
+import { timeAnchorsSourceSpanMs } from "../finishing-transforms.js";
+import { operationsFor } from "../production-store.js";
 import { grayFrameMad } from "../director/cut-boundaries.js";
 import {
   assessMediaReadIntent,
@@ -156,6 +162,21 @@ export interface DeliveryQcLockedRange {
   reason: string;
 }
 
+export interface DeliveryQcLockedSourceCut {
+  shotIndex: number | null;
+  sourceStartMs: number;
+  sourceEndMs: number;
+  reason: string;
+}
+
+export interface DeliveryQcLockConstraints {
+  lockAllSegments?: boolean;
+  lockedShotIndices: readonly number[];
+  lockedRangesMs: readonly DeliveryQcLockedRange[];
+  lockedSourceCuts?: readonly DeliveryQcLockedSourceCut[];
+  lockedSegmentIds: readonly string[];
+}
+
 export interface DeliveryQcConstraints {
   visualFramesAllowed: boolean;
   transcriptAllowed: boolean;
@@ -172,8 +193,10 @@ export interface DeliveryQcConstraints {
   watchOnly: boolean;
   confirmFirst: boolean;
   preserveOriginalAudio: boolean;
+  lockAllSegments?: boolean;
   lockedShotIndices: number[];
   lockedRangesMs: DeliveryQcLockedRange[];
+  lockedSourceCuts?: DeliveryQcLockedSourceCut[];
   lockedSegmentIds: string[];
   reason: string;
 }
@@ -224,6 +247,7 @@ export interface DeliveryQcTimelineSegment {
   durationMs: number;
   inputSlot: number;
   sourceStartMs: number;
+  sourceEndMs?: number;
   sourceBlobDigest?: string;
   originalGain: number;
   sourceHasAudio?: boolean;
@@ -294,34 +318,15 @@ const PRE_DELIVERY_REVIEW_RE =
   /(?:交付前.{0,16}(?:自己)?(?:回看|复看|自检|复查|复校|核查|核对|检查)|(?:自己)?回看.{0,16}(?:修好|修复|局改|复校|再给我|再交付))/u;
 const CONFIRM_FIRST_RE =
   /(?:先看方案|先(?:给我|让我)看|确认后再(?:出片|渲染|剪)|先别(?:渲染|出片|改)|暂不出片)/u;
-const LOCK_SHOT_RE =
-  /(?:锁定|不要动|别动|别改|不要改|保留不动)[^。！？!?\n，,；;]{0,12}第\s*(\d{1,2})\s*(?:段|镜|个镜头)|第\s*(\d{1,2})\s*(?:段|镜|个镜头)[^。！？!?\n，,；;]{0,10}(?:锁定|不要动|别动|别改|不要改|保留不动)/gu;
-const LOCK_TIME_RANGE_RE =
-  /(?:锁定|不要动|别动|别改|不要改|保留)[^。！？!?\n，,；;]{0,10}(?:(\d{1,2}):(\d{2})|(\d+(?:\.\d+)?)\s*(?:秒|s))\s*(?:[-–—~～到至])\s*(?:(\d{1,2}):(\d{2})|(\d+(?:\.\d+)?)\s*(?:秒|s))|(?:(\d{1,2}):(\d{2})|(\d+(?:\.\d+)?)\s*(?:秒|s))\s*(?:[-–—~～到至])\s*(?:(\d{1,2}):(\d{2})|(\d+(?:\.\d+)?)\s*(?:秒|s))[^。！？!?\n，,；;]{0,10}(?:锁定|不要动|别动|别改|不要改|保留不动)/gu;
-
 const GARBLED_SUBTITLE_RE =
   /(?:\?\?\?|undefined|NaN|\[TODO\]|\[PLACEHOLDER\]|占位字幕|测试字幕占位)/iu;
-
-function parseTimePointMs(minStr?: string, secFromClock?: string, rawSec?: string): number | null {
-  if (minStr !== undefined && secFromClock !== undefined) {
-    const mins = Number(minStr);
-    const secs = Number(secFromClock);
-    if (!Number.isFinite(mins) || !Number.isFinite(secs) || secs >= 60) return null;
-    return Math.round((mins * 60 + secs) * 1000);
-  }
-  if (rawSec !== undefined) {
-    const secs = Number(rawSec);
-    if (!Number.isFinite(secs) || secs < 0) return null;
-    return Math.round(secs * 1000);
-  }
-  return null;
-}
 
 /** 从源用户指令与同作品 edit_jobs 锁定记录中提取交付前 QC 权限、原声保护与手工锁点。 */
 export function resolveDeliveryQcConstraints(
   db: AgentDatabase,
   scope: { ownerId: string; conversationId: string; workId: string },
   sourceMessageText: string,
+  options?: { cutConstraintTexts?: readonly string[] },
 ): DeliveryQcConstraints {
   const text = sourceMessageText.normalize("NFKC");
   const videoGate = assessMediaReadIntent(text, "video");
@@ -351,22 +356,14 @@ export function resolveDeliveryQcConstraints(
   const explicitLipSyncRequested = !forbidsLocalCheck && lipDecision.authorized;
   const lipSyncBlockedReason = lipDecision.blockedReason;
 
-  const lockedShotSet = new Set<number>();
-  LOCK_SHOT_RE.lastIndex = 0;
-  for (const m of text.matchAll(LOCK_SHOT_RE)) {
-    const idx = Number(m[1] ?? m[2]);
-    if (Number.isInteger(idx) && idx >= 1 && idx <= 99) lockedShotSet.add(idx);
-  }
-
-  const lockedRangesMs: DeliveryQcLockedRange[] = [];
-  LOCK_TIME_RANGE_RE.lastIndex = 0;
-  for (const m of text.matchAll(LOCK_TIME_RANGE_RE)) {
-    const startMs = parseTimePointMs(m[1] ?? m[7], m[2] ?? m[8], m[3] ?? m[9]);
-    const endMs = parseTimePointMs(m[4] ?? m[10], m[5] ?? m[11], m[6] ?? m[12]);
-    if (startMs !== null && endMs !== null && endMs > startMs) {
-      lockedRangesMs.push({ startMs, endMs, reason: "用户指令明确锁定的时段" });
-    }
-  }
+  // 复用统一的口播/引文剥离与分轴剪辑约束：仅切点/锁点输入允许聚合已核实的同轮前序文本，
+  // 外发、转写、原声与口型授权仍严格只按 sourceMessageText 判定；段号明确/源轴裁切绝不混入成片轴 lockedRangesMs。
+  const cutTexts = options?.cutConstraintTexts?.length ? options.cutConstraintTexts : [sourceMessageText];
+  const cutConstraints = aggregateExplicitCutConstraints(cutTexts);
+  const baseLocks = explicitCutConstraintsToLockConstraints(cutConstraints);
+  const lockedShotSet = new Set<number>(baseLocks.lockedShotIndices);
+  const lockedRangesMs: DeliveryQcLockedRange[] = [...baseLocks.lockedRangesMs];
+  const lockedSourceCuts: DeliveryQcLockedSourceCut[] = [...(baseLocks.lockedSourceCuts ?? [])];
 
   // 继承同作品最近 edit_jobs / edit_decisions 中的手工锁定段（locked / requiredRange）与 mustKeep 必留约束；
   // 仅在历史旧库尚未建表时跳过；表存在而存储 JSON 损坏时严格 fail-closed 抛错，绝不吞错放宽锁点保护。
@@ -496,10 +493,43 @@ export function resolveDeliveryQcConstraints(
     watchOnly,
     confirmFirst,
     preserveOriginalAudio,
+    ...(baseLocks.lockAllSegments ? { lockAllSegments: true } : {}),
     lockedShotIndices: [...lockedShotSet].sort((a, b) => a - b),
     lockedRangesMs,
+    ...(lockedSourceCuts.length > 0 ? { lockedSourceCuts } : {}),
     lockedSegmentIds,
     reason,
+  };
+}
+
+/** 将剪辑显式切点约束映射为统一锁点结构，供交付前 QC 与普通局改/重剪共用同一校验入口。 */
+export function explicitCutConstraintsToLockConstraints(
+  cutConstraints: ExplicitCutConstraints,
+): DeliveryQcLockConstraints {
+  const lockedSourceCuts: DeliveryQcLockedSourceCut[] = [
+    ...cutConstraints.shotLocks.map(lock => ({
+      shotIndex: lock.shotIndex,
+      sourceStartMs: lock.sourceStartMs,
+      sourceEndMs: lock.sourceEndMs,
+      reason: lock.reason,
+    })),
+    ...cutConstraints.unscopedSourceRangesMs.map(r => ({
+      shotIndex: null,
+      sourceStartMs: r.startMs,
+      sourceEndMs: r.endMs,
+      reason: r.reason,
+    })),
+  ];
+  return {
+    ...(cutConstraints.lockAllSegments ? { lockAllSegments: true } : {}),
+    lockedShotIndices: [...cutConstraints.lockedShotIndices],
+    lockedRangesMs: cutConstraints.timelineLockedRangesMs.map(r => ({
+      startMs: r.startMs,
+      endMs: r.endMs,
+      reason: r.reason,
+    })),
+    ...(lockedSourceCuts.length > 0 ? { lockedSourceCuts } : {}),
+    lockedSegmentIds: [],
   };
 }
 
@@ -1090,22 +1120,57 @@ function locateSegment(
 }
 
 function isLockedByUserConstraint(
-  constraints: DeliveryQcConstraints,
+  constraints: DeliveryQcLockConstraints,
   startMs: number,
   endMs: number,
   segment?: DeliveryQcTimelineSegment,
 ): string | null {
+  if (constraints.lockAllSegments) {
+    return "用户明确要求严格保持切点，所有镜头切点均已锁定，不得自动改动。";
+  }
   if (segment && constraints.lockedShotIndices.includes(segment.shotIndex)) {
     return `第 ${segment.shotIndex} 镜已被用户锁定，不得自动改动。`;
   }
   if (segment && constraints.lockedSegmentIds.includes(segment.segmentId)) {
     return `片段 ${segment.segmentId} 为用户手工锁定片段，不得自动改动。`;
   }
+  if (segment && segment.kind === "video" && constraints.lockedSourceCuts?.length) {
+    const segSourceEnd = segment.sourceEndMs ?? (segment.sourceStartMs + segment.durationMs);
+    const hitSource = constraints.lockedSourceCuts.find(cut =>
+      (cut.shotIndex === null || cut.shotIndex === segment.shotIndex)
+      && segment.sourceStartMs === cut.sourceStartMs
+      && segSourceEnd === cut.sourceEndMs,
+    );
+    if (hitSource) {
+      return `第 ${segment.shotIndex} 镜源入出点（${(hitSource.sourceStartMs / 1000).toFixed(2)}–${(hitSource.sourceEndMs / 1000).toFixed(2)}s）已被用户锁定，不得自动改动。`;
+    }
+  }
   const hitRange = constraints.lockedRangesMs.find(r => overlaps(r.startMs, r.endMs, startMs, endMs));
   if (hitRange) {
     return `${(hitRange.startMs / 1000).toFixed(1)}–${(hitRange.endMs / 1000).toFixed(1)}s ${hitRange.reason}，不得自动改动。`;
   }
   return null;
+}
+
+function isRangeLockedByUserConstraint(
+  constraints: DeliveryQcLockConstraints,
+  startMs: number,
+  endMs: number,
+  segments?: readonly DeliveryQcTimelineSegment[],
+  explicitSegment?: DeliveryQcTimelineSegment,
+): string | null {
+  if (explicitSegment) {
+    return isLockedByUserConstraint(constraints, startMs, endMs, explicitSegment);
+  }
+  const overlapping = segments?.filter(seg => overlaps(seg.timelineStartMs, seg.timelineEndMs, startMs, endMs)) ?? [];
+  if (overlapping.length > 0) {
+    for (const seg of overlapping) {
+      const hit = isLockedByUserConstraint(constraints, startMs, endMs, seg);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  return isLockedByUserConstraint(constraints, startMs, endMs, undefined);
 }
 
 function mergeContiguousRanges(ranges: readonly TimeRangeMs[], gapMs = 450): TimeRangeMs[] {
@@ -1203,12 +1268,13 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
     segmentId?: string;
     respectUserLocks?: boolean;
   }) => {
-    const seg = raw.shotIndex !== undefined
+    const explicitSeg = raw.shotIndex !== undefined
       ? input.timelineSegments?.find(s => s.shotIndex === raw.shotIndex)
-      : locateSegment(input.timelineSegments, raw.startMs, raw.endMs);
+      : undefined;
+    const seg = explicitSeg ?? locateSegment(input.timelineSegments, raw.startMs, raw.endMs);
     const lockReason = raw.respectUserLocks === false
       ? null
-      : isLockedByUserConstraint(input.constraints, raw.startMs, raw.endMs, seg);
+      : isRangeLockedByUserConstraint(input.constraints, raw.startMs, raw.endMs, input.timelineSegments, explicitSeg);
     const fixability: DeliveryQcFixability = lockReason ? "blocked_by_user_constraint" : raw.fixability;
     defects.push({
       code: raw.code,
@@ -2682,6 +2748,9 @@ export function extractTimelineSegmentsFromRenderOp(
       if (seg.durationMs <= 0) continue;
       const effectiveSlot = seg.kind === "video" && seg.pictureSource ? seg.pictureSource.inputSlot : seg.inputSlot;
       const effectiveStart = seg.kind === "video" && seg.pictureSource ? seg.pictureSource.startMs : (seg.kind === "video" ? seg.startMs : 0);
+      const effectiveSourceSpanMs = seg.kind === "video" && seg.timeAnchors?.length
+        ? timeAnchorsSourceSpanMs(seg.timeAnchors, seg.durationMs)
+        : seg.durationMs;
       segments.push({
         shotIndex: segments.length + 1,
         segmentId: params.segmentIds?.[i] ?? `seg-${i + 1}`,
@@ -2691,6 +2760,7 @@ export function extractTimelineSegmentsFromRenderOp(
         durationMs: seg.durationMs,
         inputSlot: effectiveSlot,
         sourceStartMs: effectiveStart,
+        ...(seg.kind === "video" ? { sourceEndMs: effectiveStart + effectiveSourceSpanMs } : {}),
         ...(slotDigest.get(effectiveSlot) ? { sourceBlobDigest: slotDigest.get(effectiveSlot)! } : {}),
         originalGain: seg.kind === "video" ? (seg.originalGain ?? 1) : 0,
         ...(slotHasAudio.has(seg.inputSlot) ? { sourceHasAudio: slotHasAudio.get(seg.inputSlot)! } : {}),
@@ -2774,6 +2844,390 @@ export function extractTimelineSegmentsFromRenderOp(
   };
 }
 
+/** 按精确 (runId, revisionId) 提取基版渲染操作的真实时间轴；复用 operationsFor，不吞坏 JSON，也不在多 render 缺版本时猜测基版。 */
+export function extractTimelineForRunRevision(
+  db: AgentDatabase,
+  runId: string,
+  revisionId?: string | null,
+  scope?: { ownerId: string; conversationId: string },
+): ReturnType<typeof extractTimelineSegmentsFromRenderOp> {
+  if (scope) {
+    const owned = stmt(db, "SELECT 1 FROM production_runs WHERE id = ? AND owner_id = ? AND conversation_id = ?")
+      .get(runId, scope.ownerId, scope.conversationId);
+    if (!owned) return { segments: [], expectedTexts: [] };
+  }
+  const ops = operationsFor(db, runId);
+  const parseOpSpec = (raw: string): OperationSpec => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "运行操作快照（production_operations.spec_json）JSON 损坏，无法核实基版时间轴边界，已拒绝放宽锁定保护。");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "运行操作快照（production_operations.spec_json）格式无效，无法核实基版时间轴边界，已拒绝放宽锁定保护。");
+    }
+    return parsed as OperationSpec;
+  };
+  if (revisionId) {
+    const matched = ops.find(o => o.output_revision_id === revisionId);
+    if (!matched) return { segments: [], expectedTexts: [] };
+    const spec = parseOpSpec(matched.spec_json);
+    if (spec.kind !== "render") return { segments: [], expectedTexts: [] };
+    return extractTimelineSegmentsFromRenderOp(db, spec);
+  }
+  const renderSpecs: OperationSpec[] = [];
+  for (const op of ops) {
+    const spec = parseOpSpec(op.spec_json);
+    if (spec.kind === "render") renderSpecs.push(spec);
+  }
+  // 缺 revisionId 时仅对唯一无歧义 render 旧单放行；多 render 时拒绝猜测基版。
+  if (renderSpecs.length !== 1) return { segments: [], expectedTexts: [] };
+  return extractTimelineSegmentsFromRenderOp(db, renderSpecs[0]!);
+}
+
+export interface ValidateEditMutationLocksParams {
+  editInput: Record<string, unknown>;
+  action?: "patch" | "recut";
+  baseRunId?: string;
+  baseRevisionId?: string | null;
+  constraints: DeliveryQcLockConstraints;
+  timelineSegments: readonly DeliveryQcTimelineSegment[];
+  invalidCutSpecs?: readonly { reason: string }[];
+  requireBaseLockedSourceCutsMatch?: boolean;
+}
+
+export type EditMutationLockVerdict =
+  | { ok: true }
+  | { ok: false; kind: "invalidCutSpecs" | "restore" | "baseMismatch" | "pictureReplacements" | "segmentTransforms" | "visualPatches" | "recut"; reason: string };
+
+/**
+ * 统一的局改/重剪用户锁点校验（交付前 QC 与普通非 QC edit_video 共用）：
+ * - 基于修改前的真实基版时间轴统一校验 shotIndex / segmentId / startMs+endMs / 跨段 / recut / restoreRunId；
+ * - 拆分未锁段时不按新下标误判后续未动锁段；
+ * - 时间轴缺失、残缺或目标寻址不明确时按 fail-closed 拦截，绝不绕过用户锁；
+ * - 无用户锁或纯音量/音频调整保持放行。
+ */
+export function validateEditMutationLocks(params: ValidateEditMutationLocksParams): EditMutationLockVerdict {
+  if (params.invalidCutSpecs && params.invalidCutSpecs.length > 0) {
+    return {
+      ok: false,
+      kind: "invalidCutSpecs",
+      reason: `用户显式切点约束存在无效或冲突定义：${params.invalidCutSpecs[0]!.reason}`,
+    };
+  }
+  const { editInput, constraints, timelineSegments } = params;
+  const action = params.action ?? "patch";
+  const hasSegmentLevelLock =
+    Boolean(constraints.lockAllSegments)
+    || constraints.lockedShotIndices.length > 0
+    || constraints.lockedSegmentIds.length > 0
+    || (constraints.lockedSourceCuts?.length ?? 0) > 0;
+  const hasRangeLevelLock = constraints.lockedRangesMs.length > 0;
+  if (!hasSegmentLevelLock && !hasRangeLevelLock) {
+    return { ok: true };
+  }
+
+  // 有用户锁点时禁止通过 restoreRunId/restoreRevisionId 跨版本回滚覆盖锁段（同版本无操作恢复除外）。
+  if (editInput.restoreRunId !== undefined || editInput.restoreRevisionId !== undefined) {
+    const restoreRunId = typeof editInput.restoreRunId === "string" ? editInput.restoreRunId : undefined;
+    const restoreRevisionId = typeof editInput.restoreRevisionId === "string" ? editInput.restoreRevisionId : undefined;
+    const isSameBase =
+      Boolean(params.baseRunId && restoreRunId && restoreRunId === params.baseRunId)
+      && Boolean(params.baseRevisionId && restoreRevisionId && restoreRevisionId === params.baseRevisionId);
+    if (!isSameBase) {
+      return {
+        ok: false,
+        kind: "restore",
+        reason: "当前存在用户锁点，禁止通过 restoreRunId/restoreRevisionId 跨版本回滚覆盖已锁定片段。",
+      };
+    }
+  }
+
+  const hasInvalidTimeline =
+    timelineSegments.some(
+      s => !Number.isFinite(s.timelineStartMs)
+        || !Number.isFinite(s.timelineEndMs)
+        || s.timelineStartMs < 0
+        || s.timelineEndMs <= s.timelineStartMs,
+    )
+    || new Set(timelineSegments.map(s => s.shotIndex)).size !== timelineSegments.length;
+  const missingLockedShot = constraints.lockedShotIndices.some(
+    lockedIdx => !timelineSegments.some(s => s.shotIndex === lockedIdx),
+  );
+
+  const checkTargetLock = (rawTarget: unknown, allowSegmentSelectors: boolean): string | null => {
+    if (!rawTarget || typeof rawTarget !== "object" || Array.isArray(rawTarget)) {
+      return "局改目标无效或不明确，无法核实是否命中用户锁点，已拒绝改动。";
+    }
+    const target = rawTarget as {
+      shotIndex?: unknown;
+      segmentId?: unknown;
+      startMs?: unknown;
+      endMs?: unknown;
+    };
+    const hasShot = allowSegmentSelectors && target.shotIndex !== undefined;
+    const hasSegId = allowSegmentSelectors && target.segmentId !== undefined;
+    const hasRange = target.startMs !== undefined || target.endMs !== undefined;
+    const selectorCount = Number(hasShot) + Number(hasSegId) + Number(hasRange);
+    if (selectorCount !== 1) {
+      return allowSegmentSelectors
+        ? "局改目标须且仅须明确指定 shotIndex、segmentId 或 startMs+endMs 之一，目标不明确不得绕过用户锁点。"
+        : "视觉贴片目标须明确指定 startMs 与 endMs，目标不明确不得绕过用户锁点。";
+    }
+    if (constraints.lockAllSegments) {
+      return "用户明确要求严格保持切点，所有镜头切点均已锁定，不得自动改动。";
+    }
+
+    if (hasShot) {
+      const shotIndex = target.shotIndex;
+      if (typeof shotIndex !== "number" || !Number.isInteger(shotIndex) || shotIndex < 1) {
+        return "目标镜号（shotIndex）无效，无法核实是否命中用户锁点，已拒绝改动。";
+      }
+      if (constraints.lockedShotIndices.includes(shotIndex)) {
+        return `第 ${shotIndex} 镜已被用户锁定，不得自动改动。`;
+      }
+      const directSourceCut = constraints.lockedSourceCuts?.find(cut => cut.shotIndex === shotIndex);
+      if (directSourceCut) {
+        return `第 ${shotIndex} 镜源入出点（${(directSourceCut.sourceStartMs / 1000).toFixed(2)}–${(directSourceCut.sourceEndMs / 1000).toFixed(2)}s）已被用户锁定，不得自动改动。`;
+      }
+      if (timelineSegments.length === 0 || hasInvalidTimeline || missingLockedShot) {
+        return `当前时间轴缺失或不完整，无法核实第 ${shotIndex} 镜是否命中用户锁点，已拒绝改动。`;
+      }
+      const matched = timelineSegments.filter(s => s.shotIndex === shotIndex);
+      if (matched.length !== 1) {
+        return `当前时间轴无法唯一确定第 ${shotIndex} 镜位置，无法核实是否命中用户锁点，已拒绝改动。`;
+      }
+      const seg = matched[0]!;
+      return isLockedByUserConstraint(constraints, seg.timelineStartMs, seg.timelineEndMs, seg)
+        ?? isRangeLockedByUserConstraint(constraints, seg.timelineStartMs, seg.timelineEndMs, timelineSegments);
+    }
+
+    if (hasSegId) {
+      const segId = target.segmentId;
+      if (typeof segId !== "string" || !segId.trim()) {
+        return "目标片段编号（segmentId）无效，无法核实是否命中用户锁点，已拒绝改动。";
+      }
+      if (constraints.lockedSegmentIds.includes(segId)) {
+        return `片段 ${segId} 为用户手工锁定片段，不得自动改动。`;
+      }
+      if (timelineSegments.length === 0 || hasInvalidTimeline || missingLockedShot) {
+        return `当前时间轴缺失或不完整，无法核实片段「${segId}」是否命中用户锁点，已拒绝改动。`;
+      }
+      const matched = timelineSegments.filter(s => s.segmentId === segId);
+      if (matched.length !== 1) {
+        return `当前时间轴无法唯一确定片段「${segId}」位置，无法核实是否命中用户锁点，已拒绝改动。`;
+      }
+      const seg = matched[0]!;
+      return isLockedByUserConstraint(constraints, seg.timelineStartMs, seg.timelineEndMs, seg)
+        ?? isRangeLockedByUserConstraint(constraints, seg.timelineStartMs, seg.timelineEndMs, timelineSegments);
+    }
+
+    const startMs = target.startMs;
+    const endMs = target.endMs;
+    if (
+      typeof startMs !== "number"
+      || typeof endMs !== "number"
+      || !Number.isFinite(startMs)
+      || !Number.isFinite(endMs)
+      || startMs < 0
+      || endMs <= startMs
+    ) {
+      return "目标时间区间（startMs/endMs）无效或不完整，无法核实是否命中用户锁点，已拒绝改动。";
+    }
+    const directRangeHit = isLockedByUserConstraint(constraints, startMs, endMs, undefined);
+    if (directRangeHit) return directRangeHit;
+
+    if (hasSegmentLevelLock) {
+      if (timelineSegments.length === 0 || hasInvalidTimeline || missingLockedShot) {
+        return `当前时间轴缺失或不完整，无法核实 ${formatSpanMs(startMs, endMs)} 是否命中用户锁点，已拒绝改动。`;
+      }
+      const overlapping = timelineSegments.filter(seg => overlaps(seg.timelineStartMs, seg.timelineEndMs, startMs, endMs));
+      for (const seg of overlapping) {
+        const hit = isLockedByUserConstraint(constraints, startMs, endMs, seg);
+        if (hit) return hit;
+      }
+      let coveredUntil = startMs;
+      const sortedOverlap = [...overlapping].sort((a, b) => a.timelineStartMs - b.timelineStartMs);
+      for (const seg of sortedOverlap) {
+        if (seg.timelineStartMs > coveredUntil) break;
+        if (seg.timelineEndMs > coveredUntil) coveredUntil = seg.timelineEndMs;
+        if (coveredUntil >= endMs) break;
+      }
+      if (coveredUntil < endMs) {
+        return `目标区间 ${formatSpanMs(startMs, endMs)} 在当前时间轴上定位不明确，无法核实是否命中用户锁点，已拒绝改动。`;
+      }
+    }
+    return null;
+  };
+
+  const verifyBaseLockedSourceCuts = (): EditMutationLockVerdict | null => {
+    if (!params.requireBaseLockedSourceCutsMatch) return null;
+    const shotSourceCuts = (constraints.lockedSourceCuts ?? []).filter(cut => cut.shotIndex !== null);
+    if (shotSourceCuts.length === 0) return null;
+    if (timelineSegments.length === 0 || hasInvalidTimeline) {
+      return {
+        ok: false,
+        kind: "baseMismatch",
+        reason: "当前基版缺少完整时间轴，无法核实用户显式指定的源入出点约束，已拒绝改动。",
+      };
+    }
+    for (const cut of shotSourceCuts) {
+      const matched = timelineSegments.filter(s => s.shotIndex === cut.shotIndex);
+      if (matched.length !== 1) {
+        return {
+          ok: false,
+          kind: "baseMismatch",
+          reason: `当前基版未找到第 ${cut.shotIndex} 镜，无法满足用户显式源入出点（${formatSpanMs(cut.sourceStartMs, cut.sourceEndMs)}）约束。`,
+        };
+      }
+      const seg = matched[0]!;
+      const segSourceEnd = seg.sourceEndMs ?? (seg.sourceStartMs + seg.durationMs);
+      const expectedDuration = cut.sourceEndMs - cut.sourceStartMs;
+      if (
+        seg.kind !== "video"
+        || seg.sourceStartMs !== cut.sourceStartMs
+        || segSourceEnd !== cut.sourceEndMs
+        || seg.durationMs !== expectedDuration
+      ) {
+        return {
+          ok: false,
+          kind: "baseMismatch",
+          reason: `当前基版第 ${cut.shotIndex} 镜源入出点（${formatSpanMs(seg.sourceStartMs, segSourceEnd)}）与用户显式锁定要求（${formatSpanMs(cut.sourceStartMs, cut.sourceEndMs)}）不符，请先修正基版再局改。`,
+        };
+      }
+    }
+    return null;
+  };
+
+  if (action === "recut") {
+    const rawKeep = editInput.keep;
+    if (!Array.isArray(rawKeep) || rawKeep.length === 0) {
+      return { ok: false, kind: "recut", reason: "重剪缺少有效保留区间（keep），无法核实是否改动用户锁点，已拒绝改动。" };
+    }
+    if (hasSegmentLevelLock && (timelineSegments.length === 0 || hasInvalidTimeline || missingLockedShot)) {
+      return { ok: false, kind: "recut", reason: "当前时间轴缺失或不完整，无法核实重剪是否改动用户锁点，已拒绝改动。" };
+    }
+    const baseCheck = verifyBaseLockedSourceCuts();
+    if (baseCheck) return baseCheck;
+
+    const keepRanges: Array<{ startMs: number; endMs: number }> = [];
+    for (const entry of rawKeep) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return { ok: false, kind: "recut", reason: "重剪保留区间格式无效，无法核实是否改动用户锁点，已拒绝改动。" };
+      }
+      const { startMs, endMs } = entry as { startMs?: unknown; endMs?: unknown };
+      if (
+        typeof startMs !== "number"
+        || typeof endMs !== "number"
+        || !Number.isFinite(startMs)
+        || !Number.isFinite(endMs)
+        || startMs < 0
+        || endMs <= startMs
+      ) {
+        return { ok: false, kind: "recut", reason: "重剪保留区间起止时间无效，无法核实是否改动用户锁点，已拒绝改动。" };
+      }
+      keepRanges.push({ startMs, endMs });
+    }
+
+    const mergedKeep: Array<{ startMs: number; endMs: number }> = [];
+    for (const r of keepRanges) {
+      const prev = mergedKeep.at(-1);
+      if (prev && prev.endMs === r.startMs) {
+        prev.endMs = r.endMs;
+      } else {
+        mergedKeep.push({ startMs: r.startMs, endMs: r.endMs });
+      }
+    }
+
+    const assertLockedSpanIntact = (lockStart: number, lockEnd: number, lockReason: string, enforceOrder: boolean): string | null => {
+      if (lockEnd <= lockStart) return null;
+      const hitIndices: number[] = [];
+      for (let i = 0; i < mergedKeep.length; i++) {
+        const k = mergedKeep[i]!;
+        if (overlaps(k.startMs, k.endMs, lockStart, lockEnd)) {
+          hitIndices.push(i);
+        }
+      }
+      if (hitIndices.length !== 1) {
+        return `重剪（recut）删除、拆分或重复了已锁定区间（${formatSpanMs(lockStart, lockEnd)}）：${lockReason}`;
+      }
+      const hitIdx = hitIndices[0]!;
+      const cover = mergedKeep[hitIdx]!;
+      if (cover.startMs > lockStart || cover.endMs < lockEnd) {
+        return `重剪（recut）裁切了已锁定区间（${formatSpanMs(lockStart, lockEnd)}）：${lockReason}`;
+      }
+      if (enforceOrder) {
+        for (let i = 0; i < hitIdx; i++) {
+          if (mergedKeep[i]!.endMs > lockStart) {
+            return `重剪（recut）重排了已锁定区间顺序（${formatSpanMs(lockStart, lockEnd)}）：${lockReason}`;
+          }
+        }
+        for (let i = hitIdx + 1; i < mergedKeep.length; i++) {
+          if (mergedKeep[i]!.startMs < lockEnd) {
+            return `重剪（recut）重排了已锁定区间顺序（${formatSpanMs(lockStart, lockEnd)}）：${lockReason}`;
+          }
+        }
+      }
+      return null;
+    };
+
+    for (const seg of timelineSegments) {
+      const lockReason = isLockedByUserConstraint(constraints, seg.timelineStartMs, seg.timelineEndMs, seg);
+      if (!lockReason) continue;
+      const violated = assertLockedSpanIntact(seg.timelineStartMs, seg.timelineEndMs, lockReason, true);
+      if (violated) return { ok: false, kind: "recut", reason: violated };
+    }
+    const totalEndMs = timelineSegments.reduce((max, s) => Math.max(max, s.timelineEndMs), 0);
+    for (const r of constraints.lockedRangesMs) {
+      const rStart = r.startMs;
+      const rEnd = totalEndMs > 0 ? Math.min(r.endMs, totalEndMs) : r.endMs;
+      if (rEnd <= rStart) continue;
+      const violated = assertLockedSpanIntact(rStart, rEnd, `${formatSpanMs(r.startMs, r.endMs)} ${r.reason}`, false);
+      if (violated) return { ok: false, kind: "recut", reason: violated };
+    }
+
+    if (editInput.restoreHeadMs !== undefined) {
+      const headMs = editInput.restoreHeadMs;
+      if (typeof headMs !== "number" || !Number.isFinite(headMs) || headMs < 0) {
+        return { ok: false, kind: "recut", reason: "重剪 restoreHeadMs 参数无效，无法核实是否改写用户锁点，已拒绝改动。" };
+      }
+      if (headMs > 0) {
+        const first = keepRanges[0]!;
+        const probeEnd = Math.min(first.endMs, first.startMs + 1);
+        const headLock = checkTargetLock({ startMs: first.startMs, endMs: probeEnd }, false);
+        if (headLock) {
+          return { ok: false, kind: "recut", reason: `重剪 restoreHeadMs 会向前回推已锁定片段入点：${headLock}` };
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  const picReps = Array.isArray(editInput.pictureReplacements) ? editInput.pictureReplacements : [];
+  for (const rep of picReps) {
+    const locked = checkTargetLock(rep, true);
+    if (locked) return { ok: false, kind: "pictureReplacements", reason: locked };
+  }
+  const transforms = Array.isArray(editInput.segmentTransforms) ? editInput.segmentTransforms : [];
+  for (const tr of transforms) {
+    const locked = checkTargetLock(tr, true);
+    if (locked) return { ok: false, kind: "segmentTransforms", reason: locked };
+  }
+  const visualPatches = Array.isArray(editInput.visualPatches) ? editInput.visualPatches : [];
+  for (const vp of visualPatches) {
+    const locked = checkTargetLock(vp, false);
+    if (locked) return { ok: false, kind: "visualPatches", reason: locked };
+  }
+
+  if (picReps.length > 0 || transforms.length > 0 || visualPatches.length > 0) {
+    const baseCheck = verifyBaseLockedSourceCuts();
+    if (baseCheck) return baseCheck;
+  }
+
+  return { ok: true };
+}
+
 /** 对交付前 QC 回合发起的 edit_video(patch) 做原声保护、手工锁点、目标版本与同因重复补丁强校验。 */
 export function validateQcPatchRequest(params: {
   patchInput: Record<string, unknown>;
@@ -2807,14 +3261,25 @@ export function validateQcPatchRequest(params: {
     return { ok: false, code: "INVALID_INPUT", message: "交付前 QC 局改必须明确指向当前待复校成片。" };
   }
 
-  // 保原声校验
+  // 保原声校验（EditSegmentGain 真实字段为 gain，同时拦住 pictureReplacements.preserveOriginalAudio=false 整段换声）
   if (constraints.preserveOriginalAudio) {
     if (typeof patchInput.originalGain === "number" && patchInput.originalGain <= 0) {
       return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "用户明确要求保留原声，交付前 QC 局改禁止将原声增益设为 0。" };
     }
-    const segGains = Array.isArray(patchInput.segmentGains) ? patchInput.segmentGains as Array<{ originalGain?: number }> : [];
-    if (segGains.some(g => typeof g.originalGain === "number" && g.originalGain <= 0)) {
+    const segGains = Array.isArray(patchInput.segmentGains)
+      ? patchInput.segmentGains as Array<{ gain?: unknown; originalGain?: unknown }>
+      : [];
+    if (segGains.some(g =>
+      (typeof g?.gain === "number" && g.gain <= 0)
+      || (typeof g?.originalGain === "number" && g.originalGain <= 0),
+    )) {
       return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "用户明确要求保留原声，交付前 QC 局改禁止静音任何原声片段。" };
+    }
+    const picReps = Array.isArray(patchInput.pictureReplacements)
+      ? patchInput.pictureReplacements as Array<{ preserveOriginalAudio?: unknown }>
+      : [];
+    if (picReps.some(rep => rep?.preserveOriginalAudio === false)) {
+      return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "用户明确要求保留原声，交付前 QC 换画面禁止关闭 preserveOriginalAudio 替换原声。" };
     }
   }
 
@@ -2823,44 +3288,25 @@ export function validateQcPatchRequest(params: {
     return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "当前字幕轨已经用户认可或手改，交付前 QC 禁止自动覆盖字幕配置。" };
   }
 
-  // 手工锁点校验：禁止对锁定镜或锁定时段做换画、变换或贴片覆盖。
-  const checkSegmentLock = (segId?: string, startMs?: number, endMs?: number): string | null => {
-    const seg = segId
-      ? timelineSegments.find(s => s.segmentId === segId)
-      : (startMs !== undefined && endMs !== undefined ? locateSegment(timelineSegments, startMs, endMs) : undefined);
-    const s = startMs ?? seg?.timelineStartMs ?? 0;
-    const e = endMs ?? seg?.timelineEndMs ?? s;
-    return isLockedByUserConstraint(constraints, s, e, seg);
-  };
-
-  const picReps = Array.isArray(patchInput.pictureReplacements)
-    ? patchInput.pictureReplacements as Array<{ segmentId?: string; startMs?: number; endMs?: number }>
-    : [];
-  for (const rep of picReps) {
-    const locked = checkSegmentLock(rep.segmentId, rep.startMs, rep.endMs);
-    if (locked) {
-      return { ok: false, code: "AUTHORIZATION_REQUIRED", message: `交付前 QC 局改命中用户锁点：${locked}` };
-    }
-  }
-  const transforms = Array.isArray(patchInput.segmentTransforms)
-    ? patchInput.segmentTransforms as Array<{ segmentId?: string }>
-    : [];
-  for (const tr of transforms) {
-    const locked = checkSegmentLock(tr.segmentId);
-    if (locked) {
-      return { ok: false, code: "AUTHORIZATION_REQUIRED", message: `交付前 QC 画面变换命中用户锁点：${locked}` };
-    }
-  }
-  const visualPatches = Array.isArray(patchInput.visualPatches)
-    ? patchInput.visualPatches as Array<{ startMs?: number; endMs?: number }>
-    : [];
-  for (const vp of visualPatches) {
-    if (typeof vp.startMs === "number" && typeof vp.endMs === "number") {
-      const locked = checkSegmentLock(undefined, vp.startMs, vp.endMs);
-      if (locked) {
-        return { ok: false, code: "AUTHORIZATION_REQUIRED", message: `交付前 QC 视觉贴片命中用户锁点：${locked}` };
-      }
-    }
+  // 手工锁点校验：复用统一目标校验，覆盖 shotIndex / segmentId / startMs+endMs / 跨段 / restoreRunId 与缺失时间轴 fail-closed。
+  const lockVerdict = validateEditMutationLocks({
+    editInput: patchInput,
+    action: "patch",
+    baseRunId: currentRunId,
+    baseRevisionId: currentRevisionId,
+    constraints,
+    timelineSegments,
+  });
+  if (!lockVerdict.ok) {
+    const prefix =
+      lockVerdict.kind === "segmentTransforms"
+        ? "交付前 QC 画面变换命中用户锁点："
+        : lockVerdict.kind === "visualPatches"
+          ? "交付前 QC 视觉贴片命中用户锁点："
+          : lockVerdict.kind === "restore"
+            ? "交付前 QC 跨版本恢复命中用户锁点："
+            : "交付前 QC 局改命中用户锁点：";
+    return { ok: false, code: "AUTHORIZATION_REQUIRED", message: `${prefix}${lockVerdict.reason}` };
   }
 
   // 计算实质改动指纹（排除 runId / baseRevisionId），拦截重复提交同一无进展局改。

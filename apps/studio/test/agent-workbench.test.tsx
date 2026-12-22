@@ -5,7 +5,8 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
 import { clearInMemoryContinueCommands } from "../src/client/agent/review-continue.js";
-import { agentApi, AgentApiError } from "../src/client/agent/api.js";
+import { agentApi, AgentApiError, resetUploadNetworkProfile } from "../src/client/agent/api.js";
+import { notifyAuthenticationLoss } from "../src/client/auth-api.js";
 import { TurnClientTimingTracker, reportClientTurnTiming, type ClientFirstDisplayTiming } from "../src/client/agent/turn-timing.js";
 import { MarkdownText } from "../src/client/agent/markdown.js";
 import { FilePreview, MediaPreview, ProjectPreview, ProposalCard, RunCard } from "../src/client/agent/ProductionCards.js";
@@ -3785,6 +3786,497 @@ describe("本地素材与冻结画面参考", () => {
     expect(screen.getByRole("group", { name: "镜头 2 参考图" })).toHaveTextContent("参考图：本次图片产出");
     await userEvent.click(first);
     expect(open).toHaveBeenCalledExactlyOnceWith(source.artifactId, source.revisionId);
+  });
+
+  it("回归1：/agent 新页多件确认并预约后切到会话，不误清预约、不误发回执核对，SSE 断连重连后全件入库仅发一次", async () => {
+    const created = conversationFixture("conv-welcome-multi", "新页多件预约");
+    let currentRev = 1;
+    const files = [
+      new File(["clip-1"], "clip-1.mp4", { type: "video/mp4" }),
+      new File(["clip-2"], "clip-2.mp4", { type: "video/mp4" }),
+      new File(["clip-3"], "clip-3.mp4", { type: "video/mp4" }),
+    ];
+    const attachmentsByName = new Map<string, UploadAttachment>(files.map((file, index) => [
+      file.name,
+      {
+        ...attachment,
+        source: { artifactId: `art-m-${index + 1}`, revisionId: `rev-m-${index + 1}` },
+        blobId: `blob-m-${index + 1}`,
+        facts: { ...attachment.facts, fileName: file.name, sizeBytes: file.size },
+      },
+    ]));
+    const calls = installWorkbenchRoutes({
+      conversations: [],
+      snapshots: { [created.id]: snapshotFixture(created) },
+      onRequest: (url, call) => {
+        if (call.method === "GET" && url.endsWith(`/conversations/${created.id}`)) {
+          return { status: 200, body: { ...created, revision: currentRev } };
+        }
+        if (call.method === "GET" && url.includes(`/conversations/${created.id}/uploads/`)) {
+          return { status: 404, body: { code: "NOT_FOUND", message: "尚未入库", requestId: "r-404", retryAction: "none", currentRevisionId: null } };
+        }
+        if (call.method === "POST" && url.endsWith("/messages")) {
+          return { status: 202, body: { messageId: "msg-multi-1", requestId: "req-multi-1", state: "running", replayed: false } };
+        }
+        if (call.method === "GET" && url.endsWith("/messages/msg-multi-1")) {
+          return { status: 200, body: messageFixture({ id: "msg-multi-1", role: "user", text: "帮我自动成片", uploads: [...attachmentsByName.values()] }) };
+        }
+        return null;
+      },
+    });
+    let resolveCreate!: () => void;
+    vi.spyOn(agentApi, "createConversation").mockImplementation(() => new Promise(resolve => {
+      resolveCreate = () => resolve(created);
+    }));
+    const uploadResolvers = new Map<string, () => void>();
+    vi.spyOn(agentApi, "uploadFile").mockImplementation((_id, form) => new Promise(resolve => {
+      uploadResolvers.set(form.file.name, () => {
+        currentRev += 1;
+        resolve({ conversation: { ...created, revision: currentRev }, attachment: attachmentsByName.get(form.file.name)! });
+      });
+    }));
+
+    renderAt("/agent");
+    const composer = await screen.findByRole("textbox", { name: "消息输入" });
+    fireEvent.drop(composer, { dataTransfer: { files } });
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }, { timeout: 4000 }));
+    await waitFor(() => expect(resolveCreate).toBeTypeOf("function"));
+
+    // 建会话回执未到时输入要求并预约「传完发」。
+    fireEvent.change(composer, { target: { value: "帮我自动成片" } });
+    await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+    expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+
+    // 建会话完成：/agent -> /agent/:id 切换期间各文件仍在异步上传，不得误清预约或触发无效 GET /uploads。
+    await act(async () => resolveCreate());
+    await waitFor(() => expect(uploadResolvers.has("clip-1.mp4")).toBe(true));
+    expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+    expect(calls.filter(call => call.method === "GET" && call.url.includes("/uploads/"))).toEqual([]);
+
+    // 第 1 件完成 -> SSE 断连并重连 -> 第 2、3 件依次完成 -> 自动仅发 1 次且带齐 3 件附件。
+    await act(async () => uploadResolvers.get("clip-1.mp4")!());
+    await waitFor(() => expect(uploadResolvers.has("clip-2.mp4")).toBe(true));
+    const stream = FakeEventSource.instances.find(item => !item.closed);
+    if (stream) {
+      await act(async () => stream.onerror?.());
+      await waitFor(() => expect(FakeEventSource.instances.some(item => !item.closed && item !== stream)).toBe(true));
+    }
+    expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+    await act(async () => uploadResolvers.get("clip-2.mp4")!());
+    await waitFor(() => expect(uploadResolvers.has("clip-3.mp4")).toBe(true));
+    await act(async () => uploadResolvers.get("clip-3.mp4")!());
+
+    const sent = () => calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    expect(sent()[0]!.body).toMatchObject({
+      mode: "new",
+      text: "帮我自动成片",
+      uploads: [...attachmentsByName.values()].map(item => item.source),
+    });
+  });
+
+  it("回归2：/agent 多件上传（头件成功后粘贴628字预约、SSE 断连重连、末件分片 /complete 已201但浏览器失联）先原命令只读对账恢复并仅发一次", async () => {
+    resetUploadNetworkProfile();
+    const originalXhr = globalThis.XMLHttpRequest;
+    const created = conversationFixture("conv-prod-lost-complete", "多件末件失联恢复");
+    let currentRev = 1;
+    const prompt628 = "请把这批素材按节奏剪成一支完整成片。".repeat(36).slice(0, 628);
+    expect(prompt628).toHaveLength(628);
+    const small1 = new File([new Uint8Array(1024)], "item-1.mp4", { type: "video/mp4" });
+    const small2 = new File([new Uint8Array(2048)], "item-2.mp4", { type: "video/mp4" });
+    const bigLast = new File([new Uint8Array(5 * 1024 * 1024)], "item-last-64m.mp4", { type: "video/mp4" });
+    const uploadId = "a".repeat(32);
+    const chunkSize = 4 * 1024 * 1024;
+    const committedReceipts = new Map<string, { digest?: string; receipt: UploadReceipt }>();
+    const putChunks: string[] = [];
+    let networkBlip = false;
+    let releaseSmall2!: () => void;
+    const small2Gate = new Promise<void>(resolve => { releaseSmall2 = resolve; });
+    let markSmall1Done!: () => void;
+    const small1Done = new Promise<void>(resolve => { markSmall1Done = resolve; });
+    let markCompleteLost!: () => void;
+    const completeLost = new Promise<void>(resolve => { markCompleteLost = resolve; });
+
+    const makeReceipt = (fileName: string, sizeBytes: number, idx: number): UploadReceipt => {
+      currentRev += 1;
+      return {
+        conversation: { ...created, revision: currentRev },
+        attachment: {
+          ...attachment,
+          source: { artifactId: `art-p-${idx}`, revisionId: `rev-p-${idx}` },
+          blobId: `blob-p-${idx}`,
+          facts: { ...attachment.facts, fileName, sizeBytes },
+        },
+      };
+    };
+
+    try {
+      const calls = installWorkbenchRoutes({
+        conversations: [],
+        snapshots: { [created.id]: snapshotFixture(created) },
+        onCreate: () => ({ status: 201, body: created }),
+        onRequest: (url, call) => {
+          if (call.method === "GET" && url.endsWith(`/conversations/${created.id}`)) {
+            return { status: 200, body: { ...created, revision: currentRev } };
+          }
+          if (call.method === "POST" && url.endsWith(`/conversations/${created.id}/upload-sessions`)) {
+            if (networkBlip) throw new TypeError("Failed to fetch");
+            return { status: 201, body: { uploadId, chunkSize, totalChunks: 2, uploadedChunks: [] } };
+          }
+          if (call.method === "POST" && url.endsWith(`/upload-sessions/${uploadId}/complete`)) {
+            const body = call.body as { commandId: string; digest: string };
+            if (!committedReceipts.has(body.commandId)) {
+              // 服务端已 201 入库，但恰逢网络瞬断浏览器未读到 /complete 应答。
+              committedReceipts.set(body.commandId, { digest: body.digest, receipt: makeReceipt(bigLast.name, bigLast.size, 3) });
+              networkBlip = true;
+              markCompleteLost();
+            }
+            if (networkBlip) throw new TypeError("Failed to fetch");
+            return { status: 201, body: committedReceipts.get(body.commandId)!.receipt };
+          }
+          const receiptMatch = /\/conversations\/[^/]+\/uploads\/([^/?]+)\?digest=([a-f0-9]{64})$/.exec(url);
+          if (call.method === "GET" && receiptMatch) {
+            if (networkBlip) throw new TypeError("Failed to fetch");
+            const found = committedReceipts.get(decodeURIComponent(receiptMatch[1]!));
+            if (found && (!found.digest || found.digest === receiptMatch[2])) {
+              return { status: 200, body: found.receipt };
+            }
+            return { status: 404, body: { code: "NOT_FOUND", message: "尚未入库", requestId: "r-404", retryAction: "none", currentRevisionId: null } };
+          }
+          if (call.method === "POST" && url.endsWith("/messages")) {
+            return { status: 202, body: { messageId: "msg-prod-ok", requestId: "req-prod-ok", state: "running", replayed: false } };
+          }
+          if (call.method === "GET" && url.endsWith("/messages/msg-prod-ok")) {
+            return { status: 200, body: messageFixture({ id: "msg-prod-ok", role: "user", text: prompt628 }) };
+          }
+          return null;
+        },
+      });
+
+      class ProdSimXhr {
+        status = 0;
+        response: unknown = null;
+        responseType = "";
+        upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+        onload?: () => void;
+        onerror?: () => void;
+        onabort?: () => void;
+        onloadend?: () => void;
+        private method = "";
+        private url = "";
+        open(method: string, url: string) { this.method = method; this.url = url; }
+        setRequestHeader() {}
+        abort() { this.onabort?.(); this.onloadend?.(); }
+        async send(body: FormData | Blob) {
+          if (this.method === "POST" && this.url.endsWith("/uploads")) {
+            const form = body as FormData;
+            const file = form.get("file") as File;
+            const commandId = String(form.get("commandId"));
+            if (file.name === small2.name) await small2Gate;
+            const idx = file.name === small1.name ? 1 : 2;
+            const receipt = makeReceipt(file.name, file.size, idx);
+            committedReceipts.set(commandId, { receipt });
+            this.upload.onprogress?.({ lengthComputable: true, loaded: file.size, total: file.size });
+            this.upload.onload?.();
+            this.status = 201;
+            this.response = receipt;
+            this.onload?.();
+            this.onloadend?.();
+            if (file.name === small1.name) markSmall1Done();
+            return;
+          }
+          if (this.method === "PUT" && this.url.includes("/chunks/")) {
+            putChunks.push(this.url);
+            const blob = body as Blob;
+            const chunkIndex = Number(this.url.split("/").at(-1));
+            queueMicrotask(() => {
+              this.upload.onprogress?.({ lengthComputable: true, loaded: blob.size, total: blob.size });
+              this.upload.onload?.();
+              this.status = 200;
+              this.response = { uploadId, chunkIndex, sizeBytes: blob.size };
+              this.onload?.();
+              this.onloadend?.();
+            });
+          }
+        }
+      }
+      globalThis.XMLHttpRequest = ProdSimXhr as unknown as typeof XMLHttpRequest;
+
+      renderAt("/agent");
+      const composer = await screen.findByRole("textbox", { name: "消息输入" });
+      fireEvent.drop(composer, { dataTransfer: { files: [small1, small2, bigLast] } });
+      await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }, { timeout: 4000 }));
+      await small1Done;
+
+      // 头件成功后（即使路由切换刚完成或尚在过渡帧）粘贴 628 字并预约「传完发」。
+      fireEvent.change(composer, { target: { value: prompt628 } });
+      await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+      expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+
+      // SSE 期间发生断开重连，第 2 件继续成功。
+      const stream = FakeEventSource.instances.find(item => !item.closed);
+      if (stream) {
+        await act(async () => stream.onerror?.());
+        await waitFor(() => expect(FakeEventSource.instances.some(item => !item.closed && item !== stream)).toBe(true));
+      }
+      releaseSmall2();
+
+      // 等待末件 /complete 服务端已 201 但浏览器遭遇瞬断丢回执，随后模拟网络恢复（如 online / snapshot 200）。
+      await completeLost;
+      await new Promise(resolve => setTimeout(resolve, 60));
+      networkBlip = false;
+      act(() => window.dispatchEvent(new Event("online")));
+
+      const sent = () => calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
+      await waitFor(() => expect(sent()).toHaveLength(1), { timeout: 6000 });
+      // 只读对账恢复末件回执，0 重复分片，且消息带齐全部 3 件附件和 628 字要求。
+      expect(calls.some(call => call.method === "GET" && call.url.includes(`/conversations/${created.id}/uploads/`))).toBe(true);
+      expect(putChunks).toHaveLength(2);
+      expect(sent()[0]!.body).toMatchObject({
+        mode: "new",
+        text: prompt628,
+        uploads: [
+          { artifactId: "art-p-1", revisionId: "rev-p-1" },
+          { artifactId: "art-p-2", revisionId: "rev-p-2" },
+          { artifactId: "art-p-3", revisionId: "rev-p-3" },
+        ],
+      });
+    } finally {
+      releaseSmall2();
+      globalThis.XMLHttpRequest = originalXhr;
+      resetUploadNetworkProfile();
+    }
+  }, 15000);
+
+  it("回归3：单文件（<=4 MiB）服务端已 201 入库但浏览器丢失回执，先原命令只读对账恢复（0 重传）并继续自动发送", async () => {
+    const originalXhr = globalThis.XMLHttpRequest;
+    const conv = conversationFixture("conv-small-lost", "单文件失回执恢复");
+    let currentRev = 1;
+    const file1 = new File([new Uint8Array(1024)], "small-lost.mp4", { type: "video/mp4" });
+    const file2 = new File([new Uint8Array(2048)], "small-ok.mp4", { type: "video/mp4" });
+    const committedReceipts = new Map<string, UploadReceipt>();
+    let postUploadCount = 0;
+    let releaseFile2!: () => void;
+    const file2Gate = new Promise<void>(resolve => { releaseFile2 = resolve; });
+    let markFile1Started!: () => void;
+    const file1Started = new Promise<void>(resolve => { markFile1Started = resolve; });
+    let finishFile1Drop!: () => void;
+    const file1DropGate = new Promise<void>(resolve => { finishFile1Drop = resolve; });
+
+    try {
+      const calls = installWorkbenchRoutes({
+        conversations: [conv],
+        snapshots: { [conv.id]: snapshotFixture(conv) },
+        onRequest: (url, call) => {
+          if (call.method === "GET" && url.endsWith(`/conversations/${conv.id}`)) {
+            return { status: 200, body: { ...conv, revision: currentRev } };
+          }
+          const receiptMatch = /\/conversations\/[^/]+\/uploads\/([^/?]+)\?digest=([a-f0-9]{64})$/.exec(url);
+          if (call.method === "GET" && receiptMatch) {
+            const receipt = committedReceipts.get(decodeURIComponent(receiptMatch[1]!));
+            if (receipt) return { status: 200, body: receipt };
+            return { status: 404, body: { code: "NOT_FOUND", message: "尚未入库", requestId: "r-404", retryAction: "none", currentRevisionId: null } };
+          }
+          if (call.method === "POST" && url.endsWith("/messages")) {
+            return { status: 202, body: { messageId: "msg-small-both", requestId: "req-small-both", state: "running", replayed: false } };
+          }
+          if (call.method === "GET" && url.endsWith("/messages/msg-small-both")) {
+            return { status: 200, body: messageFixture({ id: "msg-small-both", role: "user", text: "两件一起发" }) };
+          }
+          return null;
+        },
+      });
+
+      class SmallLostReceiptXhr {
+        status = 0;
+        response: unknown = null;
+        responseType = "";
+        upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void; onload?: () => void } = {};
+        onload?: () => void;
+        onerror?: () => void;
+        onabort?: () => void;
+        onloadend?: () => void;
+        open() {}
+        setRequestHeader() {}
+        abort() { this.onabort?.(); this.onloadend?.(); }
+        async send(body: FormData) {
+          postUploadCount += 1;
+          const file = body.get("file") as File;
+          const commandId = String(body.get("commandId"));
+          if (file.name === file1.name) {
+            markFile1Started();
+            await file1DropGate;
+            currentRev += 1;
+            committedReceipts.set(commandId, {
+              conversation: { ...conv, revision: currentRev },
+              attachment: { ...attachment, source: { artifactId: "art-s1", revisionId: "rev-s1" }, blobId: "blob-s1", facts: { ...attachment.facts, fileName: file.name, sizeBytes: file.size } },
+            });
+            // 服务端已 201 入库，但客户端在 upload.onload 后遭遇连接断开丢回执。
+            this.upload.onprogress?.({ lengthComputable: true, loaded: file.size, total: file.size });
+            this.upload.onload?.();
+            this.onerror?.();
+            this.onloadend?.();
+            return;
+          }
+          await file2Gate;
+          currentRev += 1;
+          const receipt: UploadReceipt = {
+            conversation: { ...conv, revision: currentRev },
+            attachment: { ...attachment, source: { artifactId: "art-s2", revisionId: "rev-s2" }, blobId: "blob-s2", facts: { ...attachment.facts, fileName: file.name, sizeBytes: file.size } },
+          };
+          committedReceipts.set(commandId, receipt);
+          this.upload.onprogress?.({ lengthComputable: true, loaded: file.size, total: file.size });
+          this.upload.onload?.();
+          this.status = 201;
+          this.response = receipt;
+          this.onload?.();
+          this.onloadend?.();
+        }
+      }
+      globalThis.XMLHttpRequest = SmallLostReceiptXhr as unknown as typeof XMLHttpRequest;
+
+      renderAt(`/agent/${conv.id}`);
+      await screen.findByRole("heading", { name: conv.title });
+      const composer = screen.getByRole("textbox", { name: "消息输入" });
+      fireEvent.drop(composer, { dataTransfer: { files: [file1, file2] } });
+      await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }, { timeout: 4000 }));
+      await file1Started;
+      fireEvent.change(composer, { target: { value: "两件一起发" } });
+      await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+      expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+
+      finishFile1Drop();
+      releaseFile2();
+
+      const sent = () => calls.filter(call => call.method === "POST" && call.url.endsWith("/messages"));
+      await waitFor(() => expect(sent()).toHaveLength(1), { timeout: 5000 });
+      expect(postUploadCount).toBe(2); // 第 1 件 0 重传正文，靠原命令只读 GET /uploads 对账恢复！
+      expect(calls.some(call => call.method === "GET" && call.url.includes(`/conversations/${conv.id}/uploads/`))).toBe(true);
+      expect(sent()[0]!.body).toMatchObject({
+        mode: "new",
+        text: "两件一起发",
+        uploads: [
+          { artifactId: "art-s1", revisionId: "rev-s1" },
+          { artifactId: "art-s2", revisionId: "rev-s2" },
+        ],
+      });
+    } finally {
+      finishFile1Drop();
+      releaseFile2();
+      globalThis.XMLHttpRequest = originalXhr;
+    }
+  });
+
+  it("回归4a：不可恢复失败取消预约不得静默，且绝不漏件自动发送", async () => {
+    const convA = conversationFixture("conv-fail-notice", "失败反馈测试");
+    const callsA = installWorkbenchRoutes({
+      conversations: [convA],
+      snapshots: { [convA.id]: snapshotFixture(convA) },
+      onRequest: (url, call) => {
+        if (call.method === "GET" && url.endsWith(`/conversations/${convA.id}`)) return { status: 200, body: convA };
+        if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { messageId: "m-x", requestId: "r-x" } };
+        return null;
+      },
+    });
+    let rejectFirst!: (err: Error) => void;
+    let resolveSecond!: (receipt: UploadReceipt) => void;
+    vi.spyOn(agentApi, "uploadFile")
+      .mockImplementationOnce(() => new Promise((_r, reject) => { rejectFirst = reject; }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveSecond = resolve; }));
+
+    const viewA = renderAt(`/agent/${convA.id}`);
+    await screen.findByRole("heading", { name: convA.title });
+    const composerA = screen.getByRole("textbox", { name: "消息输入" });
+    fireEvent.drop(composerA, {
+      dataTransfer: { files: [new File(["bad"], "bad.mp4", { type: "video/mp4" }), new File(["good"], "good.mp4", { type: "video/mp4" })] },
+    });
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }, { timeout: 4000 }));
+    await waitFor(() => expect(rejectFirst).toBeTypeOf("function"));
+    fireEvent.change(composerA, { target: { value: "缺件绝不能发" } });
+    await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+    expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+
+    await act(async () => rejectFirst(new AgentApiError({
+      code: "INVALID_INPUT", message: "素材文件已损坏", requestId: "r-400", retryAction: "none", currentRevisionId: null, status: 400,
+    })));
+    await waitFor(() => expect(resolveSecond).toBeTypeOf("function"));
+    await act(async () => resolveSecond({ conversation: { ...convA, revision: 2 }, attachment }));
+
+    expect(screen.queryByText("已预约：素材上传完成后自动发送本条消息。")).toBeNull();
+    // 预约取消不得静默：必须向用户明确提示自动发送已取消及恢复方式。
+    expect(screen.getByRole("alert")).toHaveTextContent(/自动发送已取消/);
+    expect(callsA.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(0);
+    viewA.unmount();
+  });
+
+  it("回归4b：授权过期（401）后即使末件回执晚到，绝不自动发送", async () => {
+    const convB = conversationFixture("conv-auth-401", "授权过期禁发");
+    const callsB = installWorkbenchRoutes({
+      conversations: [convB],
+      snapshots: { [convB.id]: snapshotFixture(convB) },
+      onRequest: (url, call) => {
+        if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { messageId: "m-401", requestId: "r-401" } };
+        return null;
+      },
+    });
+    let resolveAuthUpload!: (receipt: UploadReceipt) => void;
+    vi.spyOn(agentApi, "uploadFile").mockImplementationOnce(() => new Promise(resolve => { resolveAuthUpload = resolve; }));
+    const viewB = renderAt(`/agent/${convB.id}`);
+    await screen.findByRole("heading", { name: convB.title });
+    const composerB = screen.getByRole("textbox", { name: "消息输入" });
+    fireEvent.drop(composerB, { dataTransfer: { files: [new File(["ok"], "clip.mp4", { type: "video/mp4" })] } });
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }, { timeout: 4000 }));
+    await waitFor(() => expect(resolveAuthUpload).toBeTypeOf("function"));
+    fireEvent.change(composerB, { target: { value: "过期后不准自动发" } });
+    await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+    expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+
+    act(() => notifyAuthenticationLoss(`/api/agent/v1/conversations/${convB.id}/snapshot`, 401));
+    await act(async () => resolveAuthUpload({ conversation: { ...convB, revision: 2 }, attachment }));
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(callsB.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(0);
+    viewB.unmount();
+  });
+
+  it("回归4c：退出登录在途时末件完成，绝不自动发送", async () => {
+    const convC = conversationFixture("conv-logout", "退出登录禁发");
+    const callsC = installWorkbenchRoutes({
+      conversations: [convC],
+      snapshots: { [convC.id]: snapshotFixture(convC) },
+      onRequest: (url, call) => {
+        if (call.method === "POST" && url.endsWith("/messages")) return { status: 202, body: { messageId: "m-out", requestId: "r-out" } };
+        return null;
+      },
+    });
+    let resolveLogoutUpload!: (receipt: UploadReceipt) => void;
+    vi.spyOn(agentApi, "uploadFile").mockImplementationOnce(() => new Promise(resolve => { resolveLogoutUpload = resolve; }));
+    let finishLogout!: () => void;
+    const onLogout = vi.fn(() => new Promise<void>(resolve => { finishLogout = resolve; }));
+    const viewC = render(
+      <MemoryRouter initialEntries={[`/agent/${convC.id}`]}>
+        <Routes>
+          <Route path="/agent/:conversationId" element={<AgentWorkbench onLogout={onLogout} />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    await screen.findByRole("heading", { name: convC.title });
+    const composerC = screen.getByRole("textbox", { name: "消息输入" });
+    fireEvent.drop(composerC, { dataTransfer: { files: [new File(["ok"], "clip2.mp4", { type: "video/mp4" })] } });
+    await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }, { timeout: 4000 }));
+    await waitFor(() => expect(resolveLogoutUpload).toBeTypeOf("function"));
+    fireEvent.change(composerC, { target: { value: "退出时不准自动发" } });
+    await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
+    expect(screen.getByText("已预约：素材上传完成后自动发送本条消息。")).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "打开个人设置" }));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await userEvent.click(await screen.findByRole("button", { name: "退出登录" }));
+    expect(onLogout).toHaveBeenCalledTimes(1);
+    await act(async () => resolveLogoutUpload({ conversation: { ...convC, revision: 2 }, attachment }));
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(callsC.filter(call => call.method === "POST" && call.url.endsWith("/messages"))).toHaveLength(0);
+    finishLogout();
+    viewC.unmount();
   });
 });
 

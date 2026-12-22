@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { resizeImage } from "@earendil-works/pi-coding-agent";
 import type {
   InputRef,
@@ -16,17 +17,26 @@ import { AgentError, AgentToolError } from "../errors.js";
 import { readModelImage } from "../image-projection.js";
 import { createAbortError, runInMediaLane } from "../local-media-scheduler.js";
 import { extractVideoFrames, InvalidVideoFile, probeVideoFile, type VideoFileFacts } from "../media-probe.js";
-import { hasUserExplicitCutPoints, type PlanMixedCutInput } from "../mixed-cut-planner.js";
+import {
+  aggregateExplicitCutConstraints,
+  isSegmentLockedByExplicitConstraints,
+  type ExplicitCutConstraints,
+} from "../cut-point-constraints.js";
+import { timeAnchorsSourceSpanMs } from "../finishing-transforms.js";
+import type { PlanMixedCutInput } from "../mixed-cut-planner.js";
 import type { BlobRow, ProductionBlobs } from "../production-blobs.js";
 import { asrCacheKey, scopedRevision, transcribeSource } from "../subtitle-service.js";
 import type { SpeechTiming } from "../subtitle-track.js";
 import { readContinuationAllowedAssets, type ContinuationRow } from "./continuation.js";
-import { computeVisualDelta, SCAN_RGB_BYTES } from "./cut-boundaries.js";
+import { computeVisualDelta, SCAN_RGB_BYTES, type ReusableBoundaryScan } from "./cut-boundaries.js";
+import { extractAuthoritativeTurnInlineScript } from "./inline-script.js";
+import { resolveAuthoritativeTurnUserMessages } from "./turn-work-scope.js";
 import { planShotSelectionFrames, type EdgeVisualSummary, type ShotSelectionFramePlan } from "./frame-sampling.js";
 import {
   ALLOWED_VIDEO_MIMES,
   buildBoundedSpeechSummaries,
   charBigramOverlap,
+  clearLocalSignalCache,
   extractSuspectRangesFromIssues,
   findExistingAlignedWords,
   HARD_FORBID_LOCAL_CHECK_RE,
@@ -44,6 +54,7 @@ import {
   assessMediaReadIntent,
   extractExplicitVersionNumbers,
   isTranscriptInspectionAuthorized,
+  loadConversationVersionEvidenceIfNeeded,
   type TimeRangeMs,
 } from "./review-intent.js";
 import {
@@ -134,7 +145,7 @@ export interface WorkReferenceBaselineItem {
 
 export interface WorkScriptBaseline {
   scriptDigest: string | null;
-  sourceKind: "approved_script" | "head_script" | "work_memory" | "explicit" | "none";
+  sourceKind: "turn_script" | "approved_script" | "head_script" | "work_memory" | "explicit" | "none";
   currentText: string | null;
   currentClauses: string[];
   supersededTexts: string[];
@@ -306,6 +317,12 @@ export interface ShotSelectionInspectionResult {
     keyframeCacheHits: number;
     asrCacheHits: number;
     turnImageDeduped: number;
+    /** 内部非敏感统计与分阶段耗时（毫秒），仅保留在 result.cacheStats 中，绝不序列化进发给模型的 blocks[0]。 */
+    probeCacheHits: number;
+    probeMs: number;
+    signalMs: number;
+    asrMs: number;
+    keyframeMs: number;
   };
   verificationBoundary: {
     audioAuditedByModel: false;
@@ -377,6 +394,18 @@ interface CachedKeyframePayload {
   }>;
 }
 
+interface CachedProbePayload {
+  v: 1;
+  blobDigest: string;
+  facts: VideoFileFacts;
+}
+
+interface CachedLocalEdgePayload {
+  v: 1;
+  blobDigest: string;
+  edgeVisuals: EdgeVisualSummary | null;
+}
+
 interface CachedAsrPayload {
   blobDigest: string;
   audioLeadMs: number;
@@ -389,13 +418,16 @@ const LOW_RES_MAX_BYTES = 48 * 1024;
 const LOW_RES_JPEG_QUALITY = 65;
 const MAX_CANDIDATES_PER_INSPECT = 12;
 const MAX_REFERENCES_PER_INSPECT = 6;
+const MAX_MEM_PROBE_CACHE = 128;
 const MAX_MEM_KEYFRAME_CACHE = 48;
+const MAX_MEM_LOCAL_EDGE_CACHE = 64;
 const MAX_MEM_ASR_CACHE = 64;
 const MAX_MEM_RECEIPTS = 256;
 
 const SHOT_SELECTION_INTENT_RE =
   /(?:选镜|挑镜头|选镜头|选最像|选对人|别选错|错人|错衣|换人|换衣|人物一致|角色一致|服装一致|衣着一致|造型一致|动作连续|旧台词|旧稿|看画面选|看帧选|对比候选|逐项比选|同人替换|补镜)/u;
-const EXPLICIT_OLD_VERSION_RE = /(?:就用旧版|保留旧版|用旧稿|按旧台词|用旧台词|保留原镜|就用这条原片)/u;
+const EXPLICIT_OLD_VERSION_RE =
+  /(?<!(?:不|不要|不用|别|勿|未|没|禁止|不要再|别再|不再))(?:就用旧版|保留旧版|用旧稿|按旧台词|用旧台词|保留原镜|就用这条原片)/u;
 const EXPLICIT_REINSPECT_RE =
   /(?:重新(?:查看|看|检查|核对|抽帧|比对|审看)|再(?:看一遍|查看一遍|看一次|核对一遍|抽帧|检查一遍)|重看(?:一下|一遍|画面|帧)?|刷新画面)/u;
 
@@ -455,9 +487,22 @@ export function isExplicitVisualReinspectText(text: string | undefined): boolean
   return EXPLICIT_REINSPECT_RE.test(text.normalize("NFKC"));
 }
 
+const memoryProbeCache = new Map<string, CachedProbePayload>();
 const memoryKeyframeCache = new Map<string, CachedKeyframePayload>();
+const memoryLocalEdgeCache = new Map<string, CachedLocalEdgePayload>();
 const memoryAsrCache = new Map<string, CachedAsrPayload>();
 const memoryReceiptCache = new Map<string, ShotEvidenceReceipt>();
+let diskCacheTmpSeq = 0;
+
+/** 仅清理进程内热缓存（不动磁盘缓存），用于测试验证跨重启/换供应商时的磁盘持久层复用。 */
+export function clearShotSelectionMemoryCaches(): void {
+  memoryProbeCache.clear();
+  memoryKeyframeCache.clear();
+  memoryLocalEdgeCache.clear();
+  memoryAsrCache.clear();
+  memoryReceiptCache.clear();
+  clearLocalSignalCache();
+}
 
 function sha256Hex(input: string | Buffer): string {
   return createHash("sha256").update(input).digest("hex");
@@ -481,7 +526,7 @@ function readDiskCacheJson<T>(filePath: string): T | null {
 function writeDiskCacheJson(filePath: string, payload: unknown): void {
   const dir = path.dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${++diskCacheTmpSeq}.tmp`;
   writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
   renameSync(tmp, filePath);
 }
@@ -671,30 +716,87 @@ function extractMarkdownScriptText(contentJson: string): string | null {
 }
 
 /**
- * 解析本作品当前权威脚本基线与被取代的旧稿分句（仅查同 owner + 同会话 + 同 workId）。
+ * 汇总同作品本轮（含授权续办源消息）的权威真实用户原话列表：
+ * 直接复用 director/turn-work-scope.ts 的统一请求历史与作品边界检查（避免与字幕服务重复维护）。
+ */
+function resolveAuthoritativeTurnUserTexts(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  workId: string,
+  options: {
+    userText?: string;
+    context?: RequestContext;
+    activeContinuation?: ContinuationRow | null;
+  } = {},
+): string[] {
+  const turn = resolveAuthoritativeTurnUserMessages(db, scope, workId, {
+    ...(options.context?.requestId ? { requestId: options.context.requestId } : {}),
+    ...(options.context?.actionSourceMessageId ? { actionSourceMessageId: options.context.actionSourceMessageId } : {}),
+    ...(options.context?.target !== undefined ? { target: options.context.target } : {}),
+    ...(options.activeContinuation !== undefined ? { activeContinuation: options.activeContinuation } : {}),
+    fallbackToRunningRequest: !options.context?.requestId,
+  });
+  if (!turn.ok) return [];
+  if (turn.isContinuation) return turn.messages.map(m => m.text);
+  if (turn.request) {
+    const dbTexts = turn.messages.map(m => m.text);
+    if (options.userText !== undefined) {
+      const trimmedInput = options.userText.trim();
+      if (!trimmedInput) return dbTexts;
+      const joinedDb = dbTexts.filter(t => t.trim().length > 0).join("\n").trim();
+      if (dbTexts.length > 0 && joinedDb === trimmedInput) {
+        return dbTexts;
+      }
+      return [options.userText];
+    }
+    return dbTexts;
+  }
+  return options.userText?.trim() ? [options.userText] : [];
+}
+
+/**
+ * 解析本作品当前权威脚本基线与被取代的旧稿分句（仅查同 owner + 同会话 + 同 workId）：
+ * 权威优先级：本轮/续办源用户原文独立单一明确新稿 > 作品已认可脚本 > 作品最新脚本文档 > 作品记忆台词 > explicitScriptText 兜底。
+ * 模型调用参数 scriptText（explicitScriptText）绝不得覆写已存在的权威稿，防止多批压缩稿/关键词破坏唯一真稿与提交一致。
  */
 export function resolveWorkScriptBaseline(
   db: AgentDatabase,
   scope: { ownerId: string; conversationId: string },
   workId: string,
   explicitScriptText?: string,
+  options: {
+    userText?: string;
+    context?: RequestContext;
+    activeContinuation?: ContinuationRow | null;
+  } = {},
 ): WorkScriptBaseline {
   const work = getWorkRow(db, scope.ownerId, workId);
-  let currentText: string | null = explicitScriptText?.trim() || null;
-  let sourceKind: WorkScriptBaseline["sourceKind"] = currentText ? "explicit" : "none";
+  const turnUserTexts = resolveAuthoritativeTurnUserTexts(db, scope, workId, options);
+  const turnInlineScript = extractAuthoritativeTurnInlineScript(turnUserTexts);
+
+  let currentText: string | null = turnInlineScript;
+  let sourceKind: WorkScriptBaseline["sourceKind"] = currentText ? "turn_script" : "none";
   let currentArtifactId: string | null = null;
   let currentRevisionId: string | null = null;
+  const extraSupersededTexts: string[] = [];
 
-  // 1) 优先从作品已认可审阅项（plan/content/voice）获取权威脚本。
-  if (!currentText && work && work.conversation_id === scope.conversationId) {
+  // 1) 从作品已认可审阅项（plan/content/voice）获取权威脚本（若已被本轮明确新稿取代，则记录为旧稿以便识别旧台词）。
+  if (work && work.conversation_id === scope.conversationId) {
     try {
       const creationState = parseCreationState(work);
       for (const group of creationState.groups) {
+        let foundApproved = false;
         for (const item of group.items) {
           if (!item.approved || !["plan", "content", "voice"].includes(item.role)) continue;
           if (item.approved.kind === "message_text" && item.approved.text.trim()) {
-            currentText = item.approved.text.trim();
-            sourceKind = "approved_script";
+            const approvedText = item.approved.text.trim();
+            if (!currentText) {
+              currentText = approvedText;
+              sourceKind = "approved_script";
+            } else {
+              extraSupersededTexts.push(approvedText);
+            }
+            foundApproved = true;
             break;
           }
           if (item.approved.kind === "artifact_revision") {
@@ -711,16 +813,21 @@ export function resolveWorkScriptBaseline(
             if (revRow) {
               const extracted = extractMarkdownScriptText(revRow.content_json);
               if (extracted) {
-                currentText = extracted;
-                sourceKind = "approved_script";
-                currentArtifactId = revRow.artifact_id;
-                currentRevisionId = revRow.id;
+                if (!currentText) {
+                  currentText = extracted;
+                  sourceKind = "approved_script";
+                  currentArtifactId = revRow.artifact_id;
+                  currentRevisionId = revRow.id;
+                } else {
+                  extraSupersededTexts.push(extracted);
+                }
+                foundApproved = true;
                 break;
               }
             }
           }
         }
-        if (currentText) break;
+        if (foundApproved) break;
       }
     } catch {
       // 损坏的 creation_state 留给上层 fail-closed，不静默捏造。
@@ -764,18 +871,28 @@ export function resolveWorkScriptBaseline(
     sourceKind = "work_memory";
   }
 
+  // 4) 仅当作品及本轮均无权威稿时，才允许以调用方传入 explicitScriptText 作为最低优先级兜底。
+  if (!currentText && explicitScriptText?.trim()) {
+    currentText = explicitScriptText.trim();
+    sourceKind = "explicit";
+  }
+
   const currentClauses = currentText ? splitScriptClauses(currentText) : [];
   const currentNorm = currentText ? normalizeSpeechChars(currentText) : "";
   const supersededTexts: string[] = [];
   const supersededSet = new Set<string>();
+  const pushSuperseded = (text: string) => {
+    const norm = normalizeSpeechChars(text);
+    if (!norm || norm === currentNorm || supersededSet.has(norm)) return;
+    supersededSet.add(norm);
+    supersededTexts.push(text);
+  };
+  for (const text of extraSupersededTexts) pushSuperseded(text);
   for (const row of scriptRevRows) {
     if (currentRevisionId && row.revision_id === currentRevisionId) continue;
     const text = extractMarkdownScriptText(row.content_json);
     if (!text) continue;
-    const norm = normalizeSpeechChars(text);
-    if (!norm || norm === currentNorm || supersededSet.has(norm)) continue;
-    supersededSet.add(norm);
-    supersededTexts.push(text);
+    pushSuperseded(text);
   }
 
   // 仅保留在现行脚本中被修改或删除的旧分句，避免共用开场白误报旧稿。
@@ -851,11 +968,17 @@ export function resolveWorkSelectionBaseline(
   options: {
     explicitScriptText?: string;
     explicitReferences?: readonly InputRef[];
+    userText?: string;
+    context?: RequestContext;
     activeContinuation?: ContinuationRow | null;
   } = {},
 ): WorkSelectionBaseline {
   requireWork(db, scope.ownerId, scope.conversationId, workId);
-  const script = resolveWorkScriptBaseline(db, scope, workId, options.explicitScriptText);
+  const script = resolveWorkScriptBaseline(db, scope, workId, options.explicitScriptText, {
+    ...(options.userText !== undefined ? { userText: options.userText } : {}),
+    ...(options.context ? { context: options.context } : {}),
+    ...(options.activeContinuation ? { activeContinuation: options.activeContinuation } : {}),
+  });
   const mem = readWorkDirectorMemoryRow(db, scope.ownerId, scope.conversationId, workId)?.memory;
   const confirmations = readWorkConfirmations(db, scope.ownerId, scope.conversationId, workId);
   const cutProjection = projectLatestWorkCut(db, scope.ownerId, scope.conversationId, workId, confirmations);
@@ -1136,6 +1259,119 @@ async function compressLowResJpeg(bytes: Buffer, mimeType: string): Promise<{
   };
 }
 
+function canonicalRangesForCacheKey(ranges: readonly TimeRangeMs[] | undefined): TimeRangeMs[] | null {
+  if (!ranges?.length) return null;
+  const sorted = [...ranges].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const out: TimeRangeMs[] = [];
+  for (const r of sorted) {
+    if (!out.some(e => e.startMs === r.startMs && e.endMs === r.endMs)) {
+      out.push({ startMs: r.startMs, endMs: r.endMs });
+    }
+  }
+  return out;
+}
+
+function canonicalTimesForCacheKey(times: readonly number[] | undefined): number[] | null {
+  if (!times?.length) return null;
+  return [...new Set(times)].sort((a, b) => a - b);
+}
+
+/** 按不可变 blobDigest 两级缓存视频技术探测事实（内存 LRU + 磁盘 director-shot-cache），零敏感内容。 */
+async function probeVideoFileCached(
+  blobs: ProductionBlobs,
+  blobDigest: string,
+  file: string,
+  options: { forceRefresh?: boolean; signal?: AbortSignal } = {},
+): Promise<{ facts: VideoFileFacts; cacheHit: boolean }> {
+  const cacheKey = sha256Hex(JSON.stringify({ v: 1, blobDigest }));
+  const diskPath = path.join(shotCacheDir(blobs), `probe_${cacheKey}.json`);
+  const validPayload = (p: CachedProbePayload | null | undefined): p is CachedProbePayload =>
+    Boolean(
+      p
+      && p.v === 1
+      && p.blobDigest === blobDigest
+      && p.facts
+      && typeof p.facts.videoDurationMs === "number"
+      && Number.isFinite(p.facts.videoDurationMs)
+      && p.facts.videoDurationMs > 0
+      && typeof p.facts.width === "number"
+      && typeof p.facts.height === "number",
+    );
+
+  if (!options.forceRefresh) {
+    const memHit = memoryProbeCache.get(cacheKey);
+    if (validPayload(memHit)) {
+      lruSet(memoryProbeCache, cacheKey, memHit, MAX_MEM_PROBE_CACHE);
+      return { facts: structuredClone(memHit.facts), cacheHit: true };
+    }
+    const diskHit = readDiskCacheJson<CachedProbePayload>(diskPath);
+    if (validPayload(diskHit)) {
+      lruSet(memoryProbeCache, cacheKey, diskHit, MAX_MEM_PROBE_CACHE);
+      return { facts: structuredClone(diskHit.facts), cacheHit: true };
+    }
+  }
+
+  const facts = await probeVideoFile(file, undefined, options.signal);
+  const payload: CachedProbePayload = { v: 1, blobDigest, facts };
+  lruSet(memoryProbeCache, cacheKey, payload, MAX_MEM_PROBE_CACHE);
+  writeDiskCacheJson(diskPath, payload);
+  return { facts: structuredClone(facts), cacheHit: false };
+}
+
+/** 非视觉外发路径（!allowCandVisual）专用的本地首尾边缘摘要两级缓存：严格隔离外发帧，仅存 32×18 边缘连续性摘要。 */
+async function extractLocalEdgeVisualsCached(
+  blobs: ProductionBlobs,
+  blobDigest: string,
+  file: string,
+  facts: Pick<VideoFileFacts, "videoDurationMs" | "frameRate">,
+  options: {
+    authorizedRanges?: readonly TimeRangeMs[];
+    suspectRangesMs?: readonly TimeRangeMs[];
+    forceRefresh?: boolean;
+    reusableBoundaryScan?: ReusableBoundaryScan;
+    signal?: AbortSignal;
+  },
+): Promise<{ edgeVisuals: EdgeVisualSummary | undefined; cacheHit: boolean }> {
+  const cacheKey = sha256Hex(JSON.stringify({
+    v: 1,
+    blobDigest,
+    ranges: canonicalRangesForCacheKey(options.authorizedRanges),
+    suspectRanges: canonicalRangesForCacheKey(options.suspectRangesMs),
+  }));
+  const diskPath = path.join(shotCacheDir(blobs), `edge_${cacheKey}.json`);
+
+  if (!options.forceRefresh) {
+    const memHit = memoryLocalEdgeCache.get(cacheKey);
+    if (memHit && memHit.v === 1 && memHit.blobDigest === blobDigest) {
+      lruSet(memoryLocalEdgeCache, cacheKey, memHit, MAX_MEM_LOCAL_EDGE_CACHE);
+      return { edgeVisuals: memHit.edgeVisuals ? structuredClone(memHit.edgeVisuals) : undefined, cacheHit: true };
+    }
+    const diskHit = readDiskCacheJson<CachedLocalEdgePayload>(diskPath);
+    if (diskHit && diskHit.v === 1 && diskHit.blobDigest === blobDigest && ("edgeVisuals" in diskHit)) {
+      lruSet(memoryLocalEdgeCache, cacheKey, diskHit, MAX_MEM_LOCAL_EDGE_CACHE);
+      return { edgeVisuals: diskHit.edgeVisuals ? structuredClone(diskHit.edgeVisuals) : undefined, cacheHit: true };
+    }
+  }
+
+  const localPlan = await planShotSelectionFrames(file, facts, {
+    ...(options.authorizedRanges?.length ? { authorizedRanges: options.authorizedRanges } : {}),
+    ...(options.suspectRangesMs?.length ? { suspectRangesMs: options.suspectRangesMs } : {}),
+    ...(!options.forceRefresh && !options.authorizedRanges?.length && options.reusableBoundaryScan
+      ? { reusableBoundaryScan: options.reusableBoundaryScan, blobDigest }
+      : {}),
+    maxFrames: 2,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const payload: CachedLocalEdgePayload = {
+    v: 1,
+    blobDigest,
+    edgeVisuals: localPlan.edgeVisuals ?? null,
+  };
+  lruSet(memoryLocalEdgeCache, cacheKey, payload, MAX_MEM_LOCAL_EDGE_CACHE);
+  writeDiskCacheJson(diskPath, payload);
+  return { edgeVisuals: localPlan.edgeVisuals, cacheHit: false };
+}
+
 async function extractLowResKeyframesCached(
   blobs: ProductionBlobs,
   blobDigest: string,
@@ -1149,19 +1385,26 @@ async function extractLowResKeyframesCached(
     explicitTimesMs?: readonly number[];
     suspectRangesMs?: readonly TimeRangeMs[];
     suspectTimesMs?: readonly number[];
+    preferredTimesMs?: readonly number[];
     maxFrames: number;
     forceRefresh?: boolean;
+    /** 仅限同次单候选处理的瞬态边界扫描交接，绝不参与 cacheKey 或写入缓存。 */
+    reusableBoundaryScan?: ReusableBoundaryScan;
     signal?: AbortSignal;
   },
 ): Promise<{ payload: CachedKeyframePayload; cacheHit: boolean }> {
+  const preferredTimes = options.preferredTimesMs?.length
+    ? canonicalTimesForCacheKey(options.preferredTimesMs)
+    : undefined;
   const keyRaw = JSON.stringify({
     v: 2,
     blobDigest,
-    ranges: options.authorizedRanges ?? null,
-    explicitOnly: options.explicitOnlyTimesMs ?? null,
-    explicit: options.explicitTimesMs ?? null,
-    suspectRanges: options.suspectRangesMs ?? null,
-    suspectTimes: options.suspectTimesMs ?? null,
+    ranges: canonicalRangesForCacheKey(options.authorizedRanges),
+    explicitOnly: canonicalTimesForCacheKey(options.explicitOnlyTimesMs),
+    explicit: canonicalTimesForCacheKey(options.explicitTimesMs),
+    suspectRanges: canonicalRangesForCacheKey(options.suspectRangesMs),
+    suspectTimes: canonicalTimesForCacheKey(options.suspectTimesMs),
+    ...(preferredTimes?.length ? { preferredTimes } : {}),
     maxFrames: options.maxFrames,
   });
   const cacheKey = sha256Hex(keyRaw);
@@ -1214,6 +1457,10 @@ async function extractLowResKeyframesCached(
       ...(options.explicitTimesMs?.length ? { explicitTimesMs: options.explicitTimesMs } : {}),
       ...(options.suspectRangesMs?.length ? { suspectRangesMs: options.suspectRangesMs } : {}),
       ...(options.suspectTimesMs?.length ? { suspectTimesMs: options.suspectTimesMs } : {}),
+      ...(options.preferredTimesMs?.length ? { preferredTimesMs: options.preferredTimesMs } : {}),
+      ...(!options.forceRefresh && !options.authorizedRanges?.length && !options.explicitTimesMs?.length && options.reusableBoundaryScan
+        ? { reusableBoundaryScan: options.reusableBoundaryScan, blobDigest }
+        : {}),
       maxFrames: options.maxFrames,
       ...(options.signal ? { signal: options.signal } : {}),
     });
@@ -1532,6 +1779,7 @@ export function recordVisualReadReceipt(
 ): ShotEvidenceReceipt {
   const scope = { ownerId: context.actorId, conversationId: context.conversationId };
   const baseline = resolveWorkSelectionBaseline(db, blobs, scope, params.workId, {
+    context,
     ...(params.activeContinuation ? { activeContinuation: params.activeContinuation } : {}),
   });
   const timesMs = params.sampledFrames.map(f => f.timeMs);
@@ -2200,6 +2448,7 @@ export async function inspectShotCandidates(
   input: InspectShotCandidatesInput,
   options: {
     userText: string;
+    cutConstraints?: ExplicitCutConstraints;
     activeContinuation?: ContinuationRow | null;
     boundTargetArtifactId?: string | null;
     candidateAuth?: CandidateAuthResolver;
@@ -2271,8 +2520,14 @@ export async function inspectShotCandidates(
         nonPickerVisualRangesMs: [],
         nonPickerTranscriptRangesMs: [],
       };
-  const explicitCutPointsLocked = hasUserExplicitCutPoints(options.userText);
-  const mentionedVersions = extractExplicitVersionNumbers(options.userText);
+  const cutConstraints = options.cutConstraints ?? aggregateExplicitCutConstraints(options.userText ? [options.userText] : []);
+  const explicitCutPointsLocked = cutConstraints.hasExplicitCutPoints;
+  const versionEvidence = loadConversationVersionEvidenceIfNeeded(
+    db,
+    { ownerId: scope.ownerId, conversationId: scope.conversationId, workId: input.workId },
+    options.userText,
+  );
+  const mentionedVersions = extractExplicitVersionNumbers(options.userText, versionEvidence);
 
   const hasPointConstraint = videoGate.allowedTimesMs.length > 0;
   const hasRangeConstraint = videoGate.allowedRangesMs.length > 0;
@@ -2318,6 +2573,8 @@ export async function inspectShotCandidates(
   const baseline = resolveWorkSelectionBaseline(db, blobs, scope, input.workId, {
     ...(input.scriptText ? { explicitScriptText: input.scriptText } : {}),
     ...(input.referenceInputs?.length ? { explicitReferences: input.referenceInputs } : {}),
+    userText: options.userText,
+    context,
     ...(options.activeContinuation ? { activeContinuation: options.activeContinuation } : {}),
   });
   if (baseline.references.length === 0) {
@@ -2431,7 +2688,21 @@ export async function inspectShotCandidates(
   };
   const emittedVisualEvidence: VisualContextEvidenceTag[] = [];
   const executionDomainTag = options.activeContinuation ? "continuation" : "normal";
-  const cacheStats = { signalCacheHits: 0, keyframeCacheHits: 0, asrCacheHits: 0, turnImageDeduped: 0 };
+  const cacheStats = {
+    signalCacheHits: 0,
+    keyframeCacheHits: 0,
+    asrCacheHits: 0,
+    turnImageDeduped: 0,
+    probeCacheHits: 0,
+    probeMs: 0,
+    signalMs: 0,
+    asrMs: 0,
+    keyframeMs: 0,
+  };
+  let probeElapsedMs = 0;
+  let signalElapsedMs = 0;
+  let asrElapsedMs = 0;
+  let keyframeElapsedMs = 0;
   const mediaBlocks: ShotToolContentBlock[] = [];
   let anyVisualSent = false;
   let anyTranscriptExposed = false;
@@ -2841,15 +3112,23 @@ export async function inspectShotCandidates(
       continue;
     }
 
-    // 视频候选：探测、本地信号（缓存）、对白核对（严格鉴权）、去重低清关键帧（疑点加密 + 缓存）。
+    // 视频候选：探测（缓存）、本地信号（缓存）、对白核对（严格鉴权）、去重低清关键帧（疑点加密 + 缓存）。
     let facts: VideoFileFacts;
+    const probeStartMs = performance.now();
     try {
-      facts = await probeVideoFile(file, undefined, options.signal);
+      const probed = await probeVideoFileCached(blobs, cand.blob.digest, file, {
+        ...(input.forceRefresh ? { forceRefresh: true } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      facts = probed.facts;
+      if (probed.cacheHit) cacheStats.probeCacheHits += 1;
     } catch (error) {
       if (error instanceof InvalidVideoFile) {
         throw new AgentToolError("INVALID_INPUT", `候选视频无法解码：${error.message}`);
       }
       throw error;
+    } finally {
+      probeElapsedMs += performance.now() - probeStartMs;
     }
     const durationMs = facts.videoDurationMs;
     // 按分句归属解析本候选自身的时间约束：
@@ -2896,15 +3175,33 @@ export async function inspectShotCandidates(
       ? { startMs: authorizedRanges[0]!.startMs, endMs: authorizedRanges.at(-1)!.endMs }
       : { startMs: 0, endMs: durationMs };
 
-    const { signals: scanned, cacheHit: sigHit } = await scanLocalMediaSignalsCached(cand.blob.digest, file, durationMs, {
-      isVideo: true,
-      hasAudio: facts.hasAudio,
-      scope: signalScope,
-      isScoped: Boolean(authorizedRanges?.length),
-      frameRate: facts.nominalFrameRate ?? facts.frameRate,
-      ...(input.forceRefresh ? { forceRefresh: true } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
+    // 仅在非强刷、无时间区间/窄时点约束的全片单候选处理中请求瞬态精确边界扫描交接。
+    const allowBoundaryScanReuse = Boolean(
+      !forceRefreshApplied
+      && !input.forceRefresh
+      && !authorizedRanges?.length
+      && !applyPointOnly
+      && !(applyMainTimeConstraint && (effectiveHasPoint || effectiveHasRange)),
+    );
+
+    const signalStartMs = performance.now();
+    const { signals: scanned, cacheHit: sigHit, reusableBoundaryScan } = await (async () => {
+      try {
+        return await scanLocalMediaSignalsCached(cand.blob.digest, file, durationMs, {
+          isVideo: true,
+          hasAudio: facts.hasAudio,
+          scope: signalScope,
+          isScoped: Boolean(authorizedRanges?.length),
+          frameRate: facts.nominalFrameRate ?? facts.frameRate,
+          diskCacheDir: shotCacheDir(blobs),
+          ...(input.forceRefresh ? { forceRefresh: true } : {}),
+          ...(allowBoundaryScanReuse ? { includeReusableBoundaryScan: true } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+      } finally {
+        signalElapsedMs += performance.now() - signalStartMs;
+      }
+    })();
     if (sigHit) cacheStats.signalCacheHits += 1;
 
     const localIssues: ReviewDiagnosticIssue[] = [
@@ -2984,43 +3281,48 @@ export async function inspectShotCandidates(
           : "none";
 
       if (!words && allowCandTranscript) {
-        const leadMs = facts.audioLeadMs ?? 0;
-        const cachedAsr = !input.forceRefresh ? readCachedAsrWords(blobs, cand.blob.digest, leadMs) : null;
-        if (cachedAsr) {
-          words = cachedAsr.words;
-          speechSourceKind = "cached_asr";
-          cacheStats.asrCacheHits += 1;
-        } else {
-          const runAsr = options.transcribe ?? transcribeSource;
-          try {
-            const timing: SpeechTiming = await runInMediaLane(
-              "asr",
-              () => runAsr(file, options.signal, undefined, leadMs),
-              options.signal,
-            );
-            words = timing.words;
-            speechSourceKind = "asr";
-            writeCachedAsrWords(blobs, {
-              blobDigest: cand.blob.digest,
-              audioLeadMs: leadMs,
-              words: timing.words,
-              ...(timing.uncertainMs?.length ? { uncertainMs: timing.uncertainMs } : {}),
-            });
-          } catch (error) {
-            if (options.signal?.aborted) throw createAbortError(options.signal);
-            dialogueEvidence = {
-              status: "unavailable",
-              sourceKind: "none",
-              currentScriptOverlap: 0,
-              staleScriptOverlap: 0,
-              matchedCurrentClauses: [],
-              matchedStaleClauses: [],
-              note: error instanceof AgentError && error.code === "QUEUE_FULL"
-                ? "本机语音识别正忙，未能提取该候选对白。"
-                : "本机语音识别不可用或执行失败，无法核对音频口播内容。",
-            };
-            unverifiableGaps.add(`asr_unavailable:${candidateKey}`);
+        const asrStartMs = performance.now();
+        try {
+          const leadMs = facts.audioLeadMs ?? 0;
+          const cachedAsr = !input.forceRefresh ? readCachedAsrWords(blobs, cand.blob.digest, leadMs) : null;
+          if (cachedAsr) {
+            words = cachedAsr.words;
+            speechSourceKind = "cached_asr";
+            cacheStats.asrCacheHits += 1;
+          } else {
+            const runAsr = options.transcribe ?? transcribeSource;
+            try {
+              const timing: SpeechTiming = await runInMediaLane(
+                "asr",
+                () => runAsr(file, options.signal, undefined, leadMs),
+                options.signal,
+              );
+              words = timing.words;
+              speechSourceKind = "asr";
+              writeCachedAsrWords(blobs, {
+                blobDigest: cand.blob.digest,
+                audioLeadMs: leadMs,
+                words: timing.words,
+                ...(timing.uncertainMs?.length ? { uncertainMs: timing.uncertainMs } : {}),
+              });
+            } catch (error) {
+              if (options.signal?.aborted) throw createAbortError(options.signal);
+              dialogueEvidence = {
+                status: "unavailable",
+                sourceKind: "none",
+                currentScriptOverlap: 0,
+                staleScriptOverlap: 0,
+                matchedCurrentClauses: [],
+                matchedStaleClauses: [],
+                note: error instanceof AgentError && error.code === "QUEUE_FULL"
+                  ? "本机语音识别正忙，未能提取该候选对白。"
+                  : "本机语音识别不可用或执行失败，无法核对音频口播内容。",
+              };
+              unverifiableGaps.add(`asr_unavailable:${candidateKey}`);
+            }
           }
+        } finally {
+          asrElapsedMs += performance.now() - asrStartMs;
         }
       }
 
@@ -3049,23 +3351,89 @@ export async function inspectShotCandidates(
     let deduplicatedFrameCount = 0;
     let suspectFrameCount = 0;
     let kfCacheHit = false;
+    let edgeCacheHit = false;
     let visualSent = false;
     let edgeVisuals: EdgeVisualSummary | undefined;
 
     if (allowCandVisual) {
-      const { payload: kfPayload, cacheHit } = await extractLowResKeyframesCached(blobs, cand.blob.digest, file, facts, {
-        ...(applyPointOnly
-          ? { explicitOnlyTimesMs: [...effectiveVisualTimesMs] }
-          : {
-              ...(authorizedRanges?.length ? { authorizedRanges } : {}),
-              ...(applyMainTimeConstraint && effectiveHasPoint ? { explicitTimesMs: [...effectiveVisualTimesMs] } : {}),
-              ...(suspectRangesMs.length ? { suspectRangesMs } : {}),
-              ...(extraSuspectTimes.length ? { suspectTimesMs: extraSuspectTimes } : {}),
-            }),
-        maxFrames,
-        ...(input.forceRefresh ? { forceRefresh: true } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
-      });
+      const plannedPreferredTimesMs: number[] = [];
+      if (!applyPointOnly && input.plannedSegments?.length) {
+        const mediaDurationMs =
+          typeof facts.videoDurationMs === "number" && Number.isFinite(facts.videoDurationMs)
+            ? facts.videoDurationMs
+            : 0;
+        if (mediaDurationMs > 0) {
+          const candArtifactId = "artifactId" in cand && typeof cand.artifactId === "string"
+            ? cand.artifactId
+            : "artifact" in cand && cand.artifact && typeof cand.artifact === "object" && "id" in cand.artifact && typeof cand.artifact.id === "string"
+              ? cand.artifact.id
+              : undefined;
+          const candRevisionId = "revisionId" in cand && typeof cand.revisionId === "string"
+            ? cand.revisionId
+            : undefined;
+          const candBlobId = cand.blob.id;
+          const seen = new Set<number>();
+          const pushMidpoint = (startMs: number, endMs: number) => {
+            if (!(endMs > startMs)) return;
+            const mid = Math.floor((startMs + endMs) / 2);
+            if (!seen.has(mid)) {
+              seen.add(mid);
+              plannedPreferredTimesMs.push(mid);
+            }
+          };
+          for (const seg of input.plannedSegments) {
+            const segArtifactId = typeof seg.artifactId === "string" && seg.artifactId.trim() ? seg.artifactId.trim() : undefined;
+            const segRevisionId = typeof seg.revisionId === "string" && seg.revisionId.trim() ? seg.revisionId.trim() : undefined;
+            const segBlobId = typeof seg.blobId === "string" && seg.blobId.trim() ? seg.blobId.trim() : undefined;
+            if (!segRevisionId && !segBlobId) continue;
+            if (segArtifactId !== undefined && candArtifactId !== segArtifactId) continue;
+            if (segRevisionId !== undefined && candRevisionId !== segRevisionId) continue;
+            if (segBlobId !== undefined && candBlobId !== segBlobId) continue;
+            if (
+              typeof seg.startMs !== "number" ||
+              !Number.isFinite(seg.startMs) ||
+              seg.startMs < 0 ||
+              typeof seg.durationMs !== "number" ||
+              !Number.isFinite(seg.durationMs) ||
+              seg.durationMs <= 0
+            ) {
+              continue;
+            }
+            const winStartMs = Math.max(0, seg.startMs);
+            const winEndMs = Math.min(mediaDurationMs, seg.startMs + seg.durationMs);
+            if (!(winEndMs > winStartMs)) continue;
+            if (authorizedRanges?.length) {
+              for (const range of authorizedRanges) {
+                pushMidpoint(Math.max(winStartMs, range.startMs), Math.min(winEndMs, range.endMs));
+              }
+            } else {
+              pushMidpoint(winStartMs, winEndMs);
+            }
+          }
+        }
+      }
+      const kfStartMs = performance.now();
+      const { payload: kfPayload, cacheHit } = await (async () => {
+        try {
+          return await extractLowResKeyframesCached(blobs, cand.blob.digest, file, facts, {
+            ...(applyPointOnly
+              ? { explicitOnlyTimesMs: [...effectiveVisualTimesMs] }
+              : {
+                  ...(authorizedRanges?.length ? { authorizedRanges } : {}),
+                  ...(applyMainTimeConstraint && effectiveHasPoint ? { explicitTimesMs: [...effectiveVisualTimesMs] } : {}),
+                  ...(suspectRangesMs.length ? { suspectRangesMs } : {}),
+                  ...(extraSuspectTimes.length ? { suspectTimesMs: extraSuspectTimes } : {}),
+                  ...(plannedPreferredTimesMs.length ? { preferredTimesMs: plannedPreferredTimesMs } : {}),
+                }),
+            maxFrames,
+            ...(input.forceRefresh ? { forceRefresh: true } : {}),
+            ...(allowBoundaryScanReuse && reusableBoundaryScan ? { reusableBoundaryScan } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+          });
+        } finally {
+          keyframeElapsedMs += performance.now() - kfStartMs;
+        }
+      })();
       kfCacheHit = cacheHit;
       if (cacheHit) cacheStats.keyframeCacheHits += 1;
       deduplicatedFrameCount = kfPayload.plan.deduplicatedCount;
@@ -3146,14 +3514,21 @@ export async function inspectShotCandidates(
       }
     } else {
       preliminaryFlags.push("unverified_visual");
-      // 仅本地计算轻量首尾边缘摘要供连续性分析，绝不解码高清或外发任何帧。
-      const localPlan = await planShotSelectionFrames(file, facts, {
-        ...(authorizedRanges?.length ? { authorizedRanges } : {}),
-        ...(suspectRangesMs.length ? { suspectRangesMs } : {}),
-        maxFrames: 2,
-        ...(options.signal ? { signal: options.signal } : {}),
-      });
-      edgeVisuals = localPlan.edgeVisuals;
+      // 仅本地计算并按版本/范围缓存轻量首尾边缘摘要供连续性分析，绝不解码高清、不读取外发帧缓存、不外发任何帧。
+      const edgeStartMs = performance.now();
+      try {
+        const edgeRes = await extractLocalEdgeVisualsCached(blobs, cand.blob.digest, file, facts, {
+          ...(authorizedRanges?.length ? { authorizedRanges } : {}),
+          ...(suspectRangesMs.length ? { suspectRangesMs } : {}),
+          ...(input.forceRefresh ? { forceRefresh: true } : {}),
+          ...(allowBoundaryScanReuse && reusableBoundaryScan ? { reusableBoundaryScan } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        edgeVisuals = edgeRes.edgeVisuals;
+        edgeCacheHit = edgeRes.cacheHit;
+      } finally {
+        keyframeElapsedMs += performance.now() - edgeStartMs;
+      }
     }
 
     const receiptId = mintReceiptId({
@@ -3221,7 +3596,7 @@ export async function inspectShotCandidates(
       sourceChannel: cand.sourceChannel,
       provider: cand.provider,
       receiptId,
-      cacheHit: sigHit || kfCacheHit,
+      cacheHit: sigHit || kfCacheHit || edgeCacheHit,
       staleRevision: cand.staleRevision,
       flowOriginalProtected,
       visualSent,
@@ -3254,14 +3629,17 @@ export async function inspectShotCandidates(
   const continuityChecks: ContinuityBoundaryCheck[] = [];
   const orderedKeys: Array<{ key: string; lockCut: boolean }> = input.plannedSegments?.length
     ? input.plannedSegments
-        .map(seg => ({
+        .map((seg, idx) => ({
           key: (seg.revisionId ? keyById.get(seg.revisionId) : undefined)
             ?? (seg.blobId ? keyById.get(seg.blobId) : undefined)
             ?? "",
-          lockCut: Boolean(seg.lockCut || explicitCutPointsLocked),
+          lockCut: Boolean(seg.lockCut || isSegmentLockedByExplicitConstraints(cutConstraints, idx)),
         }))
         .filter(item => Boolean(item.key))
-    : candidateReports.filter(c => c.mediaKind === "video").map(c => ({ key: c.candidateKey, lockCut: explicitCutPointsLocked }));
+    : candidateReports.filter(c => c.mediaKind === "video").map((c, idx) => ({
+        key: c.candidateKey,
+        lockCut: isSegmentLockedByExplicitConstraints(cutConstraints, idx),
+      }));
 
   for (let i = 0; i + 1 < orderedKeys.length; i++) {
     const cur = orderedKeys[i]!;
@@ -3380,6 +3758,11 @@ export async function inspectShotCandidates(
     };
   }
 
+  cacheStats.probeMs = Math.max(0, Math.round(probeElapsedMs));
+  cacheStats.signalMs = Math.max(0, Math.round(signalElapsedMs));
+  cacheStats.asrMs = Math.max(0, Math.round(asrElapsedMs));
+  cacheStats.keyframeMs = Math.max(0, Math.round(keyframeElapsedMs));
+
   const result: ShotSelectionInspectionResult = {
     workId: input.workId,
     evidenceBasis: "visual_keyframes_and_media_signals_only",
@@ -3411,8 +3794,18 @@ export async function inspectShotCandidates(
     },
   };
 
+  // 发给模型的文本块不附加内部阶段耗时与探测缓存计数，避免额外 token 噪声。
+  const modelResult = {
+    ...result,
+    cacheStats: {
+      signalCacheHits: cacheStats.signalCacheHits,
+      keyframeCacheHits: cacheStats.keyframeCacheHits,
+      asrCacheHits: cacheStats.asrCacheHits,
+      turnImageDeduped: cacheStats.turnImageDeduped,
+    },
+  };
   const blocks: ShotToolContentBlock[] = [
-    { type: "text", text: JSON.stringify(result) },
+    { type: "text", text: JSON.stringify(modelResult) },
     ...mediaBlocks,
   ];
   return {
@@ -3560,12 +3953,102 @@ function resolveRefBlobDigest(
   return ref.digest;
 }
 
+interface VisualFrameAuthConstraint {
+  allowedTimesMs?: readonly number[];
+  allowedRangesMs?: readonly TimeRangeMs[];
+}
+
+function isTimeInHalfOpenRange(timeMs: number, range: TimeRangeMs): boolean {
+  return timeMs >= range.startMs && timeMs < range.endMs;
+}
+
+function resolveSegmentVisualSourceWindow(
+  seg: PlanMixedCutInput["segments"][number],
+): TimeRangeMs {
+  if (seg.kind === "video") {
+    const startMs = seg.pictureSource?.startMs ?? seg.startMs;
+    return {
+      startMs,
+      endMs: startMs + timeAnchorsSourceSpanMs(seg.timeAnchors, seg.durationMs),
+    };
+  }
+  const durationMs = "durationMs" in seg && typeof seg.durationMs === "number" ? seg.durationMs : 0;
+  return { startMs: 0, endMs: Math.max(0, durationMs) };
+}
+
+/** 收集收据在半开画面源窗及收据/当前授权点区间内实际发送给模型的帧时刻。 */
+function collectAuthorizedReceiptFrameTimesInWindow(
+  receipt: ShotEvidenceReceipt,
+  sourceWindow: TimeRangeMs,
+  authConstraint?: VisualFrameAuthConstraint,
+): Set<number> {
+  const validTimes = new Set<number>();
+  if (!receipt.visualSentToModel) return validTimes;
+  if (!(sourceWindow.endMs > sourceWindow.startMs)) return validTimes;
+  const receiptRanges = receipt.authorizedRangesMs;
+  if (receiptRanges !== null && receiptRanges.length === 0) return validTimes;
+  const allowedTimes = authConstraint?.allowedTimesMs ?? [];
+  const allowedRanges = authConstraint?.allowedRangesMs ?? [];
+  const hasCurrentConstraint = allowedTimes.length > 0 || allowedRanges.length > 0;
+  for (const frame of receipt.sampledFrames) {
+    const t = frame.timeMs;
+    if (!isTimeInHalfOpenRange(t, sourceWindow)) continue;
+    if (receiptRanges !== null && !receiptRanges.some((range) => isTimeInHalfOpenRange(t, range))) {
+      continue;
+    }
+    if (
+      hasCurrentConstraint
+      && !allowedTimes.includes(t)
+      && !allowedRanges.some((range) => isTimeInHalfOpenRange(t, range))
+    ) {
+      continue;
+    }
+    validTimes.add(t);
+  }
+  return validTimes;
+}
+
+function receiptHasAuthorizedVisualFrameInWindow(
+  receipt: ShotEvidenceReceipt,
+  sourceWindow: TimeRangeMs,
+  authConstraint?: VisualFrameAuthConstraint,
+): boolean {
+  return collectAuthorizedReceiptFrameTimesInWindow(receipt, sourceWindow, authConstraint).size > 0;
+}
+
+function suggestWindowSampleTimeMs(
+  sourceWindow: TimeRangeMs,
+  authConstraint?: VisualFrameAuthConstraint,
+): number | null {
+  if (!(sourceWindow.endMs > sourceWindow.startMs)) return null;
+  const allowedTimes = authConstraint?.allowedTimesMs ?? [];
+  const allowedRanges = authConstraint?.allowedRangesMs ?? [];
+  if (allowedTimes.length > 0 || allowedRanges.length > 0) {
+    const matchingTime = allowedTimes.find((t) => isTimeInHalfOpenRange(t, sourceWindow));
+    if (matchingTime !== undefined) return matchingTime;
+    for (const range of allowedRanges) {
+      const startMs = Math.max(sourceWindow.startMs, range.startMs);
+      const endMs = Math.min(sourceWindow.endMs, range.endMs);
+      if (endMs > startMs) return Math.floor((startMs + endMs) / 2);
+    }
+    return null;
+  }
+  return Math.floor((sourceWindow.startMs + sourceWindow.endMs) / 2);
+}
+
+function formatMediaRefTarget(ref: MediaInputRef): string {
+  return ref.kind === "artifact_revision"
+    ? `revisionId=${ref.revisionId}`
+    : `blobId=${ref.blobId}`;
+}
+
 function findMatchingLiveReceipt(
   receipts: Map<string, ShotEvidenceReceipt>,
   baseline: WorkSelectionBaseline,
   ref: MediaInputRef,
   resolvedBlobDigest: string,
-  requireVisual: boolean,
+  sourceWindow: TimeRangeMs,
+  authConstraint?: VisualFrameAuthConstraint,
 ): { live: ShotEvidenceReceipt | null; stale: { receipt: ShotEvidenceReceipt; reasons: string[] } | null } {
   const candidates: ShotEvidenceReceipt[] = [];
   for (const r of receipts.values()) {
@@ -3573,7 +4056,7 @@ function findMatchingLiveReceipt(
       ? (r.revisionId === ref.revisionId || r.blobDigest === resolvedBlobDigest)
       : (r.blobId === ref.blobId || r.blobDigest === resolvedBlobDigest);
     if (!refMatches) continue;
-    if (requireVisual && !r.visualSentToModel) continue;
+    if (!receiptHasAuthorizedVisualFrameInWindow(r, sourceWindow, authConstraint)) continue;
     candidates.push(r);
   }
   candidates.sort((a, b) => b.inspectedAt.localeCompare(a.inspectedAt));
@@ -3664,17 +4147,27 @@ function findAlternativeCandidateRefs(
 /**
  * 混剪规划阶段选镜审计（供 plan_mixed_cut 附加 shotSelectionAudit，并校验可选 shotSelections 引用）。
  */
+export interface ShotSelectionScope {
+  boundTargetArtifactId?: string | null;
+  candidateAuth?: CandidateAuthResolver;
+  attachedPickerRevisionIds?: ReadonlySet<string>;
+  attachedPickerMessageText?: string;
+}
+
 export function auditMixedCutSelection(
   db: AgentDatabase,
   blobs: ProductionBlobs,
   context: RequestContext,
   input: Pick<PlanMixedCutInput, "workId" | "inputs" | "segments">,
-  options: {
+  options: ShotSelectionScope & {
     userText?: string;
+    cutConstraints?: ExplicitCutConstraints;
     shotSelections?: readonly PlanShotSelectionCitation[];
     activeContinuation?: ContinuationRow | null;
-    /** 孤立 MP4 局部换画（edit_video action="patch"）时为 true：仅校验被替换段（带 pictureSource），不误拦未改动原片外围区间。 */
+    /** 旧局部换画兼容开关（仅在未传 patchReplacedSegmentIndices 时生效）：跳过无 pictureSource 的视频段并计入 verifiedSegmentIndices，仅核验带 pictureSource 的段。 */
     patchOnlyReplacedSegments?: boolean;
+    /** 精确替镜片段索引集合（传入时优先于 patchOnlyReplacedSegments）：跳过集合外全部视频段且不计入 verifiedSegmentIndices，集合内视频段无论是否带 pictureSource 均执行核验。 */
+    patchReplacedSegmentIndices?: ReadonlySet<number>;
   } = {},
 ): ShotSelectionAuditResult {
   const scope = { ownerId: context.actorId, conversationId: context.conversationId };
@@ -3683,53 +4176,152 @@ export function auditMixedCutSelection(
   const subtitleGate = assessMediaReadIntent(userText, "subtitles");
   const candidateIntent = assessCandidateReviewIntent(userText);
   const transcriptAuth = isTranscriptInspectionAuthorized(userText);
-  const explicitCutPointsLocked = hasUserExplicitCutPoints(userText);
+  const cutConstraints = options.cutConstraints ?? aggregateExplicitCutConstraints(userText ? [userText] : []);
+  const explicitCutPointsLocked = cutConstraints.hasExplicitCutPoints;
   const allowOldVersion = EXPLICIT_OLD_VERSION_RE.test(userText);
 
   // 自动续剪回合与 read_artifact 严格同源（resolveContinuationVisualAuth），避免工具收窄或授权口径不一致导致死锁或越权放宽。
-  const visualAuthorized = options.activeContinuation
-    ? resolveContinuationVisualAuth(db, context, options.activeContinuation).visualAuthorized
+  const continuationVisualAuth = options.activeContinuation
+    ? resolveContinuationVisualAuth(db, context, options.activeContinuation)
+    : null;
+  const visualAuthorized = continuationVisualAuth
+    ? continuationVisualAuth.visualAuthorized
     : !videoGate.restricted && !videoGate.ambiguousTime && (videoGate.requested || candidateIntent.visualAllowed);
+  const currentVisualAuthConstraint: VisualFrameAuthConstraint | undefined = visualAuthorized
+    ? {
+        allowedTimesMs: continuationVisualAuth ? continuationVisualAuth.allowedTimesMs : videoGate.allowedTimesMs,
+        allowedRangesMs: continuationVisualAuth ? continuationVisualAuth.allowedRangesMs : videoGate.allowedRangesMs,
+      }
+    : undefined;
+  const pickerScope = options.attachedPickerRevisionIds?.size
+    ? analyzePickerAttachmentScope(options.attachedPickerMessageText ?? userText, userText)
+    : undefined;
+  const boundTargetArtifactId =
+    (options.boundTargetArtifactId ?? context.target?.artifactId)?.trim() || undefined;
+  const resolveVisualAuthConstraintForRef = (
+    ref: MediaInputRef | null | undefined,
+  ): VisualFrameAuthConstraint | undefined => {
+    if (!visualAuthorized || !currentVisualAuthConstraint || options.activeContinuation || continuationVisualAuth || !ref) {
+      return currentVisualAuthConstraint;
+    }
+    const refKind: string = "kind" in ref && typeof ref.kind === "string" ? ref.kind : "";
+    if (refKind === "blob") {
+      return currentVisualAuthConstraint;
+    }
+    const artifactId = "artifactId" in ref && typeof ref.artifactId === "string" ? ref.artifactId.trim() : "";
+    const revisionId = "revisionId" in ref && typeof ref.revisionId === "string" ? ref.revisionId.trim() : "";
+    if (!artifactId || !revisionId) {
+      return currentVisualAuthConstraint;
+    }
+    const isAttachedPickerRevision = Boolean(options.attachedPickerRevisionIds?.has(revisionId));
+    if (isAttachedPickerRevision) {
+      if (pickerScope?.visualAllowed && !videoGate.restricted) {
+        if (pickerScope.hasOwnVisualTime && !pickerScope.hasUntimedVisualClause) {
+          return {
+            allowedTimesMs: [...pickerScope.visualTimesMs],
+            allowedRangesMs: [...pickerScope.visualRangesMs],
+          };
+        }
+        return {
+          allowedTimesMs: [],
+          allowedRangesMs: [],
+        };
+      }
+      return currentVisualAuthConstraint;
+    }
+    const isBoundMainTarget = Boolean(boundTargetArtifactId && artifactId === boundTargetArtifactId);
+    const hasOtherBoundMainTarget = Boolean(boundTargetArtifactId && !isBoundMainTarget);
+    const candidateAuth =
+      !isBoundMainTarget && !(hasOtherBoundMainTarget && candidateIntent.visualAllowed)
+        ? options.candidateAuth?.(artifactId, revisionId)
+        : undefined;
+    const isApprovedVisualCandidate =
+      !isBoundMainTarget &&
+      ((hasOtherBoundMainTarget && candidateIntent.visualAllowed) ||
+        Boolean(candidateAuth?.isApprovedCandidate && candidateAuth.visualAllowed));
+    if (isApprovedVisualCandidate) {
+      return {
+        allowedTimesMs: [],
+        allowedRangesMs: [],
+      };
+    }
+    const hasMainTimeConstraint =
+      (currentVisualAuthConstraint.allowedTimesMs?.length ?? 0) > 0 ||
+      (currentVisualAuthConstraint.allowedRangesMs?.length ?? 0) > 0;
+    if (
+      hasMainTimeConstraint &&
+      pickerScope?.active &&
+      (pickerScope.nonPickerVisualTimesMs.length > 0 || pickerScope.nonPickerVisualRangesMs.length > 0)
+    ) {
+      return {
+        allowedTimesMs: [...pickerScope.nonPickerVisualTimesMs],
+        allowedRangesMs: [...pickerScope.nonPickerVisualRangesMs],
+      };
+    }
+    return currentVisualAuthConstraint;
+  };
   const transcriptAuthorized = !subtitleGate.restricted && transcriptAuth.allowed;
 
   const baseline = resolveWorkSelectionBaseline(db, blobs, scope, input.workId, {
+    ...(options.userText !== undefined ? { userText: options.userText } : {}),
+    context,
     ...(options.activeContinuation ? { activeContinuation: options.activeContinuation } : {}),
   });
   const receipts = loadWorkReceipts(db, blobs, { ...scope, workId: input.workId });
   const mem = readWorkDirectorMemoryRow(db, scope.ownerId, scope.conversationId, input.workId)?.memory;
 
-  // 若调用方显式引用了 shotSelections（receiptId / checkedTimesMs），逐项严格核验真伪与时效。
-  const citationBySeg = new Map<number, PlanShotSelectionCitation>();
+  // 若调用方显式引用了 shotSelections（receiptId / checkedTimesMs），逐项严格核验真伪、时效与源窗授权实发帧；不靠空引用记 verified。
   for (const cite of options.shotSelections ?? []) {
     if (!Number.isInteger(cite.segmentIndex) || cite.segmentIndex < 0 || cite.segmentIndex >= input.segments.length) {
       throw new AgentToolError("INVALID_INPUT", `shotSelections.segmentIndex=${cite.segmentIndex} 超出当前片段数量。`);
     }
-    if (cite.receiptId) {
-      const receipt = receipts.get(cite.receiptId);
-      if (!receipt) {
-        throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 引用的取帧收据 ${cite.receiptId} 不存在或不属于当前作品。`);
-      }
-      const seg = input.segments[cite.segmentIndex]!;
-      const slot = seg.kind === "video" && seg.pictureSource ? seg.pictureSource.inputSlot : seg.inputSlot;
-      const segRef = resolveSegmentInputRef(input.inputs, slot);
-      const segBlobDigest = segRef ? resolveRefBlobDigest(db, blobs, scope, segRef) : null;
-      if (!segRef || segBlobDigest !== receipt.blobDigest) {
-        throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 的取帧收据与该片段素材 digest 不一致。`);
-      }
-      const stale = receiptStalenessReasons(receipt, baseline, segBlobDigest);
-      if (stale.length > 0) {
-        throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 的取帧收据已过期（${stale.join("、")}），请重新取帧核验。`);
-      }
+    const receiptId = cite.receiptId?.trim();
+    if (cite.receiptId !== undefined && !receiptId) {
+      throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 的 receiptId 不能为空。`);
+    }
+    if (!receiptId) {
       if (cite.checkedTimesMs?.length) {
-        const validTimes = new Set(receipt.sampledFrames.map(f => f.timeMs));
-        for (const t of cite.checkedTimesMs) {
-          if (!validTimes.has(t)) {
-            throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 声明核对过 t=${t}ms，不在真实取帧收据时刻中。`);
-          }
+        throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 声明了 checkedTimesMs，但缺少有效的取帧收据 receiptId。`);
+      }
+      continue;
+    }
+    const receipt = receipts.get(receiptId);
+    if (!receipt) {
+      throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 引用的取帧收据 ${receiptId} 不存在或不属于当前作品。`);
+    }
+    const seg = input.segments[cite.segmentIndex]!;
+    const slot = seg.kind === "video" && seg.pictureSource ? seg.pictureSource.inputSlot : seg.inputSlot;
+    const segRef = resolveSegmentInputRef(input.inputs, slot);
+    const segBlobDigest = segRef ? resolveRefBlobDigest(db, blobs, scope, segRef) : null;
+    if (!segRef || segBlobDigest !== receipt.blobDigest) {
+      throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 的取帧收据与该片段素材 digest 不一致。`);
+    }
+    const stale = receiptStalenessReasons(receipt, baseline, segBlobDigest);
+    if (stale.length > 0) {
+      throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 的取帧收据已过期（${stale.join("、")}），请重新取帧核验。`);
+    }
+    const sourceWindow = resolveSegmentVisualSourceWindow(seg);
+    const validTimes = collectAuthorizedReceiptFrameTimesInWindow(
+      receipt,
+      sourceWindow,
+      resolveVisualAuthConstraintForRef(segRef),
+    );
+    if (validTimes.size === 0) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        `shotSelections[#${cite.segmentIndex}] 引用的取帧收据 ${receipt.receiptId} 在实际源区间 [${sourceWindow.startMs}ms, ${sourceWindow.endMs}ms) 内没有符合当前授权的实发帧。`,
+      );
+    }
+    if (cite.checkedTimesMs?.length) {
+      for (const t of cite.checkedTimesMs) {
+        if (!validTimes.has(t)) {
+          throw new AgentToolError(
+            "INVALID_INPUT",
+            `shotSelections[#${cite.segmentIndex}] 声明核对过 t=${t}ms，不在收据 ${receipt.receiptId} 于实际源区间 [${sourceWindow.startMs}ms, ${sourceWindow.endMs}ms) 内的授权实发帧时刻中。`,
+          );
         }
       }
     }
-    citationBySeg.set(cite.segmentIndex, cite);
   }
 
   // 汇总当前有效（非过期）的 rejected 决策与改判状态：按时序以该 digest 最新有效判定为准，
@@ -3808,8 +4400,13 @@ export function auditMixedCutSelection(
       verifiedSegmentIndices.push(i);
       continue;
     }
-    // 精确局部换画（edit_video patch）中未替换画面的外围原片区保持原样不动，不要求额外取帧核验未授权外围区间。
-    if (options.patchOnlyReplacedSegments && !seg.pictureSource) {
+    if (options.patchReplacedSegmentIndices !== undefined) {
+      // 传入精确替镜索引集合时：跳过集合外全部视频段且不放入 verifiedSegmentIndices；集合内视频段无论是否带 pictureSource 均核验。
+      if (!options.patchReplacedSegmentIndices.has(i)) {
+        continue;
+      }
+    } else if (options.patchOnlyReplacedSegments && !seg.pictureSource) {
+      // 未传精确替镜索引集合时沿用旧兼容行为：跳过无 pictureSource 的外围原片视频段并计入 verifiedSegmentIndices。
       verifiedSegmentIndices.push(i);
       continue;
     }
@@ -3819,7 +4416,7 @@ export function auditMixedCutSelection(
     if (!pictureRef) continue;
     const pictureBlobDigest = resolveRefBlobDigest(db, blobs, scope, pictureRef);
     const audioBlobDigest = audioRef ? resolveRefBlobDigest(db, blobs, scope, audioRef) : null;
-    const segLocked = Boolean(seg.lockCut || explicitCutPointsLocked);
+    const segLocked = Boolean(seg.lockCut || isSegmentLockedByExplicitConstraints(cutConstraints, i));
 
     // 1) 已实测判定为 rejected（错人/错衣/旧台词/动作不连续）且未锁定且未改判为 selected -> 拦截！
     const rejected = liveRejectedByDigest.get(pictureBlobDigest);
@@ -3861,7 +4458,16 @@ export function auditMixedCutSelection(
     }
 
     // 3) 视觉核验收据校验：仅当本轮已授权视觉核验 + 存在参考图/多候选/选镜诉求 + 未锁定切点时要求有效非过期收据。
-    const { live, stale } = findMatchingLiveReceipt(receipts, baseline, pictureRef, pictureBlobDigest, true);
+    const sourceWindow = resolveSegmentVisualSourceWindow(seg);
+    const pictureVisualAuthConstraint = resolveVisualAuthConstraintForRef(pictureRef);
+    const { live, stale } = findMatchingLiveReceipt(
+      receipts,
+      baseline,
+      pictureRef,
+      pictureBlobDigest,
+      sourceWindow,
+      pictureVisualAuthConstraint,
+    );
     if (live) {
       verifiedSegmentIndices.push(i);
       if (live.dialogueStatus === "stale_script_match" && !segLocked && !allowOldVersion) {
@@ -3876,25 +4482,43 @@ export function auditMixedCutSelection(
     } else if (visualAuthorized && hasSelectionCriteria && !segLocked) {
       unverifiedSegmentIndices.push(i);
       const alts = findAlternativeCandidateRefs(db, blobs, scope.ownerId, baseline, new Set([pictureBlobDigest]), rejectedDigests);
+      const targetLabel = formatMediaRefTarget(pictureRef);
+      const windowLabel = `[${sourceWindow.startMs}ms, ${sourceWindow.endMs}ms)`;
+      const suggestedTimeMs = suggestWindowSampleTimeMs(sourceWindow, pictureVisualAuthConstraint);
+      const pictureBlobId = "blobId" in pictureRef && typeof pictureRef.blobId === "string" && pictureRef.blobId.trim()
+        ? pictureRef.blobId.trim()
+        : undefined;
+      const pictureRevisionId = "revisionId" in pictureRef && typeof pictureRef.revisionId === "string" && pictureRef.revisionId.trim()
+        ? pictureRef.revisionId.trim()
+        : undefined;
+      const pictureArtifactId = "artifactId" in pictureRef && typeof pictureRef.artifactId === "string" && pictureRef.artifactId.trim()
+        ? pictureRef.artifactId.trim()
+        : undefined;
+      const isPlainBlob = Boolean(pictureBlobId) && !pictureRevisionId && !pictureArtifactId;
+      const inspectHint = suggestedTimeMs !== null
+        ? isPlainBlob && pictureBlobId
+          ? `调用 inspect_shot_candidates（plannedSegments: [{ blobId: ${JSON.stringify(pictureBlobId)}, startMs: ${sourceWindow.startMs}, durationMs: ${sourceWindow.endMs - sourceWindow.startMs} }]，疑点时刻 ${suggestedTimeMs}ms）核验`
+          : `调用 read_artifact（frameTimesMs: [${suggestedTimeMs}]，疑点时刻 ${suggestedTimeMs}ms）核验`
+        : null;
+      const unauthRangeFallback = "当前授权范围无法核验该段，请改用已获准的替代镜头";
       if (stale) {
         blockingIssues.push({
           segmentIndex: i,
           code: "stale_receipt",
-          message: `第 ${i + 1} 段的旧取帧收据（${stale.receipt.receiptId}）已过期（${stale.reasons.join("、")}），请在渲染前重新${options.activeContinuation ? "调用 read_artifact" : "调用 inspect_shot_candidates 或 read_artifact"}核验低清关键帧。`,
+          message: `第 ${i + 1} 段（素材 ${targetLabel}，实际源区间 ${windowLabel}）旧取帧收据（${stale.receipt.receiptId}）已过期（${stale.reasons.join("、")}），${inspectHint ? `请重新${inspectHint}` : unauthRangeFallback}。`,
           ...(alts.length ? { suggestedReplacementRefs: alts } : {}),
         });
       } else {
         blockingIssues.push({
           segmentIndex: i,
           code: "unverified_visual",
-          message: `第 ${i + 1} 段在存在参考图/多候选且已授权看帧的条件下尚无真实取帧核验收据，严禁凭文件名或自称选镜；请先${options.activeContinuation ? "调用 read_artifact" : "调用 inspect_shot_candidates 或 read_artifact"}查看去重低清关键帧完成核对。`,
+          message: `第 ${i + 1} 段（素材 ${targetLabel}，实际源区间 ${windowLabel}）尚无有效取帧核验收据，${inspectHint ? `请先${inspectHint}` : unauthRangeFallback}。`,
           ...(alts.length ? { suggestedReplacementRefs: alts } : {}),
         });
       }
     } else {
       // 未授权看帧或普通无关拼剪/锁定切点：放行但诚实记录未视觉核验状态。
-      if (citationBySeg.has(i)) verifiedSegmentIndices.push(i);
-      else unverifiedSegmentIndices.push(i);
+      unverifiedSegmentIndices.push(i);
       if (stale) {
         warnings.push({
           segmentIndex: i,
@@ -3951,12 +4575,14 @@ export function auditMixedCutSelection(
         action: "none",
         recommendedTool: null,
         missingReasons: [],
-        note: "当前片段选镜核验通过。",
+        note: unverifiedSegmentIndices.length > 0
+          ? "当前放行，但存在未视觉核验片段，尚未完成视觉核验。"
+          : "当前片段选镜核验通过。",
       };
 
   const status: ShotSelectionAuditResult["status"] = blockingIssues.length > 0
     ? "blocked"
-    : warnings.length > 0 || (unverifiedSegmentIndices.length > 0 && hasSelectionCriteria)
+    : warnings.length > 0 || unverifiedSegmentIndices.length > 0
       ? "needs_review"
       : "verified";
 
@@ -3977,7 +4603,7 @@ export function auditMixedCutSelection(
 
 /**
  * 真实 render_project 受理前的导演选镜强制门禁（初剪与授权续剪统一生效）：
- * - 守住无关任务、非 mixed_concat、局部 patch/recut（有 parent）、用户显式锁定切点（lockCut / hasUserExplicitCutPoints）、
+ * - 守住无关任务、非 mixed_concat、未指定精确替镜索引时的局部 patch/recut（有 parent）、用户显式锁定切点（lockCut / hasUserExplicitCutPoints）、
  *   原声保留及未授权视觉查看时的正常本地拼剪；
  * - 拦住：已判定淘汰的错人/错衣素材混入、旧稿旧台词素材混入、以及在已授权看帧且存在参考图/多候选时未取帧或收据过期盲选。
  */
@@ -3986,15 +4612,17 @@ export function verifyShotSelectionBeforeRender(
   blobs: ProductionBlobs,
   context: RequestContext,
   project: ToolRenderProject,
-  options: {
+  options: ShotSelectionScope & {
     userText?: string;
+    cutConstraints?: ExplicitCutConstraints;
     parent?: string;
     activeContinuation?: ContinuationRow | null;
     patchOnlyReplacedSegments?: boolean;
+    patchReplacedSegmentIndices?: ReadonlySet<number>;
   } = {},
 ): void {
-  // 局部返修/继承改剪（parent 存在）不误拦；仅核验正式/草稿 mixed_concat 主拼剪操作。
-  if (options.parent) return;
+  // 未传入精确替镜索引集合时，局部返修/继承改剪（parent 存在）不误拦；仅核验正式/草稿 mixed_concat 主拼剪操作。
+  if (options.parent && options.patchReplacedSegmentIndices === undefined) return;
 
   for (const op of project.operations) {
     if (op.parameters.assembly !== "mixed_concat") continue;
@@ -4007,11 +4635,7 @@ export function verifyShotSelectionBeforeRender(
         inputs: op.inputs,
         segments: op.parameters.segments,
       },
-      {
-        ...(options.userText !== undefined ? { userText: options.userText } : {}),
-        ...(options.activeContinuation ? { activeContinuation: options.activeContinuation } : {}),
-        ...(options.patchOnlyReplacedSegments ? { patchOnlyReplacedSegments: true } : {}),
-      },
+      options,
     );
     if (audit.blockingIssues.length > 0) {
       const detail = audit.blockingIssues.map(item => item.message).join("；");
@@ -4055,7 +4679,16 @@ export function resolveContinuationVisualAuth(
       sourceUserText: "",
     };
   }
-  const gate = assessMediaReadIntent(source.text, "video");
+  const versionEvidence = loadConversationVersionEvidenceIfNeeded(
+    db,
+    {
+      ownerId: activeContinuation.owner_id,
+      conversationId: activeContinuation.conversation_id,
+      workId: activeContinuation.work_id,
+    },
+    source.text,
+  );
+  const gate = assessMediaReadIntent(source.text, "video", versionEvidence);
   const candGate = assessCandidateReviewIntent(source.text);
   const restricted = gate.restricted || candGate.restricted;
   // 续剪严格沿用旧 read 语义：仅认源用户消息中明确且无歧义的查看授权，绝不借普通续剪或候选词放宽。
@@ -4117,7 +4750,7 @@ export async function presentLowResContinuationMedia(
     blobs,
     { ownerId: context.actorId, conversationId: context.conversationId },
     activeContinuation.work_id,
-    { activeContinuation },
+    { context, activeContinuation },
   );
   const emittedVisualEvidence: VisualContextEvidenceTag[] = [];
   const canDedupKey = (evidenceKey: string): boolean =>
@@ -4215,7 +4848,10 @@ export async function presentLowResContinuationMedia(
   }
 
   if (ALLOWED_VIDEO_MIMES.has(revision.content.mimeType)) {
-    const facts = await probeVideoFile(file, undefined, signal);
+    const { facts } = await probeVideoFileCached(blobs, blob.digest, file, {
+      ...(forceRefreshApplied ? { forceRefresh: true } : {}),
+      ...(signal ? { signal } : {}),
+    });
     const hasPointConstraint = auth.allowedTimesMs.length > 0;
     const hasRangeConstraint = auth.allowedRangesMs.length > 0;
     const timeAllowed = (t: number): boolean =>

@@ -19,9 +19,15 @@ import {
 import { checkCommandReceipt, emptyReferences, insertMessage, insertQueuedRequest, nextQueueSeq, nextSeq, requireActiveConversation, storeCommandReceipt, touchConversation } from "./conversation-store.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js";
 import { validatorFor } from "./validate.js";
+import { formatFfmpegMemoryGuardResubmitBlockedMessage } from "./ffmpeg-memory-guard.js";
 import { ProductionBlobs } from "./production-blobs.js";
 import { runRow, terminal, toRun, type RunRow } from "./production-store.js";
-import { bindContinuationToRun, cancelContinuationForRun, hasWaitingContinuationForRun } from "./director/continuation.js";
+import {
+  bindContinuationToRun,
+  cancelContinuationForRun,
+  findSameDelegationFfmpegMemoryGuardTrip,
+  hasWaitingContinuationForRun,
+} from "./director/continuation.js";
 import { readRunContinuityDetail, type RunContinuityDetail } from "./director/run-continuity.js";
 
 export type ProductionCrashPoint = "before-admission-commit" | "after-admission-commit" | "after-attempt-prepared" | "after-submit-started" | "before-result-commit" | "after-result-commit";
@@ -225,6 +231,10 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
     requireActiveConversation(this.db, ownerId, conversationId);
     const work = requireWork(this.db, ownerId, conversationId, intent.workId);
     if (workInFlight(this.db, work.id)) throw new AgentError("RUN_BUSY", "这件作品已经在制作中。");
+    // 同作品 + 同一源用户委托若已触发 Linux 本地 ffmpeg 内存熔断，在共享受理点硬阻断本轮重发（含 direct/patch/续剪/QC）。
+    if (findSameDelegationFfmpegMemoryGuardTrip(this.db, { ownerId, conversationId, workId: work.id }, request)) {
+      throw new AgentError("AUTHORIZATION_REQUIRED", formatFfmpegMemoryGuardResubmitBlockedMessage());
+    }
     if (this.db.prepare("SELECT 1 FROM edit_jobs WHERE (work_id=? OR request_id=?) AND state IN ('queued','running','ready')").get(work.id, request.requestId))
       throw new AgentError("AUTHORIZATION_REQUIRED", "请先确认这版选段或取消建议，不能直接提交渲染。");
     if (parent) {

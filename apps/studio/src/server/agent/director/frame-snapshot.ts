@@ -11,7 +11,7 @@ import { extractVideoFrames, InvalidImageFile, InvalidVideoFile, probeImageFile,
 import type { ProductionBlobs } from "../production-blobs.js";
 import { scopedRevision } from "../subtitle-service.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "../util.js";
-import { extractExplicitVersionNumbers } from "./review-intent.js";
+import { extractExplicitVersionNumbers, loadConversationVersionEvidenceIfNeeded } from "./review-intent.js";
 
 const ALLOWED_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
 const SNAPSHOT_QUOTED_SPAN_RE =
@@ -197,7 +197,18 @@ export async function captureVideoFrameSnapshot(
     revisionId: input.revisionId,
   });
   const sourceMessage = getMessageRow(db, scope.ownerId, context.actionSourceMessageId);
-  const mentionedVersions = sourceMessage ? extractExplicitVersionNumbers(sourceMessage.text) : [];
+  const versionEvidence = sourceMessage
+    ? loadConversationVersionEvidenceIfNeeded(
+        db,
+        {
+          ownerId: scope.ownerId,
+          conversationId: scope.conversationId,
+          workId: input.workId === undefined ? artifact.work_id : input.workId,
+        },
+        sourceMessage.text,
+      )
+    : undefined;
+  const mentionedVersions = sourceMessage ? extractExplicitVersionNumbers(sourceMessage.text, versionEvidence) : [];
   if (mentionedVersions.length > 0 && !mentionedVersions.includes(sourceRow.revision_number)) {
     throw new AgentError(
       "INVALID_INPUT",

@@ -1,7 +1,58 @@
-import type { OperationRequest, RenderInputParameters, RenderParameters } from "../../shared/agent/generated/contracts.js";
+import type { InputRef, OperationRequest, RenderInputParameters, RenderParameters } from "../../shared/agent/generated/contracts.js";
 
 import { AgentError } from "./errors.js";
 import type { RenderFileProbe, TrustedOperationInput } from "./artifact-store.js";
+
+export interface OperationGraphNode {
+  operationId: string;
+  outputSlot: string;
+  inputs: readonly InputRef[];
+}
+
+/**
+ * 权威操作图校验（artifact-store.normalizeOperationInputs 与 mixed-cut-planner 共用，零重复 DFS）：
+ * 核验 operationId/outputSlot 唯一性、operation_output 上游存在与槽位匹配、以及无环拓扑序。
+ */
+export function validateOperationDag<T extends OperationGraphNode>(
+  operations: readonly T[],
+): {
+  byId: Map<string, T>;
+  indexById: Map<string, number>;
+  topoOrder: T[];
+} {
+  const byId = new Map<string, T>();
+  const indexById = new Map<string, number>();
+  const outputSlots = new Set<string>();
+  for (const [idx, op] of operations.entries()) {
+    if (byId.has(op.operationId)) throw new AgentError("INVALID_INPUT", "操作 ID 不能重复。");
+    if (outputSlots.has(op.outputSlot)) throw new AgentError("INVALID_INPUT", "输出槽位不能重复。");
+    byId.set(op.operationId, op);
+    indexById.set(op.operationId, idx);
+    outputSlots.add(op.outputSlot);
+  }
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const topoOrder: T[] = [];
+  const visit = (id: string): void => {
+    if (visited.has(id)) return;
+    if (visiting.has(id)) throw new AgentError("INVALID_INPUT", "操作依赖不能循环。");
+    visiting.add(id);
+    const op = byId.get(id)!;
+    for (const inp of op.inputs) {
+      if (inp.kind !== "operation_output") continue;
+      const producer = byId.get(inp.producerOperationId);
+      if (!producer || producer.outputSlot !== inp.outputSlot) {
+        throw new AgentError("INVALID_INPUT", "操作输出引用不存在。");
+      }
+      visit(producer.operationId);
+    }
+    visiting.delete(id);
+    visited.add(id);
+    topoOrder.push(op);
+  };
+  for (const op of operations) visit(op.operationId);
+  return { byId, indexById, topoOrder };
+}
 
 // 探测、能力校验与worker共用冻结槽位用途；音乐/配音不进入视觉片段列表。
 export function renderSlotRole(parameters: RenderInputParameters, slot: number): "video" | "image" | "audio" | "none" {

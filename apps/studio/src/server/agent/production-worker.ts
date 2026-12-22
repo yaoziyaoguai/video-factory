@@ -11,17 +11,25 @@ import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js"
 import { ProductionBlobs, type BlobRow } from "./production-blobs.js";
 import type { ProductionCrashHook } from "./production-service.js";
 import { aggregateSources, mergeSources, recordBlobSources } from "./material-store.js";
-import { attemptOutput, attemptsFor, finances, heldLocalAttemptRuns, mergeAttemptUsage, mergeBilling, operationsFor, operationOutputRevision, quoteMinor, recordAttemptOutput, runRow, snapshotFor, terminal, toRun, type AttemptRow, type OperationRow, type RunRow } from "./production-store.js";
+import { attemptOutput, attemptsFor, finances, findRunFfmpegMemoryGuardReceipt, heldLocalAttemptRuns, mergeAttemptUsage, mergeBilling, operationsFor, operationOutputRevision, quoteMinor, recordAttemptOutput, runRow, snapshotFor, terminal, toRun, type AttemptRow, type OperationRow, type RunRow } from "./production-store.js";
+import { parseFfmpegMemoryGuardReceipt } from "./ffmpeg-memory-guard.js";
 import { issueSubmitPermit } from "./submit-permit.js";
 import { getWorkRow, parseCreationState, setReviewItemDraft, setVideoOutput, type WorkRow } from "./creative-work.js";
 import { parseEdgeAttemptDub } from "./edge-speech.js";
-import { mergeDeliveryQcIntoReceipt, parseFinishingQcReceipt } from "./finishing-qc.js";
+import {
+  isUnverifiedRecoveryQcReceipt,
+  mergeDeliveryQcIntoReceipt,
+  parseFinishingQcReceipt,
+  type FinalCutQcIssueCode,
+  type FinishingQcUnverifiedEvidenceKind,
+} from "./finishing-qc.js";
 import { resolveRealUserLipAuthorization } from "./lip-contract.js";
 import { isSingleShotCandidatePlan } from "./flow-video-plan.js";
 import { inspectMediaSignals, inspectMp4Faststart, probeVideoFile } from "./media-probe.js";
 import { registerSubtitle, registerTtsVoiceAndSubtitle, reviewedNarration } from "./subtitle-service.js";
 import { speechCues } from "./subtitle-track.js";
 import {
+  cancelContinuationsOnFfmpegMemoryGuard,
   enqueueContinuationOnRunTerminal,
   enqueueDeliveryQcOnRunTerminal,
   findDeliveryQcContinuationForRun,
@@ -1121,12 +1129,15 @@ export class ProductionWorker {
         ))
       );
 
-      // 若缺少既有 finishing_qc 基础回执（如测试/外部端口），补测真实 faststart 与静音比例，绝不伪造默认值。
+      // 若缺少既有 finishing_qc 基础回执，或该回执属于崩溃恢复缺失原旁路收据的待核回执，
+      // 在未受用户禁查限制的前提下补测真实 faststart 与黑帧/静音基础物理信号；
+      // 允许真实测量覆盖可补项，但绝不洗白原证据缺失，并保留口型/配乐待核清单。
+      const unverifiedRecovery = isUnverifiedRecoveryQcReceipt(baseReceipt);
       let measuredFallback: Parameters<typeof mergeDeliveryQcIntoReceipt>[2];
       let baseBlackIntervals: import("./media-probe.js").SignalInterval[] = [];
       let baseSilenceIntervals: import("./media-probe.js").SignalInterval[] = [];
       let baseAllSilent = Boolean(baseReceipt?.warningCodes.includes("ALL_SILENT_AUDIO") || baseReceipt?.blockingCodes.includes("ALL_SILENT_AUDIO"));
-      if (!baseReceipt) {
+      if ((!baseReceipt || unverifiedRecovery) && !qcConstraints.forbidsLocalCheck) {
         const faststartFacts = await inspectMp4Faststart(filePath).catch(() => null);
         const signals = await inspectMediaSignals(filePath, facts.videoDurationMs, {
           hasAudio: facts.hasAudio,
@@ -1140,6 +1151,31 @@ export class ProductionWorker {
           ? (signals ? Math.min(1, Number((silentMs / audioTotalMs).toFixed(3))) : 1)
           : 1;
         baseAllSilent = facts.hasAudio && Boolean(signals) && measuredSilentRatio >= 0.98;
+        const measuredFaststart = Boolean(faststartFacts?.validMp4 && faststartFacts.faststart);
+        const measuredBlockingCodes: FinalCutQcIssueCode[] = [];
+        const measuredWarningCodes: FinalCutQcIssueCode[] = [];
+        const measuredWarnings: string[] = [];
+        if (!measuredFaststart) {
+          measuredBlockingCodes.push("FASTSTART_MISSING");
+          measuredWarnings.push("基础补测检出成片缺少 faststart（moov 未位于 mdat 之前），可能影响手机边下边播。");
+        }
+        if (baseBlackIntervals.length > 0) {
+          measuredWarningCodes.push("BLACK_FRAMES");
+          measuredWarnings.push(`基础补测检出 ${baseBlackIntervals.length} 段连续黑帧，请核对画面衔接。`);
+        }
+        if (baseAllSilent && expectAudibleAudio) {
+          measuredWarningCodes.push("ALL_SILENT_AUDIO");
+          measuredWarnings.push("基础补测检出音轨近乎全程静音，请核对原声/旁白/配乐输出。");
+        }
+        const unverifiedEvidence: FinishingQcUnverifiedEvidenceKind[] | undefined = unverifiedRecovery
+          ? [
+              "finishing_qc",
+              ...(qcConstraints.explicitLipSyncRequested ? ["lip_sync" as const] : []),
+              ...(op.parameters.assembly === "mixed_concat" && isAudibleMixedMusic(op.parameters.music)
+                ? ["music" as const]
+                : []),
+            ]
+          : undefined;
         measuredFallback = {
           width: facts.displayWidth ?? facts.width,
           height: facts.displayHeight ?? facts.height,
@@ -1147,9 +1183,13 @@ export class ProductionWorker {
           ...(facts.frameCount !== undefined ? { frameCount: facts.frameCount } : {}),
           durationMs: facts.videoDurationMs,
           hasAudio: facts.hasAudio,
-          faststart: Boolean(faststartFacts?.validMp4 && faststartFacts.faststart),
+          faststart: measuredFaststart,
           silentRatio: measuredSilentRatio,
           blackCount: baseBlackIntervals.length,
+          ...(measuredWarningCodes.length ? { warningCodes: measuredWarningCodes } : {}),
+          ...(measuredBlockingCodes.length ? { blockingCodes: measuredBlockingCodes } : {}),
+          ...(measuredWarnings.length ? { warnings: measuredWarnings } : {}),
+          ...(unverifiedEvidence ? { unverifiedEvidence } : {}),
         };
       }
 
@@ -1261,7 +1301,10 @@ export class ProductionWorker {
       } else if (state === "failed" || state === "cancelled") {
         const current = attemptsFor(this.db, run.id).find(a => a.id === attempt.id)!;
         const siblingFailed = operationsFor(this.db, run.id).some(o => o.id !== op.operationId && (o.state === "failed" || o.state === "cancelled"));
-        const retry = state === "failed" && !siblingFailed && !terminal(run.state) && run.state !== "cancel_requested" && current.billing_final && !current.billing_conflict && current.ordinal < op.maxCreateAttempts;
+        const memoryGuardTripped = state === "failed"
+          && op.kind === "render"
+          && Boolean(parseFfmpegMemoryGuardReceipt(attemptOutput(this.db, attempt.id)?.detail));
+        const retry = state === "failed" && !memoryGuardTripped && !siblingFailed && !terminal(run.state) && run.state !== "cancel_requested" && current.billing_final && !current.billing_conflict && current.ordinal < op.maxCreateAttempts;
         this.db.prepare("UPDATE production_operations SET state=? WHERE run_id=? AND id=?").run(retry ? "pending" : state, run.id, op.operationId);
         this.lastAttemptTouch.delete(attempt.id);
       }
@@ -1575,17 +1618,23 @@ export class ProductionWorker {
         const enqueued = enqueueContinuationOnRunTerminal(this.db, this.clock(), run, after.outputRevisions);
         if (enqueued) this.pendingContinuationWakeups.add(enqueued.conversationId);
       } else {
+        const memoryGuardReceipt = state === "failed" ? findRunFfmpegMemoryGuardReceipt(this.db, run.id) : null;
         const enqueued = enqueueContinuationOnRunTerminal(this.db, this.clock(), run, after.outputRevisions);
         const deliveryQcOutcome = enqueued
           ? { enqueued: null }
           : enqueueDeliveryQcOnRunTerminal(this.db, this.clock(), run, after.outputRevisions);
+        if (memoryGuardReceipt) {
+          cancelContinuationsOnFfmpegMemoryGuard(this.db, this.clock(), run);
+        }
         const finalEnqueued = enqueued ?? deliveryQcOutcome.enqueued;
         if (finalEnqueued) this.pendingContinuationWakeups.add(finalEnqueued.conversationId);
         // 若交付前 QC 已入队复查请求（enqueueQcTurnRequest 已写入带 run/artifact 引用的 system_notice），避免重复刷屏；
         // 若复校通过/同因停止/受约束停止，写入明确披露；否则保持原有完成通知。
         if (!deliveryQcOutcome.enqueued) {
           const noticeText = deliveryQcOutcome.deliveryNotice
-            ?? `“${run.title}”${state === "succeeded" ? "已完成" : state === "cancelled" ? "已停止" : "未完成"}。${feeNote}${qcNote}反馈保留，不会自动改稿或重做。`;
+            ?? (memoryGuardReceipt
+              ? `“${run.title}”未完成：${memoryGuardReceipt.userMessage}`
+              : `“${run.title}”${state === "succeeded" ? "已完成" : state === "cancelled" ? "已停止" : "未完成"}。${feeNote}${qcNote}反馈保留，不会自动改稿或重做。`);
           insertMessage(this.db, this.clock(), {
             id: newAgentId("msg"), ownerId: run.owner_id, conversationId: run.conversation_id, requestId: null,
             role: "system_notice", kind: "notice", state: "completed",

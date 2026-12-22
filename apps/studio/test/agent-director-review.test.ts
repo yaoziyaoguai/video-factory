@@ -127,6 +127,7 @@ async function seedMediaArtifact(
     title?: string;
     workId?: string | null;
     secondFile?: string;
+    uploadFileName?: string;
     dub?: { text: string; boundaries: Array<{ text: string; offsetMs: number; durationMs: number }> };
   } = {},
 ): Promise<{ artifactId: string; revisionId: string; v2RevisionId?: string; blobId: string; digest: string }> {
@@ -137,6 +138,15 @@ async function seedMediaArtifact(
     blobId: blob.id,
     mimeType,
     durationMs,
+    ...(options.uploadFileName
+      ? {
+          upload: {
+            fileName: options.uploadFileName,
+            sizeBytes: bytes.length,
+            rights: "owned_or_licensed",
+          },
+        }
+      : {}),
     ...(options.dub
       ? {
           dub: {
@@ -161,7 +171,7 @@ async function seedMediaArtifact(
     artifactId,
     conversationId,
     ownerId,
-    options.title ?? "测试媒体",
+    options.title ?? options.uploadFileName ?? "测试媒体",
     kind,
     options.workId ?? null,
     revisionId,
@@ -171,9 +181,9 @@ async function seedMediaArtifact(
     now,
   );
   db.prepare(
-    `INSERT INTO artifact_revisions(id,artifact_id,revision_number,run_id,digest,content_json,created_at)
-     VALUES(?,?,1,NULL,?,?,?)`,
-  ).run(revisionId, artifactId, digestOf(content), canonicalJson(content), now);
+    `INSERT INTO artifact_revisions(id,artifact_id,revision_number,run_id,digest,content_json,created_at,origin_kind)
+     VALUES(?,?,1,NULL,?,?,?,?)`,
+  ).run(revisionId, artifactId, digestOf(content), canonicalJson(content), now, options.uploadFileName ? "user_upload" : "delivered");
 
   let v2RevisionId: string | undefined;
   if (options.secondFile) {
@@ -1916,4 +1926,205 @@ test("5. ④a 纯配音提案放行与确认门保留 + ④c 不发文字方案�
     assert.equal(blockedNegRes?.isError, true, `否定授权或重做旧镜必须拦截: ${blockedNegPrompt}`);
   }
   assert.equal(proposalCount(), beforeProposals + 1);
+});
+
+test("11. 复杂混剪嵌入片名 V2 标号与无关素材受控调用：放行真实新传 v1 并严守真正版本、画面权限、时段与多修订门禁", { timeout: 120_000 }, async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-dir-v2-title-"));
+  let runtimeToClose: AgentRuntime | null = null;
+  t.after(async () => {
+    if (runtimeToClose) await runtimeToClose.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const clipA = path.join(dir, "Xxx-V2-HD-1080p.mp4");
+  const clipB = path.join(dir, "broll-line-01.mp4");
+  const clipC = path.join(dir, "old-history.mp4");
+  for (const [file, color] of [
+    [clipA, "0x1864ab"],
+    [clipB, "0x2b8a3e"],
+    [clipC, "0x5f3dc4"],
+  ] as const) {
+    await runExec("ffmpeg", [
+      "-y", "-hide_banner", "-loglevel", "error",
+      "-f", "lavfi", "-i", `color=c=${color}:s=160x90:r=15:d=4`,
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", file,
+    ]);
+  }
+
+  const runtime = await createAgentRuntime({
+    dataDir: path.join(dir, "data"),
+    skillsRoot: defaultSkillsRoot,
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
+    models: [FAUX_TEXT_ENTRY],
+    defaultModelId: FAUX_TEXT_MODEL,
+    clock,
+    catalog: () => ({}),
+  } satisfies AgentRuntimeOptions);
+  runtimeToClose = runtime;
+
+  const conversationId = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "复杂混剪V2标题回归" }).conversation.id;
+  // 模拟线上独立新传素材（均为 v1）：标题含 V2 的 90 秒原片 + 无关素材，另有一件非本轮上传的历史素材。
+  const mainV2Named = await seedMediaArtifact(runtime, runtime.production!.blobs, conversationId, clipA, "video/mp4", 90_000, {
+    title: "Xxx-V2-HD-1080p.mp4",
+    uploadFileName: "Xxx-V2-HD-1080p.mp4",
+  });
+  const unrelatedClip = await seedMediaArtifact(runtime, runtime.production!.blobs, conversationId, clipB, "video/mp4", 4_000, {
+    title: "broll-line-01.mp4",
+    uploadFileName: "broll-line-01.mp4",
+  });
+  const historyUnattached = await seedMediaArtifact(runtime, runtime.production!.blobs, conversationId, clipC, "video/mp4", 4_000, {
+    title: "old-history.mp4",
+  });
+  const turnUploads = [
+    { artifactId: mainV2Named.artifactId, revisionId: mainV2Named.revisionId },
+    { artifactId: unrelatedClip.artifactId, revisionId: unrelatedClip.revisionId },
+  ];
+
+  const onlinePrompt =
+    "请使用本对话刚上传的全部19件素材作为选材范围。把某人的90秒V2透明工厂导览重新精剪成约一分钟的1080p横屏成片";
+  const onlineWithView = `${onlinePrompt}。允许查看这些画面。`;
+
+  const callTool = async (
+    convId: string,
+    text: string,
+    toolName: "review_media" | "read_artifact" | "capture_video_frame",
+    args: Record<string, unknown>,
+    extra: Record<string, unknown> = {},
+  ) => {
+    let captured: CapturedToolResult | undefined;
+    await sendTurn(runtime, convId, text, [
+      fauxAssistantMessage([fauxToolCall(toolName, asJsonArgs(args))]),
+      ctx => {
+        captured = lastToolResult(ctx);
+        return fauxAssistantMessage("已完成检查。");
+      },
+    ], extra);
+    assert.ok(captured, `应捕获 ${toolName} 结果`);
+    return captured!;
+  };
+
+  // A) 线上原话（无看画授权）：review_media 应对含 V2 原片及其他无关素材（均 v1）全部放行；read_artifact 仍因未授看画而拒绝且 0 图外发。
+  for (const [label, target] of [
+    ["含V2原片", mainV2Named],
+    ["无关素材", unrelatedClip],
+  ] as const) {
+    const revRes = await callTool(
+      conversationId,
+      onlinePrompt,
+      "review_media",
+      { artifactId: target.artifactId, revisionId: target.revisionId },
+      { uploads: turnUploads },
+    );
+    assert.equal(revRes.isError, false, `线上原话 review_media 不应误拒${label}(v1): ${textsOf(revRes.parts).join("\n")}`);
+
+    const readDenied = await callTool(
+      conversationId,
+      onlinePrompt,
+      "read_artifact",
+      { artifactId: target.artifactId, revisionId: target.revisionId },
+      { uploads: turnUploads },
+    );
+    assert.equal(readDenied.isError, true, `未授看画权限时 read_artifact 仍须拒读${label}`);
+    assert.equal(imagesOf(readDenied.parts).length, 0);
+  }
+
+  // B) 线上原话 + 明确看画授权：read_artifact 应对本轮上传的含 V2 原片和无关素材（均 v1）正常抽帧；非本轮上传历史素材仍严格拒绝。
+  for (const [label, target] of [
+    ["含V2原片", mainV2Named],
+    ["无关素材", unrelatedClip],
+  ] as const) {
+    const readOk = await callTool(
+      conversationId,
+      onlineWithView,
+      "read_artifact",
+      { artifactId: target.artifactId, revisionId: target.revisionId },
+      { uploads: turnUploads },
+    );
+    assert.equal(readOk.isError, false, `授看画后 read_artifact 不应误拒${label}(v1): ${textsOf(readOk.parts).join("\n")}`);
+    assert.ok(imagesOf(readOk.parts).length > 0, `应正常抽取${label}关键帧`);
+  }
+  const historyBlocked = await callTool(
+    conversationId,
+    onlineWithView,
+    "read_artifact",
+    { artifactId: historyUnattached.artifactId, revisionId: historyUnattached.revisionId },
+    { uploads: turnUploads },
+  );
+  assert.equal(historyBlocked.isError, true, "非本轮上传的历史无关素材绝不可被放宽读取");
+  assert.equal(imagesOf(historyBlocked.parts).length, 0);
+
+  // C) 即使本会话全部素材均仅有 v1 且存在 Xxx-V2-HD-1080p.mp4，真正版本锁定与同句另有明确版本必须继续拦截（不得按仅有 v1 全豁免）。
+  for (const lockedPrompt of [
+    "只看v2画面",
+    "核对第2版画面",
+    "核对V2成片画面",
+    "只看V2透明工厂的v2成片",
+    "检查90秒V2成片",
+    `${onlinePrompt}，核对第2版画面。`,
+  ]) {
+    for (const [label, target] of [
+      ["含V2原片", mainV2Named],
+      ["无关素材", unrelatedClip],
+    ] as const) {
+      const revBlocked = await callTool(
+        conversationId,
+        lockedPrompt,
+        "review_media",
+        { artifactId: target.artifactId, revisionId: target.revisionId },
+        { uploads: turnUploads },
+      );
+      assert.equal(revBlocked.isError, true, `review_media 对真正版本锁定句「${lockedPrompt}」必须拒审${label}(v1)`);
+      assert.match(textsOf(revBlocked.parts).join("\n"), /版本 v2/);
+
+      const readBlocked = await callTool(
+        conversationId,
+        lockedPrompt,
+        "read_artifact",
+        { artifactId: target.artifactId, revisionId: target.revisionId },
+        { uploads: turnUploads },
+      );
+      assert.equal(readBlocked.isError, true, `read_artifact 对真正版本锁定句「${lockedPrompt}」必须拒读${label}(v1)`);
+      assert.equal(imagesOf(readBlocked.parts).length, 0);
+    }
+  }
+
+  // D) 真正存在 v1/v2 两版且没有任何含 V2 文件名的独立会话：必须反证收紧锁定 v2，同时严守时段门禁。
+  const multiVerConvId = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "真实多版本反证收紧" }).conversation.id;
+  const multiVerVideo = await seedMediaArtifact(runtime, runtime.production!.blobs, multiVerConvId, clipA, "video/mp4", 4_000, {
+    title: "透明工厂导览",
+    secondFile: clipB,
+  });
+  const revV1Blocked = await callTool(
+    multiVerConvId,
+    onlinePrompt,
+    "review_media",
+    { artifactId: multiVerVideo.artifactId, revisionId: multiVerVideo.revisionId },
+  );
+  assert.equal(revV1Blocked.isError, true, "存在真实 v2 修订且无 V2 文件名证据时，重剪句对 v1 必须保守拦截");
+  const revV2Allowed = await callTool(
+    multiVerConvId,
+    onlinePrompt,
+    "review_media",
+    { artifactId: multiVerVideo.artifactId, revisionId: multiVerVideo.v2RevisionId! },
+  );
+  assert.equal(revV2Allowed.isError, false, `存在真实 v2 修订时对 v2 应正常放行: ${textsOf(revV2Allowed.parts).join("\n")}`);
+
+  const scopedOob = await callTool(
+    multiVerConvId,
+    "检查90秒V2成片，请看第1秒到2秒的画面",
+    "read_artifact",
+    { artifactId: multiVerVideo.artifactId, revisionId: multiVerVideo.v2RevisionId!, frameTimesMs: [3500] },
+  );
+  assert.equal(scopedOob.isError, true, "越界时段必须继续拦截");
+  assert.equal(imagesOf(scopedOob.parts).length, 0);
+
+  const snapBlocked = await callTool(
+    conversationId,
+    "帮我截 v2 第 1 秒参考图",
+    "capture_video_frame",
+    { artifactId: unrelatedClip.artifactId, revisionId: unrelatedClip.revisionId, timeMs: 1000 },
+    { uploads: turnUploads },
+  );
+  assert.equal(snapBlocked.isError, true, "截帧对明确指定 v2 时必须拦截 v1");
 });

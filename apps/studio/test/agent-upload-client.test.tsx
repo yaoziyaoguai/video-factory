@@ -10,7 +10,13 @@ import {
   type UploadProgressStage,
 } from "../src/client/agent/api.js";
 import { hashBlobSha256, Sha256 } from "../src/client/agent/sha256.js";
-import { createUploadRecoveryManager, RECEIPT_RECOVERY_BACKOFF_MS, type UploadRecoveryStatus } from "../src/client/agent/upload-recovery.js";
+import {
+  createUploadRecoveryManager,
+  IN_FLIGHT_RECEIPT_RECONCILE_BACKOFF_MS,
+  reconcileCompletedUploadReceipt,
+  RECEIPT_RECOVERY_BACKOFF_MS,
+  type UploadRecoveryStatus,
+} from "../src/client/agent/upload-recovery.js";
 import { UploadChips } from "../src/client/agent/UploadChips.js";
 import { useComposerUploads, type PendingUpload } from "../src/client/agent/useComposerUploads.js";
 import type { Conversation, UploadReceipt } from "../src/shared/agent/generated/contracts.js";
@@ -2139,6 +2145,83 @@ describe("agentApi.uploadFile 分片上传与续传", () => {
     // 非分片 loadedBytes 路径共用同一进位规则
     const loadedDetail = renderDetail({ confirmedBytes: undefined, inFlightBytes: undefined, totalBytes: 359_600, loadedBytes: 0 });
     expect(loadedDetail.split(" · ").at(-1)).toBe("约 6 分");
+  });
+
+  it("reconcileCompletedUploadReceipt：慢提交 404→200、断网 online 唤醒恢复、401/409 立即止损、有界耗尽不重传与取消中止", async () => {
+    vi.useFakeTimers();
+    const intent = {
+      commandId: "cmd-reconcile-live",
+      fileName: "last-64m.mp4",
+      mimeType: "video/mp4",
+      sizeBytes: 64 * 1024 * 1024,
+      digest: "c".repeat(64),
+      rights: "owned_or_licensed" as const,
+      createdAt: 1,
+      expectedRevision: 19,
+      uploadStage: "completing" as const,
+    };
+
+    // 1. 慢 /complete 尚未入库（前 2 次 404），第 3 次入库后 200 恢复。
+    let slowCalls = 0;
+    const readSlow = vi.fn(async () => {
+      slowCalls += 1;
+      if (slowCalls <= 2) {
+        throw new AgentApiError({ status: 404, code: "NOT_FOUND", message: "尚未入库", requestId: "r-404", retryAction: "none", currentRevisionId: null });
+      }
+      return receiptFixture;
+    });
+    const slowPromise = reconcileCompletedUploadReceipt("conv-1", intent, new AbortController().signal, { readReceipt: readSlow });
+    await vi.advanceTimersByTimeAsync(1_000 + 4_000 + 50);
+    expect(await slowPromise).toEqual(receiptFixture);
+    expect(readSlow).toHaveBeenCalledTimes(3);
+
+    // 2. 瞬断后 online 事件立即唤醒，不必苦等退避窗口。
+    let blipCalls = 0;
+    const readBlip = vi.fn(async () => {
+      blipCalls += 1;
+      if (blipCalls === 1) throw new Error("连接暂不可用，请检查服务后重试。");
+      return receiptFixture;
+    });
+    const blipPromise = reconcileCompletedUploadReceipt("conv-1", intent, new AbortController().signal, { readReceipt: readBlip });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(readBlip).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(new Event("online"));
+    expect(await blipPromise).toEqual(receiptFixture);
+    expect(readBlip).toHaveBeenCalledTimes(2);
+
+    // 3. 401 / 409 终态拒绝：单次即停并向上抛错，绝不重试。
+    for (const [status, code] of [[401, "UNAUTHENTICATED"], [409, "IDEMPOTENCY_CONFLICT"]] as const) {
+      const readTerminal = vi.fn(async () => {
+        throw new AgentApiError({ status, code, message: `terminal-${status}`, requestId: `r-${status}`, retryAction: "none", currentRevisionId: null });
+      });
+      await expect(
+        reconcileCompletedUploadReceipt("conv-1", intent, new AbortController().signal, { readReceipt: readTerminal }),
+      ).rejects.toThrow(`terminal-${status}`);
+      expect(readTerminal).toHaveBeenCalledTimes(1);
+    }
+
+    // 4. 服务端确实未入库（持续 404）：严格有界退避后返回 null 交由上层报可恢复失败。
+    const readMissing = vi.fn(async () => {
+      throw new AgentApiError({ status: 404, code: "NOT_FOUND", message: "尚未入库", requestId: "r-404", retryAction: "none", currentRevisionId: null });
+    });
+    const missingPromise = reconcileCompletedUploadReceipt("conv-1", intent, new AbortController().signal, { readReceipt: readMissing });
+    const totalWait = IN_FLIGHT_RECEIPT_RECONCILE_BACKOFF_MS.reduce((a, b) => a + b, 0);
+    await vi.advanceTimersByTimeAsync(totalWait + 10_000);
+    expect(await missingPromise).toBeNull();
+    expect(readMissing).toHaveBeenCalledTimes(1 + IN_FLIGHT_RECEIPT_RECONCILE_BACKOFF_MS.length);
+
+    // 5. 用户取消（AbortSignal）立即终止退避并返回 null。
+    const abortCtrl = new AbortController();
+    const readAbort = vi.fn(async () => {
+      throw new Error("连接暂不可用");
+    });
+    const abortPromise = reconcileCompletedUploadReceipt("conv-1", intent, abortCtrl.signal, { readReceipt: readAbort });
+    await Promise.resolve();
+    await Promise.resolve();
+    abortCtrl.abort();
+    expect(await abortPromise).toBeNull();
+    expect(readAbort).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -1,3 +1,6 @@
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, rename, rm } from "node:fs/promises";
+import path from "node:path";
 import type {
   RenderFrameRate,
   SubtitleCue,
@@ -114,6 +117,17 @@ export interface FinalCutQcReport {
   audioFallbackReason?: string;
 }
 
+export type FinishingQcUnverifiedEvidenceKind = "finishing_qc" | "lip_sync" | "music";
+
+export interface FinishingQcRecoveryEvidenceState {
+  status: "unverified_missing_sidecar";
+  reason: string;
+  /** 缺失原终剪旁路收据后，已通过真实媒体探测补测 faststart/黑帧/静音等基础物理信号，仍不代表原收据/口型/配乐已证。 */
+  basicSignalsRemeasured?: boolean;
+  /** 缺失原收据时结构化记录仍待核的证据类别（绝不靠解析中文警告推断）。 */
+  unverifiedEvidence?: FinishingQcUnverifiedEvidenceKind[];
+}
+
 export interface FinishingQcReceipt {
   kind: "finishing_qc";
   ok: boolean;
@@ -132,12 +146,21 @@ export interface FinishingQcReceipt {
   warningCodes: FinalCutQcIssueCode[];
   blockingCodes: FinalCutQcIssueCode[];
   warnings: string[];
+  /** 崩溃恢复时未取得可信原终剪旁路收据（缺失/损坏/错配）的结构化待核标记。 */
+  recoveryEvidence?: FinishingQcRecoveryEvidenceState;
   /** 由 lip-contract.enrichFinishingQcReceiptJson 持久化的实际口型分段审查摘要。 */
   lipSync?: PersistedLipSyncAudit;
   /** 交付前真实解码回看的结构化结论（含缺陷时段、指纹与未核项披露），向后兼容旧回执。 */
   deliveryQc?: DeliveryQcReport;
   /** 无付费提案的纯本地自动剪片交付 QC 接续状态（与 director_continuations 共享同套状态机，不改表结构）。 */
   localQcContinuation?: Record<string, unknown>;
+}
+
+/** 结构化判定该回执是否为“恢复时缺失/损坏/错配原终剪旁路收据”的待核回执（绝不解析中文警告文本）。 */
+export function isUnverifiedRecoveryQcReceipt(
+  receipt: FinishingQcReceipt | null | undefined,
+): boolean {
+  return receipt?.recoveryEvidence?.status === "unverified_missing_sidecar";
 }
 
 function isMatchingFps(facts: Pick<VideoFileFacts, "nominalFrameRate" | "frameRate">, target: number): boolean {
@@ -466,7 +489,7 @@ export function parseFinishingQcReceipt(detail: string | null | undefined): Fini
   }
 }
 
-/** 将真实解码交付质检报告合并进既有 FinishingQcReceipt（保留真实实测字段，绝不伪造 faststart/silentRatio；新阻断项必同步降级 ok=false）。 */
+/** 将真实解码交付质检报告合并进既有 FinishingQcReceipt（保留真实实测字段，绝不伪造 faststart/silentRatio；新阻断项必同步降级 ok=false；恢复缺失原证据时允许补测可补物理项但绝不洗白 ok 或原证据缺失）。 */
 export function mergeDeliveryQcIntoReceipt(
   base: FinishingQcReceipt | null,
   deliveryQc: DeliveryQcReport,
@@ -480,45 +503,312 @@ export function mergeDeliveryQcIntoReceipt(
     faststart: boolean;
     silentRatio: number;
     blackCount?: number;
+    warningCodes?: FinalCutQcIssueCode[];
+    blockingCodes?: FinalCutQcIssueCode[];
+    warnings?: string[];
+    unverifiedEvidence?: FinishingQcUnverifiedEvidenceKind[];
   },
 ): string {
   const existingWarnings = base?.warnings ?? [];
   const warningSet = new Set(existingWarnings);
   const mergedWarnings = [...existingWarnings];
-  for (const defect of deliveryQc.defects) {
-    if (!warningSet.has(defect.message)) {
-      warningSet.add(defect.message);
-      mergedWarnings.push(defect.message);
+  const pushWarning = (text: string) => {
+    if (!text || warningSet.has(text)) return;
+    warningSet.add(text);
+    mergedWarnings.push(text);
+  };
+  for (const text of measuredFallback?.warnings ?? []) pushWarning(text);
+  for (const defect of deliveryQc.defects) pushWarning(defect.message);
+
+  const mergeCodes = (
+    existing: readonly FinalCutQcIssueCode[] | undefined,
+    added: readonly FinalCutQcIssueCode[] | undefined,
+  ): FinalCutQcIssueCode[] => [...new Set([...(existing ?? []), ...(added ?? [])])];
+
+  const unverifiedRecovery = isUnverifiedRecoveryQcReceipt(base);
+  const hasNewBlocking = deliveryQc.actionableDefects.some(d => d.severity === "blocking")
+    || (measuredFallback?.blockingCodes?.length ?? 0) > 0;
+  const baseOk = unverifiedRecovery
+    ? false
+    : (base ? base.ok : Boolean(measuredFallback?.faststart));
+  const effectiveOk = baseOk && !hasNewBlocking;
+
+  let receipt: FinishingQcReceipt;
+  if (base && unverifiedRecovery) {
+    const prevRecovery = base.recoveryEvidence!;
+    receipt = {
+      ...base,
+      ok: false,
+      checkedAt: deliveryQc.checkedAt,
+      width: measuredFallback ? measuredFallback.width : base.width,
+      height: measuredFallback ? measuredFallback.height : base.height,
+      fps: measuredFallback ? measuredFallback.fps : base.fps,
+      ...(measuredFallback?.frameCount !== undefined ? { frameCount: measuredFallback.frameCount } : {}),
+      durationMs: measuredFallback ? measuredFallback.durationMs : base.durationMs,
+      hasAudio: measuredFallback ? measuredFallback.hasAudio : base.hasAudio,
+      faststart: measuredFallback ? measuredFallback.faststart : base.faststart,
+      blackCount: measuredFallback?.blackCount ?? base.blackCount,
+      silentRatio: measuredFallback ? measuredFallback.silentRatio : base.silentRatio,
+      warningCodes: mergeCodes(base.warningCodes, measuredFallback?.warningCodes),
+      blockingCodes: mergeCodes(base.blockingCodes, measuredFallback?.blockingCodes),
+      warnings: mergedWarnings,
+      recoveryEvidence: {
+        ...prevRecovery,
+        basicSignalsRemeasured: Boolean(measuredFallback) || Boolean(prevRecovery.basicSignalsRemeasured),
+        ...(measuredFallback?.unverifiedEvidence
+          ? { unverifiedEvidence: [...new Set(measuredFallback.unverifiedEvidence)] }
+          : {}),
+      },
+      deliveryQc,
+    };
+  } else if (base) {
+    receipt = {
+      ...base,
+      ok: effectiveOk,
+      warnings: mergedWarnings,
+      deliveryQc,
+    };
+  } else {
+    receipt = {
+      kind: "finishing_qc",
+      ok: effectiveOk,
+      checkedAt: deliveryQc.checkedAt,
+      width: measuredFallback?.width ?? null,
+      height: measuredFallback?.height ?? null,
+      fps: measuredFallback?.fps ?? null,
+      ...(measuredFallback?.frameCount !== undefined ? { frameCount: measuredFallback.frameCount } : {}),
+      durationMs: measuredFallback?.durationMs ?? deliveryQc.durationMs,
+      hasAudio: measuredFallback?.hasAudio ?? false,
+      // 无基础回执且未实测时绝不伪造 faststart=true 或 silentRatio=0；缺失按保守未证实落库。
+      faststart: measuredFallback ? measuredFallback.faststart : false,
+      blackCount: measuredFallback?.blackCount ?? deliveryQc.defects.filter(d => d.code === "black_frame").length,
+      silentRatio: measuredFallback ? measuredFallback.silentRatio : 1,
+      warningCodes: mergeCodes(undefined, measuredFallback?.warningCodes),
+      blockingCodes: mergeCodes(undefined, measuredFallback?.blockingCodes),
+      warnings: mergedWarnings,
+      deliveryQc,
+    };
+  }
+  return JSON.stringify(receipt);
+}
+
+export const FINISHING_QC_SIDECAR_KIND = "finishing_qc_sidecar" as const;
+export const FINISHING_QC_SIDECAR_FILE = "finishing-qc.json" as const;
+const FINISHING_QC_SIDECAR_PART_FILE = "finishing-qc.json.part" as const;
+const MAX_FINISHING_QC_SIDECAR_BYTES = 512 * 1024;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
+export interface FinishingQcSidecarReceipt {
+  kind: typeof FINISHING_QC_SIDECAR_KIND;
+  attemptId: string;
+  outputDigest: string;
+  detail: string;
+}
+
+export type VerifiedFinishingQcSidecarResult =
+  | { status: "verified"; detail: string; receipt: FinishingQcReceipt }
+  | { status: "missing" | "invalid" | "mismatch"; reason: string };
+
+const SIDECAR_MISSING_REASON =
+  "恢复混剪成片时未找到终剪质检收据（可能来自历史版本或落盘前中断），口型、配乐与终剪检查细节待核。";
+const SIDECAR_INVALID_REASON =
+  "恢复混剪成片时终剪质检收据已损坏或校验未通过，未采信原收据，口型、配乐与终剪检查细节待核。";
+const SIDECAR_ATTEMPT_MISMATCH_REASON =
+  "恢复混剪成片时终剪质检收据归属尝试不匹配，未采信错配收据，口型、配乐与终剪检查细节待核。";
+const SIDECAR_DIGEST_MISMATCH_REASON =
+  "恢复混剪成片时终剪质检收据与成片内容摘要不匹配，未采信错配收据，口型、配乐与终剪检查细节待核。";
+
+function isValidTrustedFinishingQcReceipt(receipt: FinishingQcReceipt): boolean {
+  if (receipt.ok !== true) return false;
+  if (receipt.recoveryEvidence !== undefined) return false;
+  if (typeof receipt.checkedAt !== "string" || !receipt.checkedAt.trim()) return false;
+  if (typeof receipt.hasAudio !== "boolean" || typeof receipt.faststart !== "boolean") return false;
+  if (typeof receipt.blackCount !== "number" || !Number.isFinite(receipt.blackCount) || receipt.blackCount < 0) return false;
+  if (typeof receipt.silentRatio !== "number" || !Number.isFinite(receipt.silentRatio) || receipt.silentRatio < 0 || receipt.silentRatio > 1) return false;
+  if (!Array.isArray(receipt.warnings) || !receipt.warnings.every(item => typeof item === "string")) return false;
+  if (!Array.isArray(receipt.warningCodes) || !receipt.warningCodes.every(item => typeof item === "string")) return false;
+  if (!Array.isArray(receipt.blockingCodes) || !receipt.blockingCodes.every(item => typeof item === "string")) return false;
+  if (receipt.lipSync !== undefined) {
+    const lip = receipt.lipSync as Partial<PersistedLipSyncAudit>;
+    if (!lip || typeof lip !== "object" || Array.isArray(lip) || typeof lip.authorized !== "boolean" || !Array.isArray(lip.segments)) {
+      return false;
     }
   }
-  const hasNewBlocking = deliveryQc.actionableDefects.some(d => d.severity === "blocking");
-  const baseOk = base ? base.ok : Boolean(measuredFallback?.faststart);
-  const effectiveOk = baseOk && !hasNewBlocking;
-  const receipt: FinishingQcReceipt = base
-    ? {
-        ...base,
-        ok: effectiveOk,
-        warnings: mergedWarnings,
-        deliveryQc,
-      }
-    : {
-        kind: "finishing_qc",
-        ok: effectiveOk,
-        checkedAt: deliveryQc.checkedAt,
-        width: measuredFallback?.width ?? null,
-        height: measuredFallback?.height ?? null,
-        fps: measuredFallback?.fps ?? null,
-        ...(measuredFallback?.frameCount !== undefined ? { frameCount: measuredFallback.frameCount } : {}),
-        durationMs: measuredFallback?.durationMs ?? deliveryQc.durationMs,
-        hasAudio: measuredFallback?.hasAudio ?? false,
-        // 无基础回执且未实测时绝不伪造 faststart=true 或 silentRatio=0；缺失按保守未证实落库。
-        faststart: measuredFallback ? measuredFallback.faststart : false,
-        blackCount: measuredFallback?.blackCount ?? deliveryQc.defects.filter(d => d.code === "black_frame").length,
-        silentRatio: measuredFallback ? measuredFallback.silentRatio : 1,
-        warningCodes: [],
-        blockingCodes: [],
-        warnings: mergedWarnings,
-        deliveryQc,
-      };
+  return true;
+}
+
+/** 构造保守的“待核”恢复回执（复用 FinishingQcReceipt 契约并显式标记结构化 recoveryEvidence，绝不伪造 ok/faststart/silentRatio/lipSync）。 */
+export function serializeUnverifiedRecoveryQcReceipt(
+  facts: VideoFileFacts,
+  checkedAt: string,
+  reason: string,
+): string {
+  const receipt: FinishingQcReceipt = {
+    kind: "finishing_qc",
+    ok: false,
+    checkedAt,
+    width: facts.displayWidth ?? facts.width,
+    height: facts.displayHeight ?? facts.height,
+    fps: facts.frameRate,
+    ...(facts.frameCount !== undefined ? { frameCount: facts.frameCount } : {}),
+    durationMs: facts.videoDurationMs,
+    hasAudio: facts.hasAudio,
+    faststart: false,
+    blackCount: 0,
+    silentRatio: 1,
+    warningCodes: [],
+    blockingCodes: [],
+    warnings: [reason],
+    recoveryEvidence: {
+      status: "unverified_missing_sidecar",
+      reason,
+      basicSignalsRemeasured: false,
+      unverifiedEvidence: ["finishing_qc", "lip_sync", "music"],
+    },
+  };
   return JSON.stringify(receipt);
+}
+
+/** 序列化与成片（attemptId + SHA-256 内容摘要）绑定的最小旁路终剪收据；detail 必须通过既有 parse 校验。 */
+export function serializeFinishingQcSidecar(input: {
+  attemptId: string;
+  outputDigest: string;
+  detail: string;
+}): string {
+  if (!input.attemptId.trim()) throw new Error("终剪质检旁路收据缺少 attemptId。");
+  if (!SHA256_HEX_RE.test(input.outputDigest)) throw new Error("终剪质检旁路收据缺少合法 SHA-256 成片摘要。");
+  const parsedDetail = parseFinishingQcReceipt(input.detail);
+  if (!parsedDetail || !isValidTrustedFinishingQcReceipt(parsedDetail)) {
+    throw new Error("终剪质检旁路收据 detail 未通过校验，拒绝落盘。");
+  }
+  const envelope: FinishingQcSidecarReceipt = {
+    kind: FINISHING_QC_SIDECAR_KIND,
+    attemptId: input.attemptId,
+    outputDigest: input.outputDigest,
+    detail: input.detail,
+  };
+  return JSON.stringify(envelope);
+}
+
+/** 严格解析并核验旁路终剪收据与目标成片（同 attempt + 同内容摘要）的绑定关系。 */
+export function parseVerifiedFinishingQcSidecar(
+  raw: string,
+  expected: { attemptId: string; outputDigest: string },
+): VerifiedFinishingQcSidecarResult {
+  if (!expected.attemptId.trim() || !SHA256_HEX_RE.test(expected.outputDigest)) {
+    return { status: "invalid", reason: SIDECAR_INVALID_REASON };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { status: "invalid", reason: SIDECAR_INVALID_REASON };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { status: "invalid", reason: SIDECAR_INVALID_REASON };
+  }
+  const rec = parsed as Partial<FinishingQcSidecarReceipt>;
+  if (
+    rec.kind !== FINISHING_QC_SIDECAR_KIND
+    || typeof rec.attemptId !== "string"
+    || !rec.attemptId.trim()
+    || typeof rec.outputDigest !== "string"
+    || !SHA256_HEX_RE.test(rec.outputDigest)
+    || typeof rec.detail !== "string"
+    || !rec.detail.trim()
+  ) {
+    return { status: "invalid", reason: SIDECAR_INVALID_REASON };
+  }
+  if (rec.attemptId !== expected.attemptId) {
+    return { status: "mismatch", reason: SIDECAR_ATTEMPT_MISMATCH_REASON };
+  }
+  if (rec.outputDigest !== expected.outputDigest) {
+    return { status: "mismatch", reason: SIDECAR_DIGEST_MISMATCH_REASON };
+  }
+  const receipt = parseFinishingQcReceipt(rec.detail);
+  if (!receipt || !isValidTrustedFinishingQcReceipt(receipt)) {
+    return { status: "invalid", reason: SIDECAR_INVALID_REASON };
+  }
+  return { status: "verified", detail: rec.detail, receipt };
+}
+
+/** 在受信任 attempt 目录内先写 .part 并 fsync，再原子 rename 为 finishing-qc.json 并同步目录；异常一律原样上抛。 */
+export async function writeFinishingQcSidecar(
+  attemptDir: string,
+  input: { attemptId: string; outputDigest: string; detail: string },
+): Promise<string> {
+  const payload = serializeFinishingQcSidecar(input);
+  const resolvedDir = path.resolve(attemptDir);
+  const dirInfo = await lstat(resolvedDir);
+  if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+    throw new Error("终剪质检旁路收据目标目录不是受信任目录。");
+  }
+  const partPath = path.join(resolvedDir, FINISHING_QC_SIDECAR_PART_FILE);
+  const finalPath = path.join(resolvedDir, FINISHING_QC_SIDECAR_FILE);
+  const openFlags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  await rm(partPath, { force: true });
+  try {
+    const handle = await open(partPath, openFlags, 0o600);
+    try {
+      await handle.writeFile(payload, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(partPath, finalPath);
+    const dirHandle = await open(resolvedDir, fsConstants.O_RDONLY);
+    try {
+      await dirHandle.sync();
+    } finally {
+      await dirHandle.close();
+    }
+    return finalPath;
+  } catch (error) {
+    await rm(partPath, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/** 从受信任 attempt 目录读取并校验绑定当前成片的旁路收据；仅缺失/损坏/错配返回待核结果，其余 I/O 异常原样上抛。 */
+export async function readVerifiedFinishingQcSidecar(
+  attemptDir: string,
+  expected: { attemptId: string; outputDigest: string },
+): Promise<VerifiedFinishingQcSidecarResult> {
+  const resolvedDir = path.resolve(attemptDir);
+  const sidecarPath = path.join(resolvedDir, FINISHING_QC_SIDECAR_FILE);
+  let info;
+  try {
+    info = await lstat(sidecarPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { status: "missing", reason: SIDECAR_MISSING_REASON };
+    }
+    throw error;
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    return { status: "invalid", reason: SIDECAR_INVALID_REASON };
+  }
+  if (info.size <= 0 || info.size > MAX_FINISHING_QC_SIDECAR_BYTES) {
+    return { status: "invalid", reason: SIDECAR_INVALID_REASON };
+  }
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let handle;
+  try {
+    handle = await open(sidecarPath, openFlags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return { status: "missing", reason: SIDECAR_MISSING_REASON };
+    if (code === "ELOOP" || code === "EISDIR") return { status: "invalid", reason: SIDECAR_INVALID_REASON };
+    throw error;
+  }
+  try {
+    const fdInfo = await handle.stat();
+    if (!fdInfo.isFile() || fdInfo.size <= 0 || fdInfo.size > MAX_FINISHING_QC_SIDECAR_BYTES) {
+      return { status: "invalid", reason: SIDECAR_INVALID_REASON };
+    }
+    const raw = await handle.readFile("utf8");
+    return parseVerifiedFinishingQcSidecar(raw, expected);
+  } finally {
+    await handle.close();
+  }
 }

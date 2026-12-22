@@ -53,14 +53,37 @@ export function validateDataCardsTiming(
     if (card.unit !== undefined && !card.unit.trim()) {
       throw new AgentError("INVALID_INPUT", `数据字卡「${card.id}」的单位不能是空白字符。`);
     }
-    if (card.startMs < 0 || card.endMs <= card.startMs || card.endMs > durationMs) {
+    const rangeText = `（${card.startMs}–${card.endMs} ms）`;
+    if (!Number.isFinite(card.startMs) || !Number.isFinite(card.endMs)) {
+      throw new AgentError("INVALID_INPUT", `数据字卡「${card.id}」${rangeText}时间区间无效，起止时间必须是有效数字。`);
+    }
+    if (card.startMs < 0 || card.endMs < 0) {
+      throw new AgentError("INVALID_INPUT", `数据字卡「${card.id}」${rangeText}起止时间不能小于 0 ms。`);
+    }
+    if (card.endMs < card.startMs) {
       throw new AgentError(
         "INVALID_INPUT",
-        `数据字卡「${card.id}」（${card.startMs}–${card.endMs} ms）超出成片总时长 ${durationMs} ms。`,
+        `数据字卡「${card.id}」${rangeText}时间区间逆序，结束时间必须大于开始时间。`,
       );
     }
-    if (card.endMs - card.startMs < minSpanMs) {
-      throw new AgentError("INVALID_INPUT", `数据字卡「${card.id}」展示时长不足一帧，请延长展示时间。`);
+    if (card.endMs === card.startMs) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        `数据字卡「${card.id}」${rangeText}展示时长为 0 ms（起止时间相同），结束时间必须大于开始时间。`,
+      );
+    }
+    if (card.startMs >= durationMs || card.endMs > durationMs) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        `数据字卡「${card.id}」${rangeText}超出成片总时长 ${durationMs} ms。`,
+      );
+    }
+    const spanMs = card.endMs - card.startMs;
+    if (spanMs < minSpanMs) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        `数据字卡「${card.id}」${rangeText}展示时长仅 ${spanMs} ms，不足一帧（${fps ? `${fps} fps 至少需要 ${minSpanMs} ms` : `至少需要 ${minSpanMs} ms`}），请延长展示时间。`,
+      );
     }
   }
 }

@@ -26,6 +26,16 @@ import {
 } from "../src/server/agent/conversation-store.js";
 import { createWork } from "../src/server/agent/creative-work.js";
 import { planShotSelectionFrames } from "../src/server/agent/director/frame-sampling.js";
+import { extractAuthoritativeTurnInlineScript } from "../src/server/agent/director/inline-script.js";
+import {
+  auditMixedCutSelection,
+  clearShotSelectionMemoryCaches,
+  inspectShotCandidates,
+  resolveWorkScriptBaseline,
+  validateShotDecisions,
+  verifyShotSelectionBeforeRender,
+} from "../src/server/agent/director/shot-selection.js";
+import { getMediaSchedulerStats } from "../src/server/agent/local-media-scheduler.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
 import { probeVideoFile } from "../src/server/agent/media-probe.js";
@@ -603,6 +613,341 @@ test("2. 错人/旧稿/同人替换/缓存复用/过期收据/未授权/无关�
   );
   assert.equal(pointSingle.result.candidates[0]!.transcriptExposed, false, "仅看单点画面不得泄露对白转写");
 
+  // G2b) 画面覆盖时间窗回归：半开源窗、timeAnchors 变速、旧有效单点复用、空引用、错/伪/越界收据、局部替镜与 parent 返修门禁。
+  type VideoSeg = Extract<MixedConcatSegments[number], { kind: "video" }>;
+  type AuditInput = Parameters<typeof auditMixedCutSelection>[3];
+  type AuditOpts = NonNullable<Parameters<typeof auditMixedCutSelection>[4]>;
+  const authUserText = "请看画面和参考图核对人物服装，并核对口播台词，选对人的镜头混剪成片，别选错人也别选旧台词。";
+  const isInvalidInput = (err: unknown): boolean =>
+    typeof err === "object" && err !== null && (err as { code?: string }).code === "INVALID_INPUT";
+  const vSeg = (
+    startMs: number,
+    durationMs: number,
+    extra?: {
+      inputSlot?: number;
+      timeAnchors?: VideoSeg["timeAnchors"];
+      pictureSource?: VideoSeg["pictureSource"];
+    },
+  ): VideoSeg => ({
+    kind: "video",
+    inputSlot: extra?.inputSlot ?? 0,
+    startMs,
+    durationMs,
+    originalGain: 1,
+    ...(extra?.timeAnchors !== undefined ? { timeAnchors: extra.timeAnchors } : {}),
+    ...(extra?.pictureSource !== undefined ? { pictureSource: extra.pictureSource } : {}),
+  });
+  const ramp = (sourceMs: number, targetMs: number): NonNullable<VideoSeg["timeAnchors"]> => [
+    { sourceMs: 0, targetMs: 0 },
+    { sourceMs, targetMs },
+  ];
+  const audit = (
+    segments: MixedConcatSegments,
+    options: AuditOpts = {},
+    inputs: AuditInput["inputs"] = [rightClip.ref],
+  ) => auditMixedCutSelection(
+    db,
+    blobs,
+    turnAuth.ctx,
+    { workId: workA.id, inputs, segments },
+    { userText: authUserText, ...options },
+  );
+  const makePatchProject = (
+    c0: typeof rightClip,
+    c1: typeof rightClip,
+    segments: MixedConcatSegments,
+  ): ToolRenderProject => ({
+    workId: workA.id,
+    title: "局部返修",
+    scope: "局部替镜",
+    purpose: "draft",
+    inputSources: [c0.sourceRef, c1.sourceRef],
+    reviewInputs: [],
+    operations: [{
+      operationId: `op-patch-${newAgentId("o")}`,
+      outputSlot: "final",
+      inputs: [c0.ref, c1.ref],
+      parameters: {
+        assembly: "mixed_concat",
+        format: "mp4",
+        width: 640,
+        height: 360,
+        fps: 24,
+        segmentIds: ["seg-0", "seg-1", "seg-2"],
+        segments,
+      },
+      target: finalVideoTarget("局部返修"),
+    }],
+  });
+
+  const pointReceipt = pointSingle.result.candidates[0]!;
+  const knownTimes = [...new Set([...cRight!.sampledFrames.map(f => f.timeMs), 1000, 2000])];
+  const unseenStart = Array.from({ length: 26 }, (_, i) => 120 + i * 110).find(
+    s => knownTimes.every(t => t < s || t >= s + 100),
+  )!;
+  assert.ok(Number.isInteger(unseenStart), `未找到 rightClip 未检时间窗: ${JSON.stringify(knownTimes)}`);
+
+  type SingleCase = {
+    name: string;
+    seg: VideoSeg;
+    opts?: AuditOpts;
+    expect: "verified" | "blocked" | "throw";
+    strictUnverified?: boolean;
+  };
+  const runSingleCases = (cases: readonly SingleCase[]) => {
+    for (const c of cases) {
+      if (c.expect === "throw") {
+        assert.throws(() => audit([c.seg], c.opts), isInvalidInput, c.name);
+        continue;
+      }
+      const res = audit([c.seg], c.opts);
+      assert.equal(res.status, c.expect, c.name);
+      if (c.expect === "verified") {
+        assert.deepEqual(res.verifiedSegmentIndices, [0], c.name);
+        assert.deepEqual(res.unverifiedSegmentIndices, [], c.name);
+        assert.equal(res.blockingIssues.length, 0, c.name);
+      } else {
+        assert.deepEqual(res.verifiedSegmentIndices, [], c.name);
+        assert.deepEqual(res.unverifiedSegmentIndices, [0], c.name);
+        assert.ok(
+          res.blockingIssues.some(i => i.segmentIndex === 0 && (
+            c.strictUnverified ? i.code === "unverified_visual" : (i.code === "unverified_visual" || i.code === "stale_receipt")
+          )),
+          c.name,
+        );
+      }
+    }
+  };
+
+  // 1) 基于 pointSingle（真实仅 1000ms 单帧，G 改参考后唯一有效收据）：半开源窗、同片换窗、timeAnchors 变速、空引用、错/伪/过期收据。
+  runSingleCases([
+    { name: "[1000,1500) 自动命中 1000ms", seg: vSeg(1000, 500), expect: "verified" },
+    { name: "[1000,1500) 显式引用命中", seg: vSeg(1000, 500), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "verified" },
+    { name: "[0,1000) 自动终点不含", seg: vSeg(0, 1000), expect: "blocked" },
+    { name: "[0,1000) 显式点 1000ms 窗外抛错", seg: vSeg(0, 1000), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "throw" },
+    { name: "[0,1000) 仅传单点收据窗外抛错", seg: vSeg(0, 1000), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId }] }, expect: "throw" },
+    { name: "同片换窗 [1500,2500) 自动拦截", seg: vSeg(1500, 1000), expect: "blocked" },
+    { name: "同片换窗 [1500,2500) 显式单点收据窗外抛错", seg: vSeg(1500, 1000), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId }] }, expect: "throw" },
+    { name: "同片未检窗自动拦截", seg: vSeg(unseenStart, 100), expect: "blocked", strictUnverified: true },
+    { name: "2x 快放 [200,1200) 命中 1000ms", seg: vSeg(200, 500, { timeAnchors: ramp(1000, 500) }), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "verified" },
+    { name: "2x 快放 [0,1000) 自动终点不含", seg: vSeg(0, 500, { timeAnchors: ramp(1000, 500) }), expect: "blocked" },
+    { name: "2x 快放 [0,1000) 显式点窗外抛错", seg: vSeg(0, 500, { timeAnchors: ramp(1000, 500) }), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "throw" },
+    { name: "0.5x 慢放 [0,800) 自动收缩越界", seg: vSeg(0, 1600, { timeAnchors: ramp(800, 1600) }), expect: "blocked" },
+    { name: "0.5x 慢放 [0,800) 显式点窗外抛错", seg: vSeg(0, 1600, { timeAnchors: ramp(800, 1600) }), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "throw" },
+    { name: "0.5x 慢放 [800,1100) 命中 1000ms", seg: vSeg(800, 600, { timeAnchors: ramp(300, 600) }), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "verified" },
+    { name: "有授权空引用缺证据拦截", seg: vSeg(unseenStart, 100), opts: { shotSelections: [{ segmentIndex: 0 }] }, expect: "blocked", strictUnverified: true },
+    { name: "checkedTimesMs 不在收据采样内抛错", seg: vSeg(1000, 500), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId, checkedTimesMs: [2000] }] }, expect: "throw" },
+    { name: "错素材收据抛错", seg: vSeg(1000, 500), opts: { shotSelections: [{ segmentIndex: 0, receiptId: cWrong!.receiptId, checkedTimesMs: [cWrong!.sampledFrames[0]!.timeMs] }] }, expect: "throw" },
+    { name: "G 改参考后 cRight 已过期抛错", seg: vSeg(1000, 500), opts: { shotSelections: [{ segmentIndex: 0, receiptId: cRight!.receiptId, checkedTimesMs: [cRight!.sampledFrames[0]!.timeMs] }] }, expect: "throw" },
+    { name: "伪造不存在收据抛错", seg: vSeg(1000, 500), opts: { shotSelections: [{ segmentIndex: 0, receiptId: "rcpt_nonexistent_shot_audit", checkedTimesMs: [1000] }] }, expect: "throw" },
+  ]);
+
+  const emptyCitationUnauth = audit([vSeg(unseenStart, 100)], {
+    userText: "请直接拼接导出成片",
+    activeContinuation: null,
+    shotSelections: [{ segmentIndex: 0 }],
+  });
+  assert.equal(emptyCitationUnauth.visualAuthorized, false);
+  assert.equal(emptyCitationUnauth.blockingIssues.length, 0, "空引用未授权不得阻止");
+  assert.notEqual(emptyCitationUnauth.status, "verified", "空引用未授权不得冒充 verified");
+  assert.notEqual(emptyCitationUnauth.status, "blocked");
+  assert.deepEqual(emptyCitationUnauth.verifiedSegmentIndices, []);
+  assert.deepEqual(emptyCitationUnauth.unverifiedSegmentIndices, [0]);
+
+  // 2) 再取更新合法单点（第 2 秒 = 2000ms），验证旧 1000ms 仍可合法复用，且错引 2000ms 收据覆盖 [1000,1500) 必抛错。
+  const point2Turn = createRunningTurn(db, owner, convId, "请只看第 2 秒的画面", now());
+  const point2Single = await tools.inspectShotCandidates(point2Turn.ctx, {
+    workId: workA.id,
+    candidates: [rightClip.ref],
+  });
+  const point2Receipt = point2Single.result.candidates[0]!;
+  assert.deepEqual(point2Receipt.sampledFrames.map(f => f.timeMs), [2000], "“只看第 2 秒”应仅抽取 2000ms 单帧");
+  runSingleCases([
+    { name: "存在更新 2000ms 收据时 [1000,1500) 自动复用旧 1000ms", seg: vSeg(1000, 500), expect: "verified" },
+    { name: "显式引用旧 1000ms 收据覆盖 [1000,1500)", seg: vSeg(1000, 500), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "verified" },
+    { name: "更新 2000ms 收据自动覆盖 [2000,2500)", seg: vSeg(2000, 500), expect: "verified" },
+    { name: "显式错引 2000ms 收据覆盖 [1000,1500) 窗外抛错", seg: vSeg(1000, 500), opts: { shotSelections: [{ segmentIndex: 0, receiptId: point2Receipt.receiptId }] }, expect: "throw" },
+    { name: "显式错引 2000ms 点覆盖 [1000,1500) 窗外抛错", seg: vSeg(1000, 500), opts: { shotSelections: [{ segmentIndex: 0, receiptId: point2Receipt.receiptId, checkedTimesMs: [2000] }] }, expect: "throw" },
+  ]);
+
+  // 3) 实际 pictureSource 保声/换声替镜、精确 patchReplacedSegmentIndices: new Set([1]) 跳过外围不算已核，及 parent 返修 render 门禁。
+  const outer = vSeg(0, 500);
+  const patchOpts: AuditOpts = { patchOnlyReplacedSegments: true, patchReplacedSegmentIndices: new Set([1]) };
+  const patchCases: {
+    name: string;
+    clips: [typeof rightClip, typeof rightClip];
+    mid: VideoSeg;
+    opts?: AuditOpts;
+    expect: "verified" | "blocked" | "throw";
+  }[] = [
+    { name: "保声替镜 pictureSource [1000,1500) 命中且外围不算已核", clips: [wrongClip, rightClip], mid: vSeg(0, 500, { pictureSource: { inputSlot: 1, startMs: 1000 } }), opts: { ...patchOpts, shotSelections: [{ segmentIndex: 1, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "verified" },
+    { name: "保声替镜宿主含 1000ms 但 pictureSource [0,1000) 终点外拦截", clips: [wrongClip, rightClip], mid: vSeg(1000, 1000, { pictureSource: { inputSlot: 1, startMs: 0 } }), opts: patchOpts, expect: "blocked" },
+    { name: "保声替镜 pictureSource [0,1000) 显式点窗外抛错", clips: [wrongClip, rightClip], mid: vSeg(1000, 1000, { pictureSource: { inputSlot: 1, startMs: 0 } }), opts: { ...patchOpts, shotSelections: [{ segmentIndex: 1, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "throw" },
+    { name: "保声替镜宿主已看但 pictureSource 指向未看素材拦截", clips: [rightClip, wrongClip], mid: vSeg(1000, 500, { pictureSource: { inputSlot: 1, startMs: 1000 } }), opts: patchOpts, expect: "blocked" },
+    { name: "换声替镜 [1000,1500) 命中且外围不算已核", clips: [wrongClip, rightClip], mid: vSeg(1000, 500, { inputSlot: 1 }), opts: { ...patchOpts, shotSelections: [{ segmentIndex: 1, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "verified" },
+    { name: "换声替镜未检窗自动拦截且不误拦外围", clips: [wrongClip, rightClip], mid: vSeg(unseenStart, 100, { inputSlot: 1 }), opts: patchOpts, expect: "blocked" },
+    { name: "换声替镜 [0,1000) 显式点窗外抛错", clips: [wrongClip, rightClip], mid: vSeg(0, 1000, { inputSlot: 1 }), opts: { ...patchOpts, shotSelections: [{ segmentIndex: 1, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "throw" },
+  ];
+  for (const c of patchCases) {
+    const segs: MixedConcatSegments = [outer, c.mid, outer];
+    const inputs: AuditInput["inputs"] = [c.clips[0].ref, c.clips[1].ref];
+    if (c.expect === "throw") {
+      assert.throws(() => audit(segs, c.opts, inputs), isInvalidInput, c.name);
+      continue;
+    }
+    const res = audit(segs, c.opts, inputs);
+    assert.equal(res.status, c.expect, c.name);
+    if (c.expect === "verified") {
+      assert.deepEqual(res.verifiedSegmentIndices, [1], c.name);
+      assert.deepEqual(res.unverifiedSegmentIndices, [], c.name);
+      assert.equal(res.blockingIssues.length, 0, c.name);
+    } else {
+      assert.deepEqual(res.verifiedSegmentIndices, [], c.name);
+      assert.deepEqual(res.unverifiedSegmentIndices, [1], c.name);
+      assert.ok(res.blockingIssues.length > 0 && res.blockingIssues.every(i => i.segmentIndex === 1), c.name);
+    }
+  }
+
+  for (const c of [
+    { name: "parent 返修保声替镜未看新画面拦截", clips: [wrongClip, rightClip] as [typeof rightClip, typeof rightClip], mid: vSeg(1000, 1000, { pictureSource: { inputSlot: 1, startMs: 0 } }), shouldThrow: true },
+    { name: "parent 返修保声替镜指向未看素材拦截", clips: [rightClip, wrongClip] as [typeof rightClip, typeof rightClip], mid: vSeg(1000, 500, { pictureSource: { inputSlot: 1, startMs: 1000 } }), shouldThrow: true },
+    { name: "parent 返修换声替镜未看新画面拦截", clips: [wrongClip, rightClip] as [typeof rightClip, typeof rightClip], mid: vSeg(unseenStart, 100, { inputSlot: 1 }), shouldThrow: true },
+    { name: "parent 返修保声替镜已看新画面放行", clips: [wrongClip, rightClip] as [typeof rightClip, typeof rightClip], mid: vSeg(0, 500, { pictureSource: { inputSlot: 1, startMs: 1000 } }), shouldThrow: false },
+    { name: "parent 返修换声替镜已看新画面放行", clips: [wrongClip, rightClip] as [typeof rightClip, typeof rightClip], mid: vSeg(1000, 500, { inputSlot: 1 }), shouldThrow: false },
+  ]) {
+    const run = () => verifyShotSelectionBeforeRender(
+      db,
+      blobs,
+      turnAuth.ctx,
+      makePatchProject(c.clips[0], c.clips[1], [outer, c.mid, outer]),
+      { userText: authUserText, parent: "rev-parent-cut", patchOnlyReplacedSegments: true, patchReplacedSegmentIndices: new Set([1]) },
+    );
+    if (c.shouldThrow) assert.throws(run, isInvalidInput, c.name);
+    else assert.doesNotThrow(run, c.name);
+  }
+
+  // plannedSegments 提示按区间定向采样、不同起点不串缓存，且不突破单点时刻限制。
+  const plannedEarly = await tools.inspectShotCandidates(turnAuth.ctx, {
+    workId: workA.id,
+    candidates: [rightClip.ref],
+    maxFramesPerCandidate: 1,
+    includeDialogue: false,
+    plannedSegments: [{ blobId: rightClip.blobId, startMs: 0, durationMs: 600 }],
+  });
+  const plannedEarlyTimes = plannedEarly.result.candidates[0]!.sampledFrames.map(f => f.timeMs);
+  assert.equal(plannedEarlyTimes.length, 1, "plannedSegments [0,600) 应仅返回单帧");
+  assert.equal(
+    plannedEarlyTimes[0]! >= 0 && plannedEarlyTimes[0]! < 600,
+    true,
+    `plannedSegments [0,600) 单帧应落在 [0,600)，实际 ${plannedEarlyTimes[0]}`,
+  );
+
+  const plannedLate = await tools.inspectShotCandidates(turnAuth.ctx, {
+    workId: workA.id,
+    candidates: [rightClip.ref],
+    maxFramesPerCandidate: 1,
+    includeDialogue: false,
+    plannedSegments: [{ blobId: rightClip.blobId, startMs: 2100, durationMs: 600 }],
+  });
+  const plannedLateTimes = plannedLate.result.candidates[0]!.sampledFrames.map(f => f.timeMs);
+  assert.equal(plannedLateTimes.length, 1, "plannedSegments [2100,2700) 应仅返回单帧");
+  assert.equal(
+    plannedLateTimes[0]! >= 2100 && plannedLateTimes[0]! < 2700,
+    true,
+    `plannedSegments [2100,2700) 唯一帧应落在 [2100,2700) 且不串缓存，实际 ${plannedLateTimes[0]}`,
+  );
+
+  const mixedMainAndCandidatePrompt =
+    '看主片 0 到 1 秒的画面问题，同时看看其他备选素材的画面确认人物，找合适的片段换上去。';
+  const candidateSwapImplicitAudit = await audit([vSeg(2000, 500)], {
+    userText: mixedMainAndCandidatePrompt,
+    boundTargetArtifactId: wrongClip.artifactId,
+  });
+  if (candidateSwapImplicitAudit.status !== 'verified') {
+    throw new Error(
+      `expected candidate swap implicit audit to be verified, got ${candidateSwapImplicitAudit.status}`,
+    );
+  }
+  const candidateSwapExplicitAudit = await audit([vSeg(2000, 500)], {
+    userText: mixedMainAndCandidatePrompt,
+    boundTargetArtifactId: wrongClip.artifactId,
+    shotSelections: [
+      {
+        segmentIndex: 0,
+        receiptId: point2Receipt.receiptId,
+        checkedTimesMs: [2000],
+      },
+    ],
+  });
+  if (candidateSwapExplicitAudit.status !== 'verified') {
+    throw new Error(
+      `expected candidate swap explicit audit to be verified, got ${candidateSwapExplicitAudit.status}`,
+    );
+  }
+
+  const mainTargetImplicitAudit = await audit([vSeg(2000, 500)], {
+    userText: mixedMainAndCandidatePrompt,
+    boundTargetArtifactId: rightClip.artifactId,
+  });
+  if (mainTargetImplicitAudit.status === 'verified') {
+    throw new Error(
+      'expected main target 2000ms single-point implicit audit not to be verified',
+    );
+  }
+  assert.throws(
+    () =>
+      audit([vSeg(2000, 500)], {
+        userText: mixedMainAndCandidatePrompt,
+        boundTargetArtifactId: rightClip.artifactId,
+        shotSelections: [
+          {
+            segmentIndex: 0,
+            receiptId: point2Receipt.receiptId,
+            checkedTimesMs: [2000],
+          },
+        ],
+      }),
+    isInvalidInput,
+  );
+
+  const twoWindowInspection = await tools.inspectShotCandidates(turnAuth.ctx, {
+    workId: workA.id,
+    candidates: [rightClip.ref],
+    includeDialogue: false,
+    maxFramesPerCandidate: 2,
+    plannedSegments: [
+      { blobId: rightClip.blobId, startMs: 0, durationMs: 600 },
+      { blobId: rightClip.blobId, startMs: 2100, durationMs: 600 },
+    ],
+  });
+  const twoWindowFrames = twoWindowInspection.result.candidates[0]!.sampledFrames;
+  const hasFirstWindowFrame = twoWindowFrames.some(
+    (frame) => frame.timeMs >= 0 && frame.timeMs < 600,
+  );
+  const hasSecondWindowFrame = twoWindowFrames.some(
+    (frame) => frame.timeMs >= 2100 && frame.timeMs < 2700,
+  );
+  if (!hasFirstWindowFrame || !hasSecondWindowFrame) {
+    throw new Error(
+      `expected sampledFrames to cover [0, 600) and [2100, 2700), got ${JSON.stringify(
+        twoWindowFrames.map((frame) => frame.timeMs),
+      )}`,
+    );
+  }
+
+  const plannedPointOnly = await tools.inspectShotCandidates(pointOnlyTurn.ctx, {
+    workId: workA.id,
+    candidates: [rightClip.ref],
+    maxFramesPerCandidate: 1,
+    includeDialogue: false,
+    plannedSegments: [{ blobId: rightClip.blobId, startMs: 2100, durationMs: 600 }],
+  });
+  assert.deepEqual(
+    plannedPointOnly.result.candidates[0]!.sampledFrames.map(f => f.timeMs),
+    [1000],
+    "单点限制下带 plannedSegments 提示仍必须仅抽取 1000ms 单帧",
+  );
+
   // 多候选且存在单点限制、无明确备选授权时，拒绝自动采样其他候选（零候选帧外发）。
   const pointMulti = await tools.inspectShotCandidates(pointOnlyTurn.ctx, {
     workId: workA.id,
@@ -1060,4 +1405,492 @@ test("3. 真实 Pi 工具链（初剪多轮省 token 裁剪 + 授权续剪 + 未
   assert.match(AGENT_SYSTEM_PROMPT, /inspect_shot_candidates/);
   const skillMd = await readFile(path.join(defaultSkillsRoot, "multi-source-director/SKILL.md"), "utf8");
   assert.match(skillMd, /inspect_shot_candidates/);
+});
+
+test("4. 多批选镜唯一权威新稿基线：不吃模型压缩稿、同轮提交与续办一致、旧版对照/多义/跨作品保原行为", { timeout: 120_000 }, async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-shot-script-baseline-"));
+  const runtime = await buildLocalRuntime(dir);
+  t.after(async () => {
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const db = runtime.database;
+  const blobs = runtime.production!.blobs;
+  const owner = "local-owner";
+  const now = "2026-12-22T03:00:00.000Z";
+  const convId = runtime.service.createConversation(owner, { commandId: newAgentId("cmd"), title: "权威脚本基线验证" }).conversation.id;
+  const workA = createWork(db, now, { ownerId: owner, conversationId: convId }, "手冲咖啡作品A");
+  const workB = createWork(db, now, { ownerId: owner, conversationId: convId }, "无关作品B");
+  const catalog = () => ({ [MIXED_CATALOG_KEY]: mixedRenderCatalogEntry() });
+  const tools = new BusinessTools(db, () => now, catalog, undefined, blobs, undefined, runtime.production);
+
+  const refPng = await makePng(path.join(dir, "ref.png"), "0x1d4ed8");
+  const vidNew1 = await makeSolidVideo(path.join(dir, "new1.mp4"), { color: "0x1d4ed8", durationSec: 2.2, freqHz: 420 });
+  const vidNew2 = await makeSolidVideo(path.join(dir, "new2.mp4"), { color: "0x2563eb", durationSec: 2.2, freqHz: 460 });
+  const vidOld = await makeSolidVideo(path.join(dir, "old.mp4"), { color: "0x1e40af", durationSec: 2.2, freqHz: 340 });
+
+  const refArt = seedMediaArtifact(runtime, owner, convId, workA.id, "参考图", refPng, "image/png", null, now);
+  const clipNew1 = seedMediaArtifact(runtime, owner, convId, workA.id, "clip_1.mp4", vidNew1, "video/mp4", 2200, now, {
+    dubText: "第一句介绍极简手冲，第二句品尝明亮果香。",
+    dubBoundaries: makeWords(["第一句", "介绍", "极简手冲", "第二句", "品尝", "明亮果香"]),
+  });
+  const clipNew2 = seedMediaArtifact(runtime, owner, convId, workA.id, "clip_2.mp4", vidNew2, "video/mp4", 2200, now, {
+    dubText: "第三句邀你进店体验。",
+    dubBoundaries: makeWords(["第三句", "邀你", "进店体验"]),
+  });
+  const clipOld = seedMediaArtifact(runtime, owner, convId, workA.id, "clip_old.mp4", vidOld, "video/mp4", 2200, now, {
+    dubText: "传统红砖展厅限时特价抢购。",
+    dubBoundaries: makeWords(["传统红砖", "展厅", "限时特价", "抢购"]),
+  });
+
+  seedScriptRevisions(
+    db,
+    owner,
+    convId,
+    workA.id,
+    "旧版最初的草稿内容，早已弃用不用。",
+    "传统红砖展厅限时特价抢购，欢迎到场。",
+    now,
+  );
+
+  // A) 线上同构复现：用户原文含“<指令>\n\n新稿\n第一句！第二句，第三句。”，Pi 分三批传入去标点版/关键词，均不得覆写权威新稿。
+  const userTurnText = [
+    "请看画面和参考图核对人物，并核对口播台词，别用旧台词，选对镜头混剪成片。",
+    "",
+    "新稿",
+    "第一句介绍极简手冲！第二句品尝明亮果香，第三句邀你进店体验。",
+  ].join("\n");
+  const turn = createRunningTurn(db, owner, convId, userTurnText, now);
+  db.prepare("UPDATE requests SET target_json = ? WHERE id = ?").run(JSON.stringify({ workId: workA.id }), turn.requestId);
+
+  const b1 = await tools.inspectShotCandidates(turn.ctx, {
+    workId: workA.id,
+    candidates: [clipNew1.ref],
+    scriptText: "第一句介绍极简手冲第二句品尝明亮果香第三句邀你进店体验",
+  });
+  const b2 = await tools.inspectShotCandidates(turn.ctx, {
+    workId: workA.id,
+    candidates: [clipNew2.ref],
+    scriptText: "极简手冲 明亮果香",
+  });
+  const b3 = await tools.inspectShotCandidates(turn.ctx, {
+    workId: workA.id,
+    candidates: [clipOld.ref],
+    scriptText: "进店体验",
+  });
+
+  assert.equal(b1.result.scriptBaseline.clauseCount, 3, "第 1 批不得被 Pi 去标点稿压成 1 句");
+  assert.equal(b2.result.scriptBaseline.clauseCount, 3, "第 2 批不得被 Pi 关键词覆写");
+  assert.equal(b3.result.scriptBaseline.clauseCount, 3, "第 3 批不得被 Pi 关键词覆写");
+  assert.equal(b1.result.scriptBaseline.scriptDigest, b2.result.scriptBaseline.scriptDigest);
+  assert.equal(b2.result.scriptBaseline.scriptDigest, b3.result.scriptBaseline.scriptDigest);
+  assert.notEqual(b1.result.scriptBaseline.sourceKind, "approved_script", "不得把未确认内嵌稿捏造为已认可脚本");
+  assert.equal(b1.result.candidates[0]!.dialogueEvidence.status, "verified_match");
+  assert.equal(b3.result.candidates[0]!.dialogueEvidence.status, "stale_script_match", "旧 head_script 应自动归入被取代旧稿");
+
+  // 同轮提交（update_work_memory / plan_mixed_cut / render_project）沿用同一权威基线，三批收据不过期。
+  await tools.updateWorkMemory(turn.ctx, {
+    workId: workA.id,
+    shotDecisions: [
+      {
+        shotLabel: "镜1",
+        receiptId: b1.result.candidates[0]!.receiptId,
+        artifactId: clipNew1.artifactId,
+        revisionId: clipNew1.revisionId,
+        digest: clipNew1.digest,
+        checkedTimesMs: [b1.result.candidates[0]!.sampledFrames[0]!.timeMs],
+        verdict: "selected",
+        rationale: "核对新稿第一二句一致",
+      },
+      {
+        shotLabel: "镜2",
+        receiptId: b2.result.candidates[0]!.receiptId,
+        artifactId: clipNew2.artifactId,
+        revisionId: clipNew2.revisionId,
+        digest: clipNew2.digest,
+        checkedTimesMs: [b2.result.candidates[0]!.sampledFrames[0]!.timeMs],
+        verdict: "selected",
+        rationale: "核对新稿第三句一致",
+      },
+    ],
+  });
+  const plan = await tools.planMixedCut(turn.ctx, {
+    workId: workA.id,
+    inputs: [clipNew1.ref, clipNew2.ref],
+    segments: [
+      { kind: "video", inputSlot: 0, startMs: 0, durationMs: 1800, originalGain: 1 },
+      { kind: "video", inputSlot: 1, startMs: 0, durationMs: 1800, originalGain: 1 },
+    ],
+    shotSelections: [
+      { segmentIndex: 0, receiptId: b1.result.candidates[0]!.receiptId, checkedTimesMs: [b1.result.candidates[0]!.sampledFrames[0]!.timeMs] },
+      { segmentIndex: 1, receiptId: b2.result.candidates[0]!.receiptId, checkedTimesMs: [b2.result.candidates[0]!.sampledFrames[0]!.timeMs] },
+    ],
+  });
+  assert.equal(plan.shotSelectionAudit.status, "verified");
+  const renderRes = await tools.renderProject(turn.ctx, {
+    workId: workA.id,
+    title: "新稿成片",
+    scope: "按新稿混剪",
+    purpose: "draft",
+    inputSources: [clipNew1.sourceRef, clipNew2.sourceRef],
+    reviewInputs: [],
+    operations: [{
+      operationId: `op-${newAgentId("o")}`,
+      outputSlot: "final",
+      inputs: [clipNew1.ref, clipNew2.ref],
+      parameters: {
+        assembly: "mixed_concat",
+        format: "mp4",
+        width: 640,
+        height: 360,
+        fps: 24,
+        segmentIds: ["s1", "s2"],
+        segments: [
+          { kind: "video", inputSlot: 0, startMs: 0, durationMs: 1800, originalGain: 1 },
+          { kind: "video", inputSlot: 1, startMs: 0, durationMs: 1800, originalGain: 1 },
+        ] as MixedConcatSegments,
+      },
+      target: finalVideoTarget("新稿成片"),
+    }],
+  });
+  await waitForRunSucceeded(runtime, renderRes.run.id);
+
+  // 不捏造确认；跨作品隔离（绑定 workA 的回合不得串入 workB）。
+  const confCount = (db.prepare("SELECT COUNT(*) AS c FROM work_review_confirmations WHERE work_id = ?").get(workA.id) as { c: number }).c;
+  assert.equal(confCount, 0, "不得为内嵌新稿捏造确认记录");
+  assert.equal(resolveWorkScriptBaseline(db, { ownerId: owner, conversationId: convId }, workB.id).currentText, null, "workA 回合内嵌新稿不得串到 workB");
+
+  // 错归属/损坏/冲突反例：损坏 target_json、action 与初始消息冲突、artifactId/revisionId 错配均须 fail-closed 不引入正文。
+  const workBClip = seedMediaArtifact(runtime, owner, convId, workB.id, "workb.mp4", vidOld, "video/mp4", 2200, now);
+  db.prepare("UPDATE requests SET target_json = ? WHERE id = ?").run("{broken-json", turn.requestId);
+  assert.equal(
+    resolveWorkScriptBaseline(db, { ownerId: owner, conversationId: convId }, workA.id, undefined, { context: turn.ctx }).sourceKind,
+    "head_script",
+    "损坏 target_json 必须 fail-closed 不引入回合内嵌新稿",
+  );
+  // actionMsg 绑 workA、初始 req 绑 workB（冲突）：不得用 ?? 忽略冲突。
+  const conflictSteerId = newAgentId("msg");
+  insertMessage(db, now, {
+    id: conflictSteerId, ownerId: owner, conversationId: convId, requestId: turn.requestId,
+    role: "user", kind: "chat", state: "completed", text: "继续按上面新稿核对。",
+    references: emptyReferences(), target: null, createdSeq: nextSeq(db, "messages", convId),
+  });
+  db.prepare("UPDATE messages SET target_json = ? WHERE id = ?").run(JSON.stringify({ workId: workA.id }), conflictSteerId);
+  db.prepare("UPDATE requests SET target_json = ? WHERE id = ?").run(JSON.stringify({ workId: workB.id }), turn.requestId);
+  const conflictCtx = { ...turn.ctx, actionSourceMessageId: conflictSteerId } as unknown as RequestContext;
+  assert.equal(
+    resolveWorkScriptBaseline(db, { ownerId: owner, conversationId: convId }, workA.id, undefined, { context: conflictCtx }).sourceKind,
+    "head_script",
+    "action 与初始消息作品归属冲突时不得引入内嵌新稿",
+  );
+  assert.equal(
+    resolveWorkScriptBaseline(db, { ownerId: owner, conversationId: convId }, workB.id, undefined, { context: conflictCtx }).currentText,
+    null,
+    "冲突回合同样不得引入到另一作品",
+  );
+  // artifactId 属 workA 但 revisionId 错指 workB 修订（r.artifact_id 不匹配）-> fail-closed。
+  db.prepare("UPDATE requests SET target_json = ? WHERE id = ?").run(
+    JSON.stringify({ artifactId: clipNew1.artifactId, revisionId: workBClip.revisionId }),
+    turn.requestId,
+  );
+  assert.equal(
+    resolveWorkScriptBaseline(db, { ownerId: owner, conversationId: convId }, workA.id, undefined, { context: turn.ctx }).sourceKind,
+    "head_script",
+    "artifactId 与 revisionId 错配必须 fail-closed 不引入内嵌新稿",
+  );
+  // 恢复 target_json，并核对纯函数直调（供后续字幕共用）：无单独新稿/旧新冲突均返回 null。
+  db.prepare("UPDATE requests SET target_json = ? WHERE id = ?").run(JSON.stringify({ workId: workA.id }), turn.requestId);
+  assert.equal(extractAuthoritativeTurnInlineScript(["帮我选镜并核对台词。"]), null);
+  assert.equal(extractAuthoritativeTurnInlineScript(["旧台词\n旧第一句够长！\n\n新稿\n新第一句够长！"]), null);
+  assert.equal(
+    extractAuthoritativeTurnInlineScript([userTurnText]),
+    "第一句介绍极简手冲！第二句品尝明亮果香，第三句邀你进店体验。",
+  );
+
+  // B) 已有持久脚本在无内嵌新稿回合中同样不被 Pi 压缩稿覆写；且复用既有“口播稿”标题同样生效；不把解析字符串当授权。
+  db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(turn.requestId);
+  const noInlineTurn = createRunningTurn(db, owner, convId, "请看画面选镜并核对台词。", now);
+  const persistInspect = await tools.inspectShotCandidates(noInlineTurn.ctx, {
+    workId: workA.id,
+    candidates: [clipOld.ref],
+    scriptText: "红砖特价",
+  });
+  assert.equal(persistInspect.result.scriptBaseline.sourceKind, "head_script", "无内嵌新稿时应守住作品既有脚本不被 Pi 压缩稿覆写");
+  assert.equal(persistInspect.result.scriptBaseline.clauseCount, 2);
+
+  db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(noInlineTurn.requestId);
+  const existingHeadingTurn = createRunningTurn(
+    db, owner, convId,
+    "请看画面选镜并核对台词。\n\n口播稿\n第一句介绍极简手冲！第二句品尝明亮果香，第三句邀你进店体验。",
+    now,
+  );
+  const existingHeadingInspect = await tools.inspectShotCandidates(existingHeadingTurn.ctx, {
+    workId: workA.id,
+    candidates: [clipNew1.ref],
+    scriptText: "极简手冲",
+  });
+  assert.equal(existingHeadingInspect.result.scriptBaseline.sourceKind, "turn_script", "应复用既有分离内嵌稿逻辑识别口播稿标题");
+  assert.equal(existingHeadingInspect.result.scriptBaseline.clauseCount, 3);
+  assert.equal(existingHeadingInspect.result.scriptBaseline.scriptDigest, b1.result.scriptBaseline.scriptDigest);
+
+  db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(existingHeadingTurn.requestId);
+  const unauthNewScriptText = "帮我整理一下素材清单。\n\n新稿\n第一句介绍极简手冲！第二句品尝明亮果香，第三句邀你进店体验。";
+  const unauthTurn = createRunningTurn(db, owner, convId, unauthNewScriptText, now);
+  const unauthInspect = await tools.inspectShotCandidates(unauthTurn.ctx, {
+    workId: workA.id,
+    candidates: [clipNew1.ref],
+  });
+  assert.equal(unauthInspect.result.visualAuthorized, false, "解析新稿绝不得授予视觉外发权限");
+  assert.equal(unauthInspect.result.transcriptAuthorized, false, "解析新稿绝不得授予转写外发权限");
+  assert.equal(unauthInspect.result.scriptBaseline.clauseCount, 3);
+
+  // C) 旧版对照与多义（双稿/旧稿+新稿）保留原行为（回退 head_script）。
+  db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(unauthTurn.requestId);
+  const oldCompareText = "请按旧版对照检查。\n\n旧稿\n旧第一句够长！旧第二句够长。\n\n新稿\n新第一句够长！新第二句够长。";
+  const oldCompareTurn = createRunningTurn(db, owner, convId, oldCompareText, now);
+  const oldCompareRes = await tools.inspectShotCandidates(oldCompareTurn.ctx, { workId: workA.id, candidates: [clipOld.ref] });
+  assert.equal(oldCompareRes.result.scriptBaseline.sourceKind, "head_script", "旧版对照/双稿应保留原行为，不擅选内嵌新稿");
+
+  db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(oldCompareTurn.requestId);
+  const multiDraftText = "帮我看画面选镜。\n\n新稿\n第一版第一句够长！\n\n备选稿\n第二版第一句够长！";
+  const multiDraftTurn = createRunningTurn(db, owner, convId, multiDraftText, now);
+  const multiDraftRes = await tools.inspectShotCandidates(multiDraftTurn.ctx, { workId: workA.id, candidates: [clipOld.ref] });
+  assert.equal(multiDraftRes.result.scriptBaseline.sourceKind, "head_script", "多义多稿应保留原行为");
+
+  // D) 授权续办（activeContinuation）：源用户消息含新稿、唤醒请求为系统文案时，取帧收据与提交校验沿用同一权威基线。
+  db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(multiDraftTurn.requestId);
+  const contSourceText = "全权委托生成后请看画面核对参考图再自动混剪成完整成片。\n\n新稿\n第一句介绍极简手冲！第二句品尝明亮果香，第三句邀你进店体验。";
+  const srcTurn = createRunningTurn(db, owner, convId, contSourceText, now);
+  db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(srcTurn.requestId);
+  const propId = newAgentId("prop");
+  const snapId = newAgentId("snap");
+  const trigRunId = newAgentId("run");
+  db.prepare(
+    `INSERT INTO proposals(id, conversation_id, owner_id, digest, spec_json, state, price_disclosure, expires_at, accepted_run_id, revision, created_seq, created_at, updated_at)
+     VALUES(?,?,?,?,?,'accepted','0','2026-12-23T00:00:00.000Z',?,1,?,?,?)`,
+  ).run(propId, convId, owner, newAgentId("dig"), "{}", trigRunId, nextSeq(db, "proposals", convId), now, now);
+  db.prepare("INSERT INTO production_snapshots(id, spec_json, digest, created_at) VALUES(?,?,?,?)").run(snapId, "{}", newAgentId("dig"), now);
+  const contRunSeq = (db.prepare("SELECT COALESCE(MAX(created_seq), 0) + 1 AS s FROM production_runs WHERE conversation_id=?").get(convId) as { s: number }).s;
+  db.prepare(
+    `INSERT INTO production_runs(id, owner_id, conversation_id, work_id, snapshot_id, proposal_id, title, state, revision, created_seq, created_at, updated_at)
+     VALUES(?,?,?,?,?,?,?,'succeeded',1,?,?,?)`,
+  ).run(trigRunId, owner, convId, workA.id, snapId, propId, "续办触发运行", contRunSeq, now, now);
+  const wakeReqId = newAgentId("req");
+  insertQueuedRequest(db, now, {
+    id: wakeReqId, ownerId: owner, conversationId: convId, commandId: newAgentId("cmd"),
+    messageId: srcTurn.messageId, text: "生产已完成，请按原目标完成免费本地混剪交付。",
+    target: null, skillId: null, modelId: null, queueSeq: nextQueueSeq(db, convId),
+  });
+  db.prepare("UPDATE requests SET state='running', execution_epoch=1 WHERE id=?").run(wakeReqId);
+  const srcMsgSeq = (db.prepare("SELECT created_seq FROM messages WHERE id=?").get(srcTurn.messageId) as { created_seq: number }).created_seq;
+  db.prepare(
+    `INSERT INTO director_continuations(
+       id, owner_id, conversation_id, work_id, source_request_id, source_message_id, source_message_seq,
+       proposal_id, run_id, continuation_request_id, state, attempt_count, max_attempts, delegation_json, created_at, updated_at
+     ) VALUES(?,?,?,?,?,?,?,?,?,?,'running',1,1,?,?,?)`,
+  ).run(
+    newAgentId("cont"), owner, convId, workA.id, srcTurn.requestId, srcTurn.messageId, srcMsgSeq,
+    propId, trigRunId, wakeReqId,
+    JSON.stringify({ mode: "full_film_after_approval", sourceText: contSourceText, workId: workA.id, allowedRevisionIds: [refArt.revisionId, clipNew1.revisionId, clipOld.revisionId], allowedBlobIds: [], allowedMusicCandidateIds: [] }),
+    now, now,
+  );
+  const contCtx = {
+    actorId: owner, conversationId: convId, requestId: wakeReqId, executionEpoch: 1,
+    target: null, actionSourceMessageId: srcTurn.messageId, toolCallId: newAgentId("tc"),
+  } as unknown as RequestContext;
+
+  const contRev = await tools.readArtifact(contCtx, { artifactId: clipNew1.artifactId, revisionId: clipNew1.revisionId });
+  const contMedia = await tools.presentContinuationArtifactMedia(contCtx, contRev, undefined);
+  assert.ok(contMedia, "授权续办应产出取帧收据");
+  const contSampleMatch = /sampled=(\d+)/.exec((contMedia.blocks[0] as { type: "text"; text: string }).text);
+  assert.ok(contSampleMatch, "授权续办应输出实际抽取时刻");
+  // validateShotDecisions（即使仅持 db+scope+workId）也须经运行中续办记录沿用源消息新稿权威基线，与取帧收据 scriptDigest 一致。
+  const contValidated = validateShotDecisions(db, blobs, now, { ownerId: owner, conversationId: convId }, workA.id, [{
+    shotLabel: "续办主镜",
+    receiptId: contMedia.receiptId,
+    artifactId: clipNew1.artifactId,
+    revisionId: clipNew1.revisionId,
+    digest: clipNew1.digest,
+    checkedTimesMs: [Number(contSampleMatch[1]!)],
+    verdict: "selected",
+    rationale: "授权续办沿用源消息新稿权威基线",
+  }]);
+  assert.equal(contValidated[0]!.scriptDigest, b1.result.scriptBaseline.scriptDigest, "续办提交校验必须沿用同一权威新稿 scriptDigest");
+
+  // 续办渲染前门禁也沿用同一权威新稿：旧稿口播镜头必被拦，新稿镜头放行出片。
+  const contOldRev = await tools.readArtifact(contCtx, { artifactId: clipOld.artifactId, revisionId: clipOld.revisionId });
+  await tools.presentContinuationArtifactMedia(contCtx, contOldRev, undefined);
+  await assert.rejects(
+    () => tools.renderProject(contCtx, {
+      workId: workA.id,
+      title: "续办旧稿误混",
+      scope: "验证续办拦截旧稿台词",
+      purpose: "draft",
+      inputSources: [clipOld.sourceRef],
+      reviewInputs: [],
+      operations: [{
+        operationId: `cont-old-${newAgentId("o")}`,
+        outputSlot: "final",
+        inputs: [clipOld.ref],
+        parameters: {
+          assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24, segmentIds: ["cs-old"],
+          segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 1800, originalGain: 1 }] as MixedConcatSegments,
+        },
+        target: finalVideoTarget("续办旧稿误混"),
+      }],
+    }),
+    (err: { code?: string; message?: string }) => err.code === "INVALID_INPUT" && /旧稿|旧台词/.test(err.message ?? ""),
+    "授权续办应以源消息新稿为权威基线拦截旧稿台词镜头",
+  );
+
+  const contRender = await tools.renderProject(contCtx, {
+    workId: workA.id,
+    title: "续办新稿成片",
+    scope: "授权续办按新稿混剪",
+    purpose: "draft",
+    inputSources: [clipNew1.sourceRef],
+    reviewInputs: [],
+    operations: [{
+      operationId: `cont-op-${newAgentId("o")}`,
+      outputSlot: "final",
+      inputs: [clipNew1.ref],
+      parameters: {
+        assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24, segmentIds: ["cs1"],
+        segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 1800, originalGain: 1 }] as MixedConcatSegments,
+      },
+      target: finalVideoTarget("续办新稿成片"),
+    }],
+  });
+  await waitForRunSucceeded(runtime, contRender.run.id);
+});
+
+test("5. cacheStats 分阶段耗时不污染模型 token + 失败/换供应商与无画路径零重扫 + 隐私授权边界", { timeout: 120_000 }, async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-shot-cache-timings-"));
+  const runtime = await buildLocalRuntime(dir);
+  t.after(async () => {
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const db = runtime.database;
+  const blobs = runtime.production!.blobs;
+  const owner = "local-owner";
+  const now = "2026-12-22T03:10:00.000Z";
+  const convId = runtime.service.createConversation(owner, { commandId: newAgentId("cmd"), title: "选镜耗时与缓存复用" }).conversation.id;
+  const work = createWork(db, now, { ownerId: owner, conversationId: convId }, "选镜耗时测试作品");
+
+  const clipA = await makeSolidVideo(path.join(dir, "cache-a.mp4"), { color: "0x0ea5e9", durationSec: 2.4, freqHz: 410 });
+  const clipB = await makeSolidVideo(path.join(dir, "cache-b.mp4"), { color: "0x10b981", durationSec: 2.4, freqHz: 510 });
+  const artA = seedMediaArtifact(runtime, owner, convId, work.id, "a.mp4", clipA, "video/mp4", 2400, now);
+  const artB = seedMediaArtifact(runtime, owner, convId, work.id, "b.mp4", clipB, "video/mp4", 2400, now);
+
+  let asrCalls = 0;
+  const mockTranscribe = async () => {
+    asrCalls += 1;
+    return {
+      words: makeWords(["今天", "测试", "手冲", "咖啡"]),
+      starts: [200],
+      ends: [1800],
+      uncertainMs: [],
+    };
+  };
+
+  // A) 冷启动批：cacheStats 记录探测/信号/ASR/帧采样内部耗时，且 blocks[0] 模型载荷不附加任何耗时字段。
+  const fullText = "请看画面选镜并核对口播台词。";
+  const turn1 = createRunningTurn(db, owner, convId, fullText, now);
+  const cold = await inspectShotCandidates(
+    db, blobs, now, turn1.ctx,
+    { workId: work.id, candidates: [artA.ref], includeDialogue: true, maxFramesPerCandidate: 2 },
+    { userText: fullText, transcribe: mockTranscribe, sessionId: "sess-provider-a", liveContextVisualKeys: new Set() },
+  );
+  const coldStats = cold.result.cacheStats as Record<string, unknown>;
+  for (const key of ["probeMs", "signalMs", "asrMs", "keyframeMs", "probeCacheHits"]) {
+    assert.equal(typeof coldStats[key], "number", `result.cacheStats.${key} 应记录非敏感数值`);
+    assert.ok((coldStats[key] as number) >= 0, `result.cacheStats.${key} 不得为负`);
+  }
+  assert.equal(asrCalls, 1);
+  const modelPayload = JSON.parse((cold.blocks[0] as { type: "text"; text: string }).text) as { cacheStats: Record<string, unknown> };
+  assert.deepEqual(
+    Object.keys(modelPayload.cacheStats).sort(),
+    ["asrCacheHits", "keyframeCacheHits", "signalCacheHits", "turnImageDeduped"],
+    "发给模型的 blocks[0].cacheStats 不得附加额外耗时 token",
+  );
+
+  // B) 后续批次未需对白（includeDialogue: false）：asrMs 为 0，不触发 ASR。
+  const noDlg = await inspectShotCandidates(
+    db, blobs, now, turn1.ctx,
+    { workId: work.id, candidates: [artB.ref], includeDialogue: false, maxFramesPerCandidate: 2 },
+    { userText: fullText, transcribe: mockTranscribe, sessionId: "sess-provider-a", liveContextVisualKeys: new Set() },
+  );
+  assert.equal((noDlg.result.cacheStats as Record<string, unknown>).asrMs, 0);
+  assert.equal(asrCalls, 1, "未需对白批次绝不得触发 ASR");
+
+  // C) 同授权失败或允许换供应商（清空内存缓存模拟重启/切供应商，新 executionEpoch + 新 sessionId + 空 liveContextVisualKeys）：
+  //    经磁盘持久层复用 0 次 probe / 0 次 ffmpeg / 0 次 ASR，仍正确向新供应商投喂缓存帧。
+  clearShotSelectionMemoryCaches();
+  const failoverCtx = { ...turn1.ctx, executionEpoch: 2, toolCallId: newAgentId("tc") } as unknown as RequestContext;
+  const statsBeforeFailover = getMediaSchedulerStats();
+  const failover = await inspectShotCandidates(
+    db, blobs, now, failoverCtx,
+    { workId: work.id, candidates: [artA.ref], includeDialogue: true, maxFramesPerCandidate: 2 },
+    { userText: fullText, transcribe: mockTranscribe, sessionId: "sess-provider-b", liveContextVisualKeys: new Set() },
+  );
+  const statsAfterFailover = getMediaSchedulerStats();
+  assert.equal(statsAfterFailover.probe.totalRun - statsBeforeFailover.probe.totalRun, 0, "换供应商/重试相同素材不得重跑 ffprobe");
+  assert.equal(statsAfterFailover.ffmpeg.totalRun - statsBeforeFailover.ffmpeg.totalRun, 0, "换供应商/重试相同素材不得重跑 ffmpeg");
+  assert.equal(asrCalls, 1, "换供应商/重试相同素材不得重跑 ASR");
+  assert.equal((failover.result.cacheStats as Record<string, unknown>).probeCacheHits, 1);
+  assert.equal(failover.result.cacheStats.signalCacheHits, 1);
+  assert.equal(failover.result.cacheStats.keyframeCacheHits, 1);
+  assert.equal(failover.result.cacheStats.asrCacheHits, 1);
+  assert.ok(failover.blocks.some(b => b.type === "image"), "新供应商上下文未见过该帧时仍须发回缓存低清帧");
+
+  // D) 非视觉路径（includeVisualFrames: false）二刷零重扫（probe=0, ffmpeg=0）且连续性不丢、零泄图。
+  const noVisText = "请先做本地连续性排查。";
+  const noVisTurn = createRunningTurn(db, owner, convId, noVisText, now);
+  const noVis1 = await inspectShotCandidates(
+    db, blobs, now, noVisTurn.ctx,
+    { workId: work.id, candidates: [artA.ref, artB.ref], includeVisualFrames: false, includeDialogue: false },
+    { userText: noVisText },
+  );
+  assert.equal(noVis1.blocks.filter(b => b.type === "image").length, 0);
+  assert.notEqual(noVis1.result.continuityChecks[0]!.edgeVisualDelta, null);
+
+  clearShotSelectionMemoryCaches();
+  const statsBeforeNoVis2 = getMediaSchedulerStats();
+  const noVis2 = await inspectShotCandidates(
+    db, blobs, now, { ...noVisTurn.ctx, executionEpoch: 2 } as unknown as RequestContext,
+    { workId: work.id, candidates: [artA.ref, artB.ref], includeVisualFrames: false, includeDialogue: false },
+    { userText: noVisText },
+  );
+  const statsAfterNoVis2 = getMediaSchedulerStats();
+  assert.equal(statsAfterNoVis2.probe.totalRun - statsBeforeNoVis2.probe.totalRun, 0, "非视觉路径二刷不得重跑 ffprobe");
+  assert.equal(statsAfterNoVis2.ffmpeg.totalRun - statsBeforeNoVis2.ffmpeg.totalRun, 0, "非视觉路径二刷不得重跑 ffmpeg 扫描边缘帧");
+  assert.equal(noVis2.blocks.filter(b => b.type === "image").length, 0);
+  assert.deepEqual(noVis2.result.continuityChecks, noVis1.result.continuityChecks);
+
+  // E) 私有外发边界保持：已缓存全片分析后，未授权回合零泄图零泄转写，限定区间回合严格按授权区间采样不复用全片帧。
+  const restrictedTurn = createRunningTurn(db, owner, convId, "帮我整理素材清单，不要外发画面和转写。", now);
+  const restrictedRes = await inspectShotCandidates(
+    db, blobs, now, restrictedTurn.ctx,
+    { workId: work.id, candidates: [artA.ref], includeDialogue: true },
+    { userText: "帮我整理素材清单，不要外发画面和转写。", transcribe: mockTranscribe },
+  );
+  assert.equal(restrictedRes.result.candidates[0]!.visualSent, false);
+  assert.equal(restrictedRes.result.candidates[0]!.transcriptExposed, false);
+  assert.equal(restrictedRes.blocks.filter(b => b.type === "image").length, 0);
+
+  const scopedText = "只看第0.5秒到1.5秒画面，核对镜头。";
+  const scopedTurn = createRunningTurn(db, owner, convId, scopedText, now);
+  const scopedRes = await inspectShotCandidates(
+    db, blobs, now, scopedTurn.ctx,
+    { workId: work.id, candidates: [artA.ref], includeDialogue: false, maxFramesPerCandidate: 2 },
+    { userText: scopedText },
+  );
+  assert.ok(scopedRes.result.candidates[0]!.sampledFrames.length >= 1);
+  assert.ok(
+    scopedRes.result.candidates[0]!.sampledFrames.every(f => f.timeMs >= 500 && f.timeMs <= 1500),
+    "授权收窄为区间后绝不得复用全片关键帧缓存泄露范围外帧",
+  );
 });

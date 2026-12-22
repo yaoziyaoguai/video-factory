@@ -86,9 +86,57 @@ export interface DecodedScanFrame {
   luma: Buffer;
 }
 
+export type ShotBoundaryScanPlan =
+  | {
+      kind: "coarse";
+      searchWindowMs: TimeRangeMs;
+      fps: number;
+      maxFrames: number;
+    }
+  | {
+      kind: "exact";
+      searchWindowMs: TimeRangeMs;
+      maxFrames: number;
+    }
+  | {
+      kind: "coarse_then_refine";
+      searchWindowMs: TimeRangeMs;
+      coarseFps: number;
+      coarseMaxFrames: number;
+      maxTotalFrames: number;
+    };
+
+export interface BoundaryScanMeta {
+  file: string;
+  durationMs: number;
+  scope: TimeRangeMs;
+  isScoped: boolean;
+  padOutsideScope: boolean;
+  plan: ShotBoundaryScanPlan;
+  /** 仅当 FFmpeg 正常退出、帧与 PTS 对齐且未触达上限时为 true，才允许同次等价复用。 */
+  completeUnclipped: boolean;
+}
+
 export interface VisualBoundaryScanResult {
   frames: DecodedScanFrame[];
   analysis: ShotBoundaryAnalysis;
+  scanMeta?: BoundaryScanMeta;
+}
+
+/**
+ * 同次单候选处理的瞬态边界扫描交接对象（绝不写入全局缓存、磁盘或数据库）：
+ * 携带源扫描参数与完整性标记，仅在目标范围与有效解码语义可证等价时供取帧规划复用。
+ */
+export interface ReusableBoundaryScan {
+  file: string;
+  blobDigest?: string;
+  durationMs: number;
+  scope: TimeRangeMs;
+  isScoped: boolean;
+  padOutsideScope: boolean;
+  plan: ShotBoundaryScanPlan;
+  completeUnclipped: boolean;
+  result: VisualBoundaryScanResult;
 }
 
 export function rgb24ToGray(rgb: Buffer): Buffer {
@@ -183,8 +231,31 @@ function medianOf(values: readonly number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
-/** 单遍 FFmpeg 解码指定窗口内的 32×18 RGB24 帧与真实 PTS（-copyts -start_at_zero + showinfo）。 */
-export async function decodeScanFrames(
+interface DecodeWindowBounds {
+  startMs: number;
+  endMs: number;
+  startSec: string;
+  trimEndSec: string;
+  stopToSec: string;
+  trimEndSecNumber: number;
+}
+
+function computeDecodeWindowBounds(windowMs: TimeRangeMs): DecodeWindowBounds {
+  const startMs = Math.max(0, Math.round(windowMs.startMs));
+  const endMs = Math.max(startMs + 1, Math.round(windowMs.endMs));
+  const startSec = (startMs / 1000).toFixed(3);
+  // trim 尾部留 50ms 余量覆盖刚好落在 endMs 的边界帧；-to 留 500ms 余量供 trim 正常完结后立刻停读容器。
+  const trimEndSec = ((endMs + 50) / 1000).toFixed(3);
+  const stopToSec = ((endMs + 500) / 1000).toFixed(3);
+  return { startMs, endMs, startSec, trimEndSec, stopToSec, trimEndSecNumber: Number(trimEndSec) };
+}
+
+interface DetailedDecodeScanResult {
+  frames: DecodedScanFrame[];
+  completeUnclipped: boolean;
+}
+
+async function decodeScanFramesDetailed(
   file: string,
   windowMs: TimeRangeMs,
   options: {
@@ -193,13 +264,8 @@ export async function decodeScanFrames(
     maxFrames: number;
     signal?: AbortSignal;
   },
-): Promise<DecodedScanFrame[]> {
-  const startMs = Math.max(0, Math.round(windowMs.startMs));
-  const endMs = Math.max(startMs + 1, Math.round(windowMs.endMs));
-  const startSec = (startMs / 1000).toFixed(3);
-  // trim 尾部留 50ms 余量覆盖刚好落在 endMs 的边界帧；-to 留 500ms 余量供 trim 正常完结后立刻停读容器。
-  const trimEndSec = ((endMs + 50) / 1000).toFixed(3);
-  const stopToSec = ((endMs + 500) / 1000).toFixed(3);
+): Promise<DetailedDecodeScanResult> {
+  const { startSec, trimEndSec, stopToSec } = computeDecodeWindowBounds(windowMs);
   const maxFrames = Math.max(2, Math.min(MAX_EXACT_SCAN_FRAMES, options.maxFrames));
 
   const vfParts = [`trim=start=${startSec}:end=${trimEndSec}`];
@@ -242,9 +308,13 @@ export async function decodeScanFrames(
 
     const rawFrames: Buffer[] = [];
     let pendingRaw = Buffer.alloc(0);
+    let droppedStdoutFrames = false;
     const readStdout = async () => {
       for await (const chunk of child.stdout) {
-        if (rawFrames.length >= maxFrames) continue;
+        if (rawFrames.length >= maxFrames) {
+          droppedStdoutFrames = true;
+          continue;
+        }
         pendingRaw = pendingRaw.length ? Buffer.concat([pendingRaw, chunk]) : Buffer.from(chunk);
         let offset = 0;
         while (offset + SCAN_RGB_BYTES <= pendingRaw.length && rawFrames.length < maxFrames) {
@@ -258,34 +328,50 @@ export async function decodeScanFrames(
     // 流式解析 showinfo 的 pts_time，仅保留数字数组，绝不缓存无界 stderr 文本。
     const ptsList: number[] = [];
     let pendingErr = "";
+    let hasNegativePts = false;
+    let droppedPtsEntries = false;
     const readStderr = async () => {
       for await (const chunk of child.stderr) {
         pendingErr += chunk.toString("utf8");
         const lines = pendingErr.split(/\r?\n/);
         pendingErr = lines.pop() ?? "";
         for (const line of lines) {
-          if (ptsList.length >= maxFrames + 8) continue;
           const m = /pts_time:(-?[\d.]+)/.exec(line);
-          if (m) {
-            const val = Number(m[1]);
-            if (Number.isFinite(val)) ptsList.push(val);
+          if (!m) continue;
+          if (ptsList.length >= maxFrames + 8) {
+            droppedPtsEntries = true;
+            continue;
+          }
+          const val = Number(m[1]);
+          if (Number.isFinite(val)) {
+            if (val < 0) hasNegativePts = true;
+            ptsList.push(val);
           }
         }
       }
-      if (pendingErr && ptsList.length < maxFrames + 8) {
+      if (pendingErr) {
         const m = /pts_time:(-?[\d.]+)/.exec(pendingErr);
         if (m) {
-          const val = Number(m[1]);
-          if (Number.isFinite(val)) ptsList.push(val);
+          if (ptsList.length >= maxFrames + 8) {
+            droppedPtsEntries = true;
+          } else {
+            const val = Number(m[1]);
+            if (Number.isFinite(val)) {
+              if (val < 0) hasNegativePts = true;
+              ptsList.push(val);
+            }
+          }
         }
       }
     };
 
+    let exitCode: number | null = null;
     try {
       const [code] = await Promise.all([closed, readStdout(), readStderr()]);
+      exitCode = code;
       if (options.signal?.aborted) throw createAbortError(options.signal);
       if (execScope.timedOut()) throw execScope.signal.reason;
-      if (code !== 0 && rawFrames.length === 0) return [];
+      if (code !== 0 && rawFrames.length === 0) return { frames: [], completeUnclipped: false };
     } catch (error) {
       if (options.signal?.aborted) throw createAbortError(options.signal);
       if (execScope.timedOut()) throw execScope.signal.reason;
@@ -303,8 +389,30 @@ export async function decodeScanFrames(
       const rgb = rawFrames[i]!;
       out.push({ timeMs, ptsSec, rgb, luma: rgb24ToGray(rgb) });
     }
-    return out;
+    const completeUnclipped = exitCode === 0
+      && !droppedStdoutFrames
+      && !droppedPtsEntries
+      && !hasNegativePts
+      && pendingRaw.length === 0
+      && rawFrames.length === ptsList.length
+      && out.length > 0
+      && out.length < maxFrames;
+    return { frames: out, completeUnclipped };
   }, options.signal);
+}
+
+/** 单遍 FFmpeg 解码指定窗口内的 32×18 RGB24 帧与真实 PTS（-copyts -start_at_zero + showinfo）。 */
+export async function decodeScanFrames(
+  file: string,
+  windowMs: TimeRangeMs,
+  options: {
+    mode: "exact" | "coarse";
+    fps?: number;
+    maxFrames: number;
+    signal?: AbortSignal;
+  },
+): Promise<DecodedScanFrame[]> {
+  return (await decodeScanFramesDetailed(file, windowMs, options)).frames;
 }
 
 /** 基于真实解码帧序列检测可靠硬切，过滤普通运动、缓变溶图与单帧闪光。 */
@@ -580,6 +688,134 @@ export function subsampleFramesByStep(
   return out;
 }
 
+/** 确定性解析本次边界扫描的有效解码计划（exact / coarse_then_refine / coarse），供扫描执行与复用校验共用。 */
+export function resolveShotBoundaryScanPlan(
+  scope: TimeRangeMs,
+  durationMs: number,
+  options: {
+    frameRate: number | null;
+    padOutsideScope: boolean;
+    maxCoarseFrames?: number;
+  },
+): ShotBoundaryScanPlan {
+  const scopeSpan = Math.max(0, scope.endMs - scope.startMs);
+  const isShort = scopeSpan <= SHORT_CUT_SCAN_MAX_SPAN_MS;
+
+  if (!isShort) {
+    const fps = scopeSpan <= 45_000 ? 4 : scopeSpan <= 120_000 ? 2 : 1;
+    const maxFrames = Math.min(
+      options.maxCoarseFrames ?? MAX_COARSE_SCAN_FRAMES,
+      Math.max(2, Math.ceil((scopeSpan / 1000) * fps) + 2),
+    );
+    return {
+      kind: "coarse",
+      searchWindowMs: { startMs: scope.startMs, endMs: scope.endMs },
+      fps,
+      maxFrames,
+    };
+  }
+
+  const padMs = options.padOutsideScope ? BOUNDARY_SEARCH_PAD_MS : 0;
+  const searchWindowMs: TimeRangeMs = {
+    startMs: Math.max(0, scope.startMs - padMs),
+    endMs: Math.min(durationMs, scope.endMs + padMs),
+  };
+  const searchSpanMs = Math.max(1, searchWindowMs.endMs - searchWindowMs.startMs);
+  const fpsHint = options.frameRate && options.frameRate > 0 ? options.frameRate : 24;
+  const estNativeFrames = Math.ceil((searchSpanMs / 1000) * fpsHint) + 6;
+
+  if (estNativeFrames <= MAX_EXACT_SCAN_FRAMES) {
+    return {
+      kind: "exact",
+      searchWindowMs,
+      maxFrames: MAX_EXACT_SCAN_FRAMES,
+    };
+  }
+
+  return {
+    kind: "coarse_then_refine",
+    searchWindowMs,
+    coarseFps: 4,
+    coarseMaxFrames: Math.min(160, Math.ceil((searchSpanMs / 1000) * 4) + 4),
+    maxTotalFrames: MAX_EXACT_SCAN_FRAMES,
+  };
+}
+
+/**
+ * 严格核验同次单候选处理的边界扫描是否可无损复用替代目标 range 的重复解码：
+ * - 仅允许非限定全片完整单遍精确解码（kind="exact"、无外扩、未截断）；
+ * - 要求同文件、同 blobDigest（若提供）、同 videoDurationMs，且目标 range 的有效计划亦为 exact；
+ * - 逐帧核验源扫描全部真实 ptsSec 严格小于目标 trimEndSec - 1ms，确保目标窗口不会裁掉任何帧且不会新增任何帧。
+ */
+export function tryReuseExactBoundaryScan(
+  reusable: ReusableBoundaryScan | undefined,
+  target: {
+    file: string;
+    blobDigest?: string;
+    range: TimeRangeMs;
+    durationMs: number;
+    frameRate: number | null;
+    maxCoarseFrames?: number;
+  },
+): VisualBoundaryScanResult | null {
+  if (!reusable || !reusable.completeUnclipped) return null;
+  if (reusable.file !== target.file) return null;
+  if (reusable.blobDigest !== target.blobDigest) return null;
+  if (!Number.isFinite(reusable.durationMs) || reusable.durationMs !== target.durationMs) return null;
+  if (reusable.isScoped || reusable.padOutsideScope) return null;
+  if (reusable.scope.startMs !== 0 || reusable.scope.endMs !== target.durationMs) return null;
+  if (reusable.plan.kind !== "exact" || reusable.result.analysis.precision !== "exact_frame") return null;
+  if (target.range.startMs !== 0 || target.range.endMs > target.durationMs || target.range.endMs - target.range.startMs < 200) {
+    return null;
+  }
+
+  const targetPlan = resolveShotBoundaryScanPlan(target.range, target.durationMs, {
+    frameRate: target.frameRate,
+    padOutsideScope: false,
+    ...(target.maxCoarseFrames !== undefined ? { maxCoarseFrames: target.maxCoarseFrames } : {}),
+  });
+  if (targetPlan.kind !== "exact") return null;
+
+  const sourceBounds = computeDecodeWindowBounds(reusable.plan.searchWindowMs);
+  const targetBounds = computeDecodeWindowBounds(targetPlan.searchWindowMs);
+  if (sourceBounds.startMs !== 0 || targetBounds.startMs !== 0) return null;
+  if (targetBounds.endMs > sourceBounds.endMs) return null;
+  if (reusable.plan.maxFrames !== targetPlan.maxFrames) return null;
+
+  const frames = reusable.result.frames;
+  if (frames.length === 0 || frames.length >= reusable.plan.maxFrames) return null;
+
+  const safeTrimCutoffSec = targetBounds.trimEndSecNumber - 0.001;
+  for (let i = 0; i < frames.length; i++) {
+    const ptsSec = frames[i]!.ptsSec;
+    if (!Number.isFinite(ptsSec) || ptsSec < 0 || ptsSec >= safeTrimCutoffSec) {
+      return null;
+    }
+  }
+
+  // detectHardCuts 的全部阈值与 NMS 仅依赖 frames 与 precision，与 scope 无关；只需按目标 range 重标 relation。
+  const retaggedCuts: CutBoundaryDetail[] = reusable.result.analysis.cuts.map(cut => ({
+    ...cut,
+    relation: cut.atMs < target.range.startMs
+      ? "adjacent_before"
+      : cut.atMs > target.range.endMs
+        ? "adjacent_after"
+        : "inside",
+  }));
+
+  return {
+    frames,
+    analysis: {
+      precision: "exact_frame",
+      searchWindowMs: targetPlan.searchWindowMs,
+      decodedFrameCount: frames.length,
+      frameStepMs: estimateFrameStepMs(frames, target.frameRate),
+      cuts: retaggedCuts,
+      refinedPatchWindow: null,
+    },
+  };
+}
+
 /**
  * 统一受控镜头边界扫描入口：
  * - 短范围（<= 20s）：自动执行原生逐帧精确硬切检测（高帧率自动降级为 4fps 粗扫 + 局部微窗精修，总解码帧数严格 <= 720）；
@@ -597,64 +833,73 @@ export async function scanShotBoundaries(
     signal?: AbortSignal;
   },
 ): Promise<VisualBoundaryScanResult> {
-  const scopeSpan = Math.max(0, scope.endMs - scope.startMs);
-  const isShort = scopeSpan <= SHORT_CUT_SCAN_MAX_SPAN_MS;
+  const plan = resolveShotBoundaryScanPlan(scope, durationMs, {
+    frameRate: options.frameRate,
+    padOutsideScope: options.padOutsideScope,
+    ...(options.maxCoarseFrames !== undefined ? { maxCoarseFrames: options.maxCoarseFrames } : {}),
+  });
 
-  if (!isShort) {
-    const fps = scopeSpan <= 45_000 ? 4 : scopeSpan <= 120_000 ? 2 : 1;
-    const maxFrames = Math.min(
-      options.maxCoarseFrames ?? MAX_COARSE_SCAN_FRAMES,
-      Math.max(2, Math.ceil((scopeSpan / 1000) * fps) + 2),
-    );
-    const frames = await decodeScanFrames(file, scope, {
+  if (plan.kind === "coarse") {
+    const decoded = await decodeScanFramesDetailed(file, plan.searchWindowMs, {
       mode: "coarse",
-      fps,
-      maxFrames,
+      fps: plan.fps,
+      maxFrames: plan.maxFrames,
       ...(options.signal ? { signal: options.signal } : {}),
     });
-    const cuts = detectHardCuts(frames, scope, "coarse_scan");
+    const cuts = detectHardCuts(decoded.frames, scope, "coarse_scan");
     return {
-      frames,
+      frames: decoded.frames,
       analysis: {
         precision: "coarse_scan",
         searchWindowMs: scope,
-        decodedFrameCount: frames.length,
-        frameStepMs: estimateFrameStepMs(frames, fps),
+        decodedFrameCount: decoded.frames.length,
+        frameStepMs: estimateFrameStepMs(decoded.frames, plan.fps),
         cuts,
         refinedPatchWindow: null,
+      },
+      scanMeta: {
+        file,
+        durationMs,
+        scope: { ...scope },
+        isScoped: options.isScoped,
+        padOutsideScope: options.padOutsideScope,
+        plan,
+        completeUnclipped: false,
       },
     };
   }
 
-  const padMs = options.padOutsideScope ? BOUNDARY_SEARCH_PAD_MS : 0;
-  const searchWindowMs: TimeRangeMs = {
-    startMs: Math.max(0, scope.startMs - padMs),
-    endMs: Math.min(durationMs, scope.endMs + padMs),
-  };
-  const searchSpanMs = Math.max(1, searchWindowMs.endMs - searchWindowMs.startMs);
-  const fpsHint = options.frameRate && options.frameRate > 0 ? options.frameRate : 24;
-  const estNativeFrames = Math.ceil((searchSpanMs / 1000) * fpsHint) + 6;
+  const { searchWindowMs } = plan;
 
-  if (estNativeFrames <= MAX_EXACT_SCAN_FRAMES) {
-    const frames = await decodeScanFrames(file, searchWindowMs, {
+  if (plan.kind === "exact") {
+    const decoded = await decodeScanFramesDetailed(file, searchWindowMs, {
       mode: "exact",
-      maxFrames: MAX_EXACT_SCAN_FRAMES,
+      maxFrames: plan.maxFrames,
       ...(options.signal ? { signal: options.signal } : {}),
     });
-    const cuts = detectHardCuts(frames, scope, "exact_frame");
+    const cuts = detectHardCuts(decoded.frames, scope, "exact_frame");
     const refinedPatchWindow = deriveRefinedPatchWindow(scope, searchWindowMs, cuts, {
       isScoped: options.isScoped,
       precision: "exact_frame",
     });
     return {
-      frames,
+      frames: decoded.frames,
       analysis: {
         precision: "exact_frame",
         searchWindowMs,
-        decodedFrameCount: frames.length,
-        frameStepMs: estimateFrameStepMs(frames, options.frameRate),
+        decodedFrameCount: decoded.frames.length,
+        frameStepMs: estimateFrameStepMs(decoded.frames, options.frameRate),
         cuts,
         refinedPatchWindow,
+      },
+      scanMeta: {
+        file,
+        durationMs,
+        scope: { ...scope },
+        isScoped: options.isScoped,
+        padOutsideScope: options.padOutsideScope,
+        plan,
+        completeUnclipped: decoded.completeUnclipped,
       },
     };
   }
@@ -662,8 +907,8 @@ export async function scanShotBoundaries(
   // 高帧率短窗口（如 60fps × 20s）：先 4fps 粗扫候选，再仅对至多 6 处候选做 ±450ms 原生微窗精修。
   const coarseFrames = await decodeScanFrames(file, searchWindowMs, {
     mode: "coarse",
-    fps: 4,
-    maxFrames: Math.min(160, Math.ceil((searchSpanMs / 1000) * 4) + 4),
+    fps: plan.coarseFps,
+    maxFrames: plan.coarseMaxFrames,
     ...(options.signal ? { signal: options.signal } : {}),
   });
   let totalDecoded = coarseFrames.length;
@@ -676,7 +921,7 @@ export async function scanShotBoundaries(
   let exactStepMs: number | null = null;
   for (const coarse of coarseCuts) {
     if (options.signal?.aborted) throw createAbortError(options.signal);
-    const remainingBudget = MAX_EXACT_SCAN_FRAMES - totalDecoded;
+    const remainingBudget = plan.maxTotalFrames - totalDecoded;
     if (remainingBudget < 6) break;
     const microWindow: TimeRangeMs = {
       startMs: Math.max(searchWindowMs.startMs, coarse.atMs - MICRO_REFINE_HALF_WINDOW_MS),
@@ -713,6 +958,15 @@ export async function scanShotBoundaries(
       frameStepMs: exactStepMs ?? (options.frameRate ? Number((1000 / options.frameRate).toFixed(2)) : null),
       cuts: exactCuts,
       refinedPatchWindow,
+    },
+    scanMeta: {
+      file,
+      durationMs,
+      scope: { ...scope },
+      isScoped: options.isScoped,
+      padOutsideScope: options.padOutsideScope,
+      plan,
+      completeUnclipped: false,
     },
   };
 }

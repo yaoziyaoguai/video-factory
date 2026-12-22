@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Conversation, UploadReceipt } from "../../shared/agent/generated/contracts.js";
 import { agentApi, AgentApiError, CHUNK_UPLOAD_THRESHOLD_BYTES, UPLOAD_PAUSE_ABORT_REASON, type UploadProgressMetrics, type UploadProgressStage } from "./api.js";
 import type { HashedUploadIntent, PendingUploadIntent } from "./draft-uploads.js";
+import { isUnknownUploadCompletionError } from "./upload-recovery.js";
 
 export interface PendingUpload {
   id: string;
@@ -30,6 +31,7 @@ export interface PendingUpload {
 type OnIntent = (draftId: string, intent: PendingUploadIntent) => boolean;
 type OnReceipt = (receipt: UploadReceipt, intent: HashedUploadIntent, conversationId: string) => void;
 type OnConfirmBatch = (draftId: string, intents: PendingUploadIntent[]) => boolean;
+type OnReconcileReceipt = (conversationId: string, intent: HashedUploadIntent, signal: AbortSignal) => Promise<UploadReceipt | null>;
 
 // File 只在当前页内存里；权利确认一整批后立刻保存元数据，摘要和回执再逐项补齐。
 export function useComposerUploads() {
@@ -100,6 +102,7 @@ export function useComposerUploads() {
     onIntent?: OnIntent,
     confirmBatch?: OnConfirmBatch,
     onlyCommandId?: string,
+    reconcileReceipt?: OnReconcileReceipt,
   ) => {
     const initialSelection = [...jobs.current.values()].filter(job => job.owner === owner && (onlyCommandId === undefined || job.id === onlyCommandId));
     if (!initialSelection.length || initialSelection.some(job => job.phase === "queued" || job.phase === "uploading")) return;
@@ -195,6 +198,7 @@ export function useComposerUploads() {
       if (signal.aborted || jobs.current.get(job.id)?.controller !== controller) continue;
       let intent = intents.get(job.id);
       if (!intent) continue;
+      let enteredCompletionVerify = false;
       try {
         // 前件回执可能是历史记录，取消也可能发生在提交后。后件首次绑定版本时以服务端当前会话为准。
         // 已尝试的命令保留原版本，直到服务端明确拒绝该版本。
@@ -221,6 +225,9 @@ export function useComposerUploads() {
           if (metrics?.uploadId) activeSessionBound.current.add(job.id);
           else if (progress === 1) activeSessionBound.current.delete(job.id);
           const nextStage: UploadProgressStage = metrics?.stage ?? (progress === 1 ? "verifying" : "sending");
+          if (nextStage === "verifying" || nextStage === "stored" || progress === 1) {
+            enteredCompletionVerify = true;
+          }
           updateFor(job.id, controller, {
             progress,
             stage: nextStage,
@@ -277,20 +284,48 @@ export function useComposerUploads() {
         deleteFor(job.id, controller);
       } catch (error) {
         activeSessionBound.current.delete(job.id);
+        let failureError: unknown = error;
+        // 已进入服务端完成校验但未读到回执时，先按原命令与摘要做只读对账，绝不盲目重传或直接判死。
+        if (
+          !signal.aborted
+          && jobs.current.get(job.id)?.controller === controller
+          && enteredCompletionVerify
+          && intent.uploadStage === "completing"
+          && reconcileReceipt
+          && isUnknownUploadCompletionError(error)
+        ) {
+          updateFor(job.id, controller, {
+            stage: "awaiting_receipt",
+            bytesPerSecond: null,
+            retryingChunk: undefined,
+            retryAttempt: undefined,
+          });
+          try {
+            const recovered = await reconcileReceipt(conversation.id, intent, signal);
+            if (recovered && !signal.aborted && jobs.current.get(job.id)?.controller === controller) {
+              onReceipt(recovered, intent, conversation.id);
+              deleteFor(job.id, controller);
+              continue;
+            }
+          } catch (reconcileError) {
+            failureError = reconcileError;
+          }
+        }
         if (!signal.aborted && jobs.current.get(job.id)?.controller === controller) {
-          const staleRevision = error instanceof AgentApiError && error.payload.code === "STALE_REVISION";
-          const sessionExpired = error instanceof AgentApiError && error.payload.status === 404;
+          const staleRevision = failureError instanceof AgentApiError && failureError.payload.code === "STALE_REVISION";
+          const sessionExpired = failureError instanceof AgentApiError && failureError.payload.status === 404;
+          const message = failureError instanceof Error ? failureError.message : "素材上传失败，请重试。";
           updateFor(job.id, controller, {
             phase: "failed",
             stage: undefined,
             bytesPerSecond: null,
             retryingChunk: undefined,
             retryAttempt: undefined,
-            error: (error as Error).message,
+            error: message,
             ...(staleRevision ? { expectedRevision: undefined } : {}),
             ...(sessionExpired ? { confirmedBytes: undefined, confirmedChunks: undefined } : {}),
           });
-          const nextFailedIntent: HashedUploadIntent = { ...intent, error: (error as Error).message };
+          const nextFailedIntent: HashedUploadIntent = { ...intent, error: message };
           if (staleRevision) delete nextFailedIntent.expectedRevision;
           if (sessionExpired) {
             delete nextFailedIntent.confirmedBytes;
@@ -309,6 +344,7 @@ export function useComposerUploads() {
     getConversation: () => Promise<Conversation>,
     onReceipt: OnReceipt,
     onIntent: OnIntent,
+    reconcileReceipt?: OnReconcileReceipt,
   ) => {
     const existing = jobs.current.get(intent.commandId);
     if (existing) {
@@ -325,7 +361,7 @@ export function useComposerUploads() {
       ...(intent.totalChunks !== undefined ? { totalChunks: intent.totalChunks } : {}),
       controller: new AbortController(), confirmedAt: intent.createdAt,
     });
-    return upload(owner, getConversation, onReceipt, onIntent, undefined, intent.commandId);
+    return upload(owner, getConversation, onReceipt, onIntent, undefined, intent.commandId, reconcileReceipt);
   };
   const bindSelection = (from: string, to: string) => {
     for (const job of jobs.current.values()) if (job.owner === from && job.confirmedAt === null) update(job.id, { owner: to });

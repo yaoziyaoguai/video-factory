@@ -211,5 +211,28 @@ export function moveDraftUploads(from: string, to: string, ownerId?: string): vo
   }
 }
 
+// 提取可向服务端回执或会话接口核实的已摘要上传意图（401 清缓存前抓拍），
+// 绝不带回无摘要/无命令标识的不可核实附件，重登后一律走既有回执对账恢复且不重传。
+export function readRecoverableUploadIntents(id: string, ownerId?: string): HashedUploadIntent[] {
+  const intents: HashedUploadIntent[] = [];
+  for (const record of draftUploads(id, ownerId)) {
+    if (!("intent" in record.seed)) continue;
+    let candidate: PendingUploadIntent | undefined = record.intent;
+    if (!candidate) {
+      const raw = localStorage.getItem(`${record.key}/intent`);
+      const parsed: unknown = raw === null ? record.seed.intent : JSON.parse(raw);
+      if (isIntent(parsed)) candidate = parsed;
+    }
+    if (!candidate || candidate.digest === undefined) continue;
+    if (record.attachment) {
+      const { error: _error, ...rest } = candidate;
+      intents.push({ ...rest, digest: candidate.digest, uploadStage: "completing", confirmedBytes: candidate.sizeBytes });
+    } else {
+      intents.push({ ...candidate, digest: candidate.digest });
+    }
+  }
+  return intents;
+}
+
 export const isDraftUploadStorageEvent = (key: string | null, ownerId?: string) =>
   key === null || key.startsWith(prefixFor(ownerId)) || key.startsWith(agentStorageKey("draft", "", ownerId));

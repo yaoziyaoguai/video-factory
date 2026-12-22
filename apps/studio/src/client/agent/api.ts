@@ -1,6 +1,6 @@
 import type { EditCommand, EditJob, EditJobs, UploadSessionState } from "../../shared/agent/generated/contracts.js";
 import type { ProviderConnectionProbe, ProviderConnectionSettings, SaveProviderConnection, SaveProviderConnectionReceipt, AvailableProviderModels } from "../../shared/agent/generated/contracts.js";
-import { notifyAuthenticationLoss, takeInitialBootstrap } from "../auth-api.js";
+import { getAuthGeneration, notifyAuthenticationLoss, takeInitialBootstrap } from "../auth-api.js";
 import { hashBlobSha256 } from "./sha256.js";
 import { DRAFT_SEND_HEADER, DRAFT_SEND_VERSION } from "../../shared/agent/draft-send-protocol.js";
 import {
@@ -43,6 +43,7 @@ export class AgentApiError extends Error {
 }
 
 async function requestJson<T>(method: string, url: string, body?: unknown, cache?: RequestCache, signal?: AbortSignal, headers?: Record<string, string>): Promise<T> {
+  const requestGeneration = getAuthGeneration();
   const response = await fetch(url, {
     method,
     ...(cache ? { cache } : {}),
@@ -58,7 +59,7 @@ async function requestJson<T>(method: string, url: string, body?: unknown, cache
     if (signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) throw abortError();
     throw new Error("连接暂不可用，请检查服务后重试。");
   });
-  notifyAuthenticationLoss(url, response.status);
+  notifyAuthenticationLoss(url, response.status, requestGeneration);
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   const text = await response.text();
   let decoded: unknown = null;
@@ -430,6 +431,7 @@ class ChunkUploadError extends Error {
 }
 
 function waitRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
+  const requestGeneration = getAuthGeneration();
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(abortError()); return; }
     const hasWindowEvents = typeof window !== "undefined" && typeof window.addEventListener === "function";
@@ -524,6 +526,7 @@ function uploadSingleFile(
   const meter = new UploadSpeedMeter(0);
   const totalBytes = input.file.size;
   const startedAt = performance.now();
+  const requestGeneration = getAuthGeneration();
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
     const xhr = new XMLHttpRequest();
@@ -575,7 +578,7 @@ function uploadSingleFile(
       else reject(abortError());
     };
     xhr.onload = () => {
-      notifyAuthenticationLoss(url, xhr.status);
+      notifyAuthenticationLoss(url, xhr.status, requestGeneration);
       if (xhr.status === 201 && xhr.response && typeof xhr.response === "object") {
         const elapsedMs = performance.now() - startedAt;
         if (totalBytes > 0 && elapsedMs >= 10) {
@@ -625,6 +628,7 @@ function uploadChunkBlob(
     onReceiptTiming?: (receiptWaitMs: number) => void;
   },
 ): Promise<void> {
+  const requestGeneration = getAuthGeneration();
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(abortError()); return; }
     const xhr = new XMLHttpRequest();
@@ -694,7 +698,7 @@ function uploadChunkBlob(
       }
     };
     xhr.onload = () => {
-      notifyAuthenticationLoss(url, xhr.status);
+      notifyAuthenticationLoss(url, xhr.status, requestGeneration);
       if (xhr.status === 200 || xhr.status === 201) {
         const body = xhr.response;
         const validReceipt =

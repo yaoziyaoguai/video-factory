@@ -1,4 +1,7 @@
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 import type { MediaContent, SpeechBoundary, SubtitleTrack } from "../../../shared/agent/generated/contracts.js";
 import type { RequestContext } from "../../../shared/agent/ports.js";
@@ -34,9 +37,16 @@ import {
   type CutBoundaryConfidence,
   type CutBoundaryDetail,
   type RefinedPatchWindow,
+  type ReusableBoundaryScan,
   type ShotBoundaryAnalysis,
 } from "./cut-boundaries.js";
-import { assessMediaReadIntent, extractExplicitVersionNumbers, isTranscriptInspectionAuthorized, type TimeRangeMs } from "./review-intent.js";
+import {
+  assessMediaReadIntent,
+  extractExplicitVersionNumbers,
+  isTranscriptInspectionAuthorized,
+  loadConversationVersionEvidenceIfNeeded,
+  type TimeRangeMs,
+} from "./review-intent.js";
 import { readRunContinuityDetail } from "./run-continuity.js";
 
 export type { CutBoundaryConfidence, CutBoundaryDetail, RefinedPatchWindow, ShotBoundaryAnalysis };
@@ -328,6 +338,8 @@ interface VisualMotionScan {
   audioOnFrozen: SignalInterval[];
   silentActiveMotion: SignalInterval[];
   shotBoundaryAnalysis?: ShotBoundaryAnalysis;
+  /** 仅在调用方显式请求且为非限定完整 exact 扫描时临时返回，绝不写入全局缓存。 */
+  reusableBoundaryScan?: ReusableBoundaryScan;
 }
 
 /** 统一本地视觉扫描：复用单次解码帧流同时完成精确硬切定位、重复镜头检测与声画动作脱节风险排查。 */
@@ -338,7 +350,7 @@ async function scanVisualAndAvRisks(
   hasAudio: boolean,
   freezeIntervals: readonly SignalInterval[],
   silenceIntervals: readonly SignalInterval[],
-  options: { isScoped: boolean; frameRate: number | null; signal?: AbortSignal },
+  options: { isScoped: boolean; frameRate: number | null; includeReusableBoundaryScan?: boolean; blobDigest?: string; signal?: AbortSignal },
 ): Promise<VisualMotionScan> {
   // 顺序执行镜头扫描与音频能量分桶，避免单次 review_media 内层 Promise.all 同时抢占双槽位；
   // 跨调用并发仍由进程级 ffmpeg 通道统一调度。
@@ -348,6 +360,30 @@ async function scanVisualAndAvRisks(
     padOutsideScope: options.isScoped,
     ...(options.signal ? { signal: options.signal } : {}),
   });
+  const reusableBoundaryScan: ReusableBoundaryScan | undefined = (
+    options.includeReusableBoundaryScan
+    && !options.isScoped
+    && boundaryScan.scanMeta
+    && boundaryScan.scanMeta.completeUnclipped
+    && boundaryScan.scanMeta.plan.kind === "exact"
+    && !boundaryScan.scanMeta.isScoped
+    && !boundaryScan.scanMeta.padOutsideScope
+  )
+    ? {
+        file: boundaryScan.scanMeta.file,
+        ...(options.blobDigest !== undefined ? { blobDigest: options.blobDigest } : {}),
+        durationMs: boundaryScan.scanMeta.durationMs,
+        scope: boundaryScan.scanMeta.scope,
+        isScoped: boundaryScan.scanMeta.isScoped,
+        padOutsideScope: boundaryScan.scanMeta.padOutsideScope,
+        plan: boundaryScan.scanMeta.plan,
+        completeUnclipped: boundaryScan.scanMeta.completeUnclipped,
+        result: {
+          frames: boundaryScan.frames,
+          analysis: boundaryScan.analysis,
+        },
+      }
+    : undefined;
   const rmsBuckets = hasAudio
     ? await scanAudioRmsBuckets(file, scope, options.signal)
     : [];
@@ -466,7 +502,14 @@ async function scanVisualAndAvRisks(
     }
   }
 
-  return { shotSegments, repeatedPairs, audioOnFrozen, silentActiveMotion, shotBoundaryAnalysis: boundaryScan.analysis };
+  return {
+    shotSegments,
+    repeatedPairs,
+    audioOnFrozen,
+    silentActiveMotion,
+    shotBoundaryAnalysis: boundaryScan.analysis,
+    ...(reusableBoundaryScan ? { reusableBoundaryScan } : {}),
+  };
 }
 
 // —— 受控文稿/词界比对（仅在允许暴露转写时运行） ——
@@ -1012,10 +1055,58 @@ export interface CachedLocalMediaSignals {
 
 const MAX_SIGNAL_CACHE_ENTRIES = 96;
 const localSignalCache = new Map<string, CachedLocalMediaSignals>();
+let signalDiskTmpSeq = 0;
+
+export function clearLocalSignalCache(): void {
+  localSignalCache.clear();
+}
+
+interface DiskLocalSignalPayload {
+  v: 1;
+  blobDigest: string;
+  key: string;
+  signals: CachedLocalMediaSignals;
+}
+
+function signalDiskCachePath(diskCacheDir: string, key: string): string {
+  const hash = createHash("sha256").update(JSON.stringify({ v: 1, key })).digest("hex");
+  return path.join(diskCacheDir, `sig_${hash}.json`);
+}
+
+function readSignalDiskCache(filePath: string, blobDigest: string, key: string): CachedLocalMediaSignals | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Partial<DiskLocalSignalPayload>;
+    if (
+      parsed.v !== 1
+      || parsed.blobDigest !== blobDigest
+      || parsed.key !== key
+      || !parsed.signals
+      || !Array.isArray(parsed.signals.shotSegments)
+      || !Array.isArray(parsed.signals.blackIntervals)
+      || !Array.isArray(parsed.signals.freezeIntervals)
+      || !Array.isArray(parsed.signals.silenceIntervals)
+    ) {
+      return null;
+    }
+    return parsed.signals;
+  } catch {
+    return null;
+  }
+}
+
+function writeSignalDiskCache(filePath: string, payload: DiskLocalSignalPayload): void {
+  const dir = path.dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${++signalDiskTmpSeq}.tmp`;
+  writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
+  renameSync(tmp, filePath);
+}
 
 /**
  * 按不可变 blobDigest + 区间缓存本机 FFmpeg 信号扫描（黑帧/冻结/静音/重复/切点/声画动作风险），
- * 让 review_media 与选镜模块复用同一轮实测信号，避免重复解码同一素材版本；绝不缓存未授权转写或鉴权结果。
+ * 让 review_media 与选镜模块复用同一轮实测信号（内存 LRU + 可选磁盘持久层），避免重复解码同一素材版本；
+ * 绝不缓存原始解码帧句柄、像素缓冲、未授权转写或鉴权结果。
  */
 export async function scanLocalMediaSignalsCached(
   blobDigest: string,
@@ -1028,16 +1119,33 @@ export async function scanLocalMediaSignalsCached(
     isScoped: boolean;
     frameRate: number | null;
     forceRefresh?: boolean;
+    /** 可选磁盘缓存目录（如 director-shot-cache），跨进程/重启/失败恢复复用已验证非敏感信号。 */
+    diskCacheDir?: string;
+    /** 仅限同次单候选处理请求瞬态复用句柄；命中缓存或 forceRefresh 时一律不返回，且绝不写入全局缓存。 */
+    includeReusableBoundaryScan?: boolean;
     signal?: AbortSignal;
   },
-): Promise<{ signals: CachedLocalMediaSignals; cacheHit: boolean }> {
+): Promise<{ signals: CachedLocalMediaSignals; cacheHit: boolean; reusableBoundaryScan?: ReusableBoundaryScan }> {
   const key = `${blobDigest}:${options.isVideo ? 1 : 0}:${options.hasAudio ? 1 : 0}:${options.scope.startMs}-${options.scope.endMs}:${options.isScoped ? 1 : 0}`;
+  const diskPath = options.diskCacheDir ? signalDiskCachePath(options.diskCacheDir, key) : null;
   if (!options.forceRefresh) {
     const hit = localSignalCache.get(key);
     if (hit) {
       localSignalCache.delete(key);
       localSignalCache.set(key, hit);
       return { signals: structuredClone(hit), cacheHit: true };
+    }
+    if (diskPath) {
+      const diskHit = readSignalDiskCache(diskPath, blobDigest, key);
+      if (diskHit) {
+        localSignalCache.set(key, diskHit);
+        while (localSignalCache.size > MAX_SIGNAL_CACHE_ENTRIES) {
+          const oldest = localSignalCache.keys().next().value;
+          if (!oldest) break;
+          localSignalCache.delete(oldest);
+        }
+        return { signals: structuredClone(diskHit), cacheHit: true };
+      }
     }
   }
   const rawSignals = await scanBlackFreezeSilence(file, durationMs, {
@@ -1050,10 +1158,12 @@ export async function scanLocalMediaSignalsCached(
   const blackIntervals = clipIntervals(rawSignals.blackIntervals, options.scope);
   const freezeIntervals = clipIntervals(rawSignals.freezeIntervals, options.scope);
   const silenceIntervals = clipIntervals(rawSignals.silenceIntervals, options.scope);
+  const wantReusableScan = Boolean(options.includeReusableBoundaryScan && !options.forceRefresh && !options.isScoped);
   const visualScan = options.isVideo
     ? await scanVisualAndAvRisks(file, options.scope, durationMs, options.hasAudio, freezeIntervals, silenceIntervals, {
         isScoped: options.isScoped,
         frameRate: options.frameRate,
+        ...(wantReusableScan ? { includeReusableBoundaryScan: true, blobDigest } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       })
     : { shotSegments: [], repeatedPairs: [], audioOnFrozen: [], silentActiveMotion: [] };
@@ -1061,7 +1171,11 @@ export async function scanLocalMediaSignalsCached(
     blackIntervals,
     freezeIntervals,
     silenceIntervals,
-    shotSegments: visualScan.shotSegments,
+    shotSegments: visualScan.shotSegments.map(seg => ({
+      startMs: seg.startMs,
+      endMs: seg.endMs,
+      midLuma: seg.midLuma,
+    })),
     repeatedPairs: visualScan.repeatedPairs,
     audioOnFrozen: visualScan.audioOnFrozen,
     silentActiveMotion: visualScan.silentActiveMotion,
@@ -1073,7 +1187,14 @@ export async function scanLocalMediaSignalsCached(
     if (!oldest) break;
     localSignalCache.delete(oldest);
   }
-  return { signals: structuredClone(entry), cacheHit: false };
+  if (diskPath) {
+    writeSignalDiskCache(diskPath, { v: 1, blobDigest, key, signals: entry });
+  }
+  return {
+    signals: structuredClone(entry),
+    cacheHit: false,
+    ...(wantReusableScan && visualScan.reusableBoundaryScan ? { reusableBoundaryScan: visualScan.reusableBoundaryScan } : {}),
+  };
 }
 
 /** 从本机诊断问题中归并出疑点区间（黑帧/冻结/重复/声画脱节/口播重复或偏差），供关键帧疑点加密采样使用。 */
@@ -1130,7 +1251,13 @@ export async function runLocalMediaReview(
     throw new AgentError("INVALID_INPUT", "本机审片诊断仅支持本会话已有的视频（MP4/WebM/MOV）或音频（MP3/WAV）修订。");
   }
 
-  const mentionedVersions = extractExplicitVersionNumbers(userText);
+  const effectiveWorkId = input.workId ?? artifact.work_id;
+  const versionEvidence = loadConversationVersionEvidenceIfNeeded(
+    db,
+    { ownerId: scope.ownerId, conversationId: scope.conversationId, workId: effectiveWorkId },
+    userText,
+  );
+  const mentionedVersions = extractExplicitVersionNumbers(userText, versionEvidence);
   if (mentionedVersions.length > 0 && !mentionedVersions.includes(sourceRow.revision_number)) {
     throw new AgentToolError(
       "INVALID_INPUT",
@@ -1138,7 +1265,6 @@ export async function runLocalMediaReview(
     );
   }
 
-  const effectiveWorkId = input.workId ?? artifact.work_id;
   if (input.workId) {
     requireWork(db, scope.ownerId, scope.conversationId, input.workId);
     if (artifact.work_id && artifact.work_id !== input.workId) {
@@ -1201,6 +1327,7 @@ export async function runLocalMediaReview(
     scope: scopeRangeMs,
     isScoped,
     frameRate: videoFacts ? (videoFacts.nominalFrameRate ?? videoFacts.frameRate) : null,
+    diskCacheDir: path.join(path.dirname(blobs.transferRoot), "director-shot-cache"),
     ...(options.signal ? { signal: options.signal } : {}),
   });
   const blackIntervals = scanned.blackIntervals;

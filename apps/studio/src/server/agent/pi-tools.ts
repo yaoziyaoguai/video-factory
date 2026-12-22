@@ -31,6 +31,7 @@ import {
 } from "./director/shot-selection.js";
 import {
   collectLiveContextVisualKeys,
+  findCurrentTurnStartIndex,
   visualImageBlockDigest,
   type ToolVisualEvidenceTag,
 } from "./pi-runtime.js";
@@ -41,9 +42,22 @@ import {
   assessMediaReadIntent,
   extractExplicitVersionNumbers,
   isPurelyQuotedOrReportedText,
+  loadConversationVersionEvidenceIfNeeded,
   type TimeRangeMs,
 } from "./director/review-intent.js";
 import { readRunContinuityDetail, type RunContinuityDetail } from "./director/run-continuity.js";
+import {
+  collectRequestTurnUserMessages,
+  resolveAuthoritativeTurnBoundWork,
+  resolveContinuationCutConstraintTexts,
+  verifyArtifactTargetWorkId,
+} from "./director/turn-work-scope.js";
+import {
+  assertDelegatedSubtitleNotOmittedForDataCards,
+  resolveRenderNarrationOriginalGain,
+  verifyRenderScopeAndMediaRefs,
+} from "./render-precheck.js";
+import { prepareRenderProjectArguments } from "./render-project-args.js";
 import { FLOW_MAX_SOURCE_VIDEO_MS, flowSourceVideoSeconds, hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import { projectMimeForExtension } from "../../shared/agent/project-files.js";
 import { VIDEO_TOPIC_CHARTS } from "../../shared/agent/video-topics.js";
@@ -81,8 +95,17 @@ import {
 import { extractVideoFrames, InvalidAudioFile, InvalidAudioOutput, probeAudioFile, probeAudioOutputFile, probeRenderInputs, probeVideoFile } from "./media-probe.js";
 import { quoteFlowOperations, type FlowBrowserClient } from "./flow-browser-media.js";
 import { hasExplicitFlowEditInstruction } from "./flow-edit-intent.js";
-import type { GenerationExclusionTrack } from "./instruction-facts.js";
+import {
+  aggregateTurnRenderInstructionFacts,
+  type AggregatedTurnRenderInstructionFacts,
+  type GenerationExclusionTrack,
+} from "./instruction-facts.js";
 import { collectTurnAuthorizationState, type TurnAuthorizationState } from "./turn-context.js";
+import {
+  aggregateExplicitCutConstraints,
+  sanitizeInstructionForCutConstraints,
+  validateExplicitCutConstraintsForRenderOp,
+} from "./cut-point-constraints.js";
 import { alignFlowOriginals, expandFlowVideo, flowOriginalPlan, matchFlowOriginals, type ExpandFlowVideoOptions } from "./flow-video-plan.js";
 import {
   mixedCutPlanSignature,
@@ -159,8 +182,13 @@ import {
   type ContinuationDelegationPayload,
   type ContinuationRow,
 } from "./director/continuation.js";
-import { extractTimelineSegmentsFromRenderOp, validateQcPatchRequest } from "./qc/delivery-qc.js";
-import { inspectAuthorizedQcArtifactAndRecord, type AuthorizedQcFrameResult } from "./qc/frame-inspection.js";
+import {
+  explicitCutConstraintsToLockConstraints,
+  extractTimelineForRunRevision,
+  validateEditMutationLocks,
+  validateQcPatchRequest,
+} from "./qc/delivery-qc.js";
+import { inspectAuthorizedQcArtifactAndRecord, resolveAuthorizedQcCandidateVideo, type AuthorizedQcFrameResult } from "./qc/frame-inspection.js";
 import {
   assertPostBindDirectorGuards,
   assertPreExpandDirectorGuards,
@@ -503,7 +531,20 @@ export class BusinessTools implements PiBusinessTools {
       if (!activeContinuation && (content.format === "subtitles" || (content.format === "media" && content.mimeType.startsWith("video/")))) {
         const message = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
         const text = message?.text ?? "";
-        const gate = assessMediaReadIntent(text, content.format === "subtitles" ? "subtitles" : "video");
+        const versionEvidence = loadConversationVersionEvidenceIfNeeded(
+          this.db,
+          {
+            ownerId: context.actorId,
+            conversationId: context.conversationId,
+            workId: targetScope.boundWorkId ?? artifact.work_id,
+          },
+          text,
+        );
+        const gate = assessMediaReadIntent(
+          text,
+          content.format === "subtitles" ? "subtitles" : "video",
+          versionEvidence,
+        );
         const parseSelectedRefs = (): Array<{ artifactId: string; revisionId: string }> => {
           if (!message?.library_selections_json) return [];
           if (!message.references_json) return [];
@@ -675,6 +716,21 @@ export class BusinessTools implements PiBusinessTools {
 
   readRunContinuity(context: RequestContext, runId: string): RunContinuityDetail {
     return readRunContinuityDetail(this.db, this.blobs, context.actorId, runId);
+  }
+
+  /** 判断指定运行是否属于当前请求本轮自己受理的免费本地渲染（proposal_id IS NULL 且 source_request_id 匹配）。 */
+  isOwnInTurnLocalRenderRun(context: RequestContext, runId: string): boolean {
+    const row = getScopedRunRow(this.db, context.actorId, context.conversationId, runId);
+    return Boolean(row && row.proposal_id === null && row.source_request_id === context.requestId);
+  }
+
+  /** 仅供事件唤醒回调同步复查运行快照是否发生实质变化，不替代唤醒后的正式鉴权读取。 */
+  readRunFullTextForEventCheck(context: RequestContext, runId: string): string | null {
+    const row = getScopedRunRow(this.db, context.actorId, context.conversationId, runId);
+    if (!row) return null;
+    const run = toRun(this.db, row);
+    const continuity = readRunContinuityDetail(this.db, this.blobs, context.actorId, run.id);
+    return JSON.stringify({ ...run, continuity });
   }
 
   async captureVideoFrame(context: RequestContext, input: CaptureVideoFrameInput, signal?: AbortSignal): Promise<CaptureVideoFrameResult> {
@@ -1953,6 +2009,33 @@ export class BusinessTools implements PiBusinessTools {
       );
     }
     let validatedQcPatchFingerprint: string | null = null;
+    let assertEditLocksBeforeAdmit: (() => void) | undefined;
+    const assertNonQcEditCutLocks = (
+      latestRequest: RequestRow,
+      editInput: Extract<ToolEditVideo, { action: "patch" | "recut" }>,
+    ) => {
+      const instCtx = this.resolveRenderInstructionContext(latestRequest, context, activeContinuation);
+      const lockConstraints = explicitCutConstraintsToLockConstraints(instCtx.cutConstraints);
+      const baseRunId = editInput.runId;
+      const baseRevisionId = editInput.baseRevisionId;
+      const baseTimeline = baseRunId
+        ? extractTimelineForRunRevision(this.db, baseRunId, baseRevisionId, scope).segments
+        : [];
+      const verdict = validateEditMutationLocks({
+        editInput: editInput as unknown as Record<string, unknown>,
+        action: editInput.action,
+        ...(baseRunId ? { baseRunId } : {}),
+        ...(baseRevisionId ? { baseRevisionId } : {}),
+        constraints: lockConstraints,
+        timelineSegments: baseTimeline,
+        invalidCutSpecs: instCtx.cutConstraints.invalidCutSpecs,
+        requireBaseLockedSourceCutsMatch: true,
+      });
+      if (!verdict.ok) {
+        throw new AgentToolError("INVALID_INPUT", `局部修改命中用户锁点或切点约束：${verdict.reason}`);
+      }
+    };
+    const patchReplacedSegmentIndices = new Set<number>();
     const intent = input.action === "direct" ? directEdit(this.db, scope, input, project => {
       const directRevIds = new Set<string>([
         ...input.clips.map(clip => clip.source.revisionId),
@@ -1963,54 +2046,76 @@ export class BusinessTools implements PiBusinessTools {
       )];
       const originals = this.requireFlowEditAuthorization(request, [...directRevIds], directBlobIds, activeContinuation, context);
       const batch = originals.length === 1 ? originals[0] : undefined;
-      return !!batch && !!matchFlowOriginals(project, activeContinuation ? "按原目标" : request.text, batch.plan, operationsFor(this.db, batch.run.id));
+      if (!batch) return false;
+      const renderInstCtx = this.resolveRenderInstructionContext(request, context, activeContinuation);
+      const alignText = this.resolveFlowOriginalAlignText(renderInstCtx, activeContinuation);
+      return alignText !== null && !!matchFlowOriginals(project, alignText, batch.plan, operationsFor(this.db, batch.run.id));
     }) : input.action === "patch" ? (() => {
       if (activeContinuation && isDeliveryQcContinuation(activeContinuation)) {
-        const delegation = JSON.parse(activeContinuation.delegation_json) as ContinuationDelegationPayload;
-        const qc = delegation.deliveryQc;
-        if (!qc) {
-          throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前接续缺少交付前 QC 状态，禁止局部修改。");
-        }
-        const frameAuth = resolveContinuationQcFrameAuth(this.db, activeContinuation);
-        const curOps = operationsFor(this.db, qc.currentRunId);
-        const renderOpRow = curOps.find(o => (JSON.parse(o.spec_json) as OperationSpec).kind === "render");
-        const timeline = renderOpRow
-          ? extractTimelineSegmentsFromRenderOp(this.db, JSON.parse(renderOpRow.spec_json) as OperationSpec)
-          : { segments: [], expectedTexts: [] };
-        const verdict = validateQcPatchRequest({
-          patchInput: input as unknown as Record<string, unknown>,
-          currentRunId: qc.currentRunId,
-          currentRevisionId: qc.currentRevisionId,
-          constraints: frameAuth.constraints,
-          timelineSegments: timeline.segments,
-          attemptedPatchFingerprints: qc.attemptedPatchFingerprints ?? [],
-          ...(timeline.subtitles ? { subtitlesApprovedOrManual: timeline.subtitles.approvedOrManual } : {}),
-        });
-        if (!verdict.ok) {
-          throw new AgentToolError(verdict.code, verdict.message);
-        }
-        validatedQcPatchFingerprint = verdict.patchFingerprint;
+        const assertQcPatch = (cont: ContinuationRow): string => {
+          const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
+          const qc = delegation.deliveryQc;
+          if (!qc) {
+            throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前接续缺少交付前 QC 状态，禁止局部修改。");
+          }
+          const frameAuth = resolveContinuationQcFrameAuth(this.db, cont);
+          const timeline = extractTimelineForRunRevision(this.db, qc.currentRunId, qc.currentRevisionId, scope);
+          const verdict = validateQcPatchRequest({
+            patchInput: input as unknown as Record<string, unknown>,
+            currentRunId: qc.currentRunId,
+            currentRevisionId: qc.currentRevisionId,
+            constraints: frameAuth.constraints,
+            timelineSegments: timeline.segments,
+            attemptedPatchFingerprints: qc.attemptedPatchFingerprints ?? [],
+            ...(timeline.subtitles ? { subtitlesApprovedOrManual: timeline.subtitles.approvedOrManual } : {}),
+          });
+          if (!verdict.ok) {
+            throw new AgentToolError(verdict.code, verdict.message);
+          }
+          return verdict.patchFingerprint;
+        };
+        validatedQcPatchFingerprint = assertQcPatch(activeContinuation);
+        assertEditLocksBeforeAdmit = () => {
+          const freshCont = getContinuationForRequest(this.db, context.requestId);
+          if (!freshCont || !isDeliveryQcContinuation(freshCont)) {
+            throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前接续缺少交付前 QC 状态，禁止局部修改。");
+          }
+          assertQcPatch(freshCont);
+        };
       } else {
         this.assertEditTargetVersionMatches(request, context, input);
+        assertNonQcEditCutLocks(request, input);
+        assertEditLocksBeforeAdmit = () => assertNonQcEditCutLocks(this.requireRunningRequest(context), input);
       }
       // patch 替换画面、独立源视频、配乐或图像补丁若引用 Flow 原片，统一经 patchSourceRevisionIds 走 Flow 权限门。
       const flowCheckRevisions = patchSourceRevisionIds(input);
       if (flowCheckRevisions.length > 0) {
         this.requireFlowEditAuthorization(request, flowCheckRevisions, [], activeContinuation, context);
       }
-      return patchEdit(this.db, this.blobs!, scope, input);
+      return patchEdit(this.db, this.blobs!, scope, input, patchReplacedSegmentIndices);
     })() : (() => {
       this.assertEditTargetVersionMatches(request, context, input);
+      assertNonQcEditCutLocks(request, input);
+      assertEditLocksBeforeAdmit = () => assertNonQcEditCutLocks(this.requireRunningRequest(context), input);
       return recutEdit(this.db, this.blobs, scope, input);
     })();
     const parent = input.action === "recut" || (input.action === "patch" && input.runId) ? input.runId : undefined;
+    const patchImplicitGainSegmentIndices = input.action === "patch"
+      ? this.collectPatchImplicitGainSegmentIndices(input, intent)
+      : undefined;
     const receipt = await this.renderProject(
       context,
       intent,
       parent,
+      assertEditLocksBeforeAdmit,
       undefined,
-      undefined,
-      input.action === "patch" ? { patchOnlyReplacedSegments: true } : undefined,
+      input.action === "patch"
+        ? {
+            patchOnlyReplacedSegments: true,
+            patchReplacedSegmentIndices,
+            ...(patchImplicitGainSegmentIndices ? { patchImplicitGainSegmentIndices } : {}),
+          }
+        : undefined,
     );
     if (validatedQcPatchFingerprint && activeContinuation) {
       const freshCont = getContinuationForRequest(this.db, context.requestId);
@@ -2159,6 +2264,7 @@ export class BusinessTools implements PiBusinessTools {
     context: RequestContext,
     input: ToolRenderProject,
     probes?: ReadonlyMap<string, RenderFileProbe>,
+    boundWorkId: string | null = null,
   ): void {
     const auth = this.collectTurnAuth(request, context, true);
     if (auth.factsCorrupt) {
@@ -2220,10 +2326,11 @@ export class BusinessTools implements PiBusinessTools {
       );
     }
 
-    // 本轮发送记录显式绑定了作品时，必须与本次渲染目标作品一致，防止跨作品借用他作的已认可字幕解锁。
-    const mismatchedWork = auth.consumedExplicitWorkIds.some(
-      workId => workId !== null && workId !== input.workId,
-    );
+    // 本轮发送记录或回合目标显式绑定了作品时，先于任何目标作品字幕查询阻断跨作品渲染，既不触碰异作私有数据也不跳过等待门。
+    const mismatchedWork = (boundWorkId !== null && boundWorkId !== input.workId)
+      || auth.consumedExplicitWorkIds.some(
+        workId => workId !== null && workId !== input.workId,
+      );
     if (mismatchedWork) {
       throw new AgentToolError(
         "AUTHORIZATION_REQUIRED",
@@ -2372,19 +2479,28 @@ export class BusinessTools implements PiBusinessTools {
     context: RequestContext,
     input: Extract<ToolEditVideo, { action: "patch" | "recut" }>,
   ): void {
-    const mentionedVersions = [...new Set(this.collectTurnUserTexts(request, context).flatMap(extractExplicitVersionNumbers))];
-    if (mentionedVersions.length === 0) return;
     const targetRevisionId = input.action === "patch"
       ? (input.sourceVideo?.revisionId ?? input.baseRevisionId)
       : input.baseRevisionId;
     if (!targetRevisionId) return;
     const row = this.db.prepare(`
-      SELECT r.revision_number
+      SELECT r.revision_number, a.work_id
       FROM artifact_revisions r
       JOIN artifacts a ON a.id = r.artifact_id
       WHERE r.id = ? AND a.owner_id = ? AND a.conversation_id = ?
-    `).get(targetRevisionId, context.actorId, context.conversationId) as { revision_number: number } | undefined;
-    if (row && !mentionedVersions.includes(row.revision_number)) {
+    `).get(targetRevisionId, context.actorId, context.conversationId) as { revision_number: number; work_id: string | null } | undefined;
+    if (!row) return;
+    const turnTexts = this.collectTurnUserTexts(request, context);
+    const versionEvidence = loadConversationVersionEvidenceIfNeeded(
+      this.db,
+      { ownerId: context.actorId, conversationId: context.conversationId, workId: row.work_id },
+      turnTexts,
+    );
+    const mentionedVersions = [
+      ...new Set(turnTexts.flatMap(text => extractExplicitVersionNumbers(text, versionEvidence))),
+    ];
+    if (mentionedVersions.length === 0) return;
+    if (!mentionedVersions.includes(row.revision_number)) {
       throw new AgentToolError(
         "INVALID_INPUT",
         `本轮用户明确指定版本 v${mentionedVersions.join("/v")}，当前修改目标为 v${row.revision_number}，请先核对准确版本。`,
@@ -2508,7 +2624,12 @@ export class BusinessTools implements PiBusinessTools {
     input: ToolRenderProject,
     parent?: string,
     signal?: AbortSignal,
-    options?: { patchOnlyReplacedSegments?: boolean },
+    options?: {
+      patchOnlyReplacedSegments?: boolean;
+      patchReplacedSegmentIndices?: ReadonlySet<number>;
+      patchImplicitGainSegmentIndices?: ReadonlySet<number>;
+      deferNewWorkExistenceForWorkId?: string;
+    },
   ) {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
@@ -2559,58 +2680,108 @@ export class BusinessTools implements PiBusinessTools {
       reviewInputs: input.reviewInputs,
     };
     if (!activeContinuation) {
-      this.assertBoundContinueSourceActive(request, context, renderContinueRefs);
+      this.assertLocalRenderTurnGates(request, context, input, renderContinueRefs);
     }
-    if (!activeContinuation) {
-      this.assertTurnAllowsLocalEdit(
-        request,
-        context,
-        "本轮用户明确要求只看、仅诊断或先别修改，不能受理本地渲染或生成剪辑草稿。请先汇报审片结论并等待用户明确授权。",
-        "本次本地渲染",
-      );
-      this.assertRenderWaitCleared(request, context, input);
-    }
+    // 权限优先：在探针与时间线预检之前先核实作品归属与跨会话/跨作品引用，并一次性缓存已验证媒体引用（不吞损坏 JSON）。
+    const deferNewWorkId =
+      options?.deferNewWorkExistenceForWorkId !== undefined
+      && options.deferNewWorkExistenceForWorkId === input.workId
+        ? options.deferNewWorkExistenceForWorkId
+        : null;
+    const scopeCheckOptions = deferNewWorkId ? { deferNewWorkExistenceForWorkId: deferNewWorkId } : undefined;
+    const verifiedMediaIndex = verifyRenderScopeAndMediaRefs(
+      this.db,
+      { ownerId: context.actorId, conversationId: context.conversationId },
+      input,
+      scopeCheckOptions,
+    );
     const probes = await probeRenderInputs(this.db, this.blobs, { ownerId: context.actorId, conversationId: context.conversationId }, input);
     const batch = originals.length === 1 && !parent ? originals[0] : undefined;
-    const alignText = activeContinuation ? "按原目标" : request.text;
-    const flowAligned = batch ? alignFlowOriginals(input, alignText, batch.plan, operationsFor(this.db, batch.run.id), probes) : input;
-    const refineUserText = this.resolveRefineUserText(request, context, activeContinuation);
-    // 真实渲染前选镜核验（初剪与授权续剪统一执行）：拦住淘汰错人/错衣、旧稿旧台词及未取帧/过期盲选，守住锁点、原声与无关任务正常拼剪。
-    verifyShotSelectionBeforeRender(this.db, this.blobs, context, flowAligned, {
-      ...(refineUserText !== undefined ? { userText: refineUserText } : {}),
-      ...(parent ? { parent } : {}),
-      ...(activeContinuation ? { activeContinuation } : {}),
-      ...(options?.patchOnlyReplacedSegments ? { patchOnlyReplacedSegments: true } : {}),
-    });
+    const renderInstCtx = this.resolveRenderInstructionContext(request, context, activeContinuation);
+    const alignText = this.resolveFlowOriginalAlignText(renderInstCtx, activeContinuation);
+    const flowAligned = batch && alignText !== null
+      ? alignFlowOriginals(input, alignText, batch.plan, operationsFor(this.db, batch.run.id), probes)
+      : input;
+    const refineUserText = renderInstCtx.userTexts.length ? renderInstCtx.userTexts.join("\n") : undefined;
+    const activeMediaIndex = flowAligned === input
+      ? verifiedMediaIndex
+      : verifyRenderScopeAndMediaRefs(
+          this.db,
+          { ownerId: context.actorId, conversationId: context.conversationId },
+          flowAligned,
+          scopeCheckOptions,
+        );
+    // 首次渲染、有授权续剪与 patch/QC 新替段统一走同一换音决策；纯 recut 冻结旧段不重新猜。
+    const prechecked = !parent || options?.patchOnlyReplacedSegments
+      ? resolveRenderNarrationOriginalGain(
+          this.db,
+          flowAligned,
+          probes,
+          activeMediaIndex,
+          {
+            ownerId: context.actorId,
+            conversationId: context.conversationId,
+            requestId: context.requestId,
+            audioDecision: renderInstCtx.audioDecision,
+            ...(options?.patchOnlyReplacedSegments
+              ? { patchTargetSegmentIndices: options.patchImplicitGainSegmentIndices ?? new Set<number>() }
+              : {}),
+          },
+        )
+      : flowAligned;
     let allowedContinuationSubRevs: Set<string> | undefined;
     if (activeContinuation) {
       const delegation = JSON.parse(activeContinuation.delegation_json) as ContinuationDelegationPayload;
       allowedContinuationSubRevs = new Set(delegation.allowedRevisionIds ?? []);
     }
-    const project = await refineMixedConcatForRender(
-      this.db,
-      this.blobs,
-      { ownerId: context.actorId, conversationId: context.conversationId },
-      flowAligned,
-      probes,
-      {
-        ...(refineUserText !== undefined ? { requestText: refineUserText } : {}),
-        ...(parent ? { parent } : {}),
-        alreadyPlannedKeys: this.plannedMixedCutKeys,
-        ...(allowedContinuationSubRevs ? { allowedSubtitleRevisionIds: allowedContinuationSubRevs } : {}),
-        ...(signal ? { signal } : {}),
-      },
-    );
-    if (project !== flowAligned) {
-      // 优化器若调整了片段或 B-roll 槽位，落单前复核最终项目，确保最终素材绝不能绕开选镜限制。
-      verifyShotSelectionBeforeRender(this.db, this.blobs, context, project, {
-        ...(refineUserText !== undefined ? { userText: refineUserText } : {}),
-        ...(parent ? { parent } : {}),
-        ...(activeContinuation ? { activeContinuation } : {}),
-        ...(options?.patchOnlyReplacedSegments ? { patchOnlyReplacedSegments: true } : {}),
-      });
+    // 带 patchReplacedSegmentIndices 的独立局改走与 parent 一致的快路径，直接使用 prechecked，避免 refine 合并改写段序导致已替换段索引错位。
+    const project =
+      !parent && options?.patchReplacedSegmentIndices
+        ? prechecked
+        : await refineMixedConcatForRender(
+            this.db,
+            this.blobs,
+            { ownerId: context.actorId, conversationId: context.conversationId },
+            prechecked,
+            probes,
+            {
+              ...(refineUserText !== undefined ? { requestText: refineUserText } : {}),
+              cutConstraints: renderInstCtx.cutConstraints,
+              ...(parent ? { parent } : {}),
+              mediaIndex: activeMediaIndex,
+              alreadyPlannedKeys: this.plannedMixedCutKeys,
+              ...(allowedContinuationSubRevs ? { allowedSubtitleRevisionIds: allowedContinuationSubRevs } : {}),
+              ...(signal ? { signal } : {}),
+            },
+          );
+    // 选镜核验统一在 refine 之后对最终交付 project 无条件执行，避免误拦会被吸收/改写的毛坯段，同时不放宽真实入片窗内实发帧及淘汰/锁点校验。
+    verifyShotSelectionBeforeRender(this.db, this.blobs, context, project, {
+      ...(refineUserText !== undefined ? { userText: refineUserText } : {}),
+      cutConstraints: renderInstCtx.cutConstraints,
+      ...(parent ? { parent } : {}),
+      ...(activeContinuation ? { activeContinuation } : {}),
+      ...this.resolveSelectionScope(context, Boolean(activeContinuation), project.workId),
+      ...(options?.patchOnlyReplacedSegments ? { patchOnlyReplacedSegments: true } : {}),
+      ...(options?.patchReplacedSegmentIndices ? { patchReplacedSegmentIndices: options.patchReplacedSegmentIndices } : {}),
+    });
+    // 整片委托同步字幕防漏预检（仅在 refine 后最终交付只做 dataCards 却无字幕轨时按事实给 Pi 一次精准指引，复用单次聚合事实）。
+    if (!parent) {
+      assertDelegatedSubtitleNotOmittedForDataCards(
+        this.db,
+        project,
+        probes,
+        activeMediaIndex,
+        {
+          ownerId: context.actorId,
+          conversationId: context.conversationId,
+          delegatedFullFilm: renderInstCtx.delegatedFullFilm,
+          requiresSubtitles: renderInstCtx.requiresSubtitles,
+          userTexts: renderInstCtx.userTexts,
+          ...(allowedContinuationSubRevs ? { allowedSubtitleRevisionIds: allowedContinuationSubRevs } : {}),
+        },
+      );
     }
-    return { project, probes, activeContinuation, renderContinueRefs, buildContinuationCheck };
+    return { project, probes, activeContinuation, renderContinueRefs, buildContinuationCheck, deferredNewWorkId: deferNewWorkId };
   }
 
   /**
@@ -2623,22 +2794,28 @@ export class BusinessTools implements PiBusinessTools {
     beforeAdmit?: () => void,
   ): LocalCreationReceipt {
     if (!this.production) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "免费本地渲染通道未装配。");
-    const { project, probes, activeContinuation, renderContinueRefs, buildContinuationCheck } = prepared;
+    const { project, probes, activeContinuation, renderContinueRefs, buildContinuationCheck, deferredNewWorkId } = prepared;
     const current = this.requireRunningRequest(context);
     if (current.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能再受理本地渲染。");
+    if (deferredNewWorkId !== null) {
+      if (project.workId !== deferredNewWorkId) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "延后建库的目标作品标识与渲染工程不一致。");
+      }
+      requireWork(this.db, context.actorId, context.conversationId, project.workId);
+    }
     if (activeContinuation) {
       // 最终优化后的 project 须再次核验精确允许清单与冻结边界，杜绝任何未冻结修订/字幕越权混入。
       assertContinuationToolAllowed(this.db, context.requestId, "render_project", buildContinuationCheck(project));
     } else {
-      // 探测期间可能发生字幕改版、新增待审字幕、绑定的继续来源变化或新补充指令，落单前再核实一次防止竞态绕过。
-      this.assertBoundContinueSourceActive(current, context, renderContinueRefs);
-      this.assertTurnAllowsLocalEdit(
-        current,
-        context,
-        "本轮用户明确要求只看、仅诊断或先别修改，不能受理本地渲染或生成剪辑草稿。请先汇报审片结论并等待用户明确授权。",
-        "本次本地渲染",
-      );
-      this.assertRenderWaitCleared(current, context, project, probes);
+      // 探测期间可能发生字幕改版、新增待审字幕、绑定的继续来源变化或新补充指令，落单前按与准备期一致的顺序再核实一次防止竞态绕过。
+      this.assertLocalRenderTurnGates(current, context, project, renderContinueRefs, probes);
+    }
+    if (!parent) {
+      // 落库前最终复核显式源入出点（覆盖 plannedMixedCutKeys 去重命中、探测期间新到未消费插话收窄及两步叠层真正源步校验）。
+      const admitInstCtx = this.resolveRenderInstructionContext(current, context, activeContinuation);
+      for (const op of project.operations) {
+        validateExplicitCutConstraintsForRenderOp(admitInstCtx.cutConstraints, op, project.operations);
+      }
     }
     beforeAdmit?.();
     const receipt = this.production.admitLocalRenderInTransaction(
@@ -2661,7 +2838,7 @@ export class BusinessTools implements PiBusinessTools {
     parent?: string,
     beforeAdmit?: () => void,
     signal?: AbortSignal,
-    options?: { patchOnlyReplacedSegments?: boolean },
+    options?: { patchOnlyReplacedSegments?: boolean; patchReplacedSegmentIndices?: ReadonlySet<number>; patchImplicitGainSegmentIndices?: ReadonlySet<number> },
   ): Promise<LocalCreationReceipt> {
     const prepared = await this.prepareLocalRender(context, input, parent, signal, options);
     const receipt = this.db.transaction(() =>
@@ -2723,7 +2900,8 @@ export class BusinessTools implements PiBusinessTools {
       );
       this.assertBoundContinueSourceActive(request, context, revisions.length ? { revisions } : undefined);
     }
-    const userText = this.resolveRefineUserText(request, context, activeContinuation) ?? "";
+    const renderInstCtx = this.resolveRenderInstructionContext(request, context, activeContinuation);
+    const userText = renderInstCtx.userTexts.join("\n");
     const flowAuthorizedIds = new Set<string>();
     const explicitFlowAllowed = Boolean(activeContinuation)
       || (userText ? hasExplicitFlowEditInstruction(userText) : false);
@@ -2733,6 +2911,32 @@ export class BusinessTools implements PiBusinessTools {
         else if (ref.kind === "blob") flowAuthorizedIds.add(ref.blobId);
       }
     }
+    return runInspectShotCandidates(
+      this.db,
+      this.blobs,
+      this.clock(),
+      context,
+      input,
+      {
+        userText,
+        cutConstraints: renderInstCtx.cutConstraints,
+        ...(activeContinuation ? { activeContinuation } : {}),
+        ...this.resolveSelectionScope(context, Boolean(activeContinuation), input.workId),
+        flowAuthorizedIds,
+        transcribe: this.transcribe,
+        deliveredFrameKeys: this.getTurnDeliveredFrames(context),
+        ...(sessionContext?.sessionId !== undefined ? { sessionId: sessionContext.sessionId } : {}),
+        ...(sessionContext?.liveContextVisualKeys ? { liveContextVisualKeys: sessionContext.liveContextVisualKeys } : {}),
+        ...(signal ? { signal } : {}),
+      },
+    );
+  }
+
+  private resolveSelectionScope(
+    context: RequestContext,
+    inContinuation: boolean,
+    workId: string,
+  ) {
     const msg = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
     let boundTargetArtifactId: string | null = context.target?.artifactId ?? null;
     if (!boundTargetArtifactId && msg?.target_json) {
@@ -2747,7 +2951,7 @@ export class BusinessTools implements PiBusinessTools {
     }
     const attachedPickerRevisionIds = new Set<string>();
     let attachedPickerMessageText: string | undefined;
-    if (!activeContinuation && msg?.library_selections_json && msg.references_json) {
+    if (!inContinuation && msg?.library_selections_json && msg.references_json) {
       let parsed: unknown;
       try {
         parsed = JSON.parse(msg.references_json);
@@ -2773,7 +2977,7 @@ export class BusinessTools implements PiBusinessTools {
               AND a.owner_id = ? AND a.conversation_id = ?
               AND (a.work_id IS NULL OR a.work_id = ?)
             LIMIT 1
-          `).get(ref.revisionId, ref.artifactId, context.actorId, context.conversationId, input.workId);
+          `).get(ref.revisionId, ref.artifactId, context.actorId, context.conversationId, workId);
           if (verified) attachedPickerRevisionIds.add(ref.revisionId);
         }
         if (attachedPickerRevisionIds.size > 0) {
@@ -2781,27 +2985,13 @@ export class BusinessTools implements PiBusinessTools {
         }
       }
     }
-    return runInspectShotCandidates(
-      this.db,
-      this.blobs,
-      this.clock(),
-      context,
-      input,
-      {
-        userText,
-        ...(activeContinuation ? { activeContinuation } : {}),
-        boundTargetArtifactId,
-        candidateAuth: (artifactId, revisionId) => this.resolveTurnCandidateReviewAuth(context, artifactId, revisionId),
-        attachedPickerRevisionIds,
-        ...(attachedPickerMessageText !== undefined ? { attachedPickerMessageText } : {}),
-        flowAuthorizedIds,
-        transcribe: this.transcribe,
-        deliveredFrameKeys: this.getTurnDeliveredFrames(context),
-        ...(sessionContext?.sessionId !== undefined ? { sessionId: sessionContext.sessionId } : {}),
-        ...(sessionContext?.liveContextVisualKeys ? { liveContextVisualKeys: sessionContext.liveContextVisualKeys } : {}),
-        ...(signal ? { signal } : {}),
-      },
-    );
+    return {
+      boundTargetArtifactId,
+      candidateAuth: (artifactId: string, revisionId: string) =>
+        this.resolveTurnCandidateReviewAuth(context, artifactId, revisionId),
+      attachedPickerRevisionIds,
+      ...(attachedPickerMessageText !== undefined ? { attachedPickerMessageText } : {}),
+    };
   }
 
   /** 读取当前受理消息原文用于识别用户显式重看意图（只读不改授权）。 */
@@ -2905,6 +3095,60 @@ export class BusinessTools implements PiBusinessTools {
     });
   }
 
+  async presentDeliveryQcCandidateMedia(
+    context: RequestContext,
+    input: ToolReadArtifact,
+    signal?: AbortSignal,
+    dedup?: { sessionId?: string | null; liveContextVisualKeys?: ReadonlySet<string>; forceVisualRefresh?: boolean },
+  ): Promise<{
+    artifactId: string;
+    revisionId: string;
+    blocks: ToolContentBlock[];
+    receiptId: string;
+    emittedVisualEvidence: ToolVisualEvidenceTag[];
+    forceRefreshApplied: boolean;
+  } | null> {
+    if (!this.blobs) return null;
+    const candidate = resolveAuthorizedQcCandidateVideo({
+      db: this.db,
+      requestId: context.requestId,
+      artifactId: input.artifactId,
+      revisionId: input.revisionId,
+      ...(input.frameTimesMs ? { frameTimesMs: input.frameTimesMs } : {}),
+    });
+    if (!candidate) return null;
+    if (
+      candidate.continuation.owner_id !== context.actorId
+      || candidate.continuation.conversation_id !== context.conversationId
+    ) {
+      return null;
+    }
+    const visualAuth = resolveContinuationVisualAuth(this.db, context, candidate.continuation);
+    if (!visualAuth.visualAuthorized || visualAuth.restricted || visualAuth.ambiguousTime) {
+      return null;
+    }
+    const presented = await presentLowResContinuationMedia(
+      this.db,
+      this.blobs,
+      this.clock(),
+      context,
+      candidate.continuation,
+      candidate.revision,
+      candidate.frameTimesMs,
+      signal,
+      dedup,
+    );
+    if (!presented) return null;
+    return {
+      artifactId: candidate.revision.artifactId,
+      revisionId: candidate.revision.revisionId,
+      blocks: presented.blocks,
+      receiptId: presented.receipt.receiptId,
+      emittedVisualEvidence: presented.emittedVisualEvidence,
+      forceRefreshApplied: presented.forceRefreshApplied,
+    };
+  }
+
   async presentContinuationArtifactMedia(
     context: RequestContext,
     revision: ArtifactRevision,
@@ -2949,85 +3193,248 @@ export class BusinessTools implements PiBusinessTools {
   }
 
   /**
-   * 仅提取本回合已核实的真实用户原话供混剪优化判定（绝不把自动续剪的系统唤醒文本或“按原目标”当成用户原话重算授权）：
-   * - activeContinuation 阶段只读已核实归属（同 owner、同会话、role='user'）的源用户消息；缺失时返回 undefined（保守关闭自动重定时）；
-   * - 普通回合汇总本回合全部已消费真实用户消息（含同轮补充插话），确保负向约束（保留切点/不要自动/不要字幕）与精确切点始终生效。
+   * 仅针对 edit_video(patch) 精准识别本次替换产生且未显式指定增益的新替段索引（冻结旧段绝不纳入）：
+   * - 显式传入整片 originalGain 或无 preserveOriginalAudio=false 的替换项时返回空集合；
+   * - 仅纳入 preserveOriginalAudio=false 且省略 replacementGain、且未被 segmentGains 覆盖的新替段。
    */
-  private resolveRefineUserText(
+  private collectPatchImplicitGainSegmentIndices(
+    input: Extract<ToolEditVideo, { action: "patch" }>,
+    intent: ToolRenderProject,
+  ): ReadonlySet<number> {
+    const out = new Set<number>();
+    if (input.originalGain !== undefined || !input.pictureReplacements?.length) return out;
+    const implicitReps = input.pictureReplacements.filter(
+      rep => rep.preserveOriginalAudio === false && rep.replacementGain === undefined,
+    );
+    if (implicitReps.length === 0) return out;
+
+    const op = intent.operations[0];
+    if (!op || op.parameters.assembly !== "mixed_concat") return out;
+
+    let origBounds: Array<{ startMs: number; endMs: number; segmentId: string }> | null = null;
+    const loadOrigBounds = () => {
+      if (origBounds !== null) return origBounds;
+      origBounds = [];
+      if (!input.runId) return origBounds;
+      const ops = operationsFor(this.db, input.runId);
+      const renderOp = ops.find(o => {
+        const spec = JSON.parse(o.spec_json) as OperationSpec;
+        return spec.kind === "render" && spec.parameters.assembly === "mixed_concat";
+      });
+      if (!renderOp) return origBounds;
+      const spec = JSON.parse(renderOp.spec_json) as Extract<OperationSpec, { kind: "render" }>;
+      if (spec.parameters.assembly !== "mixed_concat") return origBounds;
+      let cursor = 0;
+      for (let i = 0; i < spec.parameters.segments.length; i++) {
+        const dur = spec.parameters.segments[i]!.durationMs;
+        origBounds.push({ startMs: cursor, endMs: cursor + dur, segmentId: spec.parameters.segmentIds[i] ?? "" });
+        cursor += dur;
+      }
+      return origBounds;
+    };
+
+    const resolveRange = (item: {
+      startMs?: number | undefined;
+      endMs?: number | undefined;
+      shotIndex?: number | undefined;
+      segmentId?: string | undefined;
+    }) => {
+      if (item.startMs !== undefined && item.endMs !== undefined) {
+        return { startMs: item.startMs, endMs: item.endMs };
+      }
+      const bounds = loadOrigBounds();
+      if (item.shotIndex !== undefined) {
+        const b = bounds[item.shotIndex - 1];
+        return b ? { startMs: b.startMs, endMs: b.endMs } : null;
+      }
+      if (item.segmentId !== undefined) {
+        const b = bounds.find(entry => entry.segmentId === item.segmentId);
+        return b ? { startMs: b.startMs, endMs: b.endMs } : null;
+      }
+      return null;
+    };
+
+    const targetRanges = implicitReps
+      .map(resolveRange)
+      .filter((r): r is { startMs: number; endMs: number } => r !== null);
+    if (targetRanges.length === 0) return out;
+
+    const explicitGainRanges = (input.segmentGains ?? [])
+      .map(resolveRange)
+      .filter((r): r is { startMs: number; endMs: number } => r !== null);
+
+    let cursor = 0;
+    for (let i = 0; i < op.parameters.segments.length; i++) {
+      const seg = op.parameters.segments[i]!;
+      const segStart = cursor;
+      const segEnd = cursor + seg.durationMs;
+      cursor = segEnd;
+      if (seg.kind !== "video") continue;
+      const coveredByImplicitRep = targetRanges.some(r => segStart >= r.startMs && segEnd <= r.endMs);
+      if (!coveredByImplicitRep) continue;
+      const coveredByExplicitGain = explicitGainRanges.some(r => segStart >= r.startMs && segEnd <= r.endMs);
+      if (!coveredByExplicitGain) out.add(i);
+    }
+    return out;
+  }
+
+  /**
+   * 一次性聚合本回合（或有授权续剪源用户消息）的已冻结渲染指令事实与真实用户正文：
+   * - 供换音预检、选镜/混剪优化与字幕防漏预检共用，聚合只做一次，绝不重解历史原文扩大旧授权。
+   */
+  private resolveRenderInstructionContext(
     request: RequestRow,
     context: RequestContext,
     activeContinuation?: ContinuationRow | null,
-  ): string | undefined {
+  ): AggregatedTurnRenderInstructionFacts & { userTexts: string[]; newerUserTexts: string[] } {
     if (activeContinuation) {
+      if (
+        activeContinuation.owner_id !== context.actorId
+        || activeContinuation.conversation_id !== context.conversationId
+      ) {
+        return { ...aggregateTurnRenderInstructionFacts([], []), userTexts: [], newerUserTexts: [] };
+      }
       const source = getMessageRow(this.db, activeContinuation.owner_id, activeContinuation.source_message_id);
       if (
         !source
         || source.owner_id !== context.actorId
         || source.conversation_id !== context.conversationId
         || source.role !== "user"
+        || source.state === "queued"
       ) {
-        return undefined;
+        return { ...aggregateTurnRenderInstructionFacts([], []), userTexts: [], newerUserTexts: [] };
       }
-      return source.text;
+      const cutResolution = resolveContinuationCutConstraintTexts(this.db, activeContinuation);
+      if (cutResolution.status === "corrupt") {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "同轮源请求或作品归属记录冲突或损坏，无法核实续剪切点边界。");
+      }
+      if (cutResolution.status !== "ok") {
+        return { ...aggregateTurnRenderInstructionFacts([], []), userTexts: [], newerUserTexts: [] };
+      }
+      const baseFacts = aggregateTurnRenderInstructionFacts([source], []);
+      return {
+        ...baseFacts,
+        // 同轮前序仅向续剪传递切点/禁自动调窗限制，绝不把前序正文混入授权事实或 userTexts。
+        cutConstraints: aggregateExplicitCutConstraints(cutResolution.texts),
+        userTexts: [source.text],
+        newerUserTexts: [],
+      };
     }
-    const texts = this.collectTurnUserTexts(request, context).filter(t => t.trim().length > 0);
-    return texts.length ? texts.join("\n") : undefined;
+
+    const collected = collectRequestTurnUserMessages(
+      this.db,
+      { ownerId: request.owner_id, conversationId: request.conversation_id },
+      request,
+      context.actionSourceMessageId,
+      { allowMissingInitialRow: true },
+    );
+    if (!collected.ok) {
+      const narrowed = aggregateTurnRenderInstructionFacts([], collected.newerUnconsumed);
+      return {
+        ...narrowed,
+        factsCorrupt: true,
+        audioDecision: { ...narrowed.audioDecision, explicitFullReplace: false, factsCorrupt: true },
+        delegatedFullFilm: false,
+        requiresSubtitles: false,
+        userTexts: [],
+        newerUserTexts: collected.newerUnconsumed.map(row => row.text).filter(t => t.trim().length > 0),
+      };
+    }
+
+    const consumedRows: Array<{ text: string; instruction_facts_json: string | null }> = collected.missingInitialRow
+      ? [{ text: request.text, instruction_facts_json: null }, ...collected.consumed]
+      : collected.consumed;
+
+    return {
+      ...aggregateTurnRenderInstructionFacts(consumedRows, collected.newerUnconsumed),
+      userTexts: consumedRows.map(row => row.text).filter(t => t.trim().length > 0),
+      newerUserTexts: collected.newerUnconsumed.map(row => row.text).filter(t => t.trim().length > 0),
+    };
+  }
+
+  /**
+   * 仅对合法整批按原目标 Flow 合并开放 1 帧封装余量对齐；显式锁点、禁止自动调窗、事实损坏或指定分镜时长时严禁覆盖。
+   */
+  private resolveFlowOriginalAlignText(
+    renderInstCtx: ReturnType<BusinessTools["resolveRenderInstructionContext"]>,
+    activeContinuation?: ContinuationRow | null,
+  ): string | null {
+    if (renderInstCtx.factsCorrupt) return null;
+    if (renderInstCtx.cutConstraints.hasExplicitCutPoints || renderInstCtx.cutConstraints.forbidsAutoWindow) {
+      return null;
+    }
+    const hasPerShotOrStrictSpec = (text: string) =>
+      /严格|精确|起止|区间|剪点|切点|第\s*(?:\d+|[一二三四五六七八九十]+)\s*[镜段条]/u.test(text);
+    const sanitizedConsumed = renderInstCtx.userTexts
+      .map(sanitizeInstructionForCutConstraints)
+      .filter(Boolean)
+      .join("\n");
+    if (activeContinuation) {
+      if (!renderInstCtx.delegatedFullFilm || !sanitizedConsumed) return null;
+      if (hasPerShotOrStrictSpec(sanitizedConsumed)) return null;
+      return "按原目标";
+    }
+    if (!sanitizedConsumed) return null;
+    if (renderInstCtx.newerUserTexts.some(t => hasPerShotOrStrictSpec(sanitizeInstructionForCutConstraints(t)))) {
+      return null;
+    }
+    return sanitizedConsumed;
+  }
+
+  /** 复用 turn-work-scope 统一解析本回合权威绑定作品（损坏、跨作冲突或异作均 fail-closed，绝不读取目标参数指向的异作私有数据）。 */
+  private resolveBoundTargetWorkId(context: RequestContext, actionLabel = "混剪规划"): string | null {
+    const bound = resolveAuthoritativeTurnBoundWork(
+      this.db,
+      { ownerId: context.actorId, conversationId: context.conversationId },
+      {
+        requestId: context.requestId,
+        ...(context.actionSourceMessageId ? { actionSourceMessageId: context.actionSourceMessageId } : {}),
+        target: context.target,
+        activatedWorkId: (context as { activatedWorkId?: string }).activatedWorkId ?? null,
+      },
+    );
+    if (bound.status === "corrupt_or_conflict") {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", `当前回合的目标或作品范围记录损坏或存在跨作品冲突，无法核实${actionLabel}边界。`);
+    }
+    return bound.status === "bound" ? bound.workId : null;
   }
 
   /** 按与 assertMediaTargetScope 一致的失败关闭语义，核实当前回合绑定目标未指向其他作品。 */
-  private assertPlanWorkTargetScope(context: RequestContext, workId: string): void {
-    const parseStoredObject = <T,>(raw: string | null | undefined): T | null => {
-      if (raw === null || raw === undefined || raw === "") return null;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前回合的目标或作品范围记录损坏，无法核实混剪规划边界。");
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前回合的目标或作品范围记录格式无效，无法核实混剪规划边界。");
-      }
-      return parsed as T;
-    };
-    const msg = getMessageRow(this.db, context.actorId, context.actionSourceMessageId);
-    const req = getRequestRow(this.db, context.actorId, context.requestId);
-    const msgTarget = parseStoredObject<Target>(msg?.target_json);
-    const reqTarget = req && (!msg || msg.id === req.message_id) ? parseStoredObject<Target>(req.target_json) : null;
-    const boundTarget = msgTarget ?? context.target ?? reqTarget;
-    const feedbackWorkId = parseStoredObject<{ workId?: string | null }>(msg?.feedback_json)?.workId ?? null;
-    const reviewContextWorkId = parseStoredObject<{ workId?: string | null }>(msg?.review_context_json)?.workId ?? null;
-    const reviewConfWorkId = parseStoredObject<{ workId?: string | null }>(msg?.review_confirmation_json)?.workId ?? null;
-    const activeWorkId = (context as { activatedWorkId?: string }).activatedWorkId ?? null;
-
-    let targetArtifactWorkId: string | null = null;
-    if (boundTarget?.artifactId) {
-      const row = this.db.prepare(
-        `SELECT a.work_id, r.run_id
-         FROM artifacts a
-         LEFT JOIN artifact_revisions r ON r.id = COALESCE(?, a.head_revision_id)
-         WHERE a.id = ? AND a.owner_id = ? AND a.conversation_id = ?`,
-      ).get(boundTarget.revisionId ?? null, boundTarget.artifactId, context.actorId, context.conversationId) as {
-        work_id: string | null;
-        run_id: string | null;
-      } | undefined;
-      targetArtifactWorkId = row?.work_id ?? null;
-      if (targetArtifactWorkId === null && row?.run_id) {
-        const runRow = this.db.prepare("SELECT work_id FROM production_runs WHERE id = ? AND owner_id = ?")
-          .get(row.run_id, context.actorId) as { work_id: string | null } | undefined;
-        targetArtifactWorkId = runRow?.work_id ?? null;
-      }
-    }
-
-    const boundWorkId = boundTarget?.workId
-      ?? targetArtifactWorkId
-      ?? feedbackWorkId
-      ?? reviewContextWorkId
-      ?? reviewConfWorkId
-      ?? activeWorkId
-      ?? null;
+  private assertPlanWorkTargetScope(context: RequestContext, workId: string, actionLabel = "混剪规划"): void {
+    const boundWorkId = this.resolveBoundTargetWorkId(context, actionLabel);
     if (boundWorkId && boundWorkId !== workId) {
-      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前回合已绑定其他作品，不能跨作品执行混剪规划。");
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", `当前回合已绑定其他作品，不能跨作品执行${actionLabel}。`);
     }
+  }
+
+  /**
+   * 非续剪本地渲染的统一回合门禁（准备期与入库事务共用，避免漂移）：
+   * 先解析当前回合绑定作品 -> 再核只看/停手与等待确认门（含等字幕确认跨作品前置拦截，零异作私有查询）->
+   * 最后拦截普通错作品绑定与失效继续来源。
+   */
+  private assertLocalRenderTurnGates(
+    request: RequestRow,
+    context: RequestContext,
+    project: ToolRenderProject,
+    renderContinueRefs: {
+      revisions: Array<{ artifactId: string; revisionId: string }>;
+      sources: ContentSourceInput[];
+      reviewInputs: ToolRenderProject["reviewInputs"];
+    },
+    probes?: ReadonlyMap<string, RenderFileProbe>,
+  ): void {
+    const boundWorkId = this.resolveBoundTargetWorkId(context, "本地渲染");
+    this.assertTurnAllowsLocalEdit(
+      request,
+      context,
+      "本轮用户明确要求只看、仅诊断或先别修改，不能受理本地渲染或生成剪辑草稿。请先汇报审片结论并等待用户明确授权。",
+      "本次本地渲染",
+    );
+    this.assertRenderWaitCleared(request, context, project, probes, boundWorkId);
+    if (boundWorkId && boundWorkId !== project.workId) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前回合已绑定其他作品，不能跨作品执行本地渲染。");
+    }
+    this.assertBoundContinueSourceActive(request, context, renderContinueRefs);
   }
 
   private rememberPlannedMixedCut(scope: { ownerId: string; conversationId: string }, workId: string, result: PlanMixedCutResult): void {
@@ -3078,48 +3485,50 @@ export class BusinessTools implements PiBusinessTools {
 
     const scope = { ownerId: context.actorId, conversationId: context.conversationId };
     const { shotSelections, ...plannerInput } = input;
-    const effectiveUserText = this.resolveRefineUserText(request, context, activeContinuation);
-    let shotSelectionAudit = auditMixedCutSelection(
-      this.db,
-      this.blobs,
-      context,
-      plannerInput,
-      {
-        ...(effectiveUserText !== undefined ? { userText: effectiveUserText } : {}),
-        ...(shotSelections?.length ? { shotSelections } : {}),
-        ...(activeContinuation ? { activeContinuation } : {}),
-      },
-    );
+    const renderInstCtx = this.resolveRenderInstructionContext(request, context, activeContinuation);
+    const effectiveUserText = renderInstCtx.userTexts.length ? renderInstCtx.userTexts.join("\n") : undefined;
+    const auditOptions = {
+      ...(effectiveUserText !== undefined ? { userText: effectiveUserText } : {}),
+      cutConstraints: renderInstCtx.cutConstraints,
+      ...(activeContinuation ? { activeContinuation } : {}),
+      ...this.resolveSelectionScope(context, Boolean(activeContinuation), plannerInput.workId),
+    };
+    if (shotSelections?.length) {
+      // 显式 shotSelections 引用绑定的是原始输入段，先校验防伪；最终核验结果仍以规划后的推荐时间线为准。
+      auditMixedCutSelection(
+        this.db,
+        this.blobs,
+        context,
+        plannerInput,
+        {
+          ...auditOptions,
+          shotSelections,
+        },
+      );
+    }
     const result = await planMixedCut(
       this.db,
       this.blobs,
       scope,
       plannerInput,
-      { requestText: activeContinuation ? "按原目标" : request.text, ...(signal ? { signal } : {}) },
+      {
+        ...(effectiveUserText !== undefined ? { requestText: effectiveUserText } : {}),
+        cutConstraints: renderInstCtx.cutConstraints,
+        ...(signal ? { signal } : {}),
+      },
     );
-    if (plannerInput.cutawayInputs?.length) {
-      // 若本次规划接入了 B-roll/cutawayInputs，必须对最终推荐时间线复核，杜绝淘汰或未核验 B-roll 绕开选镜审计。
-      const postAudit = auditMixedCutSelection(
-        this.db,
-        this.blobs,
-        context,
-        {
-          workId: plannerInput.workId,
-          inputs: result.recommendedInputs,
-          segments: result.recommendedParameters.segments,
-        },
-        {
-          ...(effectiveUserText !== undefined ? { userText: effectiveUserText } : {}),
-          ...(activeContinuation ? { activeContinuation } : {}),
-        },
-      );
-      if (
-        postAudit.blockingIssues.length > shotSelectionAudit.blockingIssues.length
-        || (postAudit.status === "blocked" && shotSelectionAudit.status !== "blocked")
-      ) {
-        shotSelectionAudit = postAudit;
-      }
-    }
+    // 规划可能移窗或插画，统一按最终推荐 inputs/segments 核验实际画面源窗。
+    const shotSelectionAudit = auditMixedCutSelection(
+      this.db,
+      this.blobs,
+      context,
+      {
+        workId: plannerInput.workId,
+        inputs: result.recommendedInputs,
+        segments: result.recommendedParameters.segments,
+      },
+      auditOptions,
+    );
 
     const live = this.requireRunningRequest(context);
     if (live.delivery_closed) {
@@ -3241,6 +3650,18 @@ export class BusinessTools implements PiBusinessTools {
     const check = () => {
       const running = this.requireRunningRequest(context);
       if (running.delivery_closed) throw new AgentError("DELIVERY_CLOSED", "这次请求已完成交付。");
+      if (!cont) {
+        this.assertPlanWorkTargetScope(context, input.workId, "生成字幕");
+        const sourceScope = verifyArtifactTargetWorkId(
+          this.db,
+          { ownerId: context.actorId, conversationId: context.conversationId },
+          input.source.artifactId,
+          input.source.revisionId,
+        );
+        if (sourceScope.status === "bound" && sourceScope.workId !== input.workId) {
+          throw new AgentToolError("TARGET_SCOPE_MISMATCH", "这条音视频属于其他作品，不能跨作品生成字幕。");
+        }
+      }
       this.assertBoundContinueSourceActive(running, context, { revisions: [input.source] });
       if (!cont) {
         // 普通本地字幕草稿在事实损坏/旧记录时仍按原流程创建（快捷收尾、渲染、外发、付费与续剪由各自门禁保守拦截），
@@ -3255,7 +3676,12 @@ export class BusinessTools implements PiBusinessTools {
     const commandId = cont
       ? continuationSubtitleCommandId(cont.id, cont.run_id!, input.source)
       : digestOf([context.requestId, context.toolCallId]);
-    const subtitleRequest = { id: context.requestId, check, ...(subtitleReference ? { subtitleReference } : {}) };
+    const subtitleRequest = {
+      id: context.requestId,
+      check,
+      ...(!cont && context.actionSourceMessageId ? { actionSourceMessageId: context.actionSourceMessageId } : {}),
+      ...(subtitleReference ? { subtitleReference } : {}),
+    };
     return createSubtitle(this.db, this.blobs, this.clock, context.actorId, work.id, {
       commandId, expectedRevision: work.revision,
       source: input.source, stylePreset: input.stylePreset ?? "clean_bottom",
@@ -3804,8 +4230,11 @@ export class BusinessTools implements PiBusinessTools {
       fps: selectRenderFps(firstFrameRate),
     });
 
-    // 全部异步探测与 renderProject 受理前检查在事务外完成，绝不跨 await 持事务，也不提前落库作品或占位回执。
-    const prepared = await this.prepareLocalRender(context, project, undefined, signal);
+    // 全部异步探测与 renderProject 受理前检查在事务外完成，绝不跨 await 持事务，也不提前落库作品或占位回执；
+    // 仅对本方法内部已验证计划的新建 workId 延后作品存在性检查到后续 IMMEDIATE 事务内复验。
+    const prepared = await this.prepareLocalRender(context, project, undefined, signal, {
+      deferNewWorkExistenceForWorkId: workId,
+    });
 
     const outcome = this.db.transaction(() => {
       const replayed = readCommittedReplay();
@@ -4222,6 +4651,16 @@ export interface ActiveRequestContext {
   orderedCutPlanSourceTags?: ReadonlyMap<string, { tag: string; artifactId: string; revisionId: string; digest: string }>;
   /** 本回合经 read_artifact 真实返回关键帧的来源记录，供 save_ordered_cut_plan 校验防猜单。 */
   orderedCutInspectedSources?: Map<string, InspectedOrderedCutSource>;
+  /**
+   * 仅对本轮自己已受理且仍未完成的本地渲染，在重复未变 read_run 时提供有界事件短等：
+   * 复用既有 EventHub 广播、暂停/steer/stop/lease 变动唤醒，绝不引入新轮询器。
+   */
+  waitForLocalRenderRunChange?: (options: {
+    runId: string;
+    hasChanged: () => boolean;
+    signal?: AbortSignal;
+    maxWaitMs?: number;
+  }) => Promise<{ wokeBy: "changed" | "steer" | "stopped" | "lease_lost" | "timeout" | "ineligible"; waitedMs: number }>;
   nativeRecovery?: boolean;
 }
 
@@ -4308,8 +4747,27 @@ export function buildAgentTools(
       const input = args as ToolReadArtifact;
       const isContinuation = Boolean(holder.current?.continuation);
       const isDeliveryQc = isDeliveryQcContinuation(holder.current?.continuation);
-      // 交付前 QC 阶段：严格走 qc/frame-inspection.ts 单一入口（仅当前确切成片修订/允许清单内参考图，按实际图片回执登记 inspectedTimesMs），绝不走普通续剪放宽。
+      // 交付前 QC 阶段：先严格筛选获双授权且显式给源时刻的备选原片视频（复用低清去重收据路径，不登记成片 inspectedTimesMs）；
+      // 其余仍严格走 qc/frame-inspection.ts 单一入口（仅当前确切成片修订/允许清单内参考图，禁外发非当前成片仍拒绝），绝不走普通续剪放宽。
       if (isDeliveryQc && media && tools instanceof BusinessTools) {
+        const qcLivePi = resolveLivePiSessionVisuals(extCtx);
+        const qcCandidate = await tools.presentDeliveryQcCandidateMedia(context, input, signal, {
+          sessionId: qcLivePi.sessionId,
+          ...(qcLivePi.liveContextVisualKeys ? { liveContextVisualKeys: qcLivePi.liveContextVisualKeys } : {}),
+        });
+        if (qcCandidate) {
+          return {
+            content: qcCandidate.blocks,
+            details: {
+              privateEditMedia: true,
+              artifactId: qcCandidate.artifactId,
+              revisionId: qcCandidate.revisionId,
+              receiptId: qcCandidate.receiptId,
+              ...(qcCandidate.emittedVisualEvidence.length ? { visualEvidence: qcCandidate.emittedVisualEvidence } : {}),
+              ...(qcCandidate.forceRefreshApplied ? { visualForceRefresh: true } : {}),
+            },
+          };
+        }
         const qcFrame = await tools.inspectDeliveryQcArtifactMedia(context, input, signal);
         if (qcFrame) {
           return {
@@ -4438,7 +4896,7 @@ export function buildAgentTools(
   const deliverArtifacts: ToolDefinition = {
     name: "deliver_artifacts",
     label: "交付本轮草稿",
-    description: "交付 1-8 项草稿/修订到工作台（不等于确认，完成后停等）。revise 须先 read_artifact；视频用 reviewGroups 绑定事项与组，按需附 inputSources/reviewInputs/sections/local_output；采用原文用 confirm_review；字幕须经 create_subtitles 生成并在工作台校对，勿用本工具替代校对字幕；用户明确要求先做配音和同步字幕、先不渲染时，直接走 prepare_production(kind=speech)，勿先用本工具交文字稿关闭本轮。",
+    description: "交付 1-8 项草稿/修订到工作台（不等于确认，完成后停等）。revise 须先 read_artifact；视频用 reviewGroups 绑定事项与组，按需附 inputSources/reviewInputs/sections/local_output；采用原文用 confirm_review；勿用本工具替代校对字幕，先做配音请直走 prepare_production(kind=speech)。",
     parameters: schemaOf("ToolDelivery"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4453,7 +4911,7 @@ export function buildAgentTools(
   const prepareProduction: ToolDefinition = {
     name: "prepare_production",
     label: "准备制作提案",
-    description: "创建待确认制作提案（付费生成或新配音；纯本地合成走 render_project）。outputSlot 为字符串槽 ID（如 \"video\"/\"audio\"，非数字）。明确先做配音和同步字幕、先不渲染时直接提 kind=speech 提案（勿先交稿关闭本轮，“先不渲染”仅暂缓出片）。模型取自 mediaModels，点名传 user_named 禁暗换；Flow 禁附 render，规则详见 flow-video 与 multi-source-director 技能；最终视频带 workId/outputTarget，正式整片带已认可 reviewInputs。",
+    description: "创建待确认制作提案（付费生成或新配音；纯本地合成走 render_project）。outputSlot 为字符串槽 ID（如 \"video\"/\"audio\"，非数字）。先做配音和同步字幕、先不渲染时直提 kind=speech；模型取自 mediaModels，点名传 user_named；Flow 禁附 render；最终视频带 workId/outputTarget 与已认可 reviewInputs。",
     parameters: schemaOf("ToolPrepareProposal"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4482,7 +4940,7 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "剪辑已有素材（Flow 原片须另获明确剪辑指令或 activeContinuation；等确认/先看方案禁调 direct/patch/recut）。先 read_run 核准修订与参数支持：返修已有剪辑稿优先 patch(runId+baseRevisionId) 继承切点，孤立 MP4/独立重剪才传 workId+sourceVideo；硬切 endMs 左闭右开取 nextShotFirstFrameMs（勿用 targetLastFrameMs）；timeAnchors 用段内相对毫秒（0 起）；人物/物品一致性有清晰参考图时，优先用 image_patch 配合归一化 sourceCrop 与 trackRegion:true 自动跟踪（首关键帧给目标局部区），少用粗暴模糊；有可见文字/商标勿直接 flipHorizontal 反字；audioProtection 仅护兼容音频直拷贝，视频仍全画面转码；direct 直剪；recut 裁切；suggest 取舍；read/revise 查看/调整选段。",
+    description: "剪辑已有素材（先 read_run 核准修订与参数；Flow 原片须用户另发消息或有效授权续剪许可，参考图/锁点切点勿擅改）：返修已有剪辑稿优先 patch(runId+baseRevisionId)，孤立 MP4 才传 workId+sourceVideo；硬切 endMs 左闭右开取 nextShotFirstFrameMs（勿用 targetLastFrameMs）；timeAnchors 用段内相对毫秒（0 起）；有可见文字/商标勿直接 flipHorizontal；audioProtection 仅护兼容音频直拷贝（视频仍全画面转码）；direct 直剪；recut 裁切；suggest/read/revise 选段。",
     parameters: schemaOf("ToolEditVideo"),
     async execute(toolCallId, args) {
       const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);
@@ -4492,8 +4950,9 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。Flow 原片须另获剪辑指令或 activeContinuation；等确认/先看方案时禁调；普通合并用 draft 勿覆原片；普通授权混剪可见真实画面后可直接调用本工具走 mixed_concat（服务端自动复核选镜收据并完成受控入点/timeAnchors/静音空镜有效窗/短尾/配乐/已认可字幕优化，与自动续剪一致，无需机械抄收据或先搬 plan_mixed_cut）；仅当用户要先看方案、需显式 cutawayInputs 遮剪同源跳剪或渲染前需只读测算替代方案时先调 plan_mixed_cut；全片配音字幕一律走 subtitles 轨（勿用多条底部 text_patch 手填字幕）；有清晰参考修人物/工牌/局部物件时善用 image_patch(sourceCrop+trackRegion:true)。",
+    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。新建单操作 draft mixed_concat 时，target 写在 operations[0].target（group/item 均为 mode:\"create\"），operations[0].inputs 提供完整 artifactId/revisionId/digest，外层 inputSources 直接传 [] 由服务端自动派生（勿重复复制内层修订；仅附 message_text/已认可稿时才填入，其余场景须完整声明）。配音替换原对白或需口型段设 originalGain:0，明示保留或混音原声设正值。普通授权混剪可见真实画面后可直接调用本工具（服务端自动精修时间线/配乐/已认可字幕，draft 勿覆原片）。",
     parameters: schemaOf("ToolRenderProject"),
+    prepareArguments: prepareRenderProjectArguments,
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
       const receipt = tools instanceof BusinessTools
@@ -4521,17 +4980,221 @@ export function buildAgentTools(
     },
   };
 
+  const INCOMPLETE_READ_RUN_STATES = new Set<string>(["queued", "running"]);
+  const READ_RUN_SHORT_MARKER = '"unchangedInTurn":true';
+  const turnReadRunCache = new Map<string, { fullText: string; polls: number }>();
+
+  const isDedupEligibleIncompleteRun = (run: Run, continuity?: RunContinuityDetail): boolean => {
+    if (!INCOMPLETE_READ_RUN_STATES.has(run.state)) return false;
+    if (run.issue !== null || run.outputRevisions.length > 0 || run.operations.length === 0) return false;
+    if (run.operations.some(op => !INCOMPLETE_READ_RUN_STATES.has(op.state) || op.media !== null)) return false;
+    if (continuity) {
+      if (
+        continuity.preservedOutputs.length > 0
+        || continuity.qualityWarnings.length > 0
+        || continuity.editableTimeline.available
+        || continuity.replaceableGaps.some(gap => Boolean(gap.issueCode || gap.issueMessage))
+      ) {
+        return false;
+      }
+      if (continuity.operationOutputs.some(op =>
+        !INCOMPLETE_READ_RUN_STATES.has(op.state)
+        || op.artifactId !== null
+        || op.revisionId !== null
+        || op.blobId !== null
+        || Boolean(op.issueCode)
+        || Boolean(op.issueMessage)
+        || Boolean(op.qcWarnings?.length),
+      )) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const inspectLiveTurnReadRun = (
+    extCtx: ExtensionToolContext | undefined,
+    runId: string,
+  ): { available: true; lastFullText: string | null; pollsSinceFull: number } | { available: false } => {
+    const sm = extCtx?.sessionManager;
+    if (!sm) return { available: false };
+    try {
+      const projection = sm.buildSessionProjection();
+      const messages = projection.messages as ReadonlyArray<{
+        role?: string;
+        customType?: string;
+        isError?: boolean;
+        toolName?: string;
+        details?: unknown;
+        content?: unknown;
+      }>;
+      const start = findCurrentTurnStartIndex(messages);
+      if (start < 0) return { available: true, lastFullText: null, pollsSinceFull: 0 };
+      let lastFullText: string | null = null;
+      let pollsSinceFull = 0;
+      for (let i = start; i < messages.length; i++) {
+        const msg = messages[i];
+        if (!msg || msg.role !== "toolResult" || msg.isError || msg.toolName !== "read_run" || !Array.isArray(msg.content)) {
+          continue;
+        }
+        const detailRunId = msg.details && typeof msg.details === "object" && !Array.isArray(msg.details)
+          ? (msg.details as { runId?: unknown }).runId
+          : undefined;
+        if (detailRunId !== runId) continue;
+        const textBlock = msg.content.find(
+          (b): b is { type: "text"; text: string } =>
+            Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string"),
+        );
+        if (!textBlock) continue;
+        if (textBlock.text.includes(READ_RUN_SHORT_MARKER)) {
+          if (lastFullText !== null) pollsSinceFull += 1;
+        } else {
+          lastFullText = textBlock.text;
+          pollsSinceFull = 1;
+        }
+      }
+      return { available: true, lastFullText, pollsSinceFull };
+    } catch {
+      return { available: false };
+    }
+  };
+
+  const formatUnchangedIncompleteReadRun = (
+    run: Run,
+    pollCount: number,
+    waitInfo?: { wokeBy: "changed" | "steer" | "stopped" | "lease_lost" | "timeout" | "ineligible"; waitedMs: number },
+  ): string => {
+    const doneOps = run.operations.filter(op => op.state === "succeeded").length;
+    const opStates = run.operations.map(op => `${op.operationId}:${op.state}`).join(", ");
+    const note = waitInfo?.wokeBy === "steer"
+      ? "同轮收到新的用户插话，已立即结束等待；该运行仍未完成且状态无变化。未完成前严禁宣称已完成或已交付，请先响应用户插话并如实说明后台仍在处理中。"
+      : waitInfo?.wokeBy === "lease_lost"
+        ? "后台执行租约已释放或过期，该运行状态尚未终结且无新增进展；无可保证的续办确认前严禁宣称已完成或已交付，请如实向用户说明当前状态。"
+        : "同轮重复查询，运行状态与完整详情无变化且仍未完成；本轮无需再查 read_run。后台仍在处理中，未完成前严禁宣称已完成或已交付，请直接告知用户正在后台处理并等待完成。";
+    return JSON.stringify({
+      unchangedInTurn: true,
+      runId: run.id,
+      title: run.title,
+      state: run.state,
+      revision: run.revision,
+      progress: `${doneOps}/${run.operations.length} 完成（${opStates}）`,
+      pollCount,
+      ...(waitInfo && waitInfo.wokeBy !== "ineligible" ? { wakeReason: waitInfo.wokeBy, waitedMs: waitInfo.waitedMs } : {}),
+      note,
+    });
+  };
+
   const readRun: ToolDefinition = {
     name: "read_run",
     label: "读取制作运行",
-    description: "读取制作运行的状态、issue、输入输出、费用、实测宽高时长与可编辑时间线（continuity）。汇报或续改前先读。",
+    description: "读取制作运行的状态、issue、输入输出、费用、实测宽高时长与可编辑时间线（continuity）。汇报或续改前先读；未完成运行同轮无需重复轮询。",
     parameters: schemaOf("ToolReadRun"),
-    async execute(toolCallId, args) {
+    async execute(toolCallId, args, signal, _onUpdate, extCtx) {
+      // 每次依法执行请求、续剪与会话范围校验，不在鉴权前短路。
       const context = requireContext(holder, toolCallId);
       const run = await tools.readRun(context, args as ToolReadRun);
       const continuity = tools instanceof BusinessTools ? tools.readRunContinuity(context, run.id) : undefined;
+      const fullText = JSON.stringify(continuity ? { ...run, continuity } : run);
+
+      const inDeliveryQc = isDeliveryQcContinuation(holder.current?.continuation);
+      const isOwnLocalIncomplete =
+        !inDeliveryQc
+        && INCOMPLETE_READ_RUN_STATES.has(run.state)
+        && run.issue === null
+        && tools instanceof BusinessTools
+        && tools.isOwnInTurnLocalRenderRun(context, run.id);
+      const eligible = !inDeliveryQc && (isDedupEligibleIncompleteRun(run, continuity) || isOwnLocalIncomplete);
+      const cacheKey = `${context.requestId}\0${context.actionSourceMessageId}\0${run.id}`;
+
+      if (!eligible) {
+        turnReadRunCache.delete(cacheKey);
+        return {
+          content: [{ type: "text" as const, text: fullText }],
+          details: { runId: run.id },
+        };
+      }
+
+      const live = inspectLiveTurnReadRun(extCtx, run.id);
+      let isRepeatUnchanged = false;
+      let nextPollCount = 1;
+      if (live.available) {
+        if (live.lastFullText === fullText) {
+          isRepeatUnchanged = true;
+          nextPollCount = live.pollsSinceFull + 1;
+        }
+      } else {
+        const prev = turnReadRunCache.get(cacheKey);
+        if (prev && prev.fullText === fullText) {
+          isRepeatUnchanged = true;
+          prev.polls += 1;
+          nextPollCount = prev.polls;
+        } else {
+          if (turnReadRunCache.size >= 64) {
+            const oldest = turnReadRunCache.keys().next().value;
+            if (oldest !== undefined) turnReadRunCache.delete(oldest);
+          }
+          turnReadRunCache.set(cacheKey, { fullText, polls: 1 });
+        }
+      }
+
+      // 首读始终立即返回完整快照；仅本轮自己已受理且仍未完成的本地渲染在重复未变时接入既有事件有界短等。
+      if (!isRepeatUnchanged) {
+        return {
+          content: [{ type: "text" as const, text: fullText }],
+          details: { runId: run.id },
+        };
+      }
+
+      const waiter = isOwnLocalIncomplete ? holder.current?.waitForLocalRenderRunChange : undefined;
+      if (waiter && tools instanceof BusinessTools) {
+        const waited = await waiter({
+          runId: run.id,
+          hasChanged: () => {
+            try {
+              const latestFull = tools.readRunFullTextForEventCheck(context, run.id);
+              return latestFull === null || latestFull !== fullText;
+            } catch {
+              return true;
+            }
+          },
+          ...(signal ? { signal } : {}),
+        });
+
+        // 任何唤醒原因（进展/终态/暂停/steer/lease丢失/短等超时）后均重新校验请求、epoch、续剪与会话授权。
+        const postContext = requireContext(holder, toolCallId);
+        if (
+          postContext.requestId !== context.requestId
+          || postContext.executionEpoch !== context.executionEpoch
+          || postContext.actorId !== context.actorId
+          || postContext.conversationId !== context.conversationId
+        ) {
+          throw new AgentToolError("REQUEST_NOT_RUNNING", "请求已结束或执行租约已变更，工具调用不再生效。");
+        }
+        const latestRun = await tools.readRun(postContext, args as ToolReadRun);
+        const latestContinuity = tools.readRunContinuity(postContext, latestRun.id);
+        const latestFullText = JSON.stringify({ ...latestRun, continuity: latestContinuity });
+        if (latestFullText !== fullText) {
+          if (!live.available) {
+            if (!INCOMPLETE_READ_RUN_STATES.has(latestRun.state) || latestRun.issue !== null) {
+              turnReadRunCache.delete(cacheKey);
+            } else {
+              turnReadRunCache.set(cacheKey, { fullText: latestFullText, polls: 1 });
+            }
+          }
+          return {
+            content: [{ type: "text" as const, text: latestFullText }],
+            details: { runId: latestRun.id },
+          };
+        }
+
+        return {
+          content: [{ type: "text" as const, text: formatUnchangedIncompleteReadRun(latestRun, nextPollCount, waited) }],
+          details: { runId: latestRun.id },
+        };
+      }
+
       return {
-        content: [{ type: "text" as const, text: JSON.stringify(continuity ? { ...run, continuity } : run) }],
+        content: [{ type: "text" as const, text: formatUnchangedIncompleteReadRun(run, nextPollCount) }],
         details: { runId: run.id },
       };
     },
@@ -4647,7 +5310,7 @@ export function buildAgentTools(
   const startWork: ToolDefinition = {
     name: "start_work",
     label: "开始视频创作",
-    description: "明确要做视频时建事项（可附 adoptContent 采用独立脚本或消息原文）。",
+    description: "明确要做视频时建事项（可附 adoptContent 采用独立脚本或消息原文；adoptContent.kind=\"message_text\" 只可逐字采用一整条消息原文，含任务要求的局部脚本勿采用）。",
     parameters: schemaOf("ToolStartWork"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -5037,7 +5700,7 @@ export function buildAgentTools(
     ? {
       name: "plan_mixed_cut",
       label: "规划混剪口型与节奏",
-      description: "只读测算本机源音与配音词界/包络、同源同机位硬跳剪（仅用你显式选定的语义授权空镜 cutawayInputs 遮剪）、不足 1 秒无意义尾镜防护、静音空镜有效窗与已认可字幕轨偏移（不改已校对轨、不裁配音、不造片、不外发帧或未授权转写、不声称音素同步）。普通授权混剪可见真实画面后可直接调 render_project 由服务端自动精修，无需机械搬时间线；仅在用户要先看方案/建议、需显式 cutawayInputs 遮剪同源跳剪或渲染前需只读核查替代方案时调用，推荐结果送 render_project 时不重复修剪。",
+      description: "只读测算源音/配音对齐、cutawayInputs 遮剪同源跳剪、短尾与空镜有效窗及已认可字幕偏移（不造片、不改字幕轨）。普通授权混剪可见真实画面后可直接调 render_project；仅需先看方案、显式 cutawayInputs 遮剪或预检替代方案时调用。",
       parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
         inputs: Type.Array(
@@ -5178,7 +5841,7 @@ export function buildAgentTools(
     ? {
       name: "inspect_shot_candidates",
       label: "导演选镜实测取帧",
-      description: "按本作品已授权参考图、现行脚本/旧稿与候选素材实测去重低清关键帧（疑点加密）、对白匹配与跨镜连续性，服务端自动落库取帧收据；普通授权混剪看清画面后可直接调 render_project，无需机械抄收据（仅真实淘汰/补镜/改判/锁点时调 update_work_memory，严禁把看过冒充选好）。缺省自动分批遍历就绪候选并返回 candidatePagination，同请求当前上下文已有同版本同授权同时间低清帧时自动去重不重发（传 forceRefresh:true 可主动重看）；绝不凭文件名或自称，无合格片引导 prepare_production 补缺或披露无法核验项。",
+      description: "按参考图、脚本与候选素材实测去重低清关键帧与对白连续性并自动登记取帧收据（分批返回 candidatePagination，同上下文同帧自动去重，forceRefresh:true 强制重看）。普通授权混剪看清后可直接调 render_project，禁凭文件名或把看过冒充选好。",
       parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
         candidates: Type.Optional(Type.Array(shotSelectionInputRefSchema(), { minItems: 1, maxItems: 12 })),
@@ -5226,6 +5889,17 @@ export function buildAgentTools(
             visualAuthorized: result.visualAuthorized,
             transcriptAuthorized: result.transcriptAuthorized,
             receiptIds: result.candidates.map(c => c.receiptId),
+            cacheStats: {
+              signalCacheHits: result.cacheStats.signalCacheHits,
+              keyframeCacheHits: result.cacheStats.keyframeCacheHits,
+              asrCacheHits: result.cacheStats.asrCacheHits,
+              turnImageDeduped: result.cacheStats.turnImageDeduped,
+              probeCacheHits: result.cacheStats.probeCacheHits,
+              probeMs: result.cacheStats.probeMs,
+              signalMs: result.cacheStats.signalMs,
+              asrMs: result.cacheStats.asrMs,
+              keyframeMs: result.cacheStats.keyframeMs,
+            },
             ...(emittedVisualEvidence.length ? { visualEvidence: emittedVisualEvidence } : {}),
             ...(forceRefreshApplied ? { visualForceRefresh: true } : {}),
           },

@@ -210,6 +210,27 @@ test("第一批：直剪标题=作品名+时长；patch 准确时点/某镜换�
   assert.deepEqual(validatorFor("ToolEditVideo")(patchPictureArgs), { ok: true });
   assert.deepEqual(patchSourceRevisionIds(patchPictureArgs), [brollBlue.revisionId]);
 
+  {
+    const brollBlueRef = { artifactId: brollBlue.artifactId, revisionId: brollBlue.revisionId };
+    const mergedPatchArgs: typeof patchPictureArgs = {
+      ...patchPictureArgs,
+      pictureReplacements: [
+        { startMs: 1000, endMs: 2000, source: brollBlueRef, sourceStartMs: 0 },
+        { startMs: 2000, endMs: 3000, source: brollBlueRef, sourceStartMs: 1000 },
+        { startMs: 5000, endMs: 6000, source: brollBlueRef, sourceStartMs: 2500 },
+      ],
+    };
+    const replacedSegmentIndices = new Set<number>();
+    const mergedIntent = patchEdit(db, production.blobs, scope, mergedPatchArgs, replacedSegmentIndices);
+    const mergedOp = mergedIntent.operations[0]!;
+    assert.equal(mergedOp.parameters.assembly, "mixed_concat");
+    assert.equal(mergedOp.parameters.segments.length, 6); // [0-1000 shotA], [1000-3000 brollBlue], [3000-4000 shotA], [4000-5000 shotB], [5000-6000 brollBlue], [6000-7000 shotB]
+    assert.deepEqual([...replacedSegmentIndices], [1, 4]);
+    for (const outerIdx of [0, 2, 3, 5]) {
+      assert.equal(replacedSegmentIndices.has(outerIdx), false);
+    }
+  }
+
   const v2Intent = patchEdit(db, production.blobs, scope, patchPictureArgs);
   // 兼容路由：recutEdit 对 patch 同样返回一致意图
   assert.deepEqual(recutEdit(db, production.blobs, scope, patchPictureArgs), v2Intent);

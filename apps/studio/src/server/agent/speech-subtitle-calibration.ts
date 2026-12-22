@@ -65,7 +65,7 @@ const ZH_DIGITS = new Map<string, string>([
 const ZH_PLACES = new Map<string, number>([
   ["十", 1], ["百", 2], ["千", 3], ["万", 4], ["亿", 8],
 ]);
-const ZH_NUMERAL_CLASS = "[零〇一二两三四五六七八九十百千万亿]";
+const ZH_NUMERAL_CLASS = "(?:[零〇一二两三四五六七八九十百万亿]|千(?![米克瓦伏赫]))";
 const ZH_DIGIT_CLASS = "[零〇一二两三四五六七八九]";
 const CLOCK_HOUR_EXPR = "(?:2[0-3]|[01]?\\d|二十[一二三]?|十[一二三四五六七八九]?|[零〇一二两三四五六七八九])";
 const CLOCK_ZH_NO_FEN_BLOCK =
@@ -86,18 +86,22 @@ const UNIFIED_NUMBER_RE = new RegExp(
   `|(?<sign>(?:(?<![a-z0-9])[-−+]|负)\\s*)?` +
   `(?<zhPct>百分之\\s*(?<zhPctSign>(?:[-−+]|负)\\s*)?)?` +
   `(?:` +
-    `(?<arabic>\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)(?<arabicUnit>[十百千万亿]+)?` +
-    `|(?<zhDecInt>${ZH_NUMERAL_CLASS}+)点(?<zhDecFrac>${ZH_DIGIT_CLASS}+)(?<zhDecUnit>[百千万亿]?)` +
+    `(?<arabic>\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)(?<arabicUnit>(?:[十百万亿]|千(?![米克瓦伏赫]))+)?` +
+    `|(?<zhDecInt>${ZH_NUMERAL_CLASS}+)点(?<zhDecFrac>${ZH_DIGIT_CLASS}+)(?<zhDecUnit>(?:[百万亿]|千(?![米克瓦伏赫]))?)` +
     `|(?<zhInt>${ZH_NUMERAL_CLASS}+)` +
   `)` +
   `(?:(?<pctSign>%)|(?<multSign>倍|\\s*[x×](?![a-z0-9])))?`,
   "gu",
 );
 
-const CALIBRATION_UNIT_HEAD_RE = /^\s*(平方米|平方公里|公里|千米|厘米|毫米|公斤|千克|毫升|分钟|小时|元|块|米|吨|斤|克|升|秒|天|年|次|度|台|套|件|人|个|%|kg(?![a-z0-9])|km(?![a-z0-9])|cm(?![a-z0-9])|mm(?![a-z0-9])|ml(?![a-z0-9])|ms(?![a-z0-9])|m(?![a-z0-9])|t(?![a-z0-9])|g(?![a-z0-9]))/iu;
+const CALIBRATION_UNIT_HEAD_RE = /^\s*(平方米|平方公里|平方千米|立方米|平米|公顷|公里|千米|厘米|毫米|微米|纳米|公斤|千克|毫克|毫升|毫秒|分钟|小时|个月|千瓦时|千瓦|毫安时|毫安|摄氏度|分贝|赫兹|伏特|元|块|米|吨|斤|克|升|秒|天|周|月|年|次|度|瓦|伏|台|套|件|人|个|%|㎡|℃|°c|kwh(?![a-z0-9])|mah(?![a-z0-9])|khz(?![a-z0-9])|mhz(?![a-z0-9])|ghz(?![a-z0-9])|fps(?![a-z0-9])|min(?![a-z0-9])|hr(?![a-z0-9])|kw(?![a-z0-9])|wh(?![a-z0-9])|hz(?![a-z0-9])|db(?![a-z0-9])|tb(?![a-z0-9])|gb(?![a-z0-9])|mb(?![a-z0-9])|kb(?![a-z0-9])|kg(?![a-z0-9])|km(?![a-z0-9])|cm(?![a-z0-9])|mm(?![a-z0-9])|μm(?![a-z0-9])|nm(?![a-z0-9])|mg(?![a-z0-9])|ml(?![a-z0-9])|ms(?![a-z0-9])|m(?![a-z0-9])|t(?![a-z0-9])|g(?![a-z0-9]))/iu;
 const UNIT_ALIAS_MAP: Record<string, string> = {
-  m: "米", km: "公里", 千米: "公里", cm: "厘米", mm: "毫米",
-  t: "吨", kg: "公斤", 千克: "公斤", g: "克", ml: "毫升",
+  m: "米", km: "公里", 千米: "公里", cm: "厘米", mm: "毫米", μm: "微米", nm: "纳米",
+  平米: "平方米", "㎡": "平方米", 平方千米: "平方公里",
+  t: "吨", kg: "公斤", 千克: "公斤", g: "克", mg: "毫克", ml: "毫升",
+  ms: "毫秒", min: "分钟", hr: "小时", 个月: "月",
+  摄氏度: "度", "℃": "度", "°c": "度",
+  kw: "千瓦", kwh: "千瓦时", mah: "毫安时", db: "分贝", hz: "赫兹", 伏特: "伏",
 };
 
 function normalizeCalibrationUnit(rawUnit: string): string {
@@ -127,7 +131,7 @@ const HARD_SENTENCE_END_RE = /[。！？.!?；;][”’"']?\s*$/u;
 const CLAUSE_PUNCT_END_RE = /[，,、：:][”’"']?\s*$/u;
 const ABBREV_END_RE = /^(?:Mr|Ms|Mrs|Dr)\.$/i;
 const NUMBER_TAIL_RE = /(?:\d|%|万|亿|千|百)\s*$/u;
-const UNIT_HEAD_RE = /^(?:[年月天日时分秒度米元块件台个家种步层批段句名位项次倍套座平方公里毫秒克斤吨升万亿千百%])/u;
+const UNIT_HEAD_RE = /^(?:[年月天日周时分秒度米元块件台个家种步层批段句名位项次倍套座平方公里毫秒微纳克斤吨升瓦伏赫帧万亿千百%㎡℃])/u;
 
 const MIN_OVERALL_LENGTH_RATIO = 0.78;
 const MIN_OVERALL_SIMILARITY = 0.65;
@@ -141,6 +145,9 @@ const MIN_SEGMENT_SIMILARITY = 0.65;
 const STRONG_ANCHOR_MIN_SEGMENT_SIMILARITY = 0.35;
 const MIN_NUMERIC_CONFLICT_LEN_RATIO = 0.6;
 const MAX_FAILED_SEGMENT_RATIO = 0.35;
+const MAX_OMITTED_TRAILING_CHARS = 2;
+const MAX_OMITTED_TRAILING_WORDS = 2;
+const MAX_OMITTED_TRAILING_MS = 1500;
 const MAX_FULL_DP_CELLS = 4_000_000;
 const SOFT_SEGMENT_MAX_CHARS = 45;
 const MAX_CUE_CHARS = 66;
@@ -651,7 +658,7 @@ function summarizeNumericConflict(
   const includeUnit =
     fSlice.length === aSlice.length &&
     fSlice.length > 0 &&
-    fSlice.every((f, idx) => f.canonical === aSlice[idx]!.canonical);
+    fSlice.some((f, idx) => f.unit !== aSlice[idx]!.unit && (f.unit !== "" || aSlice[idx]!.unit !== ""));
   const extractRawRange = (raw: string, list: readonly NumberOccurrence[]) => {
     if (!list.length) return "无";
     const start = list[0]!.rawStart;
@@ -789,11 +796,18 @@ interface ResolvedListenWarning {
   detail: string;
 }
 
+interface OmittedTrailingFragment {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
 function buildReviewNotice(
   flaggedRaw: readonly FlaggedRunSummary[],
   listenWarnings: readonly ResolvedListenWarning[],
+  omittedTrailingFragment: OmittedTrailingFragment | null = null,
 ): string | undefined {
-  if (!flaggedRaw.length && !listenWarnings.length) return undefined;
+  if (!flaggedRaw.length && !listenWarnings.length && !omittedTrailingFragment) return undefined;
   const parts: string[] = [];
 
   // 优先展示数字核听提示，其次展示局部重度同音/专名核听提示。
@@ -808,6 +822,12 @@ function buildReviewNotice(
     const more = orderedWarnings.length > 4 ? `等 ${orderedWarnings.length} 处` : "";
     parts.push(
       `重点核听：${shown.join("、")}${more}草稿已按原稿映射并保留真实 ASR 时码（系统未核听实际读音，请试听上述时段确认）`,
+    );
+  }
+
+  if (omittedTrailingFragment) {
+    parts.push(
+      `尾部多出未匹配碎词（${formatClockRange(omittedTrailingFragment.startMs, omittedTrailingFragment.endMs)}，转写多出「${omittedTrailingFragment.text}」）已从草稿省略未写入正文（系统未核听实际读音，请试听末尾确认）`,
     );
   }
 
@@ -1150,6 +1170,7 @@ export function calibratePaidSpeechSubtitles(
   timing: SpeechTiming,
   durationMs: number,
   frozenScript: string,
+  options?: { requireStrongAnchor?: boolean },
 ): PaidSpeechCalibrationResult {
   const rawCues = speechCues(timing, durationMs);
   const trimmedScript = frozenScript.trim();
@@ -1324,6 +1345,9 @@ export function calibratePaidSpeechSubtitles(
     if (totalIns > Math.max(8, Math.floor(aLen * MAX_INSERTION_RATIO))) globalReasons.push("检测到音频包含原稿之外的较多内容");
   }
   if (overallSimilarity < MIN_OVERALL_SIMILARITY) globalReasons.push("整体转写与原稿语义差异较大");
+  if (options?.requireStrongAnchor && !strongGlobalAnchor) {
+    globalReasons.push("转写与本轮新稿未达到高置信逐句强锚点匹配");
+  }
   if (globalReasons.length > 0) {
     const pairNotes = analyses
       .map((a) => a.conflict?.pairNote ?? (a.warning?.kind === "numeric" ? `数字冲突：${a.warning.detail}` : undefined))
@@ -1340,6 +1364,17 @@ export function calibratePaidSpeechSubtitles(
         right.conflict ??= { reason: "boundary_conflict" };
       }
     }
+  }
+
+  // 若末词内部黏附超过碎词上限（>2 个有效字符）的未匹配额外转写，绝不静默截去，保守保留该段真实转写并提示核实。
+  if (
+    lastSeg.conflict === null &&
+    lastSeg.alignedAiEnd >= 0 &&
+    lastSeg.alignedAiEnd < aLen - 1 &&
+    lastSeg.wordEnd === validWords.length - 1 &&
+    aLen - 1 - lastSeg.alignedAiEnd > MAX_OMITTED_TRAILING_CHARS
+  ) {
+    lastSeg.conflict = { reason: "text_mismatch" };
   }
 
   const failedAnalyses = analyses.filter((a) => a.conflict !== null);
@@ -1437,7 +1472,57 @@ export function calibratePaidSpeechSubtitles(
       s += 1;
     }
   }
-  if (nextWordCursor < validWords.length) pushRawRun(nextWordCursor, validWords.length - 1, [{ reason: "text_mismatch" }]);
+  let omittedTrailingFragment: OmittedTrailingFragment | null = null;
+  let omittedIndependentTrailingStartMs: number | null = null;
+  if (nextWordCursor < validWords.length) {
+    const trailingWords = validWords.slice(nextWordCursor);
+    const trailingText = joinWordTexts(trailingWords);
+    const trailingCanon = canonicalizeSpeechForCalibration(trailingText);
+    const trailingStartMs = trailingWords[0]!.offsetMs;
+    const trailingEndMs = Math.min(
+      durationMs,
+      trailingWords.reduce((max, w) => Math.max(max, w.offsetMs + w.durationMs), trailingStartMs),
+    );
+    const trailingDurMs = Math.max(0, trailingEndMs - trailingStartMs);
+    const isTinyTrailingFragment =
+      strongGlobalAnchor &&
+      lastSeg.conflict === null &&
+      runs.at(-1)?.kind === "calibrated" &&
+      trailingWords.length <= MAX_OMITTED_TRAILING_WORDS &&
+      trailingCanon.chars.length >= 1 &&
+      trailingCanon.chars.length <= MAX_OMITTED_TRAILING_CHARS &&
+      trailingDurMs <= MAX_OMITTED_TRAILING_MS;
+    if (trailingCanon.chars.length === 0) {
+      // 尾部仅剩孤立标点（无有效字），不单独生成无正文意义的字幕条。
+    } else if (isTinyTrailingFragment) {
+      // 强对齐下尾部多出的 1–2 字未匹配碎词不写入正文，留待审阅提示让用户试听末尾确认。
+      omittedTrailingFragment = {
+        startMs: trailingStartMs,
+        endMs: trailingEndMs,
+        text: clipShortToken(trailingText, 12),
+      };
+      omittedIndependentTrailingStartMs = trailingStartMs;
+    } else {
+      pushRawRun(nextWordCursor, validWords.length - 1, [{ reason: "text_mismatch" }]);
+    }
+  } else if (
+    lastSeg.conflict === null &&
+    runs.at(-1)?.kind === "calibrated" &&
+    lastSeg.alignedAiEnd >= 0 &&
+    lastSeg.alignedAiEnd < aLen - 1
+  ) {
+    const extraRawStart = asrCanon.rawStarts[lastSeg.alignedAiEnd + 1]!;
+    const extraRawEnd = asrCanon.rawEnds[aLen - 1]!;
+    const extraText = asrJoined.slice(extraRawStart, extraRawEnd).trim();
+    if (extraText) {
+      const tailWord = validWords[lastSeg.wordEnd]!;
+      omittedTrailingFragment = {
+        startMs: tailWord.offsetMs,
+        endMs: Math.min(durationMs, tailWord.offsetMs + tailWord.durationMs),
+        text: clipShortToken(extraText, 12),
+      };
+    }
+  }
 
   const finalCues: SubtitleCue[] = [];
   const flaggedRuns: FlaggedRunSummary[] = [];
@@ -1471,7 +1556,11 @@ export function calibratePaidSpeechSubtitles(
     const runWords = validWords.slice(run.wordStart, run.wordEnd + 1);
     if (!runWords.length) continue;
     const lastWordEnd = Math.min(durationMs, runWords.reduce((max, w) => Math.max(max, w.offsetMs + w.durationMs), 0));
-    const nextRunStart = nextRun ? validWords[nextRun.wordStart]!.offsetMs : durationMs;
+    const tailLimitMs =
+      !nextRun && omittedIndependentTrailingStartMs !== null
+        ? Math.min(durationMs, omittedIndependentTrailingStartMs)
+        : durationMs;
+    const nextRunStart = nextRun ? validWords[nextRun.wordStart]!.offsetMs : tailLimitMs;
     const runCapMs = Math.min(durationMs, Math.max(lastWordEnd, nextRunStart));
 
     if (run.kind === "calibrated") {
@@ -1547,7 +1636,7 @@ export function calibratePaidSpeechSubtitles(
   }
   validateCues(finalCues, durationMs);
 
-  const reviewNotice = buildReviewNotice(flaggedRuns, resolvedWarnings);
+  const reviewNotice = buildReviewNotice(flaggedRuns, resolvedWarnings, omittedTrailingFragment);
   return {
     cues: finalCues,
     calibrated: hasAnyCalibratedRun,

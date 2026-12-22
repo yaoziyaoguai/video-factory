@@ -506,6 +506,10 @@ test("端到端真实链路：损坏初剪自动唤醒 Pi 有权抽帧、拒绝�
           rejectedErrors.push(errRes.content.map(b => (b.type === "text" ? b.text : "")).join(""));
         }
       }
+      return fauxAssistantMessage([fauxToolCall("read_artifact", { ...cleanReplacementRev!, frameTimesMs: [1800] })]);
+    },
+    ctx => {
+      assert.equal(ctx.messages.filter(m => m.role === "toolResult").at(-1)!.content.filter(b => b.type === "image").length, 1, "仅看一张备选原片指定时刻");
       return fauxAssistantMessage([fauxToolCall("read_run", { runId: v1RunId })]);
     },
     ctx => {

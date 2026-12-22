@@ -38,7 +38,6 @@ import {
   markInterruptedContinuation,
   readContinuationAllowedAssets,
   recheckContinuationsAfterRequestTerminal,
-  recordContinuationQcPatchAttempt,
   requireLiveContinuation,
   resolveContinuationQcFrameAuth,
   resolveContinuationSpeechSubtitleTarget,
@@ -47,10 +46,6 @@ import {
   type ContinuationDelegationPayload,
 } from "./director/continuation.js";
 import { runLocalMediaReview, type ReviewMediaInput } from "./director/media-review.js";
-import { operationsFor } from "./production-store.js";
-import { extractTimelineSegmentsFromRenderOp, validateQcPatchRequest } from "./qc/delivery-qc.js";
-import { inspectAuthorizedQcArtifactAndRecord } from "./qc/frame-inspection.js";
-import type { OperationSpec } from "../../shared/agent/generated/contracts.js";
 import type { RequestContext } from "../../shared/agent/ports.js";
 import { digestOf, type AgentClock } from "./util.js";
 import {
@@ -934,43 +929,13 @@ export class ConversationRunner {
             }
           }
           // 交付前 QC 阶段受控桥接（绝不放宽普通续剪或普通对话）：
-          // 1) read_artifact：走单一 helper inspectAuthorizedQcArtifactAndRecord，仅放行确切成片/参考图并按实际图片回执登记 inspectedTimesMs；
-          // 2) review_media：以真实源用户消息为权限依据执行本机审片诊断；
-          // 3) edit_video(patch)：在落入 pi-tools 前硬校验目标运行、原声保护、手工锁点、已认可字幕与同因重复补丁。
+          // 1) review_media：以真实源用户消息为权限依据执行本机审片诊断；
+          // 2) edit_video(patch) 统一收口到 BusinessTools.editVideo（按真实基版修订取时间轴、准入事务内动态复核并记录指纹），此处不再重复校验。
           const activeQcCont = kind === "business" && this.holder.current?.continuation && isDeliveryQcContinuation(this.holder.current.continuation)
             ? getContinuationForRequest(this.options.db, current.requestId)
             : undefined;
-          let pendingQcPatchFingerprint: string | null = null;
           let result: Awaited<ReturnType<ToolDefinition["execute"]>>;
-          if (activeQcCont && tool.name === "read_artifact" && this.options.blobs) {
-            const readArgs = (args[1] ?? {}) as { artifactId?: string; revisionId?: string; frameTimesMs?: number[] };
-            const sig = args[2] instanceof AbortSignal ? args[2] : undefined;
-            const qcFrame = readArgs.artifactId && readArgs.revisionId
-              ? await inspectAuthorizedQcArtifactAndRecord({
-                  db: this.options.db,
-                  blobs: this.options.blobs,
-                  clock: this.options.clock,
-                  requestId: current.requestId,
-                  artifactId: readArgs.artifactId,
-                  revisionId: readArgs.revisionId,
-                  ...(Array.isArray(readArgs.frameTimesMs) ? { frameTimesMs: readArgs.frameTimesMs } : {}),
-                  ...(sig ? { signal: sig } : {}),
-                })
-              : null;
-            if (qcFrame) {
-              result = {
-                content: qcFrame.content,
-                details: {
-                  privateEditMedia: qcFrame.privateEditMedia,
-                  artifactId: qcFrame.artifactId,
-                  revisionId: qcFrame.revisionId,
-                  inspectedTimesMs: qcFrame.inspectedTimesMs,
-                },
-              };
-            } else {
-              result = await tool.execute(...args);
-            }
-          } else if (activeQcCont && tool.name === "review_media" && this.options.blobs) {
+          if (activeQcCont && tool.name === "review_media" && this.options.blobs) {
             const reviewArgs = (args[1] ?? {}) as ReviewMediaInput;
             const sig = args[2] instanceof AbortSignal ? args[2] : undefined;
             assertContinuationToolAllowed(this.options.db, current.requestId, "review_media", {
@@ -1002,33 +967,6 @@ export class ConversationRunner {
                 revisionId: reviewed.result.revisionId,
               },
             };
-          } else if (activeQcCont && tool.name === "edit_video" && (args[1] as { action?: string } | undefined)?.action === "patch") {
-            const patchArgs = (args[1] ?? {}) as Record<string, unknown>;
-            const delegation = JSON.parse(activeQcCont.delegation_json) as ContinuationDelegationPayload;
-            const qc = delegation.deliveryQc;
-            if (!qc) {
-              throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前接续缺少交付前 QC 状态，禁止局部修改。");
-            }
-            const frameAuth = resolveContinuationQcFrameAuth(this.options.db, activeQcCont);
-            const curOps = operationsFor(this.options.db, qc.currentRunId);
-            const renderOpRow = curOps.find(o => (JSON.parse(o.spec_json) as OperationSpec).kind === "render");
-            const timeline = renderOpRow
-              ? extractTimelineSegmentsFromRenderOp(this.options.db, JSON.parse(renderOpRow.spec_json) as OperationSpec)
-              : { segments: [], expectedTexts: [] };
-            const verdict = validateQcPatchRequest({
-              patchInput: patchArgs,
-              currentRunId: qc.currentRunId,
-              currentRevisionId: qc.currentRevisionId,
-              constraints: frameAuth.constraints,
-              timelineSegments: timeline.segments,
-              attemptedPatchFingerprints: qc.attemptedPatchFingerprints ?? [],
-              ...(timeline.subtitles ? { subtitlesApprovedOrManual: timeline.subtitles.approvedOrManual } : {}),
-            });
-            if (!verdict.ok) {
-              throw new AgentToolError(verdict.code, verdict.message);
-            }
-            pendingQcPatchFingerprint = verdict.patchFingerprint;
-            result = await tool.execute(...args);
           } else {
             result = await tool.execute(...args);
           }
@@ -1040,12 +978,6 @@ export class ConversationRunner {
               throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合因同一操作反复以同一原因失败且无新进展已中止。");
             }
             return result;
-          }
-          if (pendingQcPatchFingerprint && activeQcCont) {
-            const freshCont = getContinuationForRequest(this.options.db, current.requestId);
-            if (freshCont) {
-              recordContinuationQcPatchAttempt(this.options.db, this.options.clock(), freshCont, pendingQcPatchFingerprint);
-            }
           }
           if (this.current?.requestId === current.requestId && !this.current.abortReason) {
             if (!pureRead) {
@@ -1522,8 +1454,172 @@ export class ConversationRunner {
   private readonly toolRetryGuards = new Map<string, ToolRetryGuardState>();
   private retryAbort: AbortController | null = null;
   private nativeContinuationAbort: AbortController | null = null;
+  /** 本回合在途的 read_run 有界事件等待唤醒集合（pause/stop/steer/lease 丢失立即唤醒，零轮询）。 */
+  private readonly runWaitWakers = new Set<(reason: "steer" | "stopped" | "lease_lost") => void>();
   /** Pi 可能在 steer 的 Promise 返回前消费消息，以同一受理动作绑定确切的用户来源。 */
   private readonly pendingSteerSources: { text: string; accept: () => string }[] = [];
+
+  private wakeRunWaiters(reason: "steer" | "stopped" | "lease_lost"): void {
+    for (const wake of [...this.runWaitWakers]) wake(reason);
+  }
+
+  private hasPendingSteer(): boolean {
+    return this.pendingSteerSources.length > 0
+      || this.steering.size > 0
+      || (this.session?.pendingMessageCount ?? 0) > 0
+      || Boolean(this.session?.agent.hasQueuedMessages());
+  }
+
+  /**
+   * 仅对本轮自己已受理且仍未完成的本地渲染，在重复未变 read_run 时提供基于既有 EventHub 的有界短等：
+   * - 不新增轮询器（零 setInterval），仅订阅既有 hub 提交广播、回合中断/steer 唤醒与单一有界超时；
+   * - 在新进度/终态、暂停/stop、steer 或请求/渲染租约丢失时立即唤醒，交由调用方重新校验授权与最新快照。
+   */
+  private waitForLocalRenderRunChange(
+    requestId: string,
+    epoch: number,
+    options: {
+      runId: string;
+      hasChanged: () => boolean;
+      signal?: AbortSignal;
+      maxWaitMs?: number;
+    },
+  ): Promise<{ wokeBy: "changed" | "steer" | "stopped" | "lease_lost" | "timeout" | "ineligible"; waitedMs: number }> {
+    const startedAt = Date.now();
+    const readRunMeta = () => {
+      if (!this.options.db.open) return null;
+      return this.options.db.prepare(
+        `SELECT state, proposal_id, source_request_id, owner_id, conversation_id, lease_owner, execution_epoch, lease_until
+         FROM production_runs WHERE id = ?`,
+      ).get(options.runId) as {
+        state: string;
+        proposal_id: string | null;
+        source_request_id: string | null;
+        owner_id: string;
+        conversation_id: string;
+        lease_owner: string | null;
+        execution_epoch: number;
+        lease_until: string | null;
+      } | undefined ?? null;
+    };
+
+    const active = this.holder.current;
+    if (
+      !this.options.db.open
+      || !active
+      || this.current?.requestId !== requestId
+      || this.current.epoch !== epoch
+      || this.current.abortReason !== null
+    ) {
+      return Promise.resolve({ wokeBy: "lease_lost", waitedMs: 0 });
+    }
+    const initialRow = readRunMeta();
+    if (
+      !initialRow
+      || initialRow.proposal_id !== null
+      || initialRow.source_request_id !== requestId
+      || initialRow.owner_id !== active.actorId
+      || initialRow.conversation_id !== this.conversationId
+      || (initialRow.state !== "queued" && initialRow.state !== "running")
+    ) {
+      return Promise.resolve({ wokeBy: "ineligible", waitedMs: 0 });
+    }
+    if (options.signal?.aborted) {
+      return Promise.resolve({ wokeBy: "stopped", waitedMs: 0 });
+    }
+    if (this.hasPendingSteer()) {
+      return Promise.resolve({ wokeBy: "steer", waitedMs: 0 });
+    }
+
+    const initialLeaseOwner = initialRow.lease_owner;
+    const initialRunEpoch = initialRow.execution_epoch;
+    let boundedMs = Math.max(0, options.maxWaitMs ?? 4_000);
+    if (initialRow.lease_until) {
+      const leaseMsLeft = Date.parse(initialRow.lease_until) - Date.parse(this.options.clock());
+      if (Number.isFinite(leaseMsLeft)) {
+        if (initialLeaseOwner !== null && leaseMsLeft <= 0) {
+          return Promise.resolve({ wokeBy: "lease_lost", waitedMs: 0 });
+        }
+        if (leaseMsLeft > 0) {
+          boundedMs = Math.min(boundedMs, leaseMsLeft);
+        }
+      }
+    }
+    const turnMs = this.options.limits?.turnMs;
+    if (turnMs !== undefined && turnMs > 0) {
+      boundedMs = Math.min(boundedMs, Math.max(200, Math.floor(turnMs / 4)));
+    }
+    if (boundedMs <= 0) {
+      return Promise.resolve({ wokeBy: "timeout", waitedMs: 0 });
+    }
+
+    return new Promise(resolve => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let unsubHub: (() => void) | null = null;
+
+      const finish = (wokeBy: "changed" | "steer" | "stopped" | "lease_lost" | "timeout") => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        unsubHub?.();
+        unsubHub = null;
+        this.runWaitWakers.delete(onTurnWake);
+        options.signal?.removeEventListener("abort", onAbort);
+        resolve({ wokeBy, waitedMs: Math.max(0, Date.now() - startedAt) });
+      };
+
+      const onTurnWake = (reason: "steer" | "stopped" | "lease_lost") => finish(reason);
+      const onAbort = () => finish("stopped");
+
+      const evaluate = (trigger: "init" | "hub" | "timer") => {
+        if (settled) return;
+        if (options.signal?.aborted) { finish("stopped"); return; }
+        if (!this.options.db.open) { finish("lease_lost"); return; }
+        if (!this.current || this.current.requestId !== requestId || this.current.epoch !== epoch || !this.holder.current) {
+          finish("lease_lost");
+          return;
+        }
+        if (this.current.abortReason !== null) {
+          finish(this.current.abortReason === "stopped_pending" ? "stopped" : "lease_lost");
+          return;
+        }
+        if (this.hasPendingSteer()) { finish("steer"); return; }
+        const liveReq = this.freshRequest(requestId);
+        if (!liveReq || liveReq.state !== "running" || liveReq.execution_epoch !== epoch) {
+          finish("lease_lost");
+          return;
+        }
+        if (liveReq.stop_requested) { finish("stopped"); return; }
+        if (options.hasChanged()) { finish("changed"); return; }
+
+        const row = readRunMeta();
+        if (!row || (row.state !== "queued" && row.state !== "running")) {
+          finish("changed");
+          return;
+        }
+        const nowIso = this.options.clock();
+        const leaseExpired = row.lease_until !== null && row.lease_until <= nowIso;
+        if (
+          (initialLeaseOwner !== null && (row.lease_owner !== initialLeaseOwner || row.execution_epoch !== initialRunEpoch || leaseExpired))
+          || (row.state === "running" && row.lease_owner === null && leaseExpired)
+        ) {
+          finish("lease_lost");
+          return;
+        }
+        if (trigger === "timer") {
+          finish("timeout");
+        }
+      };
+
+      // 先挂监听再初检，避免初始读取与订阅窗口之间丢失唤醒。
+      this.runWaitWakers.add(onTurnWake);
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      unsubHub = this.options.hub.subscribe(this.conversationId, () => evaluate("hub"));
+      timer = setTimeout(() => evaluate("timer"), boundedMs);
+      evaluate("init");
+    });
+  }
 
   private endEarly(reason: Exclude<AbortReason, null>): void {
     if (!this.current || this.current.abortReason) return;
@@ -1532,6 +1628,7 @@ export class ConversationRunner {
     this.draftStream?.close();
     this.orderedCutPlanScope = null;
     this.holder.current = null;
+    this.wakeRunWaiters(reason === "stopped_pending" ? "stopped" : "lease_lost");
     this.retryAbort?.abort();
     this.nativeContinuationAbort?.abort();
     void this.abortSession();
@@ -1904,6 +2001,7 @@ export class ConversationRunner {
         executionEpoch: epoch,
         target: request.target_json ? (JSON.parse(request.target_json) as Target) : null,
         actionSourceMessageId: request.message_id,
+        waitForLocalRenderRunChange: options => this.waitForLocalRenderRunChange(request.id, epoch, options),
         ...(startedContinuation ? {
           activatedWorkId: startedContinuation.work_id,
           continuation: toActiveContinuationContext(startedContinuation),
@@ -2829,6 +2927,7 @@ export class ConversationRunner {
       if (this.current?.requestId === request.id) this.current = null;
       this.nativeTiming = null;
       this.holder.current = null;
+      this.wakeRunWaiters("lease_lost");
       this.draftStream?.close(); this.draftStream = null;
       const toolLoopContext = this.toolRetryGuards.get(request.id)?.abortContext ?? null;
       this.deltaSequences.delete(request.id);
@@ -3429,6 +3528,7 @@ export class ConversationRunner {
         if (disposition !== "queued" || (messageId === undefined && !live())) return "not_running";
         source.accept();
         accepted = true;
+        this.wakeRunWaiters("steer");
         this.subtitleFastFinish = null;
         this.renderFastFinish = null;
         this.textDeliveryFastFinish = null;

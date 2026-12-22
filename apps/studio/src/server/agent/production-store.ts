@@ -3,6 +3,7 @@ import type { BillingFact, ExecutionObservation, Finance, LocalCreationSpec, Med
 import { canonicalJson } from "./util.js";
 import { AgentError } from "./errors.js";
 import { productionAudioFacts, type ArtifactRevisionRow, type AudioInputs } from "./artifact-store.js";
+import { parseFfmpegMemoryGuardReceipt, type FfmpegMemoryGuardReceipt } from "./ffmpeg-memory-guard.js";
 
 export interface RunRow {
   id: string; owner_id: string; conversation_id: string; work_id: string; snapshot_id: string;
@@ -89,6 +90,67 @@ export function completedUsage(db: AgentDatabase, attemptId: string): Pick<Execu
 
 export function attemptOutput(db: AgentDatabase, attemptId: string): AttemptOutputRow | undefined {
   return stmt(db, "SELECT * FROM production_attempt_outputs WHERE attempt_id=?").get(attemptId) as AttemptOutputRow | undefined;
+}
+
+const FAILED_RENDER_RECEIPT_FROM = `
+  FROM production_runs r
+  JOIN production_operations o ON o.run_id = r.id
+  JOIN production_attempts a ON a.run_id = o.run_id AND a.operation_id = o.id
+  JOIN production_attempt_outputs ao ON ao.attempt_id = a.id
+  WHERE r.state = 'failed'
+    AND json_extract(o.spec_json, '$.kind') = 'render'
+    AND a.state = 'failed'
+    AND ao.exit_kind = 'failed'
+    AND ao.detail IS NOT NULL
+`;
+
+/**
+ * 仅按结构化失败回执识别 Linux 本地 ffmpeg 内存熔断：
+ * 要求运行与尝试均为明确 failed 终态、操作为本地 render、收据 exit_kind='failed' 且结构化标志有效；
+ * 普通失败、用户取消、unknown 无收据或其他通道任务一律返回 null。
+ */
+export function findRunFfmpegMemoryGuardReceipt(
+  db: AgentDatabase,
+  runId: string,
+): FfmpegMemoryGuardReceipt | null {
+  const rows = stmt(db, `
+    SELECT ao.detail
+    ${FAILED_RENDER_RECEIPT_FROM}
+      AND r.id = ?
+    ORDER BY a.ordinal DESC, a.rowid DESC
+  `).iterate(runId) as IterableIterator<{ detail: string }>;
+  for (const row of rows) {
+    const receipt = parseFfmpegMemoryGuardReceipt(row.detail);
+    if (receipt) return receipt;
+  }
+  return null;
+}
+
+/**
+ * 按同作品流式遍历全部触发 Linux 本地 ffmpeg 内存熔断的失败本地渲染运行（不设 LIMIT 截断、不用 LIKE 作证据）；
+ * 调用方命中目标委托后提前 return 即可释放游标。
+ */
+export function* iterateFfmpegMemoryGuardRunsForWork(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string; workId: string },
+): Generator<{ run: RunRow; receipt: FfmpegMemoryGuardReceipt }> {
+  const seen = new Set<string>();
+  const rows = stmt(db, `
+    SELECT r.*, ao.detail AS guard_detail
+    ${FAILED_RENDER_RECEIPT_FROM}
+      AND r.owner_id = ?
+      AND r.conversation_id = ?
+      AND r.work_id = ?
+    ORDER BY r.created_seq DESC, r.rowid DESC, a.ordinal DESC, a.rowid DESC
+  `).iterate(scope.ownerId, scope.conversationId, scope.workId) as IterableIterator<RunRow & { guard_detail: string }>;
+  for (const row of rows) {
+    if (seen.has(row.id)) continue;
+    const receipt = parseFfmpegMemoryGuardReceipt(row.guard_detail);
+    if (!receipt) continue;
+    seen.add(row.id);
+    const { guard_detail: _detail, ...run } = row;
+    yield { run, receipt };
+  }
 }
 
 // 收据只前进不后退：已有身份/成品不被空值覆盖；唯一键 attemptId 定位未发布输出。

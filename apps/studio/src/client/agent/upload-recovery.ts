@@ -9,6 +9,67 @@ import type { HashedUploadIntent, PendingUploadIntent } from "./draft-uploads.js
 
 /** 完成结果不明时的有界退避序列（首次核对后最多再查 4 次，总跨度约 57 秒后停止）。 */
 export const RECEIPT_RECOVERY_BACKOFF_MS = [4_000, 8_000, 15_000, 30_000] as const;
+/** 在途上传进入完成校验后失回执时的有界只读对账退避（联网立即唤醒，总跨度约 58 秒，覆盖慢 /complete 入库）。 */
+export const IN_FLIGHT_RECEIPT_RECONCILE_BACKOFF_MS = [1_000, 4_000, 8_000, 15_000, 30_000] as const;
+
+export function isUnknownUploadCompletionError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === "AbortError") return false;
+  if (error instanceof AgentApiError) {
+    const status = error.payload.status;
+    return status === 408 || status >= 500 || (status >= 200 && status < 300);
+  }
+  return true;
+}
+
+function waitReconcileDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(new DOMException("已取消上传", "AbortError")); return; }
+    const hasWindowEvents = typeof window !== "undefined" && typeof window.addEventListener === "function";
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      if (hasWindowEvents) window.removeEventListener("online", onOnline);
+    };
+    const timer = window.setTimeout(() => { cleanup(); resolve(); }, ms);
+    const onOnline = () => { cleanup(); resolve(); };
+    const onAbort = () => { cleanup(); reject(new DOMException("已取消上传", "AbortError")); };
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (hasWindowEvents) window.addEventListener("online", onOnline, { once: true });
+  });
+}
+
+/** 仅按原命令与摘要做只读回执对账，绝不重传文件或分片；命中终态 4xx 立即停止，耗尽后交由上层报可恢复失败。 */
+export async function reconcileCompletedUploadReceipt(
+  conversationId: string,
+  intent: HashedUploadIntent,
+  signal: AbortSignal,
+  options: {
+    readReceipt?: typeof agentApi.readUploadReceipt;
+    backoffMs?: readonly number[];
+    shouldStop?: () => boolean;
+  } = {},
+): Promise<UploadReceipt | null> {
+  const readReceipt = options.readReceipt ?? agentApi.readUploadReceipt;
+  const backoffMs = options.backoffMs ?? IN_FLIGHT_RECEIPT_RECONCILE_BACKOFF_MS;
+  for (let attempt = 0; attempt <= backoffMs.length; attempt++) {
+    if (signal.aborted || options.shouldStop?.()) return null;
+    try {
+      return await readReceipt(conversationId, intent.commandId, intent.digest, signal);
+    } catch (error) {
+      if (signal.aborted || options.shouldStop?.()) return null;
+      if (error instanceof AgentApiError && isTerminalClientStatus(error.payload.status)) {
+        throw error;
+      }
+      if (attempt >= backoffMs.length) return null;
+      try {
+        await waitReconcileDelay(backoffMs[attempt]!, signal);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
 
 export type UploadRecoveryStatus =
   | { kind: "checking"; confirmedBytes?: number | undefined; confirmedChunks?: number | undefined; totalChunks?: number | undefined }

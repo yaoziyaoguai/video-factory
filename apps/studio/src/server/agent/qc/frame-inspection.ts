@@ -14,15 +14,20 @@ import {
 } from "../local-media-scheduler.js";
 import { extractVideoFrames, probeVideoFile } from "../media-probe.js";
 import type { ProductionBlobs } from "../production-blobs.js";
+import { operationsFor } from "../production-store.js";
 import type { AgentClock } from "../util.js";
 import {
   assertContinuationToolAllowed,
   getContinuationForRequest,
   isDeliveryQcContinuation,
   recordContinuationQcFramesInspected,
+  resolveContinuationAllowSet,
   resolveContinuationQcFrameAuth,
   type ContinuationDelegationPayload,
+  type ContinuationQcFrameAuth,
+  type ContinuationRow,
 } from "../director/continuation.js";
+import type { MediaContent, OperationSpec } from "../../../shared/agent/generated/contracts.js";
 import type { PersistedLipMouthRoi } from "../lip-contract.js";
 import {
   MAX_QC_INSPECT_FRAMES,
@@ -453,4 +458,208 @@ export async function inspectAuthorizedQcArtifactAndRecord(
     );
   }
   return result;
+}
+
+export interface ResolveAuthorizedQcCandidateVideoParams {
+  db: AgentDatabase;
+  requestId: string;
+  artifactId: string;
+  revisionId: string;
+  frameTimesMs?: readonly number[];
+}
+
+export interface AuthorizedQcCandidateVideo {
+  continuation: ContinuationRow;
+  frameAuth: ContinuationQcFrameAuth;
+  revision: {
+    artifactId: string;
+    revisionId: string;
+    revisionNumber: number;
+    content: MediaContent;
+  };
+  frameTimesMs: readonly number[];
+}
+
+/**
+ * 交付前 QC 回合的备选原片视频严格筛选（复用原 assertContinuationToolAllowed、resolveContinuationAllowSet(false) 与 QC 授权）：
+ * - 仅限同作品原授权清单或本批成功原片的准确视频修订，排除当前及历史交付/返修版；
+ * - 必须显式传入非空 frameTimesMs，且通过 resolveContinuationQcFrameAuth（visualAllowed、非禁外发、无歧义、每点在允许范围内）；
+ * - 不满足任一条件返回 null，交由原 inspectAuthorizedQcArtifactAndRecord 兜底拒绝。
+ */
+export function resolveAuthorizedQcCandidateVideo(
+  params: ResolveAuthorizedQcCandidateVideoParams,
+): AuthorizedQcCandidateVideo | null {
+  const existingCont = getContinuationForRequest(params.db, params.requestId);
+  if (!existingCont || !isDeliveryQcContinuation(existingCont)) return null;
+
+  const cont = assertContinuationToolAllowed(params.db, params.requestId, "read_artifact", {
+    artifactId: params.artifactId,
+    revisionId: params.revisionId,
+  });
+  if (!cont || !isDeliveryQcContinuation(cont)) return null;
+
+  const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
+  const qc = delegation.deliveryQc;
+  if (!qc) return null;
+
+  if (!params.frameTimesMs || params.frameTimesMs.length === 0) {
+    return null;
+  }
+  if (params.frameTimesMs.some(t => !Number.isFinite(t) || t < 0)) {
+    return null;
+  }
+
+  const { allowedRevisions } = resolveContinuationAllowSet(params.db, cont, false);
+  if (!allowedRevisions.has(params.revisionId)) {
+    return null;
+  }
+
+  const excludedRunIds = new Set<string>();
+  const excludedRevisionIds = new Set<string>();
+  const excludedArtifactIds = new Set<string>();
+  if (cont.delivery_run_id) excludedRunIds.add(cont.delivery_run_id);
+  if (delegation.localQcRootRunId) excludedRunIds.add(delegation.localQcRootRunId);
+  if (qc.currentRunId) excludedRunIds.add(qc.currentRunId);
+  if (qc.pendingPatchRunId) excludedRunIds.add(qc.pendingPatchRunId);
+  if (qc.currentRevisionId) excludedRevisionIds.add(qc.currentRevisionId);
+  if (qc.currentArtifactId) excludedArtifactIds.add(qc.currentArtifactId);
+  if (qc.lastUsableVersion) {
+    if (qc.lastUsableVersion.runId) excludedRunIds.add(qc.lastUsableVersion.runId);
+    if (qc.lastUsableVersion.revisionId) excludedRevisionIds.add(qc.lastUsableVersion.revisionId);
+    if (qc.lastUsableVersion.artifactId) excludedArtifactIds.add(qc.lastUsableVersion.artifactId);
+  }
+  for (const rid of qc.checkedRunIds ?? []) {
+    if (rid) excludedRunIds.add(rid);
+  }
+  for (const h of qc.runHistory ?? []) {
+    if (h.runId) excludedRunIds.add(h.runId);
+    if (h.revisionId) excludedRevisionIds.add(h.revisionId);
+    if (h.artifactId) excludedArtifactIds.add(h.artifactId);
+  }
+  if (excludedRunIds.size > 0) {
+    const excludedOutputs = params.db.prepare(`
+      SELECT o.output_revision_id, r.artifact_id
+      FROM production_operations o
+      LEFT JOIN artifact_revisions r ON r.id = o.output_revision_id
+      WHERE o.run_id IN (SELECT value FROM json_each(?))
+        AND o.output_revision_id IS NOT NULL
+    `).all(JSON.stringify([...excludedRunIds])) as Array<{
+      output_revision_id: string;
+      artifact_id: string | null;
+    }>;
+    for (const out of excludedOutputs) {
+      excludedRevisionIds.add(out.output_revision_id);
+      if (out.artifact_id) excludedArtifactIds.add(out.artifact_id);
+    }
+  }
+  if (excludedRevisionIds.has(params.revisionId) || excludedArtifactIds.has(params.artifactId)) {
+    return null;
+  }
+
+  const row = params.db.prepare(`
+    SELECT a.id AS artifact_id, a.owner_id, a.conversation_id, a.work_id, a.kind,
+           r.id AS revision_id, r.revision_number, r.content_json
+    FROM artifact_revisions r
+    JOIN artifacts a ON a.id = r.artifact_id
+    WHERE r.id = ? AND r.artifact_id = ?
+  `).get(params.revisionId, params.artifactId) as {
+    artifact_id: string;
+    owner_id: string;
+    conversation_id: string;
+    work_id: string | null;
+    kind: string;
+    revision_id: string;
+    revision_number: number;
+    content_json: string;
+  } | undefined;
+  if (!row) return null;
+  if (
+    row.owner_id !== cont.owner_id
+    || row.conversation_id !== cont.conversation_id
+    || (row.work_id !== null && row.work_id !== cont.work_id)
+    || row.kind === "project"
+  ) {
+    return null;
+  }
+
+  const parsedContent = JSON.parse(row.content_json) as { format?: string; mimeType?: string; blobId?: string };
+  if (
+    parsedContent.format !== "media"
+    || typeof parsedContent.mimeType !== "string"
+    || !parsedContent.mimeType.startsWith("video/")
+    || typeof parsedContent.blobId !== "string"
+    || !parsedContent.blobId
+  ) {
+    return null;
+  }
+
+  for (const runId of excludedRunIds) {
+    for (const opRow of operationsFor(params.db, runId)) {
+      let spec: OperationSpec;
+      try {
+        spec = JSON.parse(opRow.spec_json) as OperationSpec;
+      } catch {
+        return null;
+      }
+      if (!spec || typeof spec !== "object" || !Array.isArray(spec.inputs)) return null;
+      for (const inp of spec.inputs) {
+        if (!inp || typeof inp !== "object" || typeof inp.kind !== "string") return null;
+        if (inp.kind === "blob") {
+          if (typeof inp.blobId !== "string" || !inp.blobId || inp.blobId === parsedContent.blobId) return null;
+        } else if (inp.kind === "artifact_revision") {
+          if (
+            typeof inp.artifactId !== "string" || !inp.artifactId
+            || typeof inp.revisionId !== "string" || !inp.revisionId
+            || inp.revisionId === row.revision_id
+          ) {
+            return null;
+          }
+          const inputRev = getRevisionRow(params.db, inp.artifactId, inp.revisionId);
+          if (!inputRev) return null;
+          let inputContent: { format?: string; blobId?: string };
+          try {
+            inputContent = JSON.parse(inputRev.content_json) as { format?: string; blobId?: string };
+          } catch {
+            return null;
+          }
+          if (
+            !inputContent || typeof inputContent !== "object"
+            || (inputContent.format === "media" && (typeof inputContent.blobId !== "string" || !inputContent.blobId))
+            || inputContent.blobId === parsedContent.blobId
+          ) {
+            return null;
+          }
+        } else if (inp.kind !== "text" && inp.kind !== "operation_output" && inp.kind !== "project_revision") {
+          return null;
+        }
+      }
+    }
+  }
+
+  const frameAuth = resolveContinuationQcFrameAuth(params.db, cont);
+  if (
+    !frameAuth.visualAllowed
+    || frameAuth.outboundRestricted
+    || frameAuth.constraints.outboundRestricted
+    || frameAuth.constraints.forbidsLocalCheck
+    || frameAuth.constraints.ambiguousVisualTime
+    || frameAuth.maxFrames <= 0
+  ) {
+    return null;
+  }
+  if (params.frameTimesMs.some(t => !isTimeAllowedByConstraints(t, frameAuth.constraints))) {
+    return null;
+  }
+
+  return {
+    continuation: cont,
+    frameAuth,
+    revision: {
+      artifactId: row.artifact_id,
+      revisionId: row.revision_id,
+      revisionNumber: row.revision_number,
+      content: parsedContent as MediaContent,
+    },
+    frameTimesMs: params.frameTimesMs,
+  };
 }

@@ -1,9 +1,25 @@
 // 本轮用户消息的审片观看、区间/时刻范围、对照上下文、版本核对、只看/先确认/禁外发与独立返修意图评估。
 // 原则：先剥引文与转述，再按结构化语义（非硬编码例句/品牌/时码）做 fail-closed 判定。
 
+import type { AgentDatabase } from "../db.js";
+
 export interface TimeRangeMs {
   startMs: number;
   endMs: number;
+}
+
+export interface ExplicitVersionExtractionOptions {
+  /**
+   * 当前会话/本轮已核验的真实素材文件名或标题证据：
+   * - 仅用于识别文本中直接命中的真实文件名/去扩展名片名标号，绝不用于按“仅有 v1”全豁免；
+   * - 自身为裸 vN 或通用媒体/版本词的标题会被过滤，绝不成为豁免证据。
+   */
+  knownAssetTitles?: readonly string[];
+  /**
+   * 当前会话/作品中实际存在的多修订版本号（revision_number >= 2）。
+   * 仅用于含混反证收紧（真存在 vN 修订且无任何素材标题含 vN 标号时，不按重剪语境排除 vN），绝不用于放宽。
+   */
+  existingRevisionNumbers?: readonly number[];
 }
 
 export interface MediaReadIntentAssessment {
@@ -215,6 +231,31 @@ const EXPLICIT_VERSION_V_RE = /(?<![A-Za-z0-9._-])v(\d{1,3})(?![.\dA-Za-z_])/giu
 const EXPLICIT_VERSION_ZH_RE = /第\s*(\d{1,3})\s*版本?/gu;
 const EXPLICIT_VERSION_EN_RE = /\bversion\s*(\d{1,3})\b/giu;
 
+// 仅排除有证据的文件名标号与“实际时长紧贴非通用标题的重剪语境”中的嵌入片名标号，
+// 保留真 v2/仅限版本/第2版/核对V2成片/含混语境与同句其他明确版本的严格锁定。
+const VERSION_FILE_EXT_SRC = String.raw`(?:mp4|mov|webm|mkv|avi|m4v|mp3|wav|m4a|aac|flac|ogg|png|jpg|jpeg|webp|srt|ass|vtt)`;
+const VERSION_FILE_EXT_END_RE = new RegExp(String.raw`\.${VERSION_FILE_EXT_SRC}$`, "iu");
+const VERSION_DELIVERY_NOUN_SRC = String.raw`(?:成片|原片|样片|短片|片子|片段|短视频|视频|素材|镜头|分镜|版本|版|画面|帧|字幕|配音|旁白|音频|粗剪|精剪|混剪|初剪|终剪|母版|底稿|草稿)`;
+const VERSION_DELIVERY_FORBIDDEN_RE = new RegExp(VERSION_DELIVERY_NOUN_SRC, "u");
+const VERSION_TITLE_STRIP_RE = new RegExp(
+  `${DURATION_VALUE_SRC}|(?<![A-Za-z0-9])v\\d{1,3}(?![.\\dA-Za-z])|第\\s*\\d{1,3}\\s*版本?|\\b(?:version\\s*\\d{1,3}|hd|fhd|uhd|4k|2k|1080p|720p|2160p|final|raw|master|clip|video|audio)\\b|${VERSION_DELIVERY_NOUN_SRC}|(?:高清|超清|横屏|竖屏|方屏|完整|整条|原声|无声|正式|最终|最新|旧|新|片)|[\\s._()（）\\[\\]【】\\-+]+`,
+  "giu",
+);
+const COMPACT_FILE_TOKEN_RE = new RegExp(
+  String.raw`(?<![A-Za-z0-9_])[^\s，,。！？!?;；:：、~～"'“”‘’「」『』《》的和与及跟或把将从到至在对为以看查检审核读改修剪只仅限请让用第版]{2,64}\.${VERSION_FILE_EXT_SRC}(?![A-Za-z0-9_])`,
+  "giu",
+);
+const VERSION_LOCK_CLAUSE_RE = /(?:看|查|检|审|核|读|抽帧|只|仅|限|第\s*\d+\s*版|\b(?:check|inspect|watch|view|review|read|only|version)\b)/iu;
+const ANY_V_NUMBER_RE = /(?<![A-Za-z0-9])v(\d{1,3})(?![.\dA-Za-z])/giu;
+const RETIME_DURATION_TITLE_V_RE = new RegExp(
+  String.raw`((?:把|将)[^，,。！？!?;；\n]{0,20}?)(?<!\d)((?:约|大约|大概)?\s*${DURATION_VALUE_SRC})(\s?)([^\s，,。！？!?;；:：、~～"'“”‘’「」『』《》的和与及跟或]{0,12})v(\d{1,3})([^\s，,。！？!?;；:：、~～"'“”‘’「」『』《》的和与及跟或]{2,20}?)(?:(?:重新|再|直接|统一)?${EDIT_RETIME_VERB_SRC})`,
+  "giu",
+);
+const RETIME_TARGET_TAIL_RE = new RegExp(
+  String.raw`^\s*(?:${REF_CLASSIFIER_SRC}|一?[条段个部支])?\s*(?:(?:约|大约|大概|左右)\s*)?(?:${EDIT_RETIME_DURATION_SRC}|[零〇一二两三四五六七八九十半\d]+\s*(?:分钟?|秒钟?|s(?![A-Za-z0-9_]))|(?:\d{3,4}p|4k|横屏|竖屏|高清|精剪|快剪|完整)?\s*${MEDIA_NOUN_SRC})`,
+  "iu",
+);
+
 // 明确授权将缩略图/画面/关键帧交给当前模型，或主动让当前模型查看/读取片段关键帧（必须为非疑问、非否定陈述分句）。
 const MODEL_MEDIA_ALLOW_VIDEO_RE =
   /(?<![不别勿未没禁否非])(?:(?:可以|允许|准许|授权|同意)(?:把|将|用)?[^。！？!?\n]{0,36}(?:关键帧|缩略图|画面|帧|视频|原片|短片|片段|镜头)[^。！？!?\n]{0,24}(?:给|发给|传给|交给|提供给)?(?:当前)?模型|(?:(?:(?:只|仅)?(?:可以|允许|准许|授权|同意)|(?:只|仅)准)\s*(?:让|叫|由)?|(?:请|麻烦|直接)\s*(?:让|叫|由)|(?<![不别勿未没禁否非])让)\s*(?:当前)?模型\s*(?:只|仅)?(?:来|去)?(?:查看|审看|审一下|看(?:一下|下|看)?|读取|读出|检查|核对|核查|排查|抽取?|分析)[^。！？!?\n，,；;]{0,28}(?:关键帧|缩略图|画面|帧|视频|原片|短片|片段|镜头)|\b(?:allow|let|permit|authorize)\s+(?:the\s+)?(?:current\s+)?model\s+to\s+(?:only\s+)?(?:inspect|view|watch|read|check|see|extract)\b[^.!?\n,;]{0,36}\b(?:keyframes?|frames?|thumbnails?|visuals?|videos?|clips?|shots?)\b)/iu;
@@ -294,8 +335,13 @@ export interface GenerationProhibitionAssessment {
   excludedTracks: GenerationExclusionTrack[];
 }
 
-const FORBID_PAID_SPEND_RE =
-  /(?:(?:不要|别|不用|不必|无需|无须|禁止|不可|不可以|不能|绝不|不准|不再|严禁)(?:再|去|额外|继续)?(?:追加付费|额外付费|另行付费|新增付费|付费(?:生成|制作|购买|采购|调用)?|花钱|再花钱|多花钱|花积分|扣积分|消耗积分|产生(?:额外|新)?费用|新增费用)|零费用|不花(?:一分)?钱|\b(?:no|don'?t|do\s+not|without|avoid|forbid|never)\b[^,.;!?\n]{0,20}\b(?:extra\s+(?:cost|spend|paid|charges?)|additional\s+(?:cost|spend|paid|charges?)|paid\s+(?:generation|models?|api|calls?)|spending\s+(?:more|extra))\b)/iu;
+const FORBID_PAID_NEG_PREFIX = "(?:不要|别|不用|不必|无需|无须|禁止|不可|不可以|不能|绝不|不准|不再|严禁)";
+const FORBID_PAID_TARGET_SRC =
+  "(?:追加付费|额外付费|另行付费|新增付费|(?:下|提交|发起|创建|建|开|走)(?:新的?|额外)?付费(?:单|订单|提案|制作|任务|生成)|下单付费|付费(?:生成|制作|购买|采购|调用|下单|提案|单|任务)?|花钱|再花钱|多花钱|花积分|扣积分|消耗积分|产生(?:额外|新)?费用|新增费用)";
+const FORBID_PAID_SPEND_RE = new RegExp(
+  `(?:${FORBID_PAID_NEG_PREFIX}(?:再|去|额外|继续|另行?)?(?:${FORBID_PAID_TARGET_SRC}|[^，,。！？!?;；\\n但不过而是直接授权允许同意]{1,18}(?:或(?:者)?|与|及|和|、|以及)(?:再|去|额外|继续|另行?)?${FORBID_PAID_TARGET_SRC})|零费用|不花(?:一分)?钱|\\b(?:no|don'?t|do\\s+not|without|avoid|forbid|never|no\\s+need\\s+to)\\b(?![^,.;!?\\n]{0,40}\\b(?:but|instead|directly)\\b)[^,.;!?\\n]{0,40}\\b(?:extra\\s+(?:cost|spend|paid|charges?)|additional\\s+(?:cost|spend|paid|charges?)|paid\\s+(?:orders?|proposals?|generation|models?|api|calls?)|place\\s+(?:a\\s+)?paid\\s+orders?|spending\\s+(?:more|extra))\\b)`,
+  "iu",
+);
 
 const FORBID_REGEN_PREFIX =
   "(?:不要|别|不用|不必|无需|无须|禁止|不可|不可以|不能|绝不|不准|不再|严禁)(?:再|去|额外|继续|另行?)?(?:搜(?:索)?(?:新)?素材[或与及和、])?";
@@ -452,14 +498,183 @@ function mergeRanges(ranges: readonly TimeRangeMs[]): TimeRangeMs[] {
   return merged;
 }
 
+function hasSubstantiveTitleCore(raw: string): boolean {
+  const core = raw.replace(VERSION_FILE_EXT_END_RE, "").replace(VERSION_TITLE_STRIP_RE, "").trim();
+  const hanCount = (core.match(/\p{Script=Han}/gu) ?? []).length;
+  const asciiCount = (core.match(/[A-Za-z0-9]/gu) ?? []).length;
+  return hanCount >= 2 || asciiCount >= 3 || (hanCount >= 1 && asciiCount >= 2);
+}
+
+function containsExplicitNonVVersion(text: string): boolean {
+  EXPLICIT_VERSION_ZH_RE.lastIndex = 0;
+  EXPLICIT_VERSION_EN_RE.lastIndex = 0;
+  return EXPLICIT_VERSION_ZH_RE.test(text) || EXPLICIT_VERSION_EN_RE.test(text);
+}
+
+function collectVNumbers(text: string): number[] {
+  const nums = new Set<number>();
+  for (const match of text.matchAll(ANY_V_NUMBER_RE)) {
+    const n = Number(match[1]);
+    if (Number.isInteger(n) && n >= 1 && n <= 999) nums.add(n);
+  }
+  return [...nums];
+}
+
+function buildVerifiedAssetMatchers(knownAssetTitles: readonly string[] | undefined): {
+  evidencedVNums: Set<number>;
+  matchers: Array<{ re: RegExp; hasExt: boolean; edgeV: boolean; vNums: number[]; len: number }>;
+} {
+  const evidencedVNums = new Set<number>();
+  const matchers: Array<{ re: RegExp; hasExt: boolean; edgeV: boolean; vNums: number[]; len: number }> = [];
+  const seen = new Set<string>();
+
+  for (const rawTitle of knownAssetTitles ?? []) {
+    const title = rawTitle.normalize("NFKC").trim();
+    if (!title || title.length > 160 || !hasSubstantiveTitleCore(title)) continue;
+    if (VERSION_LOCK_CLAUSE_RE.test(title) || containsExplicitNonVVersion(title)) continue;
+    for (const n of collectVNumbers(title)) evidencedVNums.add(n);
+
+    const hasExtTitle = VERSION_FILE_EXT_END_RE.test(title);
+    const stem = hasExtTitle ? title.replace(VERSION_FILE_EXT_END_RE, "").trim() : "";
+    const variants: Array<[string, boolean]> = stem && stem !== title
+      ? [[title, true], [stem, false]]
+      : [[title, hasExtTitle]];
+
+    for (const [literal, hasExt] of variants) {
+      if (literal.length < 4 || !hasSubstantiveTitleCore(literal)) continue;
+      const vNums = collectVNumbers(literal);
+      const key = literal.toLowerCase();
+      if (vNums.length === 0 || seen.has(key)) continue;
+      seen.add(key);
+      const escaped = literal.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      const re = new RegExp(
+        `${/^[A-Za-z0-9]/u.test(literal) ? "(?<![A-Za-z0-9])" : ""}${escaped}${/[A-Za-z0-9]$/u.test(literal) ? "(?![A-Za-z0-9])" : ""}`,
+        "giu",
+      );
+      matchers.push({
+        re,
+        hasExt,
+        edgeV: /^v\d{1,3}(?![.\dA-Za-z_])|(?<![A-Za-z0-9._-])v\d{1,3}$/iu.test(literal),
+        vNums,
+        len: literal.length,
+      });
+    }
+  }
+  matchers.sort((a, b) => b.len - a.len);
+  return { evidencedVNums, matchers };
+}
+
+function stripEvidencedNonRevisionVersionTags(
+  active: string,
+  options?: ExplicitVersionExtractionOptions,
+): string {
+  // 1) 带明确扩展名的紧凑普通文件名（严禁消掉第N版/version N 或通用媒体名）。
+  const out = active.replace(COMPACT_FILE_TOKEN_RE, match =>
+    !containsExplicitNonVVersion(match) && collectVNumbers(match).length > 0 && hasSubstantiveTitleCore(match)
+      ? match.replace(ANY_V_NUMBER_RE, " ")
+      : match,
+  );
+
+  // 2) 预编译当前作品/会话已核验素材名匹配器，按分句严格守住仅限句/真实多修订/边沿 V 号。
+  const { evidencedVNums, matchers } = buildVerifiedAssetMatchers(options?.knownAssetTitles);
+  const existingRevs = new Set((options?.existingRevisionNumbers ?? []).filter(n => Number.isInteger(n) && n >= 2));
+
+  return out
+    .split(/([。！？!?\n；;，,]+)/u)
+    .map(part => {
+      const trimmed = part.trim();
+      if (!trimmed || /^[。！？!?\n；;，,]+$/u.test(trimmed)) return part;
+      let clause = part;
+      const lockedClause = VERSION_LOCK_CLAUSE_RE.test(trimmed);
+      const strictLimitClause = /(?:只|仅|限|\bonly\b)/iu.test(trimmed);
+
+      for (const m of matchers) {
+        if (!m.hasExt && (strictLimitClause || m.vNums.some(n => existingRevs.has(n)) || (lockedClause && m.edgeV))) {
+          continue;
+        }
+        m.re.lastIndex = 0;
+        clause = clause.replace(m.re, hit => hit.replace(ANY_V_NUMBER_RE, " "));
+      }
+
+      if (!lockedClause) {
+        clause = clause.replace(
+          RETIME_DURATION_TITLE_V_RE,
+          (match, lead: string, duration: string, sep: string, prefix: string, vNum: string, suffix: string, offset: number, full: string) => {
+            const num = Number(vNum);
+            if (existingRevs.has(num) && !evidencedVNums.has(num)) return match;
+            if (
+              NON_DURATION_BEFORE.test(lead)
+              || /(?:第\s*\d|(?<![A-Za-z0-9._-])v\d|版本|版(?![权])|和|与|及|跟|或)/iu.test(`${lead.slice(1)}${prefix}`)
+              || VERSION_DELIVERY_FORBIDDEN_RE.test(`${prefix}${suffix}`)
+              || /^(?:重新|再次|再|直接|统一|全部|整个|完整)|[剪改修编压缩裁]$|v\d|第\s*\d|\d/iu.test(suffix)
+              || !hasSubstantiveTitleCore(`${prefix}${suffix}`)
+              || !RETIME_TARGET_TAIL_RE.test(full.slice(offset + match.length))
+            ) {
+              return match;
+            }
+            const verbTail = match.slice(lead.length + duration.length + sep.length + prefix.length + 1 + vNum.length + suffix.length);
+            return `${lead}${duration}${sep}${prefix} ${suffix}${verbTail}`;
+          },
+        );
+      }
+
+      return clause;
+    })
+    .join("");
+}
+
+/** 仅当去引文、去转述后的文本含独立候选 vN 时才按需读取本会话素材标题与多修订号，普通无版本请求 0 次扫表。 */
+export function loadConversationVersionEvidenceIfNeeded(
+  db: Pick<AgentDatabase, "prepare">,
+  scope: { ownerId: string; conversationId: string; workId?: string | null },
+  texts: string | readonly string[],
+): ExplicitVersionExtractionOptions | undefined {
+  const list = typeof texts === "string" ? [texts] : texts;
+  const hasCandidateV = list.some(text => {
+    const active = removeReportedClauses(stripQuoted(text));
+    EXPLICIT_VERSION_V_RE.lastIndex = 0;
+    return Boolean(active) && EXPLICIT_VERSION_V_RE.test(active);
+  });
+  if (!hasCandidateV) return undefined;
+
+  const workId = scope.workId ?? null;
+  const titleRows = db.prepare(`
+    SELECT a.title AS title, json_extract(r.content_json, '$.upload.fileName') AS file_name
+    FROM artifacts a
+    LEFT JOIN artifact_revisions r ON r.id = a.head_revision_id
+    WHERE a.owner_id = ? AND a.conversation_id = ? AND (? IS NULL OR a.work_id IS NULL OR a.work_id = ?)
+  `).all(scope.ownerId, scope.conversationId, workId, workId) as Array<{ title: string | null; file_name: string | null }>;
+  const knownAssetTitles = new Set<string>();
+  for (const row of titleRows) {
+    if (row.title?.trim()) knownAssetTitles.add(row.title.trim());
+    if (row.file_name?.trim()) knownAssetTitles.add(row.file_name.trim());
+  }
+  const revRows = db.prepare(`
+    SELECT DISTINCT r.revision_number AS revision_number
+    FROM artifact_revisions r JOIN artifacts a ON a.id = r.artifact_id
+    WHERE a.owner_id = ? AND a.conversation_id = ? AND (? IS NULL OR a.work_id IS NULL OR a.work_id = ?) AND r.revision_number >= 2
+  `).all(scope.ownerId, scope.conversationId, workId, workId) as Array<{ revision_number: number }>;
+  return {
+    knownAssetTitles: [...knownAssetTitles],
+    existingRevisionNumbers: revRows.map(r => r.revision_number).filter(n => Number.isInteger(n) && n >= 2),
+  };
+}
+
 /** 从去引文、去转述后的当前用户消息中提取显式指定的产物修订版本号（如 v2、第 2 版）。 */
-export function extractExplicitVersionNumbers(text: string): number[] {
+export function extractExplicitVersionNumbers(
+  text: string,
+  options?: ExplicitVersionExtractionOptions,
+): number[] {
   const active = removeReportedClauses(stripQuoted(text));
   if (!active) return [];
+  EXPLICIT_VERSION_V_RE.lastIndex = 0;
+  const sanitized = EXPLICIT_VERSION_V_RE.test(active)
+    ? stripEvidencedNonRevisionVersionTags(active, options)
+    : active;
   const versions = new Set<number>();
   for (const regex of [EXPLICIT_VERSION_V_RE, EXPLICIT_VERSION_ZH_RE, EXPLICIT_VERSION_EN_RE]) {
     regex.lastIndex = 0;
-    for (const match of active.matchAll(regex)) {
+    for (const match of sanitized.matchAll(regex)) {
       const value = Number(match[1]);
       if (Number.isInteger(value) && value >= 1 && value <= 999) versions.add(value);
     }
@@ -948,7 +1163,11 @@ function stripNonViewEditDurations(cleaned: string, format: "video" | "subtitles
  * - 支持显式数值/时间码区间（如 12 秒到 18 秒、00:01-00:02）作为受控范围；
  * - 仍对模糊相对窗、中文序数时刻、帧号、反转/畸形区间保持 fail-closed 拦截。
  */
-export function assessMediaReadIntent(text: string, format: "video" | "subtitles"): MediaReadIntentAssessment {
+export function assessMediaReadIntent(
+  text: string,
+  format: "video" | "subtitles",
+  versionOptions?: ExplicitVersionExtractionOptions,
+): MediaReadIntentAssessment {
   const normalized = text.normalize("NFKC");
   const stripped = stripQuoted(normalized);
   const collapsedNormalized = collapseExplicitTimeTokens(normalized);
@@ -958,7 +1177,7 @@ export function assessMediaReadIntent(text: string, format: "video" | "subtitles
     || (format === "video" ? VIDEO_MEDIA_RESTRICTED_RE.test(collapsedStripped) : SUBTITLE_MEDIA_RESTRICTED_RE.test(collapsedStripped));
 
   const active = removeReportedClauses(stripped);
-  const mentionedVersions = extractExplicitVersionNumbers(text);
+  const mentionedVersions = extractExplicitVersionNumbers(text, versionOptions);
   const watchOnly = active ? isWatchOnlyInstruction(active) : false;
   const confirmFirst = active ? ZH_CONFIRM_FIRST_RE.test(active) : false;
   const forbidsExtraPaid = active ? FORBID_EXTRA_PAID_RE.test(active) : false;

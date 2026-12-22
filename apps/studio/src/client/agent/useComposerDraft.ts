@@ -58,6 +58,8 @@ export interface UseComposerDraftOptions {
   authLostRef: MutableRefObject<boolean>;
   /** 仅当 composer 归属当前路由且未处于建会话过渡期时允许写入。 */
   ownsComposer: () => boolean;
+  /** 欢迎页上传刚绑定新会话、路由尚未提交前，将输入直接落到目标会话草稿，避免粘贴丢字。 */
+  resolveDraftId?: () => string;
   /** 检查当前是否有首页已确认排队上传仍需沿用其 draftSendId。 */
   hasQueuedWelcomeUpload: () => boolean;
   isCompactWork: () => boolean;
@@ -159,12 +161,17 @@ export function useComposerDraft(options: UseComposerDraftOptions) {
 
   const scheduleDraftSave = useCallback((id: string, draft: DraftState) => {
     cancelDraftSave(id);
+    if (authLostRef.current) return;
     const timer = window.setTimeout(() => {
       pendingDraftSaves.current.delete(id);
-      saveComposerDraft(id, draft, storageOwner);
+      if (!authLostRef.current) saveComposerDraft(id, draft, storageOwner);
     }, 300);
     pendingDraftSaves.current.set(id, { draft, ownerId: storageOwner, timer });
-  }, [cancelDraftSave, storageOwner]);
+  }, [authLostRef, cancelDraftSave, storageOwner]);
+
+  const readLiveDraft = useCallback((id: string): DraftState | null => (
+    pendingDraftSaves.current.get(id)?.draft ?? draftsRef.current[id] ?? loadDraftText(id, storageOwner)
+  ), [storageOwner]);
 
   useEffect(() => {
     if (page !== "chat") flushDraftSaves();
@@ -201,20 +208,20 @@ export function useComposerDraft(options: UseComposerDraftOptions) {
       const next = { ...base, ...patch, draftSendId: bindingId ?? draftSendId };
       if (immediate) {
         cancelDraftSave(id);
-        saveComposerDraft(id, next, storageOwner);
+        if (!authLostRef.current) saveComposerDraft(id, next, storageOwner);
       } else {
         scheduleDraftSave(id, next);
       }
       return { ...current, [id]: next };
     });
-  }, [cancelDraftSave, scheduleDraftSave, storageOwner]);
+  }, [authLostRef, cancelDraftSave, scheduleDraftSave, storageOwner]);
 
   const updateDraft = useCallback((
     update: Partial<DraftState> | ((draft: DraftState) => Partial<DraftState> | null),
     immediate = true,
   ) => {
     if (!callbacksRef.current.ownsComposer()) return false;
-    updateDraftFor(draftId, update, immediate);
+    updateDraftFor(callbacksRef.current.resolveDraftId?.() ?? draftId, update, immediate);
     return true;
   }, [draftId, updateDraftFor]);
 
@@ -469,13 +476,13 @@ export function useComposerDraft(options: UseComposerDraftOptions) {
     draft: DraftState,
     options?: { clearWelcome?: boolean; persist?: boolean; preserveExisting?: boolean },
   ) => {
-    if (options?.persist) saveComposerDraft(id, draft, storageOwner);
+    if (options?.persist && !authLostRef.current) saveComposerDraft(id, draft, storageOwner);
     setDrafts(current => ({
       ...current,
       [id]: options?.preserveExisting ? (current[id] ?? draft) : draft,
       ...(options?.clearWelcome ? { new: EMPTY_DRAFT } : {}),
     }));
-  }, [storageOwner]);
+  }, [authLostRef, storageOwner]);
 
   const reloadAcceptedDraft = useCallback((id: string, submittedId: string) => {
     setDrafts(current => {
@@ -635,5 +642,6 @@ export function useComposerDraft(options: UseComposerDraftOptions) {
     flushDraftSaves,
     cancelDraftSave,
     cancelAllDraftSaves,
+    readLiveDraft,
   };
 }

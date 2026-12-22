@@ -1321,6 +1321,424 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
     markRunFinished(noSubFreezeRes.run.id);
     db.prepare("UPDATE director_continuations SET state='completed' WHERE id=?").run(noSubFreezeCont.contId);
   });
+
+  await t.test("8) ② 链式双 mixed_concat（operation_output + 主题乐/字卡）：同工程前置视频输出放行且不可调，不支持组合引导单操作，单调 plan_mixed_cut 仍拒未生成", async () => {
+    const themeWavPath = path.join(dir, "theme.wav");
+    const themeMp3Path = path.join(dir, "theme.mp3");
+    await runExec("ffmpeg", [
+      "-nostdin", "-y", "-v", "error",
+      "-f", "lavfi", "-i", "aevalsrc='0.22*sin(2*PI*220*t)+0.14*sin(2*PI*330*t)':s=16000:d=14.0",
+      "-ac", "1", "-ar", "16000", themeWavPath,
+    ]);
+    await synthesizeMp3FromWav(themeWavPath, themeMp3Path);
+    const themeMusic = await registerLocalMedia(runtime, owner, convId, workA.id, themeMp3Path, {
+      title: "主题配乐", kind: "audio", mimeType: "audio/mpeg", durationMs: 14000,
+    });
+    const refTheme = { kind: "artifact_revision" as const, artifactId: themeMusic.artifactId, revisionId: themeMusic.revisionId, digest: themeMusic.digest };
+    const refWorkB = { kind: "artifact_revision" as const, artifactId: workBVideo.artifactId, revisionId: workBVideo.revisionId, digest: workBVideo.digest };
+    const chainedTurn = createRunningTurn(runtime, owner, convId, "请自动精剪成完整成片，叠主题乐和字卡。");
+
+    // 8a) 合法双 mixed_concat：op1 剪辑+配音+已认可字幕，op2 以 operation_output + 主题乐 + 字卡输出最终成片
+    const chainedRes = await tools.renderProject(chainedTurn.ctx, {
+      workId: workA.id,
+      title: "双操作链式混剪",
+      scope: "op1 精剪，op2 叠加主题乐与字卡",
+      purpose: "draft",
+      inputSources: [refA, refB, refDub, refTheme],
+      reviewInputs: [],
+      operations: [
+        {
+          operationId: "cut-base",
+          outputSlot: "cut_video",
+          inputs: [refA, refB, refDub],
+          parameters: {
+            assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+            segmentIds: ["c1", "c2"],
+            segments: [
+              { kind: "video", inputSlot: 0, startMs: 0, durationMs: 5000, originalGain: 0 },
+              { kind: "video", inputSlot: 1, startMs: 600, durationMs: 6000, originalGain: 0 },
+            ],
+            narration: { inputSlot: 2, timelineStartMs: 0, gain: 1 },
+            subtitles: { track: subReceipt.artifact, mode: "burn_in" },
+          },
+          target: {
+            group: { mode: "create", key: "g-chain", title: "链式成片", nextIntent: null },
+            item: { mode: "create", key: "i-cut", label: "基础混剪", role: "video", required: false },
+          },
+        },
+        {
+          operationId: "final-finish",
+          outputSlot: "final_video",
+          inputs: [
+            { kind: "operation_output", producerOperationId: "cut-base", outputSlot: "cut_video" },
+            refTheme,
+          ],
+          parameters: {
+            assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+            segmentIds: ["wrapped"],
+            segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 11000, originalGain: 1 }],
+            music: { inputSlot: 1, sourceStartMs: 0, sourceDurationMs: 11000, timelineStartMs: 0, playDurationMs: 11000, gain: 0.25, repeat: false, fadeInMs: 0, fadeOutMs: 0, duckUnderNarration: false },
+            dataCards: [{ id: "card-1", startMs: 500, endMs: 2500, label: "节拍", value: "18.5", unit: "s" }],
+          },
+          target: {
+            group: { mode: "create", key: "g-chain", title: "链式成片", nextIntent: null },
+            item: { mode: "create", key: "i-final", label: "主题乐字卡版", role: "video", required: true },
+          },
+        },
+      ],
+    });
+    const chainSnap = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(chainedRes.run.id) as never);
+    const op2Frozen = chainSnap.spec.operations[1]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
+    assert.deepEqual(op2Frozen.segments, [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 11000, originalGain: 1 }], "未来槽片段必须保持不可调整");
+    assert.equal(op2Frozen.dataCards?.length, 1);
+
+    // 真实驱动两步本地渲染，验证链式双 mixed_concat 能真实产出 MP4（不破坏原本能产出的操作）
+    await runtime.worker!.pollOnce();
+    await runtime.worker!.pollOnce();
+    const chainRunAfter = db.prepare("SELECT state, issue_json FROM production_runs WHERE id=?").get(chainedRes.run.id) as { state: string; issue_json: string | null };
+    assert.equal(chainRunAfter.state, "succeeded", `合法双 mixed_concat 链应端到端成功产出: ${chainRunAfter.issue_json}`);
+    const chainOp2Row = db.prepare("SELECT output_blob_id FROM production_operations WHERE run_id=? AND id='final-finish'").get(chainedRes.run.id) as { output_blob_id: string };
+    assert.ok(chainOp2Row.output_blob_id);
+
+    // 8b) op2 夹带跨作品真实素材仍必须按权限拒绝
+    await assert.rejects(
+      () => tools.renderProject(chainedTurn.ctx, {
+        workId: workA.id,
+        title: "链式跨作品越权",
+        scope: "op2 混入跨作品素材",
+        purpose: "draft",
+        inputSources: [refA, refWorkB],
+        reviewInputs: [],
+        operations: [
+          {
+            operationId: "cut-ok",
+            outputSlot: "cut_ok",
+            inputs: [refA],
+            parameters: {
+              assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+              segmentIds: ["s1"],
+              segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 1 }],
+            },
+            target: {
+              group: { mode: "create", key: "g-cx", title: "越权", nextIntent: null },
+              item: { mode: "create", key: "i-cx1", label: "上一步", role: "video", required: false },
+            },
+          },
+          {
+            operationId: "final-cx",
+            outputSlot: "final_cx",
+            inputs: [{ kind: "operation_output", producerOperationId: "cut-ok", outputSlot: "cut_ok" }, refWorkB],
+            parameters: {
+              assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+              segmentIds: ["f1", "f2"],
+              segments: [
+                { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 1 },
+                { kind: "video", inputSlot: 1, startMs: 0, durationMs: 2000, originalGain: 0 },
+              ],
+            },
+            target: {
+              group: { mode: "create", key: "g-cx", title: "越权", nextIntent: null },
+              item: { mode: "create", key: "i-cx2", label: "下一步", role: "video", required: true },
+            },
+          },
+        ],
+      }),
+      (err: { code?: string }) => err.code === "TARGET_SCOPE_MISMATCH",
+    );
+
+    // 8c) 不能支持的组合提交前精确引导 Pi 合成单操作 mixed_concat：
+    //   (i) 下游 operation_output 绑上游音源字幕；(ii) 上下两步重复叠加音乐；(iii) 把渲染输出放进音乐槽
+    await assert.rejects(
+      () => tools.renderProject(chainedTurn.ctx, {
+        workId: workA.id,
+        title: "下游误绑上游字幕",
+        scope: "op2 绑 op1 配音字幕",
+        purpose: "draft",
+        inputSources: [refA, refB, refDub],
+        reviewInputs: [],
+        operations: [
+          {
+            operationId: "cut-sub",
+            outputSlot: "cut_sub",
+            inputs: [refA, refB, refDub],
+            parameters: {
+              assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+              segmentIds: ["s1", "s2"],
+              segments: [
+                { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4800, originalGain: 0 },
+                { kind: "video", inputSlot: 1, startMs: 600, durationMs: 6000, originalGain: 0 },
+              ],
+              narration: { inputSlot: 2, timelineStartMs: 0, gain: 1 },
+            },
+            target: {
+              group: { mode: "create", key: "g-sub2", title: "字幕拆步", nextIntent: null },
+              item: { mode: "create", key: "i-sub1", label: "第一步", role: "video", required: false },
+            },
+          },
+          {
+            operationId: "final-sub",
+            outputSlot: "final_sub",
+            inputs: [{ kind: "operation_output", producerOperationId: "cut-sub", outputSlot: "cut_sub" }],
+            parameters: {
+              assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+              segmentIds: ["f1"],
+              segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 10800, originalGain: 1 }],
+              subtitles: { track: subReceipt.artifact, mode: "burn_in" },
+            },
+            target: {
+              group: { mode: "create", key: "g-sub2", title: "字幕拆步", nextIntent: null },
+              item: { mode: "create", key: "i-sub2", label: "第二步", role: "video", required: true },
+            },
+          },
+        ],
+      }),
+      (err: { code?: string; message?: string }) =>
+        err.code === "INVALID_INPUT" && /单个|单操作|合并为/.test(err.message ?? "") && /字幕/.test(err.message ?? ""),
+      "下游 operation_output 绑上游音源字幕须提交前精确引导合成单操作",
+    );
+
+    await assert.rejects(
+      () => tools.renderProject(chainedTurn.ctx, {
+        workId: workA.id,
+        title: "双步叠加音乐",
+        scope: "op1 和 op2 均加音乐",
+        purpose: "draft",
+        inputSources: [refA, refTheme],
+        reviewInputs: [],
+        operations: [
+          {
+            operationId: "cut-bgm",
+            outputSlot: "cut_bgm",
+            inputs: [refA, refTheme],
+            parameters: {
+              assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+              segmentIds: ["s1"],
+              segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 1 }],
+              music: { inputSlot: 1, sourceStartMs: 0, sourceDurationMs: 4000, timelineStartMs: 0, playDurationMs: 4000, gain: 0.25, repeat: false, fadeInMs: 0, fadeOutMs: 0, duckUnderNarration: false },
+            },
+            target: {
+              group: { mode: "create", key: "g-bgm2", title: "叠乐", nextIntent: null },
+              item: { mode: "create", key: "i-bgm1", label: "第一步", role: "video", required: false },
+            },
+          },
+          {
+            operationId: "final-bgm",
+            outputSlot: "final_bgm",
+            inputs: [{ kind: "operation_output", producerOperationId: "cut-bgm", outputSlot: "cut_bgm" }, refTheme],
+            parameters: {
+              assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+              segmentIds: ["f1"],
+              segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 1 }],
+              music: { inputSlot: 1, sourceStartMs: 0, sourceDurationMs: 4000, timelineStartMs: 0, playDurationMs: 4000, gain: 0.25, repeat: false, fadeInMs: 0, fadeOutMs: 0, duckUnderNarration: false },
+            },
+            target: {
+              group: { mode: "create", key: "g-bgm2", title: "叠乐", nextIntent: null },
+              item: { mode: "create", key: "i-bgm2", label: "第二步", role: "video", required: true },
+            },
+          },
+        ],
+      }),
+      (err: { code?: string; message?: string }) =>
+        err.code === "INVALID_INPUT" && /单个|单操作|合并为/.test(err.message ?? "") && /音乐/.test(err.message ?? ""),
+      "双步重复叠加音乐须提交前精确引导合成单操作",
+    );
+
+    await assert.rejects(
+      () => tools.renderProject(chainedTurn.ctx, {
+        workId: workA.id,
+        title: "渲染输出误入音乐槽",
+        scope: "op2 把 op1 输出放音乐槽",
+        purpose: "draft",
+        inputSources: [refA],
+        reviewInputs: [],
+        operations: [
+          {
+            operationId: "cut-v",
+            outputSlot: "cut_v",
+            inputs: [refA],
+            parameters: {
+              assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+              segmentIds: ["s1"],
+              segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 1 }],
+            },
+            target: {
+              group: { mode: "create", key: "g-mslot", title: "错槽", nextIntent: null },
+              item: { mode: "create", key: "i-mslot1", label: "第一步", role: "video", required: false },
+            },
+          },
+          {
+            operationId: "final-mslot",
+            outputSlot: "final_mslot",
+            inputs: [refA, { kind: "operation_output", producerOperationId: "cut-v", outputSlot: "cut_v" }],
+            parameters: {
+              assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+              segmentIds: ["f1"],
+              segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 1 }],
+              music: { inputSlot: 1, sourceStartMs: 0, sourceDurationMs: 4000, timelineStartMs: 0, playDurationMs: 4000, gain: 0.25, repeat: false, fadeInMs: 0, fadeOutMs: 0, duckUnderNarration: false },
+            },
+            target: {
+              group: { mode: "create", key: "g-mslot", title: "错槽", nextIntent: null },
+              item: { mode: "create", key: "i-mslot2", label: "第二步", role: "video", required: true },
+            },
+          },
+        ],
+      }),
+      (err: { code?: string; message?: string }) =>
+        err.code === "INVALID_INPUT" && /单个|单操作|合并为|视频/.test(err.message ?? ""),
+      "operation_output 用在非视频槽须拒绝并给出精确引导",
+    );
+
+    // 8d) 单调 plan_mixed_cut 绝不放开未生成 operation_output
+    await assert.rejects(
+      () => tools.planMixedCut(chainedTurn.ctx, {
+        workId: workA.id,
+        inputs: [{ kind: "operation_output", producerOperationId: "cut-base", outputSlot: "cut_video" }, refTheme],
+        segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 1 }],
+        music: { inputSlot: 1, sourceStartMs: 0, sourceDurationMs: 4000, timelineStartMs: 0, playDurationMs: 4000, gain: 0.25, repeat: false, fadeInMs: 0, fadeOutMs: 0, duckUnderNarration: false },
+      }),
+      (err: { code?: string; message?: string }) =>
+        err.code === "INVALID_INPUT" && /第 1 个输入类型不受混剪规划支持/.test(err.message ?? ""),
+      "单调 plan_mixed_cut 必须继续拒绝未生成 operation_output",
+    );
+  });
+
+  await t.test("9) ③ 复用已验证事实：有原声不跳过全部精剪，复用作品物理锁点、静音与字幕决策（只优化获准部分）", async () => {
+    // 9a) 无独立旁白的有原声成片：多段原声 + 无声短尾（省略 originalGain）+ 原声已认可字幕
+    const origSubCues: SubtitleCues = [
+      { id: "os1", startMs: 800, endMs: 1850, text: "原声第一句。" },
+      { id: "os2", startMs: 2250, endMs: 3550, text: "原声第二句。" },
+    ];
+    const origSubTrack: SubtitleTrack = {
+      format: "subtitles",
+      source: { artifactId: talkingA.artifactId, revisionId: talkingA.revisionId },
+      alignment: "local_asr",
+      stylePreset: "clean_bottom",
+      cues: origSubCues,
+    };
+    const origSubReceipt = registerSubtitle(
+      db, now(), { ownerId: owner, conversationId: convId },
+      requireWork(db, owner, convId, workA.id),
+      { artifactId: talkingA.artifactId, revisionId: talkingA.revisionId },
+      origSubTrack, null,
+    );
+    const workRowOrig = requireWork(db, owner, convId, workA.id);
+    const origSubState = parseCreationState(workRowOrig);
+    const origSubGroup = origSubState.groups.find(g => g.items.some(i => i.draft?.kind === "artifact_revision" && i.draft.revisionId === origSubReceipt.artifact.revisionId))!;
+    const origSubItem = origSubGroup.items.find(i => i.draft?.kind === "artifact_revision" && i.draft.revisionId === origSubReceipt.artifact.revisionId)!;
+    const origSubMsgId = newAgentId("msg");
+    insertMessage(db, now(), {
+      id: origSubMsgId, ownerId: owner, conversationId: convId, requestId: null,
+      role: "user", kind: "chat", state: "completed", text: "认可原声字幕。", target: null,
+      references: emptyReferences(), createdSeq: nextSeq(db, "messages", convId),
+    });
+    recordReviewConfirmation(db, now(), { ownerId: owner, conversationId: convId }, {
+      workId: workA.id, groupId: origSubGroup.id,
+      items: [{ itemId: origSubItem.id, source: origSubItem.draft! }], action: "approve",
+    }, { kind: "user_message", messageId: origSubMsgId });
+
+    const origTurn = createRunningTurn(runtime, owner, convId, "请自动精剪成完整成片并加上字幕。");
+    const origRes = await tools.renderProject(origTurn.ctx, {
+      workId: workA.id,
+      title: "有原声精剪与字幕复用",
+      scope: "有原声时仍执行获准精剪并复用已认可字幕",
+      purpose: "draft",
+      inputSources: [refA, refB, refBroll],
+      reviewInputs: [],
+      operations: [{
+        operationId: "orig-polish-1",
+        outputSlot: "final",
+        inputs: [refA, refB, refBroll],
+        parameters: {
+          assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+          segmentIds: ["o1", "o2", "o3"],
+          segments: [
+            { kind: "video", inputSlot: 0, startMs: 0, durationMs: 5000, originalGain: 1 },
+            { kind: "video", inputSlot: 1, startMs: 600, durationMs: 5200, originalGain: 1 },
+            // 省略 originalGain 的原生无音轨 600ms 短尾
+            { kind: "video", inputSlot: 2, startMs: 0, durationMs: 600 },
+          ],
+        },
+        target: {
+          group: { mode: "create", key: "g-orig9", title: "有原声精剪", nextIntent: null },
+          item: { mode: "create", key: "i-orig9", label: "有原声版", role: "video", required: false },
+        },
+      }],
+    });
+    const origFrozen = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(origRes.run.id) as never)
+      .spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
+    assert.equal(origFrozen.segments.length, 2, "有原声时仍须吸收无声 <1s 补齐短尾");
+    assert.equal(origFrozen.segments[0]!.kind === "video" ? origFrozen.segments[0]!.startMs : -1, 0, "有原声首段不得重定时或移动入点");
+    assert.equal(origFrozen.segments[0]!.kind === "video" ? origFrozen.segments[0]!.timeAnchors : null, undefined, "有原声段不得注入 timeAnchors");
+    assert.equal(origFrozen.segments[1]!.durationMs, 5800, "前段应吸收 600ms 无声短尾保持总长 10800ms");
+    assert.equal(origFrozen.audioMix?.cutCrossfadeMs, 18, "多段有声拼接应补 18ms 防爆音交叉淡化");
+    assert.deepEqual(origFrozen.subtitles?.track, origSubReceipt.artifact, "有原声成片要求字幕时应复用本作品已认可原声字幕轨");
+    markRunFinished(origRes.run.id);
+
+    // 9b) 复用作品物理锁点（director_work_memory.shotDecisions.lockCut=true）：只锁该段，未锁定段仍正常优化
+    db.prepare(
+      `INSERT OR REPLACE INTO director_work_memory(work_id, owner_id, conversation_id, revision, memory_json, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`,
+    ).run(
+      workA.id, owner, convId,
+      JSON.stringify({
+        characters: [], dialogues: [], shots: [],
+        constraints: ["不要字幕"],
+        referenceSamples: [],
+        shotDecisions: [{
+          shotLabel: "shot-locked-1",
+          receiptId: "rcpt-lock-9b",
+          artifactId: talkingA.artifactId,
+          revisionId: talkingA.revisionId,
+          blobId: talkingA.blobId,
+          digest: talkingA.digest,
+          checkedTimesMs: [500],
+          verdict: "selected",
+          rationale: "物理锁定首镜入点",
+          lockCut: true,
+          visualVerified: true,
+        }],
+      }),
+      now(),
+    );
+    const lockTurn = createRunningTurn(runtime, owner, convId, "请自动精剪成完整成片。");
+    const lockRes = await tools.renderProject(lockTurn.ctx, {
+      workId: workA.id,
+      title: "物理锁点部分优化",
+      scope: "锁首段优化后段并尊重作品不要字幕约束",
+      purpose: "draft",
+      inputSources: [refA, refB, refBroll, refDub],
+      reviewInputs: [],
+      operations: [{
+        operationId: "lock-partial-1",
+        outputSlot: "final",
+        inputs: [refA, refB, refBroll, refDub],
+        parameters: {
+          assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+          segmentIds: ["l1", "l2", "l3"],
+          segments: [
+            { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4200, originalGain: 0 },
+            { kind: "video", inputSlot: 1, startMs: 600, durationMs: 6000, originalGain: 0 },
+            { kind: "video", inputSlot: 2, startMs: 0, durationMs: 600, originalGain: 0 },
+          ],
+          narration: { inputSlot: 3, timelineStartMs: 0, gain: 1 },
+        },
+        target: {
+          group: { mode: "create", key: "g-lock9", title: "锁点优化", nextIntent: null },
+          item: { mode: "create", key: "i-lock9", label: "锁点版", role: "video", required: false },
+        },
+      }],
+    });
+    const lockFrozen = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(lockRes.run.id) as never)
+      .spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
+    const lockSeg0 = lockFrozen.segments[0]!;
+    assert.equal(lockSeg0.kind === "video" ? lockSeg0.startMs : -1, 0, "作品记忆物理锁定的首镜不得改入点");
+    assert.equal(lockSeg0.kind === "video" ? lockSeg0.timeAnchors : null, undefined, "作品记忆物理锁定的首镜不得重定时");
+    assert.equal(lockFrozen.narration?.timelineStartMs, 0, "首镜物理锁定时不得偏移首段配音起播");
+    assert.equal(lockFrozen.segments.length, 2, "未锁定的后段与无声短尾仍应获准优化并吸收短尾");
+    assert.equal(lockFrozen.subtitles, undefined, "作品约束“不要字幕”且本轮未要求加字幕时不得自动绑字幕");
+    markRunFinished(lockRes.run.id);
+    db.prepare("DELETE FROM director_work_memory WHERE work_id=?").run(workA.id);
+  });
 });
 
 test("Pi 导演指引与技能文档：覆盖 plan_mixed_cut、image_patch sourceCrop+trackRegion 与先配音字幕先不渲染直提提案", async () => {

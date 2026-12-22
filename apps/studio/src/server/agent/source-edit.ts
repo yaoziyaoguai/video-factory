@@ -149,12 +149,21 @@ function effectivePicture(segment: Extract<MixedConcatSegments[number], { kind: 
     : { inputSlot: segment.inputSlot, startMs: segment.startMs };
 }
 
-function assemble(inputs: InputRef[], cuts: { key: string; segment: MixedConcatSegments[number] }[]) {
+function assemble(
+  inputs: InputRef[],
+  cuts: { key: string; segment: MixedConcatSegments[number] }[],
+  patchReplacedSegmentIndices?: Set<number>,
+) {
+  const inputReplacedIndices = patchReplacedSegmentIndices ? new Set(patchReplacedSegmentIndices) : undefined;
+  patchReplacedSegmentIndices?.clear();
   const merged: typeof cuts = [];
-  for (const cut of cuts) {
+  for (const [cutIndex, cut] of cuts.entries()) {
     const current = cut.segment, previous = merged.at(-1)?.segment;
-    // 物理段仅在音频、画面双连续、无分段重定时且同增益、同画幅适配、同构图、同镜像状态时合并。
-    if (current.kind === "video" && previous?.kind === "video"
+    const currentReplaced = Boolean(inputReplacedIndices?.has(cutIndex));
+    const previousReplaced = merged.length > 0 && Boolean(patchReplacedSegmentIndices?.has(merged.length - 1));
+    // 物理段仅在音频、画面双连续、无分段重定时且同增益、同画幅适配、同构图、同镜像状态、同替镜属性时合并。
+    if (currentReplaced === previousReplaced
+      && current.kind === "video" && previous?.kind === "video"
       && !current.timeAnchors && !previous.timeAnchors
       && current.inputSlot === previous.inputSlot
       && previous.startMs + previous.durationMs === current.startMs && previous.originalGain === current.originalGain
@@ -166,6 +175,7 @@ function assemble(inputs: InputRef[], cuts: { key: string; segment: MixedConcatS
         continue;
       }
     }
+    if (currentReplaced) patchReplacedSegmentIndices?.add(merged.length);
     merged.push({
       key: cut.key,
       segment: current.kind === "video"
@@ -575,7 +585,7 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
  * 仅允许按明确毫秒区间 startMs+endMs 替换画面（默认保留原声）、整体调原声或加新音乐/字幕/字卡；
  * 保留原视频文件与全部来源，生成新的剪辑草稿，绝不宣称找回原始分镜底稿。
  */
-function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scope, input: Patch): ToolRenderProject {
+function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scope, input: Patch, patchReplacedSegmentIndices?: Set<number>): ToolRenderProject {
   if (!input.workId || !input.sourceVideo) {
     throw new AgentError("INVALID_INPUT", "对独立视频局部换画须同时提供 workId 和 sourceVideo。");
   }
@@ -828,6 +838,7 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
     }
     const repShift = pieceStart - rep.targetStartMs;
     if (rep.mediaKind === "video") {
+      patchReplacedSegmentIndices?.add(cuts.length);
       if (rep.preserveOriginalAudio) {
         cuts.push({
           key: `sp-${digestOf([baseRow.id, pieceStart, pieceEnd, "pic", rep.inputSlot, rep.sourceStartMs + repShift, ...(rep.flipHorizontal ? ["flip"] : []), ...(rep.timeAnchors ? [rep.timeAnchors] : [])]).slice(0, 20)}`,
@@ -882,7 +893,7 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
     }
   }
 
-  const { segments, segmentIds, duration } = assemble(nextInputs, cuts);
+  const { segments, segmentIds, duration } = assemble(nextInputs, cuts, patchReplacedSegmentIndices);
   if (input.music === null) {
     throw new AgentError("INVALID_INPUT", "上传的独立视频没有可分离的工程配乐轨，无法单独移除背景音乐。");
   }
@@ -970,7 +981,7 @@ function standalonePatchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: S
  * 只换音乐或微调配乐、调原声/旁白增益、配置混音/字幕布局与数据字卡。
  * 严格校验归属/时长/越界，复用未变原素材，沿同一审阅事项续版不覆盖历史版本。
  */
-export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scope, input: Patch): ToolRenderProject {
+export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scope, input: Patch, patchReplacedSegmentIndices?: Set<number>): ToolRenderProject {
   const hasChange = Boolean(
     input.pictureReplacements?.length
     || input.segmentTransforms?.length
@@ -994,7 +1005,7 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     throw new AgentError("INVALID_INPUT", "局部修改请二选一：已有剪辑成片传 runId + baseRevisionId，上传的独立视频传 workId + sourceVideo。");
   }
   if (hasStandaloneTarget) {
-    return standalonePatchEdit(db, blobs, scope, input);
+    return standalonePatchEdit(db, blobs, scope, input, patchReplacedSegmentIndices);
   }
   if (!input.runId || !input.baseRevisionId) {
     throw new AgentError("INVALID_INPUT", "请同时提供成片的 runId 与 baseRevisionId。");
@@ -1429,6 +1440,7 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
 
       const repShift = pieceStart - rep.targetStartMs;
       if (rep.mediaKind === "video") {
+        patchReplacedSegmentIndices?.add(cuts.length);
         const slicedRep = rep.timeAnchors
           ? sliceTimeAnchors(rep.timeAnchors, repShift, repShift + pieceDuration, rep.sourceStartMs)
           : { sourceStartMs: rep.sourceStartMs + repShift };
@@ -1498,7 +1510,7 @@ export function patchEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     }
   }
 
-  const { segments, segmentIds, duration } = assemble(nextInputs, cuts);
+  const { segments, segmentIds, duration } = assemble(nextInputs, cuts, patchReplacedSegmentIndices);
 
   // 独立旁白原样保留（仅重映射槽位与可选音量）。
   if (params.narration) {

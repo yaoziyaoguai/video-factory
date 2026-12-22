@@ -706,6 +706,43 @@ test("real planning & render linkage: silent B-roll non-zero windows, weak evide
     const outBlob = blobs.get(owner, opRow.output_blob_id);
     const outProbe = await probeVideoFile(blobs.filePath(outBlob.digest));
     assert.ok(Math.abs(outProbe.videoDurationMs - 4000) <= 250, `真实渲染输出时长应接近 4000ms，实际 ${outProbe.videoDurationMs}`);
+
+    // 8) ③ 复用已验证 probes：含原声镜头 + 省略 originalGain 的原生静音空镜 -> 原声保留不动，静音空镜正常滑窗避黑
+    const mixedWithOrigProbes = new Map<string, import("../src/server/agent/artifact-store.js").RenderFileProbe>([
+      [mSilentAudioTrack.blobId, { ok: true, kind: "video", durationMs: 8000, videoDurationMs: 8000, hasAudio: true, width: 320, height: 180 }],
+      [mBlackBoth.blobId, { ok: true, kind: "video", durationMs: 8000, videoDurationMs: 8000, hasAudio: false, width: 320, height: 180 }],
+    ]);
+    const mixedWithOrigInput: ToolRenderProject = {
+      workId: work.id,
+      title: "orig-plus-omitted-silent-broll",
+      scope: "有原声配省略 originalGain 的静音空镜",
+      purpose: "draft",
+      inputSources: [mSilentAudioTrack.ref, mBlackBoth.ref],
+      reviewInputs: [],
+      operations: [{
+        operationId: "op-mixed-orig",
+        outputSlot: "final",
+        inputs: [mSilentAudioTrack.ref, mBlackBoth.ref],
+        parameters: {
+          assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+          segmentIds: ["voiced", "broll-omitted-gain"],
+          segments: [
+            { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 1 },
+            { kind: "video", inputSlot: 1, startMs: 0, durationMs: 4000 },
+          ],
+        },
+        target: {
+          group: { mode: "create", key: "g-orig-broll", title: "成片", nextIntent: null },
+          item: { mode: "create", key: "i-orig-broll", label: "有原声+静音空镜", role: "video", required: false },
+        },
+      }],
+    };
+    const refinedOrigBroll = await refineMixedConcatForRender(db, blobs, scope, mixedWithOrigInput, mixedWithOrigProbes, {
+      requestText: "自动精剪成完整成片",
+    });
+    const refinedSegs = (refinedOrigBroll.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>).segments;
+    assert.equal(refinedSegs[0]!.kind === "video" ? refinedSegs[0]!.startMs : -1, 0, "有原声段保持 0 起点不误移");
+    assert.ok(refinedSegs[1]!.kind === "video" && refinedSegs[1]!.startMs >= 1000, "省略 originalGain 的已证实无音轨空镜必须正常滑窗避黑");
   } finally {
     await runtime.close();
     await rm(dir, { recursive: true, force: true });

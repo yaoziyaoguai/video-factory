@@ -26,6 +26,16 @@ import { getArtifactRow, getRevisionRow, rowToArtifactRevision } from "./artifac
 import { requireWork } from "./creative-work.js";
 import { cutClock } from "./cut-clock.js";
 import {
+  aggregateExplicitCutConstraints,
+  hasUserExplicitCutPoints,
+  isSegmentLockedByExplicitConstraints,
+  sanitizeInstructionForCutConstraints,
+  userForbidsAutoWindowAdjust,
+  validateExplicitCutConstraintsForRenderOp,
+  validateExplicitCutConstraintsForSegments,
+  type ExplicitCutConstraints,
+} from "./cut-point-constraints.js";
+import {
   computeVisualDelta,
   decodeScanFrames,
   detectHardCuts,
@@ -35,7 +45,9 @@ import {
   type DecodedScanFrame,
 } from "./director/cut-boundaries.js";
 import { readWorkDirectorMemoryRow } from "./director/work-memory.js";
-import { AgentToolError } from "./errors.js";
+import { AgentError, AgentToolError } from "./errors.js";
+import { renderSlotRole, validateOperationDag } from "./render-inputs.js";
+import type { VerifiedRenderMediaIndex } from "./render-precheck.js";
 import {
   MAX_VISUAL_TIME_ANCHORS,
   sliceTimeAnchors,
@@ -52,6 +64,7 @@ import {
 import { probeAudioOutputFile, probeImageFile, probeVideoFile } from "./media-probe.js";
 import {
   findWorkSubtitleStatusForSourceBlob,
+  renderedCues,
   type WorkSourceSubtitleStatus,
 } from "./subtitle-service.js";
 import { speechCues } from "./subtitle-track.js";
@@ -334,52 +347,21 @@ export interface PlanMixedCutResult {
   };
 }
 
-/**
- * 保守识别用户原文是否明确指定了某段素材的精确裁切起止时刻（如“从 0:02 裁到 0:06”“第 1 段取 0.60 至 3.55 秒”）。
- * 排除审片定位问题句（如“你看下33秒到37秒的角色不一样”）与目标总时长（如“剪成一分钟”）。
- */
-export function hasUserExplicitCutPoints(text: string | undefined): boolean {
-  if (!text?.trim()) return false;
-  const normalized = text.normalize("NFKC");
-  const rangeToken =
-    "(?:\\d{1,2}:\\d{2}(?:\\.\\d{1,3})?|\\d+(?:\\.\\d{1,3})?\\s*(?:秒|s|ms|毫秒))\\s*(?:(?:裁|切|截|剪)?(?:到|至)|-|—|~|–|to)\\s*(?:\\d{1,2}:\\d{2}(?:\\.\\d{1,3})?|\\d+(?:\\.\\d{1,3})?\\s*(?:秒|s|ms|毫秒))";
-  const cutVerbNearRange = new RegExp(
-    `(?:(?:裁|切|截|保留|只取|取用|取|从|用|剪取|起止|入点|出点)[^。！？!?\n]{0,14}${rangeToken}|${rangeToken}[^。！？!?\n]{0,10}(?:裁|切|截|保留|入点|出点|精确切点)|startMs|endMs)`,
-    "iu",
-  );
-  if (cutVerbNearRange.test(normalized)) return true;
-  if (/(?:严格按|不要改|别动|保持)(?:我给的|以上|上述)?(?:切点|入点|起止|时间点|秒数)/u.test(normalized)) {
-    return true;
-  }
-  return false;
-}
-
-const NO_AUTO_EDIT_DIRECTIVE_RE =
-  /(?:原样(?:直接)?(?:拼接|合并)|直接(?:按顺序)?(?:拼接|合并)|按顺序(?:直接)?(?:拼接|合并)|保留(?:原|原有|原来|当前)?(?:切点|入点|时长|节奏|片头|开头)|(?:不要|不用|别|勿)(?:再)?(?:自动)?(?:调整|改动?|修剪|移动|重定时|跳过)(?:切点|入点|口型|节奏|尾镜|片头|开头|空镜|窗口)?|(?:不要|不用|别|勿)自动(?:精剪|对齐|修剪|剪辑|改)?|仅(?:做)?(?:机械|简单)?拼接)/u;
-
-const READ_ONLY_OR_ZERO_START_RE =
-  /(?:(?:仅检查|只检查|只看|仅看|仅诊断|只诊断|只分析|仅分析|仅审片|只审片|仅查看|只查看)|(?:^|[，,。！？!?\s])(?:先别改|先别剪|不要改|别改|不要动|别动)(?:画面|视频|原片|切点|入点|空镜|片头)?(?:[，,。！？!?\s]|$)|(?:必须|一定|严格)?从\s*(?:0+(?:\.0+)?\s*(?:秒|s|ms|毫秒)|第\s*0+\s*秒|片头|开头)(?:开始|起|切))/iu;
+export { hasUserExplicitCutPoints, userForbidsAutoWindowAdjust };
 
 /**
  * 识别当前回合是否属于明确委托精剪/口播对口型/旁白成片改片（而非普通机械拼接）。
  * 普通拼接（如“把这两段拼起来”“直接合并”）或仅检查/禁改请求返回 false，确保不干扰无关路径、零额外音频解码开销。
  */
 export function wantsNarratedAutoPolish(text: string | undefined): boolean {
-  if (!text?.trim()) return false;
-  const normalized = text.normalize("NFKC");
-  if (NO_AUTO_EDIT_DIRECTIVE_RE.test(normalized) || READ_ONLY_OR_ZERO_START_RE.test(normalized)) {
+  const sanitized = sanitizeInstructionForCutConstraints(text);
+  if (!sanitized) return false;
+  if (userForbidsAutoWindowAdjust(text)) {
     return false;
   }
   return /(?:对口型|口型(?:对齐|同步)?|声画对齐|精剪|自动(?:混剪|剪辑|剪成|合片|对齐)|智能(?:混剪|剪辑)|混剪(?:成片|出片|完整)|配音(?:成片|合片|改片|重剪)|换(?:新)?配音|口播(?:成片|改片|重剪|压缩)|压缩到.{0,8}(?:一分钟|\d+\s*秒)|完整[^。！？!?\n]{0,10}(?:成片|导览|影片)|全权委托|同步配音|lip[\s-]?sync|auto[\s-]?edit)/iu.test(
-    normalized,
+    sanitized,
   );
-}
-
-/** 复用原自动编辑门禁并叠加仅检查/禁改/零点锁定拦截，防止误动静音空镜窗口。 */
-export function userForbidsAutoWindowAdjust(text: string | undefined): boolean {
-  if (!text?.trim()) return false;
-  const normalized = text.normalize("NFKC");
-  return NO_AUTO_EDIT_DIRECTIVE_RE.test(normalized) || READ_ONLY_OR_ZERO_START_RE.test(normalized);
 }
 
 /** 识别用户是否明确禁止字幕（防止自动绑定已有字幕违背用户意愿）。 */
@@ -1250,6 +1232,8 @@ interface ResolvedSlotMedia extends VerifiedSlotRef {
 /**
  * 核实全部输入槽的归属边界（owner / conversation / work / revision digest），不触发任何 FFmpeg 解码。
  * 跨账号、跨会话、跨作品专属产物或过期 digest 一律立即拒绝。
+ * 仅当同工程多操作渲染已验证某视频槽指向前置视频输出（futureVideoSlots）时放行该未来槽，绝不当真实素材探测或伪造收据；
+ * 单调 plan_mixed_cut 不传 futureVideoSlots，继续严格拒绝未生成输入。
  */
 function verifyInputSlots(
   db: AgentDatabase,
@@ -1257,6 +1241,7 @@ function verifyInputSlots(
   scope: { ownerId: string; conversationId: string },
   workId: string,
   inputs: readonly InputRef[],
+  futureVideoSlots?: ReadonlySet<number>,
 ): Map<number, VerifiedSlotRef> {
   const verified = new Map<number, VerifiedSlotRef>();
   for (const [slot, ref] of inputs.entries()) {
@@ -1350,11 +1335,138 @@ function verifyInputSlots(
         filePath: blobs.filePath(blob.digest),
         ...(dub ? { dub } : {}),
       });
+    } else if (ref.kind === "operation_output" && futureVideoSlots?.has(slot)) {
+      // 已验证存在的同工程前置视频输出：不落入 verified（绝不触发探测或伪造收据），未来槽由上层锁定不可调整。
+      continue;
     } else {
       throw new AgentToolError("INVALID_INPUT", `第 ${slot + 1} 个输入类型不受混剪规划支持。`);
     }
   }
   return verified;
+}
+
+function resolveRefBlobIdForPlanner(
+  ref: InputRef | undefined,
+  mediaIndex: VerifiedRenderMediaIndex | undefined,
+  db: AgentDatabase,
+): string | null {
+  if (!ref) return null;
+  if (ref.kind === "blob") return ref.blobId;
+  if (ref.kind === "artifact_revision") {
+    if (mediaIndex) {
+      return mediaIndex.blobIdByRefKey.get(`rev:${ref.artifactId}:${ref.revisionId}`) ?? null;
+    }
+    const rev = getRevisionRow(db, ref.artifactId, ref.revisionId);
+    const content = rev ? rowToArtifactRevision(rev).content : null;
+    return content?.format === "media" ? content.blobId : null;
+  }
+  return null;
+}
+
+/**
+ * 复用权威 validateOperationDag / renderSlotRole / renderedCues 在整批优化前一次性校验多操作 mixed_concat 的 operation_output：
+ * - 不复制 DFS、不另建槽位角色表；提交受理时仍由 artifact-store.normalizeOperationInputs 二次复核；
+ * - 仅放行已验证存在的同工程前置视频渲染输出（绝不放开单调 plan_mixed_cut）；
+ * - 对不支持的拆步组合（非视频槽、code_project、下游绑上游音源字幕、两步重复叠乐）在优化 op0 前即精准引导合成单操作。
+ */
+function resolveProjectFutureVideoSlots(
+  projectOperations: ToolRenderProject["operations"],
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  workId: string,
+  mediaIndex?: VerifiedRenderMediaIndex,
+): Map<string, ReadonlySet<number>> {
+  const result = new Map<string, ReadonlySet<number>>();
+  if (!projectOperations.some(op => op.parameters.assembly === "mixed_concat" && op.inputs.some(ref => ref.kind === "operation_output"))) {
+    return result;
+  }
+
+  let dag: ReturnType<typeof validateOperationDag<ToolRenderProject["operations"][number]>>;
+  try {
+    dag = validateOperationDag(projectOperations);
+  } catch (error) {
+    if (error instanceof AgentError) throw new AgentToolError(error.code, error.message);
+    throw error;
+  }
+
+  const hasAudibleMusicUpstream = (id: string, seen = new Set<string>()): boolean => {
+    if (seen.has(id)) return false;
+    seen.add(id);
+    const cur = dag.byId.get(id);
+    if (!cur || cur.parameters.assembly !== "mixed_concat") return false;
+    if (cur.parameters.music && cur.parameters.music.gain > 0) return true;
+    for (const seg of cur.parameters.segments) {
+      if (seg.kind !== "video" || (seg.originalGain ?? 1) <= 0) continue;
+      const inp = cur.inputs[seg.inputSlot];
+      if (inp?.kind === "operation_output" && hasAudibleMusicUpstream(inp.producerOperationId, seen)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const [opIndex, op] of projectOperations.entries()) {
+    if (op.parameters.assembly !== "mixed_concat") continue;
+    if (!op.inputs.some(ref => ref.kind === "operation_output")) continue;
+    const params = op.parameters;
+    const futureVideoSlots = new Set<number>();
+
+    for (const [slot, ref] of op.inputs.entries()) {
+      if (ref.kind !== "operation_output") continue;
+      const producer = dag.byId.get(ref.producerOperationId)!;
+      const producerIdx = dag.indexById.get(ref.producerOperationId)!;
+      if (producerIdx >= opIndex) {
+        throw new AgentToolError(
+          "INVALID_INPUT",
+          `操作「${op.operationId}」第 ${slot + 1} 个输入引用的「${ref.producerOperationId}」不是同工程前置操作；请按顺序编排前置操作，或合并为单个 mixed_concat 操作直接引用真实素材。`,
+        );
+      }
+      const role = renderSlotRole(params, slot);
+      if (role !== "video") {
+        throw new AgentToolError(
+          "INVALID_INPUT",
+          `操作「${op.operationId}」不能将前置渲染视频输出（${ref.producerOperationId}.${ref.outputSlot}）放入 ${role} 槽；本地渲染输出仅支持作为 video 槽输入。请合并为单个 mixed_concat 操作，直接引用真实音视频/图片素材与音乐/字幕。`,
+        );
+      }
+      if (producer.parameters.assembly === "code_project") {
+        throw new AgentToolError(
+          "INVALID_INPUT",
+          `操作「${op.operationId}」把 code_project 输出（${ref.producerOperationId}.${ref.outputSlot}）接入同批次 mixed_concat 缺少静态视频时长或非视频输出，当前组合不受支持；请先单独完成前置工程渲染，或合并为单个操作直接渲染。`,
+        );
+      }
+      const keepsProducerAudio = params.segments.some(
+        seg => seg.kind === "video" && seg.inputSlot === slot && (seg.originalGain ?? 1) > 0,
+      );
+      if (params.music && params.music.gain > 0 && keepsProducerAudio && hasAudibleMusicUpstream(producer.operationId)) {
+        throw new AgentToolError(
+          "INVALID_INPUT",
+          `操作「${op.operationId}」在前置操作「${producer.operationId}」已混入音乐的基础上再次叠加音乐，当前拆步组合不受支持；请合并为单个 mixed_concat 操作，在同一操作内一次性完成拼接、配音、配乐与字卡。`,
+        );
+      }
+      futureVideoSlots.add(slot);
+    }
+
+    if (futureVideoSlots.size > 0 && params.subtitles) {
+      const realSlots = new Map<number, string>();
+      for (const [slot, ref] of op.inputs.entries()) {
+        const blobId = resolveRefBlobIdForPlanner(ref, mediaIndex, db);
+        if (blobId) realSlots.set(slot, blobId);
+      }
+      try {
+        renderedCues(db, scope, workId, params, realSlots);
+      } catch (error) {
+        if (error instanceof AgentError && error.message.includes("字幕音源不在这版剪辑的旁白或原声片段中")) {
+          throw new AgentToolError(
+            "INVALID_INPUT",
+            `操作「${op.operationId}」以 operation_output 消费前置视频，无法把上游操作的配音或原片字幕轨直接投影到下游操作；请合并为单个 mixed_concat 操作（同一步放入视频片段、配音、字幕、音乐与字卡），或将 subtitles 直接绑定到包含真实音源的前置操作上。`,
+          );
+        }
+      }
+    }
+
+    result.set(op.operationId, futureVideoSlots);
+  }
+  return result;
 }
 
 /** 按需探测单个已核验输入槽的媒体元数据（命中现成 probes 时零 ffprobe 调用）。 */
@@ -2060,6 +2172,7 @@ interface CorePlanContext {
   scope: { ownerId: string; conversationId: string };
   workId: string;
   requestText?: string;
+  cutConstraints?: ExplicitCutConstraints;
   inputs: InputRef[];
   /** 显式由 Pi 选定传入的授权遮剪 B-roll 起始槽位；仅该范围槽位可自动插入修同源硬跳剪，绝不盲抓 inputs 内无关无声槽。 */
   explicitCutawaySlotStart?: number;
@@ -2082,6 +2195,8 @@ interface CorePlanContext {
   allowSilentBrollWindowing?: boolean;
   allowMusicOptimization?: boolean;
   enforceBulkTextPatchGuard: boolean;
+  /** 同工程多操作渲染中已验证的前置视频输出槽（绝不当真实素材探测，且关联段全程锁定不可调整）。 */
+  futureVideoSlots?: ReadonlySet<number>;
   /** 自动续剪阶段传入允许自动绑定的已冻结字幕修订集合；未传表示普通回合不额外受冻结白名单限制。 */
   allowedSubtitleRevisionIds?: ReadonlySet<string>;
   signal?: AbortSignal;
@@ -2105,23 +2220,67 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
   narrationDurationMs: number | null;
   changed: boolean;
 }> {
-  const verifiedSlots = verifyInputSlots(ctx.db, ctx.blobs, ctx.scope, ctx.workId, ctx.inputs);
+  const futureVideoSlots = ctx.futureVideoSlots ?? new Set<number>();
+  const verifiedSlots = verifyInputSlots(ctx.db, ctx.blobs, ctx.scope, ctx.workId, ctx.inputs, futureVideoSlots);
   const slotCache = new Map<number, ResolvedSlotMedia>();
   const getSlotMedia = (slot: number) =>
     probeSlotOnDemand(slot, verifiedSlots, slotCache, ctx.fps, ctx.probes, ctx.signal);
 
   const activityCache = new Map<string, AudioSpeechActivity>();
-  const userLockedAll = hasUserExplicitCutPoints(ctx.requestText);
-  const forbidsAutoWindow = userLockedAll || userForbidsAutoWindowAdjust(ctx.requestText);
+  const cutConstraints = ctx.cutConstraints ?? aggregateExplicitCutConstraints(ctx.requestText ? [ctx.requestText] : []);
+  const forbidsAutoWindow = cutConstraints.lockAllSegments || cutConstraints.forbidsAutoWindow;
   const inputs = [...ctx.inputs];
   let segments: MixedSegment[] = ctx.segments.map(seg => structuredClone(seg));
   let segmentIds: string[] = [...ctx.segmentIds];
-  const lockedFlags: boolean[] = segments.map((_, idx) => ctx.lockedSegments.has(idx));
-  const isLockedIndex = (index: number) => userLockedAll || Boolean(lockedFlags[index]);
+  const lockedFlags: boolean[] = segments.map((seg, idx) =>
+    ctx.lockedSegments.has(idx)
+    || (seg.kind === "video" && (
+      futureVideoSlots.has(seg.inputSlot)
+      || (seg.pictureSource !== undefined && futureVideoSlots.has(seg.pictureSource.inputSlot))
+    )),
+  );
+  const isLockedIndex = (index: number) =>
+    Boolean(lockedFlags[index]) || isSegmentLockedByExplicitConstraints(cutConstraints, index);
   let changed = false;
 
-  // 只读本作品记忆中的选镜决定与已授权取帧收据，保护已有选窗语义、对白镜头与已审点（不外发任何内容）。
+  // 只读本作品记忆中的选镜决定与已授权取帧收据，保护已有选窗语义、物理锁点、对白镜头与已审点（不外发任何内容）。
   const workMemory = readWorkDirectorMemoryRow(ctx.db, ctx.scope.ownerId, ctx.scope.conversationId, ctx.workId)?.memory;
+  // 按时序汇总每个素材最新的有效 verdict，避免早先 selected 覆盖后来的改判；物理锁点复用至全部精剪阶段。
+  const effectiveSelectedDecisions = (() => {
+    const ordered = (workMemory?.shotDecisions ?? [])
+      .map((d, idx) => ({ d, idx }))
+      .sort((a, b) => {
+        const ta = a.d.decidedAt ?? "";
+        const tb = b.d.decidedAt ?? "";
+        return ta !== tb ? ta.localeCompare(tb) : a.idx - b.idx;
+      });
+    const latestByKey = new Map<string, typeof ordered[number]["d"]>();
+    for (const { d } of ordered) {
+      const key = `${d.shotLabel}\0${d.revisionId ?? d.blobId ?? d.digest}`;
+      latestByKey.set(key, d);
+    }
+    return [...latestByKey.values()].filter(d => d.verdict === "selected");
+  })();
+  const isSlotPhysicallyLockedByWorkMemory = (slot: number): boolean => {
+    const info = verifiedSlots.get(slot);
+    if (!info || effectiveSelectedDecisions.length === 0) return false;
+    const ref = inputs[slot];
+    const refRevId = ref?.kind === "artifact_revision" ? ref.revisionId : undefined;
+    return effectiveSelectedDecisions.some(d => {
+      const matched = d.digest === info.digest
+        || (d.blobId !== undefined && d.blobId === info.blobId)
+        || (refRevId !== undefined && d.revisionId === refRevId);
+      return matched && (d.lockCut === true || d.startMs !== undefined || d.endMs !== undefined);
+    });
+  };
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (seg.kind !== "video" || lockedFlags[i]) continue;
+    const visSlot = seg.pictureSource?.inputSlot ?? seg.inputSlot;
+    if (isSlotPhysicallyLockedByWorkMemory(visSlot)) {
+      lockedFlags[i] = true;
+    }
+  }
   const resolveClipMemoryConstraints = (slot: number, media: ResolvedSlotMedia): {
     lockedByDecision: boolean;
     dialogueVerified: boolean;
@@ -2195,11 +2354,12 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
 
   const totalDurationMs = segments.reduce((sum, seg) => sum + seg.durationMs, 0);
 
-  // 1) 按需解析独立配音信息与同作品字幕状态（仅在有独立配音时读取）
+  // 1) 按需解析独立配音或原声视频对应的同作品字幕状态（复用已验证事实，不跳过原声字幕决策）
   const narrationVerified = narration ? verifiedSlots.get(narration.inputSlot) : undefined;
   let narrationMedia: ResolvedSlotMedia | null = null;
   let narrationDurationMs: number | null = null;
   let workSubStatus: WorkSourceSubtitleStatus = { status: "none" };
+  let workSubFromOriginalAudio = false;
   let dubProfile: DubSpeechProfile = {
     durationMs: 0,
     sourceKind: "none",
@@ -2211,6 +2371,30 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
 
   if (narration && narrationVerified && narration.gain > 0) {
     workSubStatus = findWorkSubtitleStatusForSourceBlob(ctx.db, ctx.scope, ctx.workId, narrationVerified.blobId);
+  } else if (!narration) {
+    const audibleBlobIds = new Set<string>();
+    for (const seg of segments) {
+      if (seg.kind !== "video" || (seg.originalGain ?? 1) <= 0) continue;
+      const info = verifiedSlots.get(seg.inputSlot);
+      if (!info) continue;
+      const probe = ctx.probes?.get(info.blobId);
+      if (probe && probe.ok && probe.kind === "video" && !probe.hasAudio) continue;
+      audibleBlobIds.add(info.blobId);
+    }
+    const approvedMatches: Array<Extract<WorkSourceSubtitleStatus, { status: "approved" }>> = [];
+    const draftMatches: Array<Extract<WorkSourceSubtitleStatus, { status: "draft_pending_approval" }>> = [];
+    for (const blobId of audibleBlobIds) {
+      const st = findWorkSubtitleStatusForSourceBlob(ctx.db, ctx.scope, ctx.workId, blobId);
+      if (st.status === "approved") approvedMatches.push(st);
+      else if (st.status === "draft_pending_approval") draftMatches.push(st);
+    }
+    if (approvedMatches.length === 1) {
+      workSubStatus = approvedMatches[0]!;
+      workSubFromOriginalAudio = true;
+    } else if (approvedMatches.length === 0 && draftMatches.length === 1) {
+      workSubStatus = draftMatches[0]!;
+      workSubFromOriginalAudio = true;
+    }
   }
 
   const segmentAlignments: SegmentAlignmentReport[] = [];
@@ -2418,7 +2602,8 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       );
       if (deltaScore === null || deltaScore > SAME_CAMERA_JUMP_DELTA_MAX) continue;
 
-      const lockedJump = isLockedIndex(i) || isLockedIndex(i + 1);
+      const shiftsLaterExplicitShotLock = cutConstraints.lockedShotIndices.some(shotIdx => shotIdx - 1 > i);
+      const lockedJump = isLockedIndex(i) || isLockedIndex(i + 1) || shiftsLaterExplicitShotLock;
       if (lockedJump) {
         jumpCuts.push({
           betweenSegments: [i, i + 1],
@@ -2769,16 +2954,19 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
 
   // 7) 语音字幕绑定、偏移与反批量 text_patch 护栏（严禁修改已认可或用户手改字幕轨、严禁违背“不要字幕”、严禁误删非配音底部数据卡！）
   const timelineOffsetMs = narration?.timelineStartMs ?? 0;
-  const forbidsSubs = userForbidsSubtitles(ctx.requestText);
+  const workConstraintsForbidSubs =
+    !userRequestsSubtitles(ctx.requestText)
+    && (workMemory?.constraints ?? []).some(c => userForbidsSubtitles(c));
+  const forbidsSubs = userForbidsSubtitles(ctx.requestText) || workConstraintsForbidSubs;
   const narrationRefTexts: string[] = [];
   if (narration && narration.gain > 0 && narrationVerified) {
     if (narrationVerified.dub?.text) narrationRefTexts.push(narrationVerified.dub.text);
     if (narrationVerified.dub?.boundaries.length) {
       narrationRefTexts.push(narrationVerified.dub.boundaries.map(b => b.text).join(""));
     }
-    if ((workSubStatus.status === "approved" || workSubStatus.status === "draft_pending_approval") && workSubStatus.cues.length) {
-      narrationRefTexts.push(workSubStatus.cues.map(c => c.text).join(""));
-    }
+  }
+  if ((workSubStatus.status === "approved" || workSubStatus.status === "draft_pending_approval") && workSubStatus.cues.length) {
+    narrationRefTexts.push(workSubStatus.cues.map(c => c.text).join(""));
   }
   const bulkTextPatches = detectBulkSubtitleTextPatches(visualPatches, totalDurationMs, narrationRefTexts);
   let subtitlePlan: SubtitlePlanReport;
@@ -2800,7 +2988,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       ...(lastCueEndMs !== undefined ? { lastCueEndMs } : {}),
       note: `已绑定作品内已认可字幕轨（成片自动偏移 +${timelineOffsetMs}ms），原样保留已校对内容，勿再手填 text_patch。`,
     };
-  } else if (!narration || !narrationVerified) {
+  } else if ((!narration || !narrationVerified) && !workSubFromOriginalAudio) {
     subtitlePlan = {
       status: "no_narration",
       timelineOffsetMs: 0,
@@ -2819,7 +3007,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       timelineOffsetMs,
       ...(workSubStatus.status === "approved" ? { approvedTrackRef: workSubStatus.trackRef, cueCount: workSubStatus.cueCount } : {}),
       ...(workSubStatus.status === "draft_pending_approval" ? { draftTrackRef: workSubStatus.trackRef, cueCount: workSubStatus.cueCount } : {}),
-      note: "本轮用户明确要求不要字幕，未自动绑定字幕轨。",
+      note: "当前用户或作品约束明确要求不要字幕，未自动绑定字幕轨。",
     };
   } else if (workSubStatus.status === "approved") {
     const allowedByFreeze =
@@ -2837,8 +3025,23 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
         || !ctx.enforceBulkTextPatchGuard
         || (ctx.allowSegmentOptimization && userRequestsSubtitles(ctx.requestText))
       );
+    let canProjectOriginalSub = true;
+    if (shouldBindApproved && workSubFromOriginalAudio) {
+      // 原声字幕自动绑定前先按现有 renderedCues 核验投影合法性，防止跨剪点破坏原本能产出的操作
+      const realSlots = new Map<number, string>();
+      for (const [slot, info] of verifiedSlots.entries()) realSlots.set(slot, info.blobId);
+      try {
+        renderedCues(ctx.db, ctx.scope, ctx.workId, {
+          assembly: "mixed_concat",
+          segments: segments as MixedConcatSegments,
+          subtitles: { track: workSubStatus.trackRef, mode: "burn_in" },
+        }, realSlots);
+      } catch {
+        canProjectOriginalSub = false;
+      }
+    }
     let replacedCount = 0;
-    if (shouldBindApproved) {
+    if (shouldBindApproved && canProjectOriginalSub) {
       subtitles = { track: workSubStatus.trackRef, mode: "burn_in" };
       changed = true;
       if (bulkTextPatches.isBulkEmulation && visualPatches) {
@@ -2886,7 +3089,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       let previewFirst: number | undefined;
       let previewLast: number | undefined;
       let previewMaxDur: number | undefined;
-      if (narrationVerified.dub?.boundaries.length) {
+      if (narration && narrationVerified?.dub?.boundaries.length) {
         narrationMedia ??= await getSlotMedia(narration.inputSlot);
         if (narrationMedia?.kind === "audio") {
           narrationDurationMs = narrationMedia.durationMs;
@@ -2938,7 +3141,8 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       segTimelineCursorMs = segTimelineEndMs;
 
       if (seg.kind !== "video") continue;
-      if ((seg.originalGain ?? 1) > 0) continue;
+      // 显式指定正值原声增益的片段按原声保护跳过；省略 originalGain 的原生无音轨空镜交由下方 !visMedia.hasAudio 核验
+      if (seg.originalGain !== undefined && seg.originalGain > 0) continue;
       if (seg.pictureSource || (seg.timeAnchors && seg.timeAnchors.length >= 2)) continue;
       if (cutawayHandledSegmentIds.has(segmentIds[i] ?? "")) continue;
       if (seg.startMs !== 0) continue;
@@ -3308,7 +3512,7 @@ export async function planMixedCut(
   blobs: ProductionBlobs,
   scope: { ownerId: string; conversationId: string },
   input: PlanMixedCutInput,
-  options: { requestText?: string; signal?: AbortSignal } = {},
+  options: { requestText?: string; cutConstraints?: ExplicitCutConstraints; signal?: AbortSignal } = {},
 ): Promise<PlanMixedCutResult> {
   requireWork(db, scope.ownerId, scope.conversationId, input.workId);
   if (!input.segments.length || input.segments.length > MAX_MIXED_SEGMENTS) {
@@ -3374,6 +3578,9 @@ export async function planMixedCut(
     input.fps === 25 || input.fps === 30 || input.fps === 60 ? input.fps : 24;
   const width = input.width ?? 1920;
   const height = input.height ?? 1080;
+  const cutConstraints = options.cutConstraints ?? aggregateExplicitCutConstraints(options.requestText ? [options.requestText] : []);
+  // 优化前严格校验段号明确且源时间确切的锁点（错则清晰拒绝，绝不猜测或偏移）
+  validateExplicitCutConstraintsForSegments(cutConstraints, cleanSegments);
 
   const result = await runMixedCutOptimization({
     db,
@@ -3381,6 +3588,7 @@ export async function planMixedCut(
     scope,
     workId: input.workId,
     ...(options.requestText !== undefined ? { requestText: options.requestText } : {}),
+    cutConstraints,
     inputs: mergedInputs,
     ...(extraCutaways.length ? { explicitCutawaySlotStart: extraStart } : {}),
     segments: cleanSegments,
@@ -3396,8 +3604,8 @@ export async function planMixedCut(
     width,
     height,
     ...(input.fitMode ? { fitMode: input.fitMode } : {}),
-    allowSegmentOptimization: true,
-    allowSilentBrollWindowing: !hasUserExplicitCutPoints(options.requestText) && !userForbidsAutoWindowAdjust(options.requestText),
+    allowSegmentOptimization: !cutConstraints.forbidsAutoWindow && !cutConstraints.lockAllSegments,
+    allowSilentBrollWindowing: !cutConstraints.forbidsAutoWindow && !cutConstraints.lockAllSegments,
     allowMusicOptimization: true,
     enforceBulkTextPatchGuard: false,
     ...(options.signal ? { signal: options.signal } : {}),
@@ -3411,6 +3619,8 @@ export async function planMixedCut(
     music: result.music ?? input.music,
     visualPatches: result.visualPatches,
   });
+  // 优化后复核真实源入出点未被任何优化步骤偏移
+  validateExplicitCutConstraintsForSegments(cutConstraints, compacted.segments);
 
   const alignedReports = result.segmentAlignments.filter(
     r => r.status === "aligned_with_anchors" || r.status === "aligned_inpoint" || r.status === "already_aligned",
@@ -3480,13 +3690,26 @@ export async function refineMixedConcatForRender(
   probes: ReadonlyMap<string, RenderFileProbe>,
   options: {
     requestText?: string;
+    cutConstraints?: ExplicitCutConstraints;
     parent?: string;
+    mediaIndex?: VerifiedRenderMediaIndex;
     alreadyPlannedKeys?: ReadonlySet<string>;
     allowedSubtitleRevisionIds?: ReadonlySet<string>;
     signal?: AbortSignal;
   } = {},
 ): Promise<ToolRenderProject> {
   if (options.parent) return input;
+
+  const cutConstraints = options.cutConstraints ?? aggregateExplicitCutConstraints(options.requestText ? [options.requestText] : []);
+
+  // 在优化任意前置操作前先按权威图校验一次性核验整批多操作 operation_output 合法性与不支持组合，避免先耗资源分析前置 op 再报错。
+  const futureSlotsByOpId = resolveProjectFutureVideoSlots(
+    input.operations,
+    db,
+    scope,
+    input.workId,
+    options.mediaIndex,
+  );
 
   let anyChanged = false;
   const nextOps: Array<ToolRenderProject["operations"][number]> = [];
@@ -3497,6 +3720,9 @@ export async function refineMixedConcatForRender(
       continue;
     }
     const params = op.parameters;
+    // 无论是否命中 plannedMixedCutKeys 或 audioProtection 快路径，首次渲染优化前均须严格校验真正源步（不拿原片切点误校验两步叠层全长 operation_output）
+    validateExplicitCutConstraintsForRenderOp(cutConstraints, op, input.operations);
+    const futureVideoSlots = futureSlotsByOpId.get(op.operationId) ?? new Set<number>();
     if (params.audioProtection === "copy_if_compatible") {
       nextOps.push(op);
       continue;
@@ -3514,37 +3740,79 @@ export async function refineMixedConcatForRender(
     const planKey = `${scope.ownerId}:${scope.conversationId}:${input.workId}:${planSig}`;
     const alreadyPlanned = Boolean(options.alreadyPlannedKeys?.has(planKey));
 
+    const probeOfSlot = (slot: number): RenderFileProbe | undefined => {
+      if (futureVideoSlots.has(slot)) return undefined;
+      const blobId = resolveRefBlobIdForPlanner(op.inputs[slot], options.mediaIndex, db);
+      return blobId ? probes.get(blobId) : undefined;
+    };
+    const isProbedSilentVideo = (slot: number): boolean => {
+      const p = probeOfSlot(slot);
+      return Boolean(p && p.ok && p.kind === "video" && !p.hasAudio);
+    };
+    const isEffectivelySilentVideo = (seg: MixedSegment): boolean =>
+      seg.kind === "video"
+      && !futureVideoSlots.has(seg.inputSlot)
+      && (seg.originalGain === 0 || (seg.originalGain === undefined && isProbedSilentVideo(seg.inputSlot)));
+    const isAudibleOriginalVideo = (seg: MixedSegment): boolean => {
+      if (seg.kind !== "video" || (seg.originalGain ?? 1) <= 0 || futureVideoSlots.has(seg.inputSlot)) return false;
+      const p = probeOfSlot(seg.inputSlot);
+      return !p || (p.ok && p.kind === "video" && p.hasAudio);
+    };
+
     const hasAudibleNarration = Boolean(params.narration && params.narration.gain > 0);
-    const hasMutedVideo = params.segments.some(s => s.kind === "video" && (s.originalGain ?? 1) === 0);
-    const hasZeroStartMutedVideo = params.segments.some(
-      s => s.kind === "video" && (s.originalGain ?? 1) === 0 && s.startMs === 0 && !s.pictureSource && !s.timeAnchors,
+    const hasMutedVideoForDub = params.segments.some(
+      s => s.kind === "video" && !futureVideoSlots.has(s.inputSlot) && s.originalGain === 0,
     );
+    const audibleOriginalCount = params.segments.filter(isAudibleOriginalVideo).length;
+    const lastSeg = params.segments[params.segments.length - 1];
+    const prevSeg = params.segments.length >= 2 ? params.segments[params.segments.length - 2] : undefined;
+    const hasShortSilentTailCandidate = Boolean(
+      lastSeg
+      && prevSeg
+      && totalDurationMs >= SHORT_TAIL_MIN_FILM_MS
+      && lastSeg.durationMs < SHORT_TAIL_MAX_MS
+      && prevSeg.durationMs >= SHORT_TAIL_MIN_PREV_MS
+      && isEffectivelySilentVideo(lastSeg)
+      && !hasTailAnchoredOverlay(totalDurationMs - lastSeg.durationMs, params.visualPatches, params.dataCards),
+    );
+    const hasCrossfadeCandidate =
+      !params.audioMix
+      && audibleOriginalCount >= 2;
+    const hasSubtitleBindCandidate =
+      !params.subtitles
+      && !userForbidsSubtitles(options.requestText)
+      && userRequestsSubtitles(options.requestText)
+      && (hasAudibleNarration || audibleOriginalCount > 0);
+    const hasZeroStartSilentBrollCandidate = params.segments.some(s => {
+      if (s.kind !== "video" || futureVideoSlots.has(s.inputSlot)) return false;
+      if (s.startMs !== 0 || s.pictureSource || s.timeAnchors) return false;
+      if (s.originalGain !== undefined && s.originalGain > 0) return false;
+      const p = probeOfSlot(s.inputSlot);
+      return p ? (p.ok && p.kind === "video" && !p.hasAudio) : s.originalGain === 0;
+    });
     const autoPolishAuthorized =
       !alreadyPlanned
       && wantsNarratedAutoPolish(options.requestText)
-      && !hasUserExplicitCutPoints(options.requestText)
-      && !userForbidsAutoWindowAdjust(options.requestText);
-    const allowSegmentOptimization = autoPolishAuthorized && hasAudibleNarration && hasMutedVideo;
-    const allowSilentBrollWindowing = autoPolishAuthorized && hasZeroStartMutedVideo;
+      && !cutConstraints.hasExplicitCutPoints
+      && !cutConstraints.forbidsAutoWindow;
+    const allowSegmentOptimization =
+      autoPolishAuthorized
+      && (
+        (hasAudibleNarration && hasMutedVideoForDub)
+        || hasShortSilentTailCandidate
+        || hasCrossfadeCandidate
+        || hasSubtitleBindCandidate
+      );
+    const allowSilentBrollWindowing = autoPolishAuthorized && hasZeroStartSilentBrollCandidate;
 
     // 零成本快路径：同时检查段级精修、批量底部 text_patch 与可自动编剪/避让的配乐
-    const bottomCandidateCount = hasAudibleNarration && params.visualPatches
+    const bottomCandidateCount = (hasAudibleNarration || audibleOriginalCount > 0) && params.visualPatches
       ? params.visualPatches.filter(isSubtitleLikeBottomTextPatch).length
       : 0;
     const allowMusicOptimization = (() => {
       const m = params.music;
       if (!m || m.gain <= 0) return false;
-      const musicRef = op.inputs[m.inputSlot];
-      const musicBlobId = musicRef?.kind === "blob"
-        ? musicRef.blobId
-        : musicRef?.kind === "artifact_revision"
-          ? (() => {
-              const rev = getRevisionRow(db, musicRef.artifactId, musicRef.revisionId);
-              const content = rev ? rowToArtifactRevision(rev).content : null;
-              return content?.format === "media" ? content.blobId : null;
-            })()
-          : null;
-      const musicProbe = musicBlobId ? probes.get(musicBlobId) : undefined;
+      const musicProbe = probeOfSlot(m.inputSlot);
       const probedMusicMs = musicProbe && musicProbe.ok && musicProbe.kind === "audio" ? musicProbe.durationMs : null;
       const remainingTimelineMs = Math.max(0, totalDurationMs - m.timelineStartMs);
       const canArrangeMusic =
@@ -3557,22 +3825,7 @@ export async function refineMixedConcatForRender(
         && m.sourceDurationMs >= m.playDurationMs - 250
         && (probedMusicMs === null || probedMusicMs > m.playDurationMs + 1000);
 
-      const hasAudibleOriginalCandidate = params.segments.some(seg => {
-        if (seg.kind !== "video" || (seg.originalGain ?? 1) <= 0) return false;
-        const ref = op.inputs[seg.inputSlot];
-        if (!ref) return false;
-        const blobId = ref.kind === "blob"
-          ? ref.blobId
-          : ref.kind === "artifact_revision"
-            ? (() => {
-                const rev = getRevisionRow(db, ref.artifactId, ref.revisionId);
-                const content = rev ? rowToArtifactRevision(rev).content : null;
-                return content?.format === "media" ? content.blobId : null;
-              })()
-            : null;
-        const probe = blobId ? probes.get(blobId) : undefined;
-        return !probe || (probe.ok && probe.kind === "video" && probe.hasAudio);
-      });
+      const hasAudibleOriginalCandidate = audibleOriginalCount > 0;
       const canDuckMusic =
         !userForbidsMusicDucking(options.requestText)
         && (
@@ -3592,10 +3845,12 @@ export async function refineMixedConcatForRender(
       scope,
       workId: input.workId,
       ...(options.requestText !== undefined ? { requestText: options.requestText } : {}),
+      cutConstraints,
       inputs: op.inputs,
       segments: params.segments,
       segmentIds: params.segmentIds,
       lockedSegments: new Set<number>(),
+      ...(futureVideoSlots.size > 0 ? { futureVideoSlots } : {}),
       ...(params.narration ? { narration: params.narration } : {}),
       ...(params.music ? { music: params.music } : {}),
       ...(params.audioMix ? { audioMix: params.audioMix } : {}),
@@ -3636,7 +3891,7 @@ export async function refineMixedConcatForRender(
       visualPatches: _oldPatches,
       ...restParams
     } = params;
-    nextOps.push({
+    const nextOp: ToolRenderProject["operations"][number] = {
       ...op,
       inputs: compacted.inputs,
       parameters: {
@@ -3649,7 +3904,10 @@ export async function refineMixedConcatForRender(
         ...(optimized.subtitles ? { subtitles: optimized.subtitles } : {}),
         ...(compacted.visualPatches ? { visualPatches: compacted.visualPatches } : {}),
       },
-    });
+    };
+    // 优化后再次复核真正源步的明确源入出点未被偏移
+    validateExplicitCutConstraintsForRenderOp(cutConstraints, nextOp, input.operations);
+    nextOps.push(nextOp);
   }
 
   if (!anyChanged) return input;
