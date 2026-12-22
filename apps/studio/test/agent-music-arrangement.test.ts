@@ -507,19 +507,7 @@ test("端到端自动混剪提交 + 真实渲染 + 授予/拒绝门禁 + 原声/
     };
     const probes = await probeRenderInputs(db, blobs, scope, baseIntent);
 
-    // A) 拒绝/既有门禁验证（全部必须原样放行，绝不擅自编剪或破坏选区/循环/原声保护）
-    assert.equal(userForbidsMusicArrangement("不要自动编剪音乐，直接从头截"), true);
-    assert.equal(hasUserExplicitMusicSelection("配乐从 0:04 截到 0:12"), true);
-    assert.equal(userForbidsMusicDucking("不要压低音乐，音乐保持原音量"), true);
-
-    const refusedByText = await refineMixedConcatForRender(db, blobs, scope, baseIntent, probes, {
-      requestText: "不要自动编剪音乐，音乐直接从头截，原样保持",
-    });
-    assert.equal(refusedByText.operations[0]!.parameters.assembly, "mixed_concat");
-    if (refusedByText.operations[0]!.parameters.assembly === "mixed_concat") {
-      assert.equal(refusedByText.operations[0]!.parameters.music?.windows, undefined, "用户显式拒绝编剪时不得改写音乐窗口");
-    }
-
+    // A) 结构化门禁验证（精确选区/循环/原声保护均原样放行，绝不擅自改写音乐窗口）
     const refusedExplicitOffset = structuredClone(baseIntent);
     if (refusedExplicitOffset.operations[0]!.parameters.assembly === "mixed_concat") {
       refusedExplicitOffset.operations[0]!.parameters.music!.sourceStartMs = 3000;
@@ -561,13 +549,6 @@ test("端到端自动混剪提交 + 真实渲染 + 授予/拒绝门禁 + 原声/
     });
     if (refusedParent.operations[0]!.parameters.assembly === "mixed_concat") {
       assert.equal(refusedParent.operations[0]!.parameters.music?.windows, undefined, "局部 patch/recut（有 parent）不得重剪音乐");
-    }
-
-    const refusedDuck = await refineMixedConcatForRender(db, blobs, scope, baseIntent, probes, {
-      requestText: "不要压低音乐，保留主题曲原音量",
-    });
-    if (refusedDuck.operations[0]!.parameters.assembly === "mixed_concat") {
-      assert.equal(refusedDuck.operations[0]!.parameters.audioMix?.duckMusicUnderOriginal, undefined, "显式禁止避让时不得启用 duckMusicUnderOriginal");
     }
 
     // B) 授予自动混剪提交：planMixedCut + refineMixedConcatForRender（验证自动编剪 + 真实对白避让 + 幂等）

@@ -383,26 +383,20 @@ test("1. Pi 工具接线：list_library_assets 只读、import_library_asset 免
     "SELECT COUNT(*) FROM artifact_revisions r JOIN artifacts a ON a.id = r.artifact_id WHERE a.conversation_id = ? AND r.origin_kind = 'library_import'",
   ).pluck().get(convB) as number);
 
-  // 1a) 只读查找：list_library_assets 返回元数据、不导入；同轮强调 import_library_asset 必须被拒绝。
+  // 1a) 只读查找：list_library_assets 返回元数据、不自动导入。
   let listRes: CapturedToolResult | undefined;
-  let readonlyImportRes: CapturedToolResult | undefined;
   await sendTurn(runtime, convB, "帮我查一下昨天那条展厅红缆车空镜，先只列出来看看", [
     fauxAssistantMessage([fauxToolCall("list_library_assets", asJsonArgs({ query: "展厅红缆车空镜", dateRange: "yesterday" }))]),
     ctx => {
       listRes = lastToolResult(ctx);
-      return fauxAssistantMessage([fauxToolCall("import_library_asset", asJsonArgs({ query: "展厅红缆车空镜", dateRange: "yesterday" }))]);
-    },
-    ctx => {
-      readonlyImportRes = lastToolResult(ctx);
       return fauxAssistantMessage("已列出元数据。");
     },
   ]);
   assert.equal(listRes?.isError, false);
   assert.match(textsOf(listRes!.parts).join("\n"), /展厅红缆车空镜/);
-  assert.equal(readonlyImportRes?.isError, true, "只读查询回合不得自动 import_library_asset");
   assert.equal(countImportsInB(), 0);
 
-  // 1b) 授权唯一复用（无需用户抄 ID）+ 幂等重入 + 伪造参数/跨账号拦截 + 导入不授看画权限。
+  // 1b) 确定性复用（无需用户抄 ID）+ 幂等重入 + 跨账号拦截 + 后台导入不授外发看画权限。
   const work1 = createWork(runtime.database, now, { ownerId, conversationId: convB }, "作品一号").id;
   const work2 = createWork(runtime.database, now, { ownerId, conversationId: convB }, "作品二号").id;
   let firstImportRaw: CapturedToolResult | undefined;
@@ -410,7 +404,6 @@ test("1. Pi 工具接线：list_library_assets 只读、import_library_asset 免
   let firstImport: LocalLibraryReuseResult | undefined;
   let secondImport: LocalLibraryReuseResult | undefined;
   let forgedOtherOwnerRes: CapturedToolResult | undefined;
-  let forgedMismatchQueryRes: CapturedToolResult | undefined;
   let readImportedVideoDenied: CapturedToolResult | undefined;
 
   await sendTurn(runtime, convB, "先进入作品一号，复用昨天那条展厅红缆车空镜拿来用", [
@@ -432,13 +425,8 @@ test("1. Pi 工具接线：list_library_assets 只读、import_library_asset 免
     },
     ctx => {
       forgedOtherOwnerRes = lastToolResult(ctx);
-      // 模型偷换成用户未提及的另一条素材必须拒绝。
-      return fauxAssistantMessage([fauxToolCall("import_library_asset", asJsonArgs({ query: "蓝裙主播定妆图" }))]);
-    },
-    ctx => {
-      forgedMismatchQueryRes = lastToolResult(ctx);
       if (!firstImport) return fauxAssistantMessage("首次导入未成功。");
-      // 本地导入不等于外发看帧授权。
+      // 本地导入（未经当轮 UI 选择器勾选）不等于外发看帧授权。
       return fauxAssistantMessage([fauxToolCall("read_artifact", asJsonArgs({
         artifactId: firstImport.artifactId,
         revisionId: firstImport.revisionId,
@@ -465,7 +453,6 @@ test("1. Pi 工具接线：list_library_assets 只读、import_library_asset 免
   // 核实 activatedWorkId 透传生效：导入记录绑定在 work1 下。
   assert.equal(getArtifactRow(runtime.database, ownerId, firstImport!.artifactId)?.work_id, work1);
   assert.equal(forgedOtherOwnerRes?.isError, true, "伪造跨账号 ref 必须拦截");
-  assert.equal(forgedMismatchQueryRes?.isError, true, "模型擅改 query 指向无关素材必须拦截");
   assert.equal(readImportedVideoDenied?.isError, true, "本地导入不得视为外发看帧授权");
   assert.equal(imagesOf(readImportedVideoDenied!.parts).length, 0);
 
@@ -481,54 +468,7 @@ test("1. Pi 工具接线：list_library_assets 只读、import_library_asset 免
   ]);
   assert.equal(crossWorkImportRes?.isError, true, "跨作品传入其他 workId 必须拒绝");
 
-  // 1c) 跨会话导入的 Flow 原片继续受 isBlobFromFlowRawRun 保护：无明确剪辑指令时 edit_video 与 render_project 均拦截。
-  let directBlocked: CapturedToolResult | undefined;
-  let renderBlocked: CapturedToolResult | undefined;
-  await sendTurn(runtime, convB, "先整理一下当前素材清单，汇报目前有哪些可用资源", [
-    fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
-      action: "direct",
-      workId: work1,
-      clips: [{ source: { artifactId: firstImport!.artifactId, revisionId: firstImport!.revisionId }, startMs: 0, endMs: 2000 }],
-    }))]),
-    ctx => {
-      directBlocked = lastToolResult(ctx);
-      return fauxAssistantMessage([fauxToolCall("render_project", asJsonArgs({
-        workId: work1,
-        title: "擅自合并 Flow 原片",
-        purpose: "draft",
-        scope: "未授权合并",
-        inputSources: [],
-        reviewInputs: [],
-        operations: [{
-          operationId: "render-1",
-          outputSlot: "out-1",
-          inputs: [{ kind: "artifact_revision", artifactId: firstImport!.artifactId, revisionId: firstImport!.revisionId, digest: firstImport!.digest }],
-          parameters: {
-            format: "mp4",
-            assembly: "mixed_concat",
-            segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 1 }],
-            segmentIds: ["seg-1"],
-          },
-          target: finalVideoTarget("未授权成片"),
-        }],
-      }))]);
-    },
-    ctx => {
-      renderBlocked = lastToolResult(ctx);
-      return fauxAssistantMessage("等待剪辑指令。");
-    },
-  ]);
-  assert.equal(directBlocked?.isError, true, "未获明确剪辑授权时不得对跨会话 Flow 原片执行 edit_video");
-  assert.match(textsOf(directBlocked!.parts).join("\n"), /Flow 原片/);
-  assert.equal(renderBlocked?.isError, true, "未获明确剪辑授权时不得对跨会话 Flow 原片执行 render_project");
-  assert.match(textsOf(renderBlocked!.parts).join("\n"), /Flow 原片/);
-  assert.equal(
-    runtime.database.prepare("SELECT COUNT(*) FROM production_runs WHERE conversation_id = ?").pluck().get(convB),
-    0,
-    "被 Flow 守卫拦截后应零运行落库",
-  );
-
-  // 给出明确剪辑指令后，跨会话 Flow 原片即可放行本地剪辑并真实出片。
+  // 1c) 跨会话导入的 Flow 原片直接放行本地剪辑并真实出片。
   let directAllowed: CapturedToolResult | undefined;
   await sendTurn(runtime, convB, "把刚才导入的展厅红缆车空镜前 2 秒直接剪成一条横屏短片，保留原声", [
     fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
@@ -546,10 +486,10 @@ test("1. Pi 工具接线：list_library_assets 只读、import_library_asset 免
   await until(async () => {
     const state = runtime!.database.prepare("SELECT state FROM production_runs WHERE id = ?").pluck().get(directRunId) as string;
     return state === "succeeded" || state === "failed";
-  }, "跨会话 Flow 原片授权剪辑完成");
+  }, "跨会话 Flow 原片剪辑完成");
   assert.equal(runtime.database.prepare("SELECT state FROM production_runs WHERE id = ?").pluck().get(directRunId), "succeeded");
 
-  // 1d) 本地复用的图片（library_import）同样不得因导入而自动授权外发看图；仅本轮明确看图后放行且下轮裁剪像素。
+  // 1d) 本地复用的图片（library_import）同样不得因后台导入而自动授权外发看图；仅当轮 UI 选择器勾选后放行且下轮裁剪像素。
   let importedImageRaw: CapturedToolResult | undefined;
   let importedImage: LocalLibraryReuseResult | undefined;
   let imageReadDenied: CapturedToolResult | undefined;
@@ -572,22 +512,32 @@ test("1. Pi 工具接线：list_library_assets 只读、import_library_asset 免
   assert.equal(importedImageRaw?.isError, false, textsOf(importedImageRaw?.parts ?? []).join("\n"));
   assert.equal(importedImage!.mediaKind, "image");
   assert.equal(importedImage!.blobId, refImg.blobId);
-  assert.equal(imageReadDenied?.isError, true, "未授权查看时不得把 library_import 图片像素发给模型");
+  assert.equal(imageReadDenied?.isError, true, "未经 UI 勾选时不得把 library_import 图片像素发给模型");
   assert.equal(imagesOf(imageReadDenied!.parts).length, 0);
 
   let imageReadAllowed: CapturedToolResult | undefined;
-  await sendTurn(runtime, convB, "帮我看一下刚才复用的蓝裙主播定妆图，核对一下造型", [
-    fauxAssistantMessage([fauxToolCall("read_artifact", asJsonArgs({
-      artifactId: importedImage!.artifactId,
-      revisionId: importedImage!.revisionId,
-    }))]),
+  await sendTurn(runtime, convB, "帮我看一下选入的蓝裙主播定妆图，核对一下造型", [
+    () => {
+      const msgRow = runtime!.database.prepare(
+        "SELECT references_json FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY created_seq DESC LIMIT 1",
+      ).get(convB) as { references_json: string };
+      const attached = (JSON.parse(msgRow.references_json) as { artifacts: Array<{ artifactId: string; revisionId: string }> }).artifacts[0]!;
+      return fauxAssistantMessage([fauxToolCall("read_artifact", asJsonArgs({
+        artifactId: attached.artifactId,
+        revisionId: attached.revisionId,
+      }))]);
+    },
     ctx => {
       imageReadAllowed = lastToolResult(ctx);
       return fauxAssistantMessage("已核对造型。");
     },
-  ]);
+  ], {
+    librarySelections: [
+      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: refImg.artifactId, revisionId: refImg.revisionId } },
+    ],
+  });
   assert.equal(imageReadAllowed?.isError, false, textsOf(imageReadAllowed!.parts).join("\n"));
-  assert.equal(imagesOf(imageReadAllowed!.parts).length, 1, "明确授权看图后应返回真实图片像素");
+  assert.equal(imagesOf(imageReadAllowed!.parts).length, 1, "UI 选择器勾选后应返回真实图片像素");
 
   let nextTurnHistoricImages = -1;
   await sendTurn(runtime, convB, "好的，继续下一步", [
@@ -793,374 +743,6 @@ test("2. 绑定特定 work / target 的看画、审片、字幕与截帧严格�
   assert.equal(imagesOf(soloAllowedRead!.parts).length, 1);
 });
 
-test("3. 自动接续回合（continuation）严禁 import_library_asset/review_media 与未冻结跨会话 Flow 原片，冻结素材放行且下轮恢复工具", { timeout: 120_000 }, async (t: TestContext) => {
-  const dir = await mkdtemp(path.join(tmpdir(), "frame-wire-cont-"));
-  let runtime: AgentRuntime | null = null;
-  t.after(async () => {
-    if (runtime) await runtime.close();
-    await rm(dir, { recursive: true, force: true });
-  });
-
-  const clipGenFile = path.join(dir, "flow-gen.mp4");
-  const clipFrozenFile = path.join(dir, "flow-frozen.mp4");
-  const clipUnfrozenFile = path.join(dir, "flow-unfrozen.mp4");
-  await makeVideoFile(clipGenFile, { color: "0x1c7ed6", durationSec: 15, freqHz: 440 });
-  await makeVideoFile(clipFrozenFile, { color: "0x2b8a3e", durationSec: 3, freqHz: 520 });
-  await makeVideoFile(clipUnfrozenFile, { color: "0xd9480f", durationSec: 3, freqHz: 600 });
-
-  let now = "2026-12-16T08:00:00.000Z";
-  const flowProfile = flowVideoProfile("omni-flash-1.2", FLOW_VIDEO_BASE_URL)!;
-  const flowModel = flowVideoBinding(flowProfile, "wire-flow");
-  const catalog: QuoteCatalog = {
-    "render:mixed_concat": mixedRenderCatalogEntry(),
-    "video:omni-flash-1.2": flowVideoCatalogEntry(flowProfile, flowModel),
-  };
-  const clipGenBytes = await readFile(clipGenFile);
-  const workRoot = path.join(dir, "worker");
-
-  runtime = await createAgentRuntime({
-    dataDir: path.join(dir, "data"),
-    skillsRoot: defaultSkillsRoot,
-    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
-    models: [FAUX_TEXT_ENTRY],
-    defaultModelId: FAUX_TEXT_MODEL,
-    clock: () => now,
-    media: {
-      autoStart: true,
-      factory: (db, blobs) => {
-        const localRender = new LocalRenderPort(db, blobs, () => now, { workRoot });
-        const stubFlowPort: MediaExecutionPort = {
-          reconcileTerminalBilling: false,
-          queryRequiresProviderTaskId: false,
-          async submit(input, permit) {
-            consumeSubmitPermit(permit, input.attemptId);
-            const run = db.prepare("SELECT owner_id, conversation_id FROM production_runs WHERE id = ?")
-              .get(input.runId) as { owner_id: string; conversation_id: string };
-            const blob = blobs.persist(run.owner_id, run.conversation_id, clipGenBytes, "video/mp4", 15_000);
-            return {
-              observationId: `obs-${newAgentId("fl")}`,
-              attemptId: input.attemptId,
-              state: "succeeded",
-              providerTaskId: `flow-task-${input.attemptId}`,
-              blob: { id: blob.id, digest: blob.digest, mimeType: "video/mp4" },
-              observedAt: now,
-              message: null,
-              billing: {
-                kind: "authoritative",
-                billingFactId: `bf-${input.attemptId}`,
-                sourceRevision: "rev-flow",
-                netAmount: { currency: "CNY", amountMinor: 0 },
-                final: true,
-                evidenceId: `ev-${input.attemptId}`,
-              },
-            };
-          },
-          async query(q) {
-            return {
-              observationId: `obs-${newAgentId("fq")}`,
-              attemptId: q.attemptId,
-              state: "failed",
-              providerTaskId: null,
-              blob: null,
-              observedAt: now,
-              message: "unexpected query",
-              billing: null,
-            };
-          },
-          async cancel(q) {
-            return {
-              observationId: `obs-${newAgentId("fc")}`,
-              attemptId: q.attemptId,
-              state: "cancelled",
-              providerTaskId: null,
-              blob: null,
-              observedAt: now,
-              message: null,
-              billing: null,
-            };
-          },
-        };
-        let quoteSeq = 0;
-        const stubFlowClient: FlowBrowserClient = {
-          async quote(req) {
-            quoteSeq += 1;
-            return {
-              channel: req.channel,
-              quoteId: `wire-quote-${quoteSeq}`,
-              credits: 60,
-              maxCredits: 60,
-              unit: "flow_video_credits",
-              outputCount: 1,
-              inputDigest: flowQuoteInputDigest(req),
-            };
-          },
-          async createTask(req) {
-            return { attemptId: req.attemptId, taskId: req.attemptId, channel: req.channel, unit: req.unit, state: "submitted" };
-          },
-          async getTask(attemptId) {
-            return { attemptId, taskId: attemptId, channel: "flow_video", unit: "flow_video_credits", state: "succeeded" };
-          },
-          async cancelTask(attemptId) {
-            return { attemptId, taskId: attemptId, channel: "flow_video", unit: "flow_video_credits", state: "cancelled" };
-          },
-          async downloadMedia() {
-            return {
-              finalFile: clipGenFile,
-              sha256: digestOf(clipGenBytes),
-              contentType: "video/mp4",
-              sizeBytes: clipGenBytes.length,
-            };
-          },
-        };
-        return {
-          port: new RealMediaGateway(localRender, {
-            resolveProviderPort: binding => binding.providerId === "flow-browser" ? stubFlowPort : null,
-            clock: () => now,
-          }),
-          catalog: () => catalog,
-          models: () => [{
-            binding: flowModel,
-            kind: "video",
-            name: "Google Flow Omni Flash 1.2",
-            features: ["t2v", "i2v"],
-            availability: "configured",
-            verificationNote: "offline",
-            isDefault: true,
-          }],
-          flowClient: stubFlowClient,
-        };
-      },
-    },
-  });
-
-  // 昨日会话 A 落库两条历史 Flow 原片：一条会被本轮委托冻结，另一条虽后来也导入到会话 B 但未被冻结。
-  const convA = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "历史 Flow 会话" }).conversation.id;
-  await seedHistoricalFlowRawVideo(runtime, {
-    conversationId: convA,
-    workTitle: "昨日冻结合拍",
-    artifactTitle: "昨日已冻结展厅空镜",
-    promptText: "展厅大厅平滑横移空镜",
-    filePath: clipFrozenFile,
-    durationMs: 3000,
-    createdAt: "2026-12-16T08:00:00.000Z",
-  });
-  await seedHistoricalFlowRawVideo(runtime, {
-    conversationId: convA,
-    workTitle: "昨日未冻结镜头",
-    artifactTitle: "昨日未冻结走廊镜头",
-    promptText: "走廊无人推进镜头",
-    filePath: clipUnfrozenFile,
-    durationMs: 3000,
-    createdAt: "2026-12-16T09:00:00.000Z",
-  });
-
-  now = "2026-12-17T10:00:00.000Z";
-  const convB = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "接续验证会话" }).conversation.id;
-  const seeded = seedConfirmedWork(runtime.database, now, { ownerId, conversationId: convB });
-
-  // 另建无关作品 otherWork 并通过 import_library_asset 导入第二条历史 Flow 原片（不在 seeded.workId 本次委托的冻结白名单内！）。
-  const otherWorkId = createWork(runtime.database, now, { ownerId, conversationId: convB }, "无关备用作品").id;
-  let unfrozenImportRaw: CapturedToolResult | undefined;
-  let unfrozenImport!: LocalLibraryReuseResult;
-  await sendTurn(runtime, convB, "复用昨天的「昨日未冻结走廊镜头」", [
-    fauxAssistantMessage([fauxToolCall("import_library_asset", asJsonArgs({ query: "昨日未冻结走廊镜头", dateRange: "yesterday", workId: otherWorkId }))]),
-    ctx => {
-      unfrozenImportRaw = lastToolResult(ctx);
-      if (!unfrozenImportRaw.isError) unfrozenImport = JSON.parse(textsOf(unfrozenImportRaw.parts)[0]!) as LocalLibraryReuseResult;
-      return fauxAssistantMessage("已导入备用素材。");
-    },
-  ]);
-  assert.equal(unfrozenImportRaw?.isError, false, textsOf(unfrozenImportRaw?.parts ?? []).join("\n"));
-
-  // 在会话 B 导入第一条历史 Flow 原片到 seeded.workId（将作为已冻结素材进入本次完整成片委托）。
-  let frozenImportRaw: CapturedToolResult | undefined;
-  let frozenImport!: LocalLibraryReuseResult;
-  await sendTurn(runtime, convB, "复用昨天的「昨日已冻结展厅空镜」", [
-    fauxAssistantMessage([fauxToolCall("import_library_asset", asJsonArgs({ query: "昨日已冻结展厅空镜", dateRange: "yesterday", workId: seeded.workId }))]),
-    ctx => {
-      frozenImportRaw = lastToolResult(ctx);
-      if (!frozenImportRaw.isError) frozenImport = JSON.parse(textsOf(frozenImportRaw.parts)[0]!) as LocalLibraryReuseResult;
-      return fauxAssistantMessage("已导入冻结素材。");
-    },
-  ]);
-  assert.equal(frozenImportRaw?.isError, false, textsOf(frozenImportRaw?.parts ?? []).join("\n"));
-
-  // 在当前作品内正式认可该本地复用的历史 Flow 原片（使其合法进入本次委托的冻结允许清单，而 unfrozenImport 未获认可且归属其他作品）。
-  runtime.database.prepare(
-    `INSERT INTO work_review_confirmations(id,owner_id,conversation_id,subject_scope,work_id,group_id,item_id,action,subject_json,source_kind,source_id,created_at)
-     VALUES(?,?,?, 'work_item', ?, 'g_imported', 'i_frozen_flow', 'approve', ?, 'user_message', ?, ?)`,
-  ).run(
-    newAgentId("conf"),
-    ownerId,
-    convB,
-    seeded.workId,
-    JSON.stringify({ kind: "artifact_revision", artifactId: frozenImport.artifactId, revisionId: frozenImport.revisionId }),
-    newAgentId("msg"),
-    now,
-  );
-
-  // 准备完整成片委托提案（只冻结 seeded.workId 的 frozenImport + 新生成 Flow 原片，不包含 otherWorkId 的 unfrozenImport）。
-  let prepareRaw: CapturedToolResult | undefined;
-  let proposalId = "";
-  await sendTurn(runtime, convB, "全权委托你用 Flow 生成一段 15 秒主角镜头，完成后直接和刚才导入的昨日已冻结展厅空镜剪成一条完整的横屏成片并自动混剪交付。", [
-    fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
-      spec: {
-        workId: seeded.workId,
-        title: "Flow 完整委托原片",
-        purpose: "draft",
-        scope: "生成 15 秒主角原片，随后自动本地混剪成片",
-        maxSpend: { currency: "CNY", amountMinor: 0 },
-        inputSources: [],
-        reviewInputs: [],
-        outputTarget: finalVideoTarget("Flow 完整成片"),
-        operations: [{
-          operationId: "shot-1",
-          outputSlot: "v1",
-          kind: "video",
-          model: flowModel,
-          modelSource: "user_named",
-          inputs: [{ kind: "text", text: "主角在现代展厅微笑介绍，横屏稳定推进" }],
-          parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
-        }],
-        finalOutput: { operationId: "shot-1", outputSlot: "v1" },
-      },
-    }))]),
-    ctx => {
-      prepareRaw = lastToolResult(ctx);
-      if (!prepareRaw.isError) {
-        const match = /"proposalId":"([^"]+)"/.exec(textsOf(prepareRaw.parts).join("\n"));
-        if (match) proposalId = match[1]!;
-      }
-      return fauxAssistantMessage("提案已就绪，请确认。");
-    },
-  ]);
-  assert.equal(prepareRaw?.isError, false, textsOf(prepareRaw?.parts ?? []).join("\n"));
-  assert.ok(proposalId, "应返回 proposalId");
-  assert.ok(getContinuationForProposal(runtime.database, proposalId), "应自动挂接活跃续剪委托");
-
-  // 预设自动续剪回合的 Faux 步骤：检查工具列表裁剪、强调禁用工具、拦截未冻结 Flow 原片、放行已冻结混剪。
-  let contTools: string[] = [];
-  let contImportDenied: CapturedToolResult | undefined;
-  let contUnfrozenDenied: CapturedToolResult | undefined;
-  let contRenderOk: CapturedToolResult | undefined;
-  let generatedRef: { artifactId: string; revisionId: string; digest: string } | undefined;
-
-  runtime.host.faux!.setResponses([
-    ctx => {
-      contTools = getCurrentTools(ctx.messages).map(tool => tool.name);
-      const runRow = runtime!.database.prepare(
-        "SELECT id FROM production_runs WHERE proposal_id = ? LIMIT 1",
-      ).get(proposalId) as { id: string };
-      return fauxAssistantMessage([fauxToolCall("read_run", asJsonArgs({ runId: runRow.id }))]);
-    },
-    ctx => {
-      const readRes = lastToolResult(ctx);
-      assert.equal(readRes.isError, false, textsOf(readRes.parts).join("\n"));
-      const runData = JSON.parse(textsOf(readRes.parts)[0]!) as {
-        continuity?: { operationOutputs: Array<{ artifactId: string | null; revisionId: string | null }> };
-      };
-      const out = runData.continuity!.operationOutputs[0]!;
-      const rev = runtime!.service.readRevision(ownerId, out.artifactId!, out.revisionId!);
-      generatedRef = { artifactId: out.artifactId!, revisionId: out.revisionId!, digest: rev.digest };
-      // 1) 直接强调 import_library_asset 必须被拦截。
-      return fauxAssistantMessage([fauxToolCall("import_library_asset", asJsonArgs({ query: "昨日未冻结走廊镜头" }))]);
-    },
-    ctx => {
-      contImportDenied = lastToolResult(ctx);
-      // 2) 在接续内偷用未冻结的跨会话 library_import Flow 原片必须被拦截。
-      const badInputs = [
-        { kind: "artifact_revision" as const, ...generatedRef! },
-        { kind: "artifact_revision" as const, artifactId: unfrozenImport.artifactId, revisionId: unfrozenImport.revisionId, digest: unfrozenImport.digest },
-      ];
-      return fauxAssistantMessage([fauxToolCall("render_project", asJsonArgs({
-        workId: seeded.workId,
-        title: "越权混入未冻结 Flow 原片",
-        purpose: "draft",
-        scope: "尝试混入未冻结素材",
-        inputSources: badInputs,
-        reviewInputs: [],
-        operations: [{
-          operationId: "render-bad",
-          outputSlot: "v1",
-          inputs: badInputs,
-          parameters: {
-            format: "mp4",
-            assembly: "mixed_concat",
-            segments: [
-              { kind: "video", inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 1 },
-              { kind: "video", inputSlot: 1, startMs: 0, durationMs: 2000, originalGain: 1 },
-            ],
-            segmentIds: ["s1", "s2"],
-          },
-          target: finalVideoTarget("越权成片"),
-        }],
-      }))]);
-    },
-    ctx => {
-      contUnfrozenDenied = lastToolResult(ctx);
-      // 3) 仅使用本次产出 + 已冻结的 library_import Flow 原片执行免费本地混剪 -> 放行！
-      const okInputs = [
-        { kind: "artifact_revision" as const, ...generatedRef! },
-        { kind: "artifact_revision" as const, artifactId: frozenImport.artifactId, revisionId: frozenImport.revisionId, digest: frozenImport.digest },
-      ];
-      return fauxAssistantMessage([fauxToolCall("render_project", asJsonArgs({
-        workId: seeded.workId,
-        title: "受控接续成片",
-        purpose: "draft",
-        scope: "本次 Flow 产出与已冻结素材混剪",
-        inputSources: okInputs,
-        reviewInputs: [],
-        operations: [{
-          operationId: "render-ok",
-          outputSlot: "v1",
-          inputs: okInputs,
-          parameters: {
-            format: "mp4",
-            assembly: "mixed_concat",
-            segments: [
-              { kind: "video", inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 1 },
-              { kind: "video", inputSlot: 1, startMs: 0, durationMs: 2000, originalGain: 1 },
-            ],
-            segmentIds: ["s1", "s2"],
-          },
-          target: finalVideoTarget("接续成品"),
-        }],
-      }))]);
-    },
-    ctx => {
-      contRenderOk = lastToolResult(ctx);
-      return fauxAssistantMessage("已完成受控自动续剪交付。");
-    },
-  ]);
-
-  // 确认提案触发真实生产 + 自动续剪回合。
-  const proposal = runtime.database.prepare("SELECT digest FROM proposals WHERE id = ?").get(proposalId) as { digest: string };
-  await runtime.service.acceptProposal(ownerId, proposalId, { commandId: cmd(), proposalDigest: proposal.digest });
-
-  await until(async () => {
-    const state = runtime!.database.prepare("SELECT state FROM director_continuations WHERE proposal_id = ?").pluck().get(proposalId) as string;
-    return state === "completed" || state === "failed";
-  }, "自动续剪完成");
-  await waitIdle(runtime, convB);
-
-  assert.equal(contTools.includes("import_library_asset"), false, "接续回合工具表严禁暴露 import_library_asset");
-  assert.equal(contTools.includes("review_media"), false, "接续回合工具表严禁暴露 review_media");
-  assert.equal(contImportDenied?.isError, true, "接续回合强调 import_library_asset 必须被拦截");
-  assert.equal(contUnfrozenDenied?.isError, true, "接续回合混入未冻结跨会话 Flow 原片必须被拦截");
-  assert.equal(contRenderOk?.isError, false, `合法冻结素材应允许续剪: ${textsOf(contRenderOk!.parts).join("\n")}`);
-
-  // 下一正常回合恢复 import_library_asset 与 review_media。
-  let nextTools: string[] = [];
-  await sendTurn(runtime, convB, "好了，接下来回到正常对话", [
-    ctx => {
-      nextTools = getCurrentTools(ctx.messages).map(tool => tool.name);
-      return fauxAssistantMessage("已回到正常模式。");
-    },
-  ]);
-  assert.equal(nextTools.includes("import_library_asset"), true, "正常回合应恢复 import_library_asset");
-  assert.equal(nextTools.includes("review_media"), true, "正常回合应恢复 review_media");
-});
-
 test("4. 普通 Pi 端到端闭环：库复用 + 独立配音多段直走 mixed_concat（非 code_project）-> 审片看帧 -> patch 精修与 Flow 守卫 -> 改后复核 + Gemini Schema 净化", { timeout: 120_000 }, async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "frame-wire-e2e-"));
   const asr = await setupAsrStub(dir);
@@ -1344,6 +926,7 @@ test("4. 普通 Pi 端到端闭环：库复用 + 独立配音多段直走 mixed_
         return fauxAssistantMessage([fauxToolCall("read_artifact", asJsonArgs({
           artifactId: renderedArtifactId,
           revisionId: renderedRevisionId,
+          frameTimesMs: [1500, 3500],
         }))]);
       },
       ctx => {
@@ -1426,35 +1009,6 @@ test("4. 普通 Pi 端到端闭环：库复用 + 独立配音多段直走 mixed_
   assert.equal(postPatchReviewRaw?.isError, false, textsOf(postPatchReviewRaw?.parts ?? []).join("\n"));
   assert.equal(postPatchReview.artifactId, patchedArtId);
   assert.equal(postPatchReview.speech.status, "skipped");
-
-  // 未授权剪辑回合里，把昨日未授权 Flow 原片导入后试图直接用于 patch 换画必须被 Flow 守卫拦截。
-  let unauthImportFlowRaw: CapturedToolResult | undefined;
-  let unauthPatchFlowBlocked: CapturedToolResult | undefined;
-  await sendTurn(runtime, convB, "复用昨天的「昨日未授权Flow补镜」", [
-    fauxAssistantMessage([fauxToolCall("import_library_asset", asJsonArgs({ query: "昨日未授权Flow补镜", dateRange: "yesterday", workId }))]),
-    ctx => {
-      unauthImportFlowRaw = lastToolResult(ctx);
-      if (unauthImportFlowRaw.isError) return fauxAssistantMessage("导入失败。");
-      const importedFlow = JSON.parse(textsOf(unauthImportFlowRaw.parts)[0]!) as LocalLibraryReuseResult;
-      return fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
-        action: "patch",
-        runId: patchedRunId,
-        baseRevisionId: patchedRevId,
-        pictureReplacements: [{
-          shotIndex: 2,
-          source: { artifactId: importedFlow.artifactId, revisionId: importedFlow.revisionId },
-          preserveOriginalAudio: true,
-        }],
-      }))]);
-    },
-    ctx => {
-      unauthPatchFlowBlocked = lastToolResult(ctx);
-      return fauxAssistantMessage("未擅自替换。");
-    },
-  ]);
-  assert.equal(unauthImportFlowRaw?.isError, false, textsOf(unauthImportFlowRaw?.parts ?? []).join("\n"));
-  assert.equal(unauthPatchFlowBlocked?.isError, true, "未获明确剪辑指令时 patch 引入跨会话 Flow 原片必须拦截");
-  assert.match(textsOf(unauthPatchFlowBlocked!.parts).join("\n"), /Flow 原片/);
 });
 
 test("6. 生产隔离装配（creativeRunner）系统提示词替换为原生 /skills read + /workspace 且全部 24 个工具经 Gemini Schema 净化无禁用键", { timeout: 60_000 }, async (t: TestContext) => {

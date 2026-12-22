@@ -8,6 +8,7 @@ import type { AgentDatabase } from "./db.js";
 import { hasEffectiveHighlightsDialogueIntent, localChoices, resolveVisualSoftWindowMs, sceneChoices, speechChoices, type EditChoices, type RequiredRanges } from "./edit-analysis.js";
 import { wantsTightenSpeechPauses } from "./finishing-rhythm.js";
 import { judgeSelection, reconcileCraftSummary, wantsForbidEndingHold, type JudgeEdit } from "./edit-judgment.js";
+import { resolveRequestMediaOutboundPolicy } from "./media-outbound-gateway.js";
 import { speechSelection } from "./speech-selection.js";
 import {
   compileEditPlan,
@@ -263,6 +264,9 @@ export class EditService {
       const authorize = () => {
         signal.throwIfAborted();
         requireActiveConversation(this.db, scope.ownerId, scope.conversationId);
+        if (resolveRequestMediaOutboundPolicy(this.db, { ownerId: scope.ownerId, conversationId: scope.conversationId }) === "local_only") {
+          throw new AgentError("AUTHORIZATION_REQUIRED", "当前会话处于仅本地隐私模式，禁止向云端视觉模型发送选段画面，保留本地画质筛选。");
+        }
         const active = this.read(scope, job.id);
         if (
           active.revision !== job.revision
@@ -949,6 +953,9 @@ export class EditService {
         delete job.contentConsent;
         job.state = "cancelled"; job.stage = "已取消"; this.save(job);
       } else if (body.action === "analyze_content" && decision && job.state === "ready") {
+        if (resolveRequestMediaOutboundPolicy(db, { ownerId: scope.ownerId, conversationId: scope.conversationId }) === "local_only") {
+          throw new AgentError("AUTHORIZATION_REQUIRED", "当前会话处于仅本地隐私模式，禁止向云端视觉模型发送选段画面，保留本地画质筛选。");
+        }
         if (!job.model || !this.judge || canonicalJson(body.model) !== canonicalJson(job.model) || canonicalJson(body.plan) !== canonicalJson(decision.plan)) throw stale();
         if (body.captions.length !== decision.captions.length || body.captions.some((ref, i) =>
           ref.artifactId !== decision.captions[i]!.artifactId || getArtifactRow(db, scope.ownerId, ref.artifactId)?.head_revision_id !== ref.revisionId)) throw stale();

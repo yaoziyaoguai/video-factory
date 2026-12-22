@@ -18,7 +18,6 @@ import {
   CONTINUATION_ACTIVE_TOOLS,
   QC_CONTINUATION_ACTIVE_TOOLS,
 } from "../src/server/agent/director/continuation.js";
-import { SUBTITLE_SHORTCUT_TOOLS } from "../src/server/agent/fast-turn-controls.js";
 import { defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
 import {
   PiRuntimeHost,
@@ -26,16 +25,11 @@ import {
   type PiExecutionDomain,
   type PiTurnDiagnosticHooks,
 } from "../src/server/agent/pi-runtime.js";
-import {
-  COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
-  SUBTITLE_FROM_UPLOAD_TOOL_NAME,
-} from "../src/server/agent/subtitle-shortcut.js";
 
 const ALL_KNOWN_TOOL_NAMES = [
   "read_artifact", "deliver_artifacts", "prepare_production", "publish_project", "render_project", "edit_video",
   "read_proposal", "read_run", "list_production", "list_library_assets", "import_library_asset",
   "search_materials", "read_material_batch", "read_trends", "import_material", "dub_free", "create_subtitles",
-  "subtitle_from_upload", "compose_subtitled_audio",
   "start_work", "read_work", "confirm_review", "record_work_feedback", "update_work_memory",
   "capture_video_frame", "review_media", "inspect_shot_candidates", "read_skill_file", "plan_mixed_cut", "web_search",
   ...CREATIVE_TOOL_NAMES,
@@ -81,16 +75,14 @@ function makeStubTool(name: string): ToolDefinition {
   };
 }
 
-test("PiRuntimeHost 五域 faux 上下文投影、同会话普通恢复、runner 中途 steer 技能恢复及服务端门禁", { timeout: 60_000 }, async (t: TestContext) => {
+test("PiRuntimeHost 三域 faux 上下文投影、同会话普通恢复、runner 中途 steer 技能恢复及服务端门禁", { timeout: 60_000 }, async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "frame-s21-3-host-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const businessNames = ALL_KNOWN_TOOL_NAMES.filter(
     name => !(CREATIVE_TOOL_NAMES as readonly string[]).includes(name) && name !== "web_search",
   );
-  const normalBusinessNames = businessNames.filter(
-    name => name !== SUBTITLE_FROM_UPLOAD_TOOL_NAME && name !== COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
-  );
+  const normalBusinessNames = [...businessNames];
 
   for (const withRunner of [false, true]) {
     const host = new PiRuntimeHost({
@@ -105,12 +97,10 @@ test("PiRuntimeHost 五域 faux 上下文投影、同会话普通恢复、runner
     const selection = await host.modelForBinding(FAUX_BINDING);
     let inContinuation = false;
     let inDeliveryQc = false;
-    let shortcutKind: "upload" | "continue" | null = null;
     let currentStateText: string | null = null;
     const hooks: PiTurnDiagnosticHooks = {
       isContinuationTurn: () => inContinuation,
       isDeliveryQcTurn: () => inDeliveryQc,
-      activeShortcutKind: () => shortcutKind,
     };
 
     const customTools = businessNames.map(makeStubTool);
@@ -183,36 +173,9 @@ test("PiRuntimeHost 五域 faux 上下文投影、同会话普通恢复、runner
       return { leadPrompt, activeToolNames };
     };
 
-    // 1) 首轮即 shortcut_upload (1 工具) + 禁用工具拦截
-    shortcutKind = "upload";
-    const uploadRes = await runDomainCheck(
-      "shortcut_upload",
-      SUBTITLE_SHORTCUT_TOOLS.upload,
-      "给这段上传音频出字幕",
-      `[frame-current-state]{"domain":"upload"}\n[frame-turn-guidance]\n请直接调用 subtitle_from_upload。`,
-      { name: "start_work", args: { value: "blocked" }, expectBlocked: true },
-    );
-    assert.deepEqual(uploadRes.activeToolNames, [SUBTITLE_FROM_UPLOAD_TOOL_NAME]);
-    assertNoDisabledToolMentions(uploadRes.leadPrompt, SUBTITLE_SHORTCUT_TOOLS.upload, `upload(runner=${withRunner})`);
-    assert.ok(uploadRes.leadPrompt.length < 700);
-
-    // 2) shortcut_continue (2 工具) + 严格参数类型门禁校验
-    shortcutKind = "continue";
-    const continueRes = await runDomainCheck(
-      "shortcut_continue",
-      SUBTITLE_SHORTCUT_TOOLS.continue,
-      "用这版字幕继续制作",
-      `[frame-current-state]{"domain":"continue"}\n[frame-turn-guidance]\n先 search_materials 再 compose_subtitled_audio。`,
-      { name: "search_materials", args: { value: "tea", extraForbidden: "1" }, expectBlocked: true },
-    );
-    assert.deepEqual([...continueRes.activeToolNames].sort(), [...SUBTITLE_SHORTCUT_TOOLS.continue].sort());
-    assertNoDisabledToolMentions(continueRes.leadPrompt, SUBTITLE_SHORTCUT_TOOLS.continue, `continue(runner=${withRunner})`);
-    assert.ok(continueRes.leadPrompt.length < 900);
-
-    // 3) continuation (6 工具) + review_media 禁用门禁
+    // 1) continuation (9 工具) + review_media 禁用门禁
     inContinuation = true;
     inDeliveryQc = false;
-    shortcutKind = null;
     const contRes = await runDomainCheck(
       "continuation",
       CONTINUATION_ACTIVE_TOOLS,
@@ -223,9 +186,11 @@ test("PiRuntimeHost 五域 faux 上下文投影、同会话普通恢复、runner
     assert.deepEqual([...contRes.activeToolNames].sort(), [...CONTINUATION_ACTIVE_TOOLS].sort());
     assertNoDisabledToolMentions(contRes.leadPrompt, CONTINUATION_ACTIVE_TOOLS, `continuation(runner=${withRunner})`);
     assert.match(contRes.leadPrompt, /先用 read_run/);
+    assert.match(contRes.leadPrompt, /inspect_shot_candidates.*update_work_memory.*create_subtitles/);
+    assert.match(contRes.leadPrompt, /绑定待审头版字幕草稿直出初剪/);
     assert.ok(contRes.leadPrompt.length < 1000);
 
-    // 4) delivery_qc (7 工具) + 同版补帧不强迫重走 read_run + deliver_artifacts 禁用门禁
+    // 2) delivery_qc (6 工具，不含 render_project) + 同版补帧不强迫重走 read_run + deliver_artifacts 禁用门禁
     inDeliveryQc = true;
     const qcRes = await runDomainCheck(
       "delivery_qc",
@@ -236,14 +201,14 @@ test("PiRuntimeHost 五域 faux 上下文投影、同会话普通恢复、runner
     );
     assert.deepEqual([...qcRes.activeToolNames].sort(), [...QC_CONTINUATION_ACTIVE_TOOLS].sort());
     assertNoDisabledToolMentions(qcRes.leadPrompt, QC_CONTINUATION_ACTIVE_TOOLS, `delivery_qc(runner=${withRunner})`);
+    assert.equal(qcRes.leadPrompt.includes("render_project"), false, "delivery_qc 不得提及已停用工具 render_project");
     assert.equal(/先(?:调|用|走)?\s*read_run/.test(qcRes.leadPrompt), false, "delivery_qc 不得强迫先 read_run");
     assert.match(qcRes.leadPrompt, /同版补帧.*read_artifact.*不强迫重走 read_run/);
     assert.ok(qcRes.leadPrompt.length < 1100);
 
-    // 5) 同会话受限后普通恢复：完整创作规则（含条件式 plan_mixed_cut / Flow / 角色 / 技能）全部恢复
+    // 3) 同会话受限后普通恢复：完整创作规则（含条件式 plan_mixed_cut / Flow / 角色 / 技能）全部恢复
     inContinuation = false;
     inDeliveryQc = false;
-    shortcutKind = null;
     const normalRes = await runDomainCheck(
       "normal",
       normalToolNames,
@@ -265,9 +230,9 @@ test("PiRuntimeHost 五域 faux 上下文投影、同会话普通恢复、runner
       assert.match(normalRes.leadPrompt, /阅读技能参考文件用 read_skill_file/);
     }
 
-    // 6) 首轮以捷径启动并在同回合中途恢复普通工具（模拟 creativeRunner 中途 steer）：立即补回 /skills 投影
+    // 4) 首轮以 continuation 启动并在同回合中途恢复普通工具（模拟 creativeRunner 中途 steer）：立即补回 /skills 投影
     if (withRunner) {
-      let steerShortcut: "continue" | null = "continue";
+      let steerCont = true;
       const { session: steerSession } = await host.openConversationSession(
         "conv-runner-steer",
         "s1",
@@ -277,41 +242,41 @@ test("PiRuntimeHost 五域 faux 上下文投影、同会话普通恢复、runner
         undefined,
         () => null,
         () => null,
-        { activeShortcutKind: () => steerShortcut },
+        { isContinuationTurn: () => steerCont },
       );
       t.after(() => steerSession.dispose());
-      steerSession.setActiveToolsByName([...SUBTITLE_SHORTCUT_TOOLS.continue]);
+      steerSession.setActiveToolsByName([...CONTINUATION_ACTIVE_TOOLS]);
       let step1Lead = "";
       let step2Lead = "";
       host.faux!.setResponses([
         ctx => {
           step1Lead = leadingSystemText(ctx);
           // 模拟工具执行期间收到中途 steer 恢复普通工具集
-          steerShortcut = null;
+          steerCont = false;
           steerSession.setActiveToolsByName([...normalToolNames]);
-          return fauxAssistantMessage([fauxToolCall("search_materials", { value: "tea" })]);
+          return fauxAssistantMessage([fauxToolCall("read_run", { value: "run-1" })]);
         },
         ctx => {
           step2Lead = leadingSystemText(ctx);
           return fauxAssistantMessage("已中途切回普通模式。");
         },
       ]);
-      await steerSession.prompt("用这版字幕继续制作");
-      assertNoDisabledToolMentions(step1Lead, SUBTITLE_SHORTCUT_TOOLS.continue, "steer-step1");
+      await steerSession.prompt("自动续剪中途切回普通模式");
+      assertNoDisabledToolMentions(step1Lead, CONTINUATION_ACTIVE_TOOLS, "steer-step1");
       assert.match(step2Lead, /创作工程位于 \/workspace，Skill 资源位于 \/skills 且只读/);
       assert.match(step2Lead, /\/skills\/multi-source-director\/SKILL\.md/);
     }
 
-    // 7) 持久 JSONL 未被受限投影污染、用户原文未被改写
+    // 5) 持久 JSONL 未被受限投影污染、用户原文未被改写
     const jsonlName = (await readdir(sessionDir)).find(f => f.endsWith(".jsonl"))!;
     const rawJsonl = await readFile(path.join(sessionDir, jsonlName), "utf8");
-    assert.equal(rawJsonl.includes("当前为上传媒体直出字幕草稿受控通道"), false, "受限投影不得写入持久 JSONL");
+    assert.equal(rawJsonl.includes("当前为宿主激活的受控自动续剪阶段"), false, "受限投影不得写入持久 JSONL");
     assert.equal(rawJsonl.includes("当前为宿主激活的交付前 QC 受控复查阶段"), false, "受限投影不得写入持久 JSONL");
-    assert.ok(rawJsonl.includes("给这段上传音频出字幕"), "用户原话完整保留");
+    assert.ok(rawJsonl.includes("自动续剪测试"), "用户原话完整保留");
     assert.ok(rawJsonl.includes("恢复普通对话，聊聊脚本和代码渲染"), "恢复轮用户原话完整保留");
   }
 
-  // 8) OpenAI Responses 托管 web_search 在 4 个受限域均跳过，普通域恢复
+  // 6) OpenAI Responses 托管 web_search 在受限域跳过，普通域恢复
   const responsesHost = new PiRuntimeHost({
     dataDir: path.join(dir, "openai-responses"),
     skillsRoot: defaultSkillsRoot,
@@ -336,7 +301,6 @@ test("PiRuntimeHost 五域 faux 上下文投影、同会话普通恢复、runner
   });
   let rCont = false;
   let rQc = false;
-  let rShortcut: "upload" | "continue" | null = null;
   const { session: respSession } = await responsesHost.openConversationSession(
     "conv-resp",
     "s1",
@@ -349,7 +313,6 @@ test("PiRuntimeHost 五域 faux 上下文投影、同会话普通恢复、runner
     {
       isContinuationTurn: () => rCont,
       isDeliveryQcTurn: () => rQc,
-      activeShortcutKind: () => rShortcut,
     },
   );
   t.after(() => respSession.dispose());
@@ -359,9 +322,7 @@ test("PiRuntimeHost 五域 faux 上下文投影、同会话普通恢复、runner
     }) as { tools?: { type?: string }[] };
     return (out.tools ?? []).some(tool => tool.type === "web_search");
   };
-  rShortcut = "upload"; assert.equal(await hasWebSearch(), false);
-  rShortcut = "continue"; assert.equal(await hasWebSearch(), false);
-  rShortcut = null; rCont = true; rQc = false; assert.equal(await hasWebSearch(), false);
+  rCont = true; rQc = false; assert.equal(await hasWebSearch(), false);
   rQc = true; assert.equal(await hasWebSearch(), false);
   rCont = false; rQc = false; assert.equal(await hasWebSearch(), true);
 });

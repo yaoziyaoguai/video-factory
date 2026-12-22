@@ -691,6 +691,7 @@ describe("AgentWorkbench", () => {
     await waitFor(() => expect(input).toHaveValue(""));
     expect(calls.filter(call => call.method === "POST").map(call => call.body)).toEqual([{
       commandId: expect.any(String), text: message.text, mode: "new", target: null, skillId: null, proposalRef: null, steerRequestId: null,
+      mediaOutboundPolicy: "allow_bound_model",
     }]);
   });
 
@@ -3731,8 +3732,10 @@ describe("本地素材与冻结画面参考", () => {
         if (scenario === "取消预约后手动发送") fireEvent.click(screen.getByRole("button", { name: "取消自动发送" }));
         now = 940;
         await act(async () => finishUpload({ conversation: { ...conversation, revision: 2 }, attachment }));
-        if (scenario === "取消预约后手动发送") {
+        // 阶段 3B 安全禁代发红线：离页切换会话与主动取消预约均自动解除代发、保留原草稿，需用户手动确认发送。
+        if (scenario === "取消预约后手动发送" || scenario === "预约后离页") {
           expect(postedAt).toBeUndefined();
+          expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue(user.text);
           fireEvent.click(screen.getByRole("button", { name: "发送" }));
         }
         expect(calls.find(call => call.method === "POST" && call.url.endsWith("/messages"))?.body).toMatchObject({ uploads: [attachment.source] });
@@ -3746,11 +3749,11 @@ describe("本地素材与冻结画面参考", () => {
       await screen.findByText("收");
       await waitFor(() => expect(reports()).toHaveLength(1));
       const timing = reports()[0]!.body as ClientFirstDisplayTiming;
-      if (scenario === "预约后断线" || scenario === "预约后离页") {
+      if (scenario === "预约后断线") {
         expect(timing).toMatchObject({ source: "reconnected", clientTtftMs: null, submitToAckMs: null, ackToFirstDeltaMs: null });
         expect(timing).not.toHaveProperty("attachmentWaitMs");
       } else {
-        expect(timing).toMatchObject({ source: "submitted", clientTtftMs: now - (scenario === "取消预约后手动发送" ? 940 : 100),
+        expect(timing).toMatchObject({ source: "submitted", clientTtftMs: now - (scenario === "取消预约后手动发送" || scenario === "预约后离页" ? 940 : 100),
           submitToAckMs: 10, ackToFirstDeltaMs: 220 });
         if (scenario === "预约") expect(timing).toHaveProperty("attachmentWaitMs", 840);
         else expect(timing).not.toHaveProperty("attachmentWaitMs");

@@ -6,7 +6,7 @@ import {
   LOCAL_AV_MEDIA_FORMATS,
   runInMediaLane,
 } from "../local-media-scheduler.js";
-import type { TimeRangeMs } from "./review-intent.js";
+import type { TimeRangeMs } from "./shot-evidence-scope.js";
 
 // 纯本机 FFmpeg 切点与镜头边界检测：
 // - 短范围（<= 20s）启用原生逐帧真实 PTS（-copyts -start_at_zero + showinfo）与 RGB24 空间分块/直方图分析，

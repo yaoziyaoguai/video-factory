@@ -1,27 +1,17 @@
-import {
-  EMBEDDED_SCRIPT_HEADING_LINE,
-  EMBEDDED_SCRIPT_LEAD_IN,
-  splitInstructionAndEmbeddedScript,
-} from "./delegation-intent.js";
+// 独立自含的内嵌新稿纯解析器（零外部正则裁判模块依赖）：
+// 仅用于识别显式带独立标题行或引导行附带的正文新稿（如“<指令>\n\n新稿：\n第一句。第二句。”），
+// 存在多版/多代码块/旧新冲突时一律返回 null，绝不捏造确认或授予权限。
 
-// 选镜与字幕共用的唯一权威内嵌新稿纯解析器：
-// - 直接复用 delegation-intent.ts 既有内嵌稿切分与标题正则，不改动其停点/委托/授权阈值，也不重复整份词表；
-// - 仅在此纯解析上下文窄匹配独立单一明确新稿（如“<指令>\n\n新稿\n第一句！第二句，第三句。”）；
-// - 凡无单独真实新稿、存在旧版对照/旧新冲突或存在多版多义，一律返回 null 保留原行为，绝不捏造确认或授予权限。
-
-const DELEGATION_HEADING_GLOBAL_RE = new RegExp(EMBEDDED_SCRIPT_HEADING_LINE.source, "gu");
-
-const NARROW_NEW_SCRIPT_HEADING_RE =
-  /(?:^|\n)[ \t]*(?:#{1,4}[ \t]*)?(?:【|\[)?(?:新稿|新版稿|最新稿|新版文稿|新文稿|新文案|新脚本)(?:全文|正文|内容|如下)?(?:】|\])?[ \t]*[:：]?[ \t]*(?=\n(?:[ \t]*\n)?[^\n]*\S)/gu;
-const NARROW_NEW_SCRIPT_LEAD_IN_RE =
-  /(?:新稿|新版稿|最新稿|新文稿)(?:内容|正文)?(?:按下文|见下文|如下文|如下|在下文)[。:：\s]*(?=\n(?:[ \t]*\n)?[^\n]*\S)/u;
-
-const OLD_VERSION_OR_CONFLICT_RE =
-  /(?<!(?:不|不要|不用|别|勿|未|没|禁止|不要再|别再|不再))(?:就用旧版|保留旧版|用旧稿|按旧台词|用旧台词|保留原镜|就用这条原片|旧版对照|旧稿对照|对照旧稿|对照旧版|新旧稿(?:对照|对比)|对比旧(?:稿|版)|和旧(?:稿|版)(?:对照|对比))/u;
-const AMBIGUOUS_CHOICE_RE =
-  /(?:二选一|两版|两个版本|多个版本|对比一下这两版|帮我比一下新旧|哪版更好|哪个版本更好|未定稿|还没定稿|先别按新稿|仅供参考)/u;
+const SCRIPT_HEADING_LINE_RE =
+  /(?:^|\n)[ \t]*(?:#{1,4}[ \t]*)?(?:【|\[)?(?:(?:新|新版|完整|最新|以下|下面|本次|本版)的?)?(?:讲解稿|讲解词|解说稿|解说词|旁白稿|旁白词|旁白|口播稿|口播词|口播|配音稿|配音词|配音文案|字幕稿|字幕内容|台词|台词稿|脚本正文|脚本文案|视频文案|演讲稿|朗读稿|画外音|新稿|新版稿|最新稿|新版文稿|新文稿|新文案|新脚本)(?:全文|正文|内容|如下)?(?:】|\])?[ \t]*[:：]?[ \t]*(?=\n(?:[ \t]*\n)?[^\n]*\S)/gu;
+const SCRIPT_LEAD_IN_RE =
+  /(?:讲解词|讲解稿|解说词|解说稿|旁白|口播|配音|台词|字幕|文案|脚本|新稿|新版稿|最新稿|新文稿)(?:内容|正文)?(?:按下文|见下文|如下文|如下|在下文)[。:：\s]*(?=\n(?:[ \t]*\n)?[^\n]*\S)/u;
+const QUOTED_SCRIPT_HEADING_RE =
+  /(?:^|\n)[ \t]*(?:#{1,4}[ \t]*)?(?:【|\[)?(?:(?:引用|参考|附带|以下|下面|原|客户)?(?:稿件|文稿)|原话|引文)(?:全文|正文|内容|如下)?(?:】|\])?[ \t]*[:：]?[ \t]*(?=\n(?:[ \t]*\n)?[^\n]*\S)/gu;
 const OTHER_OR_ALT_DRAFT_HEADING_RE =
   /(?:^|\n)[ \t]*(?:#{1,4}[ \t]*)?(?:【|\[)?(?:(?:旧|旧版|原本?|原版)的?(?:稿|文稿|文案|台词|口播稿?|旁白稿?|讲解稿?|解说稿?|脚本)?|初稿|草稿|备选稿|候选稿|另一版|版本\s*[A-Za-z0-9一二三四]|方案\s*[A-Za-z0-9一二三四]|稿\s*[A-Za-z0-9一二三四]|新稿\s*[A-Za-z0-9一二三四]|(?:第一|第二|第三|第1|第2|第3)(?:版|稿|套)(?:文案|口播|台词|旁白|脚本|稿)?)(?:全文|正文|内容|如下)?(?:】|\])?[ \t]*[:：]?[ \t]*(?=\n(?:[ \t]*\n)?[^\n]*\S)/giu;
+const OLD_OR_AMBIGUOUS_RE =
+  /(?:(?<!(?:不|不要|不用|别|勿|未|没|禁止))(?:就用旧版|保留旧版|用旧稿|按旧台词|旧版对照|旧稿对照|对照旧稿|新旧稿(?:对照|对比))|二选一|两版|两个版本|多个版本|哪版更好|未定稿|还没定稿|先别按新稿|仅供参考)/u;
 
 const PLAIN_TEXT_FENCE_RE = /^```([A-Za-z0-9_-]*)[ \t]*\n([\s\S]*?)\n?```$/u;
 const ALLOWED_SCRIPT_FENCE_LANGS = new Set(["", "text", "txt", "md", "markdown"]);
@@ -36,24 +26,7 @@ function unwrapSinglePlainScriptFence(rawBody: string): string | null {
   const match = PLAIN_TEXT_FENCE_RE.exec(trimmed);
   if (!match) return null;
   const lang = (match[1] ?? "").toLowerCase();
-  if (!ALLOWED_SCRIPT_FENCE_LANGS.has(lang)) return null;
-  return (match[2] ?? "").trim();
-}
-
-function stripLeadingScriptHeadingLine(rawBody: string): string {
-  const lines = rawBody.replace(/\r\n?/g, "\n").split("\n");
-  let startIdx = 0;
-  while (startIdx < lines.length && lines[startIdx]!.trim() === "") startIdx += 1;
-  if (startIdx >= lines.length) return "";
-  const firstLine = lines[startIdx]!.trim();
-  NARROW_NEW_SCRIPT_HEADING_RE.lastIndex = 0;
-  if (
-    EMBEDDED_SCRIPT_HEADING_LINE.test(`${firstLine}\nx`)
-    || NARROW_NEW_SCRIPT_HEADING_RE.test(`${firstLine}\nx`)
-  ) {
-    return lines.slice(startIdx + 1).join("\n").trim();
-  }
-  return lines.slice(startIdx).join("\n").trim();
+  return ALLOWED_SCRIPT_FENCE_LANGS.has(lang) ? (match[2] ?? "").trim() : null;
 }
 
 function extractSingleMessageInlineScript(
@@ -61,97 +34,80 @@ function extractSingleMessageInlineScript(
 ): { kind: "script"; text: string } | { kind: "ambiguous" } | { kind: "none" } {
   const unix = rawText.replace(/\r\n?/g, "\n");
   if (!unix.trim()) return { kind: "none" };
-
   const fenceMatches = unix.match(/```[\s\S]*?```/g) ?? [];
   if (fenceMatches.length >= 2) return { kind: "ambiguous" };
   const withoutFences = unix.replace(/```[\s\S]*?```/g, " ");
 
-  // 任何旧稿/旧台词/原稿/备选稿/多版本标题行均视为旧新冲突或多义，一律保留原行为。
   OTHER_OR_ALT_DRAFT_HEADING_RE.lastIndex = 0;
-  if (OTHER_OR_ALT_DRAFT_HEADING_RE.test(withoutFences)) {
-    return { kind: "ambiguous" };
-  }
+  if (OTHER_OR_ALT_DRAFT_HEADING_RE.test(withoutFences)) return { kind: "ambiguous" };
 
-  // 统计所有独立脚本标题行（复用 delegation-intent 标题正则 + 窄匹配新稿标题），多于 1 个即多义。
-  const headingPositions = new Set<number>();
-  for (const re of [DELEGATION_HEADING_GLOBAL_RE, NARROW_NEW_SCRIPT_HEADING_RE]) {
-    re.lastIndex = 0;
-    for (const m of unix.matchAll(re)) {
-      headingPositions.add(m.index ?? 0);
-    }
-  }
-  if (headingPositions.size > 1) {
-    return { kind: "ambiguous" };
-  }
+  SCRIPT_HEADING_LINE_RE.lastIndex = 0;
+  const headings = [...unix.matchAll(SCRIPT_HEADING_LINE_RE)];
+  if (headings.length > 1) return { kind: "ambiguous" };
 
   let instruction = "";
   let rawBody = "";
-
-  // 1) 优先复用 delegation-intent.ts 的既有切分与标题/引出正则（排除无标题的裸代码围栏）。
-  const hasDelegationSplitWithoutBareFence =
-    EMBEDDED_SCRIPT_HEADING_LINE.test(withoutFences) || EMBEDDED_SCRIPT_LEAD_IN.test(withoutFences);
-  if (hasDelegationSplitWithoutBareFence) {
-    const split = splitInstructionAndEmbeddedScript(unix);
-    instruction = split.instruction;
-    rawBody = stripLeadingScriptHeadingLine(split.embeddedScript);
+  const heading = headings[0];
+  const leadIn = SCRIPT_LEAD_IN_RE.exec(unix);
+  if (heading && (!leadIn || (heading.index ?? 0) <= leadIn.index + leadIn[0].length)) {
+    const start = heading.index ?? 0;
+    instruction = unix.slice(0, start);
+    rawBody = unix.slice(start + heading[0].length);
+  } else if (leadIn) {
+    const splitEnd = leadIn.index + leadIn[0].length;
+    instruction = unix.slice(0, splitEnd);
+    rawBody = unix.slice(splitEnd);
   } else {
-    // 2) 仅在本纯解析上下文窄匹配独立单一明确新稿（如“<指令>\n\n新稿\n第一句！第二句，第三句。”）。
-    NARROW_NEW_SCRIPT_HEADING_RE.lastIndex = 0;
-    const narrowHeading = NARROW_NEW_SCRIPT_HEADING_RE.exec(unix);
-    const narrowLeadIn = NARROW_NEW_SCRIPT_LEAD_IN_RE.exec(unix);
-    if (narrowHeading && (!narrowLeadIn || narrowHeading.index <= narrowLeadIn.index + narrowLeadIn[0].length)) {
-      instruction = unix.slice(0, narrowHeading.index);
-      rawBody = unix.slice(narrowHeading.index + narrowHeading[0].length);
-    } else if (narrowLeadIn) {
-      const splitEnd = narrowLeadIn.index + narrowLeadIn[0].length;
-      instruction = unix.slice(0, splitEnd);
-      rawBody = unix.slice(splitEnd);
-    } else {
-      if (OLD_VERSION_OR_CONFLICT_RE.test(withoutFences) || AMBIGUOUS_CHOICE_RE.test(withoutFences)) {
-        return { kind: "ambiguous" };
-      }
-      return { kind: "none" };
-    }
+    return OLD_OR_AMBIGUOUS_RE.test(withoutFences) ? { kind: "ambiguous" } : { kind: "none" };
   }
 
-  const normalizedInst = instruction.normalize("NFKC");
-  if (OLD_VERSION_OR_CONFLICT_RE.test(normalizedInst) || AMBIGUOUS_CHOICE_RE.test(normalizedInst)) {
-    return { kind: "ambiguous" };
-  }
-
+  if (OLD_OR_AMBIGUOUS_RE.test(instruction.normalize("NFKC"))) return { kind: "ambiguous" };
   const unwrapped = unwrapSinglePlainScriptFence(rawBody);
-  if (!unwrapped) return { kind: "none" };
-  if (normalizeInlineChars(unwrapped).length < 4) return { kind: "none" };
+  if (!unwrapped || normalizeInlineChars(unwrapped).length < 4) return { kind: "none" };
   return { kind: "script", text: unwrapped };
 }
 
-/**
- * 剥离用户消息中的全部内嵌稿件区块（复用 delegation-intent 既有切分与本模块新稿/旧稿/备选稿标题和引导词），
- * 仅保留用户真实指令区供指令事实消费：
- * - 旧稿/备选稿/多版本标题仅用于保守排除，防止稿内词句污染指令判定，绝不放开旧稿授权。
- */
-export function stripEmbeddedScriptBlocksForInstruction(rawText: string): string {
-  const { instruction } = splitInstructionAndEmbeddedScript(rawText.normalize("NFKC"));
+/** 将消息拆分为前置指令区与显式标题/代码块附带稿件区（自含实现，无外部正则模块依赖）。 */
+export function splitEmbeddedScriptForInstruction(rawText: string): {
+  instruction: string;
+  embeddedScript: string;
+} {
+  const normalized = rawText.normalize("NFKC").replace(/\r\n?/g, "\n");
+  const embeddedChunks: string[] = [];
+  const withoutFences = normalized.replace(/```[\s\S]*?```/g, match => {
+    embeddedChunks.push(match);
+    return " ";
+  });
   let cutIdx: number | null = null;
   const updateCut = (idx: number) => {
     if (cutIdx === null || idx < cutIdx) cutIdx = idx;
   };
-  for (const re of [NARROW_NEW_SCRIPT_HEADING_RE, OTHER_OR_ALT_DRAFT_HEADING_RE]) {
+  for (const re of [SCRIPT_HEADING_LINE_RE, QUOTED_SCRIPT_HEADING_RE]) {
     re.lastIndex = 0;
-    const match = re.exec(instruction);
-    if (match) updateCut(match.index);
+    const m = re.exec(withoutFences);
+    if (m) updateCut(m.index);
   }
-  const leadInMatch = NARROW_NEW_SCRIPT_LEAD_IN_RE.exec(instruction);
-  if (leadInMatch) {
-    updateCut(leadInMatch.index + leadInMatch[0].length);
+  const lead = SCRIPT_LEAD_IN_RE.exec(withoutFences);
+  if (lead) updateCut(lead.index + lead[0].length);
+  if (cutIdx === null) {
+    return { instruction: withoutFences.trim(), embeddedScript: embeddedChunks.join("\n") };
   }
-  return (cutIdx !== null ? instruction.slice(0, cutIdx) : instruction).trim();
+  embeddedChunks.push(withoutFences.slice(cutIdx));
+  return {
+    instruction: withoutFences.slice(0, cutIdx).trim(),
+    embeddedScript: embeddedChunks.join("\n"),
+  };
 }
 
-/**
- * 从同轮/续办源已核实用户原文列表中提取唯一权威内嵌新稿：
- * - 无单独真实新稿、存在旧新冲突或存在多份不同内嵌稿时一律返回 null，保留原行为。
- */
+/** 剥离消息中附带的内嵌稿件区块，仅保留前置文本。 */
+export function stripEmbeddedScriptBlocksForInstruction(rawText: string): string {
+  const { instruction } = splitEmbeddedScriptForInstruction(rawText);
+  OTHER_OR_ALT_DRAFT_HEADING_RE.lastIndex = 0;
+  const match = OTHER_OR_ALT_DRAFT_HEADING_RE.exec(instruction);
+  return (match ? instruction.slice(0, match.index) : instruction).trim();
+}
+
+/** 从同轮用户消息中提取唯一明确附带的内嵌新稿；多版、多义或冲突返回 null。 */
 export function extractAuthoritativeTurnInlineScript(texts: readonly string[]): string | null {
   if (texts.length === 0) return null;
   let foundText: string | null = null;

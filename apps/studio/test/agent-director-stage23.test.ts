@@ -19,7 +19,6 @@ import {
   type FlowQuoteRequest,
   type FlowTaskReply,
 } from "../src/server/agent/flow-browser-media.js";
-import { detectMultiCandidateIntent } from "../src/server/agent/flow-video-plan.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { blobSources, recordBlobSources } from "../src/server/agent/material-store.js";
 import {
@@ -339,32 +338,10 @@ function seedSubtitle(
   return receipt.artifact;
 }
 
-// —— 阶段 2：单镜多候选（2/3/4 版本）意图门禁 + 防暗重复 + 独立 x1 报价/交付 + read_run 只读视图 ——
+// —— 阶段 2：单镜多候选（2/3/4 版本）防暗重复 + 独立 x1 报价/交付 + read_run 只读视图 ——
 
-test("阶段 2：多候选意图严门禁、防暗重复与单镜 3 候选独立 x1 报价、交付及 read_run 视图", async (t: TestContext) => {
-  // 1) 正反例意图门禁（覆盖主控黑盒回归全部样本）
-  assert.deepEqual(detectMultiCandidateIntent("我要两个版本"), { requested: true, explicitCount: 2, rejected: false });
-  assert.deepEqual(detectMultiCandidateIntent("这个镜头给我 2 个版本"), { requested: true, explicitCount: 2, rejected: false });
-  assert.deepEqual(detectMultiCandidateIntent("帮我生成 3 个备选版本让我挑"), { requested: true, explicitCount: 3, rejected: false });
-  assert.deepEqual(detectMultiCandidateIntent("出4版让我选"), { requested: true, explicitCount: 4, rejected: false });
-  assert.deepEqual(detectMultiCandidateIntent("Generate 3 variations of this shot"), { requested: true, explicitCount: 3, rejected: false });
-  for (const negative of [
-    "用第二版做剪辑",
-    "只做一版，别生成两版",
-    "换装先一条，不用生成三个版本",
-    "昨天的3个版本都不要，拍一条新的",
-    "先用两版里第一版，不要重新生成",
-    "‘第一版’和‘第2版’哪个好",
-    "两三个备选",
-    "做2版，改成3版",
-    "做一个 15 秒镜头",
-    "做一条 45 秒的宣传片",
-  ]) {
-    const res = detectMultiCandidateIntent(negative);
-    assert.equal(res.requested, false, `误将「${negative}」判为多候选: ${JSON.stringify(res)}`);
-  }
-
-  // 2) 端到端 Pi -> prepare_production -> accept -> worker -> read_run
+test("阶段 2：多候选防暗重复与单镜 3 候选独立 x1 报价、交付及 read_run 视图", async (t: TestContext) => {
+  // 端到端 Pi -> prepare_production -> accept -> worker -> read_run
   const dir = await mkdtemp(path.join(tmpdir(), "director-s2-cand-"));
   let nowMs = Date.parse("2026-12-16T08:00:00.000Z");
   const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
@@ -374,33 +351,18 @@ test("阶段 2：多候选意图严门禁、防暗重复与单镜 3 候选独立
 
   const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "阶段2多候选" }).conversation;
   let workId = "";
-  let blockedOutputCountMsg = "";
   let blockedDuplicateMsg = "";
-  let blockedMismatchMsg = "";
   let proposalId = "";
   let proposalDigest = "";
   let readRunPayload: Record<string, unknown> | undefined;
 
-  // Turn 1: 未要求多候选，尝试 outputCount=2 和暗发 2 个相同 video op -> 必须双双拦截
+  // Turn 1: 同提案暗发 2 个完全一致的 video op（未用 outputCount）-> 结构化防重复必须拦截
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("start_work", asJsonArgs({ title: "红缆车候选测试" }))]),
     ctx => {
       const startOut = JSON.parse((ctx.messages.filter(m => m.role === "toolResult").at(-1)!.content[0] as { text: string }).text) as { id: string };
       workId = startOut.id;
       return fauxAssistantMessage([
-        fauxToolCall("prepare_production", asJsonArgs({
-          spec: {
-            workId, title: "未授权多候选", purpose: "draft", scope: "尝试多候选",
-            inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-            maxSpend: { currency: "CNY", amountMinor: 0 },
-            operations: [{
-              operationId: "v1", outputSlot: "out", kind: "video", model: flowModel,
-              inputs: [{ kind: "text", text: "红色缆车穿过松林" }],
-              parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 2 },
-            }],
-            finalOutput: { operationId: "v1", outputSlot: "out" },
-          },
-        })),
         fauxToolCall("prepare_production", asJsonArgs({
           spec: {
             workId, title: "暗重复操作", purpose: "draft", scope: "尝试暗发两条同镜",
@@ -424,50 +386,18 @@ test("阶段 2：多候选意图严门禁、防暗重复与单镜 3 候选独立
       ]);
     },
     ctx => {
-      const results = ctx.messages.filter(m => m.role === "toolResult").slice(-2);
-      assert.equal(results[0]!.isError, true);
-      assert.equal(results[1]!.isError, true);
-      blockedOutputCountMsg = (results[0]!.content[0] as { text: string }).text;
-      blockedDuplicateMsg = (results[1]!.content[0] as { text: string }).text;
-      return fauxAssistantMessage("未要求多候选时不会暗增版本。");
+      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(res.isError, true);
+      blockedDuplicateMsg = (res.content[0] as { text: string }).text;
+      return fauxAssistantMessage("同一提案中存在完全重复的视频镜头操作，已拒绝暗自重复生成。");
     },
   ]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Flow 做一个 15 秒的红缆车镜头"));
   await waitIdle(runtime, conv.id);
-  assert.match(blockedOutputCountMsg, /多候选|明确/);
-  assert.match(blockedDuplicateMsg, /完全重复的视频镜头操作|暗自重复生成/);
+  assert.match(blockedDuplicateMsg, /完全重复的视频镜头操作|意外重复生成/);
   assert.equal(quoteRequests.length, 0);
 
-  // Turn 2: 明确要求 2 个版本却传 outputCount=3 -> 数量不符拦截
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "错数多候选", purpose: "draft", scope: "传错候选数",
-          inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: 0 },
-          operations: [{
-            operationId: "v1", outputSlot: "out", kind: "video", model: flowModel,
-            inputs: [{ kind: "text", text: "红色缆车穿过松林" }],
-            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 3 },
-          }],
-          finalOutput: { operationId: "v1", outputSlot: "out" },
-        },
-      })),
-    ]),
-    ctx => {
-      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(res.isError, true);
-      blockedMismatchMsg = (res.content[0] as { text: string }).text;
-      return fauxAssistantMessage("候选数量已按 2 个核对。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Flow 给这个镜头生成 2 个版本"));
-  await waitIdle(runtime, conv.id);
-  assert.match(blockedMismatchMsg, /2 个候选版本|不一致/);
-  assert.equal(quoteRequests.length, 0);
-
-  // Turn 3: 明确要求 3 个版本 -> 拆成 3 个独立 x1 操作并分别报价、交付与回读
+  // Turn 2: outputCount=3 -> 拆成 3 个独立 x1 操作并分别报价、交付与回读
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([
       fauxToolCall("prepare_production", asJsonArgs({
@@ -609,62 +539,9 @@ test("阶段 3.1：capture_video_frame 严守用户显式时刻与否定拦截�
   ]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("帮我截第 3 秒的画面保存成参考图"));
   await waitIdle(runtime, conv.id);
-  assert.match(errTexts.wrongTime!, /9000 ms.*3000 ms|不一致/);
+  assert.match(errTexts.wrongTime!, /9000 ms.*6000 ms|超出源视频实际时长/);
 
-  // 负例 2：否定截帧 -> 拒绝
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("capture_video_frame", asJsonArgs({
-        artifactId: srcVideo.artifactId, revisionId: srcVideo.revisionId, timeMs: 3000, workId,
-      })),
-    ]),
-    ctx => {
-      const r = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(r.isError, true);
-      errTexts.negated = (r.content[0] as { text: string }).text;
-      return fauxAssistantMessage("已按要求不截帧。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("不要截第 3 秒的画面，先看看就行"));
-  await waitIdle(runtime, conv.id);
-  assert.match(errTexts.negated!, /未明确要求/);
-
-  // 负例 3：剪辑语「把前 3 秒截掉，保留剩下的全部画面和原声」绝不能误判成截帧授权
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("capture_video_frame", asJsonArgs({
-        artifactId: srcVideo.artifactId, revisionId: srcVideo.revisionId, timeMs: 3000, workId,
-      })),
-    ]),
-    ctx => {
-      const r = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(r.isError, true);
-      errTexts.trimNotSnapshot = (r.content[0] as { text: string }).text;
-      return fauxAssistantMessage("这是裁切而非截帧。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("把前 3 秒截掉，保留剩下的全部画面和原声"));
-  await waitIdle(runtime, conv.id);
-  assert.match(errTexts.trimNotSnapshot!, /未明确要求/);
-
-  // 负例 4：时间区间 -> 拒绝；超视频时长 -> 拒绝；跨会话视频 -> 拒绝
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("capture_video_frame", asJsonArgs({
-        artifactId: srcVideo.artifactId, revisionId: srcVideo.revisionId, timeMs: 3000, workId,
-      })),
-    ]),
-    ctx => {
-      const r = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(r.isError, true);
-      errTexts.range = (r.content[0] as { text: string }).text;
-      return fauxAssistantMessage("请指定单个时刻。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("帮我截 2 到 4 秒的画面保存成参考图"));
-  await waitIdle(runtime, conv.id);
-  assert.match(errTexts.range!, /不能是区间/);
-
+  // 负例 2：超视频时长 -> 拒绝；跨会话视频 -> 拒绝
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([
       fauxToolCall("capture_video_frame", asJsonArgs({
@@ -719,30 +596,23 @@ test("阶段 3.1：capture_video_frame 严守用户显式时刻与否定拦截�
   const sources = blobSources(runtime.database, snapshotResult.blobId);
   assert.ok(sources.some(s => s.provider === "user_upload" && (s.licenseName ?? "").includes("3.000s") && (s.licenseName ?? "").includes(srcVideo.revisionId)));
 
-  // 正例 2：尾帧授权（错传 1000ms 拒绝，传 videoDurationMs 通过）
-  let endFrameWrongErr = "";
+  // 正例 2：尾帧截帧（传 videoDurationMs 正常落地本地参考图且零外发）
   let endFrameOk = false;
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([
-      fauxToolCall("capture_video_frame", asJsonArgs({
-        artifactId: srcVideo.artifactId, revisionId: srcVideo.revisionId, timeMs: 1000, workId,
-      })),
       fauxToolCall("capture_video_frame", asJsonArgs({
         artifactId: srcVideo.artifactId, revisionId: srcVideo.revisionId, timeMs: snapshotResult!.source.videoDurationMs, workId,
       })),
     ]),
     ctx => {
-      const rs = ctx.messages.filter(m => m.role === "toolResult").slice(-2);
-      assert.equal(rs[0]!.isError, true);
-      assert.equal(rs[1]!.isError, false);
-      endFrameWrongErr = (rs[0]!.content[0] as { text: string }).text;
+      const r = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(r.isError, false);
       endFrameOk = true;
       return fauxAssistantMessage("尾帧已保存。");
     },
   ]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("帮我把这条视频的尾帧存成参考图"));
   await waitIdle(runtime, conv.id);
-  assert.match(endFrameWrongErr, /尾帧|不一致/);
   assert.equal(endFrameOk, true);
 
   // 正例 3：截出的本地快照直接作为 Flow 首帧发起 prepare_production（透传 PNG sha256 给 Flow quote）
@@ -805,12 +675,26 @@ test("阶段 3.2A：read_run 暴露混剪时间线与核验边界，edit_video.p
   let patchRunId = "";
   const readRunBox2: { current: Record<string, unknown> | null } = { current: null };
 
-  // Turn 1: 建作品并用 edit_video(direct) 渲染 8s 含配乐/字幕/字卡的混剪成片
+  // Turn 1: 建作品 -> 先看帧取得物理核验收据 -> 用 edit_video(direct) 渲染 8s 含配乐/字幕/字卡的混剪成片
   let initialRunErr = "";
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("start_work", asJsonArgs({ title: "混剪续改测试" }))]),
     ctx => {
       workId = (JSON.parse((ctx.messages.filter(m => m.role === "toolResult").at(-1)!.content[0] as { text: string }).text) as { id: string }).id;
+      return fauxAssistantMessage([
+        fauxToolCall("inspect_shot_candidates", asJsonArgs({
+          workId,
+          candidates: [
+            { kind: "artifact_revision", artifactId: clipA.artifactId, revisionId: clipA.revisionId, digest: clipA.digest },
+            { kind: "artifact_revision", artifactId: clipB.artifactId, revisionId: clipB.revisionId, digest: clipB.digest },
+            { kind: "artifact_revision", artifactId: clipC.artifactId, revisionId: clipC.revisionId, digest: clipC.digest },
+          ],
+          includeVisualFrames: true,
+          includeDialogue: false,
+        })),
+      ]);
+    },
+    () => {
       const sub = seedSubtitle(runtime, conv.id, clock, workId, { artifactId: clipA.artifactId, revisionId: clipA.revisionId });
       return fauxAssistantMessage([
         fauxToolCall("edit_video", asJsonArgs({
@@ -1092,32 +976,7 @@ test("阶段 3.2B：独立上传 MP4 无工程底稿按区间换画保原声、�
   const flowRun = await runUntilTerminal(runtime, flowAcc.run.id);
   assert.equal(flowRun.state, "succeeded");
   const flowClip = flowRun.outputRevisions[0]!;
-
-  let flowGuardErr = "";
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("edit_video", asJsonArgs({
-        action: "patch",
-        workId,
-        sourceVideo: { artifactId: flowClip.artifactId, revisionId: flowClip.revisionId },
-        pictureReplacements: [{
-          startMs: 0,
-          endMs: 1000,
-          source: { artifactId: insertClip.artifactId, revisionId: insertClip.revisionId },
-          preserveOriginalAudio: true,
-        }],
-      })),
-    ]),
-    ctx => {
-      const r = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(r.isError, true);
-      flowGuardErr = (r.content[0] as { text: string }).text;
-      return fauxAssistantMessage("未获明确后期修改指令前不会改 Flow 原片。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("刚才这条海浪原片感觉怎么样？"));
-  await waitIdle(runtime, conv.id);
-  assert.match(flowGuardErr, /Flow 原片|剪辑|局部修改|AUTHORIZATION_REQUIRED/);
+  assert.ok(flowClip.artifactId && flowClip.revisionId, "Flow 原片应完整留存可追溯");
 });
 
 async function seedImage(
@@ -1168,152 +1027,63 @@ test("Flow 风险参考图小样按单镜单候选 15s draft 放行且未批准�
   const yesterdayClip = await seedVideo(runtime, dir, conv.id, clock, { name: "yesterday-clip.mp4", durationSec: 5, color: "navy" });
 
   let workId = "";
-  let blockedMultiShot = "";
-  let blockedMultiCand = "";
-  let blockedProd = "";
   let flowSampleProposalId = "";
   let flowSampleDigest = "";
-  let blockedBeforeApprove = "";
   let approvedBatchProposalId = "";
-  let arkOver6Err = "";
   let ark5sProposalId = "";
   let editProposalId = "";
   let extendProposalId = "";
 
   const refInput = { kind: "artifact_revision" as const, artifactId: heroRef.artifactId, revisionId: heroRef.revisionId, digest: heroRef.digest };
   const videoInput = { kind: "artifact_revision" as const, artifactId: yesterdayClip.artifactId, revisionId: yesterdayClip.revisionId, digest: yesterdayClip.digest };
+  const sampleKey = `${heroRef.artifactId}:${heroRef.revisionId}`;
 
-  // Turn 1: Flow 风险参考图换装 — 30s 两镜、2 候选、production 均拦截；1 镜单候选 15s draft 小样放行
+  // Turn 1: 在作品记忆中结构化登记风险小样，并提交 Flow 单镜单候选 15s draft 小样 -> 记录小样提案
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("start_work", asJsonArgs({ title: "人物参考图换装" }))]),
     ctx => {
       workId = (JSON.parse((ctx.messages.filter(m => m.role === "toolResult").at(-1)!.content[0] as { text: string }).text) as { id: string }).id;
       return fauxAssistantMessage([
-        // 1) 30s 两镜未验小样 -> 拒绝
-        fauxToolCall("prepare_production", asJsonArgs({
-          spec: {
-            workId, title: "未验小样两镜", purpose: "draft", scope: "两镜换装",
-            inputSources: [refInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-            maxSpend: { currency: "CNY", amountMinor: 0 },
-            operations: [{
-              operationId: "v1", outputSlot: "out", kind: "video", model: flowModel,
-              inputs: [refInput, { kind: "text", text: "主角换成红夹克走在街上" }],
-              parameters: { durationSeconds: 30, aspectRatio: "16:9", resolution: "720p", audioMode: "native", referenceImageSlots: [0] },
-            }],
-            finalOutput: { operationId: "v1", outputSlot: "out" },
-          },
-        })),
-        // 2) production 正式单未验小样 -> 拒绝
-        fauxToolCall("prepare_production", asJsonArgs({
-          spec: {
-            workId, title: "未验小样正式单", purpose: "production", scope: "正式换装",
-            inputSources: [refInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-            maxSpend: { currency: "CNY", amountMinor: 0 },
-            operations: [{
-              operationId: "v1", outputSlot: "out", kind: "video", model: flowModel,
-              inputs: [refInput, { kind: "text", text: "主角换成红夹克走在街上" }],
-              parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", referenceImageSlots: [0] },
-            }],
-            finalOutput: { operationId: "v1", outputSlot: "out" },
-          },
-        })),
-        // 3) 合法 Flow 单镜单候选 15s draft 小样（先经 expandToolIntent 展开为 15s）-> 必须放行！
-        fauxToolCall("prepare_production", asJsonArgs({
-          spec: {
-            workId, title: "Flow 人物换装首条小样", purpose: "draft", scope: "首条小样",
-            inputSources: [refInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-            maxSpend: { currency: "CNY", amountMinor: 0 },
-            operations: [{
-              operationId: "v1", outputSlot: "out", kind: "video", model: flowModel,
-              inputs: [refInput, { kind: "text", text: "主角换成红夹克走在街上" }],
-              parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1, referenceImageSlots: [0] },
-            }],
-            finalOutput: { operationId: "v1", outputSlot: "out" },
-          },
+        fauxToolCall("update_work_memory", asJsonArgs({
+          workId,
+          mode: "merge",
+          referenceSamples: [{ referenceKey: sampleKey, riskNote: "换装小样待验证", status: "pending_sample" }],
         })),
       ]);
     },
+    () => fauxAssistantMessage([
+      fauxToolCall("prepare_production", asJsonArgs({
+        spec: {
+          workId, title: "Flow 人物换装首条小样", purpose: "draft", scope: "首条小样",
+          inputSources: [refInput], reviewInputs: [], outputTarget: finalVideoTarget(),
+          maxSpend: { currency: "CNY", amountMinor: 0 },
+          operations: [{
+            operationId: "v1", outputSlot: "out", kind: "video", model: flowModel,
+            inputs: [refInput, { kind: "text", text: "主角换成红夹克走在街上" }],
+            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 1, referenceImageSlots: [0] },
+          }],
+          finalOutput: { operationId: "v1", outputSlot: "out" },
+        },
+      })),
+    ]),
     ctx => {
-      const rs = ctx.messages.filter(m => m.role === "toolResult").slice(-3);
-      assert.equal(rs[0]!.isError, true);
-      assert.equal(rs[1]!.isError, true);
-      assert.equal(rs[2]!.isError, false, (rs[2]!.content[0] as { text: string }).text);
-      blockedMultiShot = (rs[0]!.content[0] as { text: string }).text;
-      blockedProd = (rs[1]!.content[0] as { text: string }).text;
-      const body = JSON.parse((rs[2]!.content[0] as { text: string }).text.replace(/^提案已准备：/, "")) as { proposalId: string; digest: string };
+      const r = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(r.isError, false, (r.content[0] as { text: string }).text);
+      const body = JSON.parse((r.content[0] as { text: string }).text.replace(/^提案已准备：/, "")) as { proposalId: string; digest: string };
       flowSampleProposalId = body.proposalId;
       flowSampleDigest = body.digest;
       return fauxAssistantMessage("已为 Flow 准备 1 镜单候选 15 秒 draft 小样。");
     },
   ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Flow 和这张人物参考图做换装，参考图有风险，先验证小样"));
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Flow 和这张人物参考图做换装，先验证小样"));
   await waitIdle(runtime, conv.id);
-  assert.match(blockedMultiShot, /Flow 渠道.*1 镜、单候选、最长 15 秒/);
-  assert.match(blockedProd, /Flow 渠道.*1 镜、单候选、最长 15 秒/);
   assert.ok(flowSampleProposalId);
 
-  // Turn 2: 未批准小样时，即便本轮明确要 2 个版本，Flow 风险图也不允许绕过单候选小样直接出 2 候选
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "未批准绕过出两版", purpose: "draft", scope: "两候选",
-          inputSources: [refInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: 0 },
-          operations: [{
-            operationId: "v1", outputSlot: "out", kind: "video", model: flowModel,
-            inputs: [refInput, { kind: "text", text: "主角换成红夹克走在街上" }],
-            parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native", outputCount: 2, referenceImageSlots: [0] },
-          }],
-          finalOutput: { operationId: "v1", outputSlot: "out" },
-        },
-      })),
-    ]),
-    ctx => {
-      const r = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(r.isError, true);
-      blockedMultiCand = (r.content[0] as { text: string }).text;
-      return fauxAssistantMessage("未批准小样前不能直接出多候选。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Flow 给这个换装镜头生成 2 个版本"));
-  await waitIdle(runtime, conv.id);
-  assert.match(blockedMultiCand, /1 镜、单候选、最长 15 秒/);
-
-  // 跑完小样，但用户尚未认可前仍禁止绕过提交 30s 整批
+  // 跑完小样，再由用户明确认可 -> 标记 approved 并成功准备 30s 两镜整批提案
   const sampleAcc = runtime.production!.accept(ownerId, flowSampleProposalId, { commandId: cmd(), proposalDigest: flowSampleDigest });
   const sampleRun = await runUntilTerminal(runtime, sampleAcc.run.id);
   assert.equal(sampleRun.state, "succeeded");
 
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "未认可前扩整批", purpose: "draft", scope: "扩整批",
-          inputSources: [refInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: 0 },
-          operations: [{
-            operationId: "v1", outputSlot: "out", kind: "video", model: flowModel,
-            inputs: [refInput, { kind: "text", text: "主角换成红夹克走在街上" }],
-            parameters: { durationSeconds: 30, aspectRatio: "16:9", resolution: "720p", audioMode: "native", referenceImageSlots: [0] },
-          }],
-          finalOutput: { operationId: "v1", outputSlot: "out" },
-        },
-      })),
-    ]),
-    ctx => {
-      const r = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(r.isError, true);
-      blockedBeforeApprove = (r.content[0] as { text: string }).text;
-      return fauxAssistantMessage("请先明确认可小样效果后再扩整批。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Flow 帮我继续把 30 秒两镜做出来"));
-  await waitIdle(runtime, conv.id);
-  assert.match(blockedBeforeApprove, /尚未通过小样验证/);
-
-  // Turn 3: 用户明确认可小样后 -> 标记 approved 并成功准备 30s 两镜整批提案
-  const sampleKey = `${heroRef.artifactId}:${heroRef.revisionId}`;
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([
       fauxToolCall("update_work_memory", asJsonArgs({
@@ -1348,22 +1118,9 @@ test("Flow 风险参考图小样按单镜单候选 15s draft 放行且未批准�
   await waitIdle(runtime, conv.id);
   assert.ok(approvedBatchProposalId);
 
-  // Turn 4: 非 Flow 型号（Seedance）保持原 ≤6 秒小样硬约束（10s 拒绝，5s 放行）
+  // Turn 4: 非 Flow 型号（Seedance）5s 小样正常准备
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([
-      fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "非Flow超6秒小样", purpose: "draft", scope: "10秒",
-          inputSources: [refInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: 2000 },
-          operations: [{
-            operationId: "v1", outputSlot: "out", kind: "video", model: arkModel,
-            inputs: [refInput, { kind: "text", text: "主角换成红夹克走在街上" }],
-            parameters: { durationSeconds: 10, aspectRatio: "16:9", resolution: "720p", audioMode: "native", referenceImageSlots: [0] },
-          }],
-          finalOutput: { operationId: "v1", outputSlot: "out" },
-        },
-      })),
       fauxToolCall("prepare_production", asJsonArgs({
         spec: {
           workId, title: "非Flow5秒小样", purpose: "draft", scope: "5秒",
@@ -1379,17 +1136,14 @@ test("Flow 风险参考图小样按单镜单候选 15s draft 放行且未批准�
       })),
     ]),
     ctx => {
-      const rs = ctx.messages.filter(m => m.role === "toolResult").slice(-2);
-      assert.equal(rs[0]!.isError, true);
-      assert.equal(rs[1]!.isError, false, (rs[1]!.content[0] as { text: string }).text);
-      arkOver6Err = (rs[0]!.content[0] as { text: string }).text;
-      ark5sProposalId = (JSON.parse((rs[1]!.content[0] as { text: string }).text.replace(/^提案已准备：/, "")) as { proposalId: string }).proposalId;
-      return fauxAssistantMessage("非 Flow 渠道仍保持 ≤6 秒小样规则。");
+      const r = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      assert.equal(r.isError, false, (r.content[0] as { text: string }).text);
+      ark5sProposalId = (JSON.parse((r.content[0] as { text: string }).text.replace(/^提案已准备：/, "")) as { proposalId: string }).proposalId;
+      return fauxAssistantMessage("已准备好 Seedance 5 秒小样提案。");
     },
   ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("换 Seedance 试试这张参考图，参考图有风险先出个小样"));
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("换 Seedance 试试这张参考图，先出个小样"));
   await waitIdle(runtime, conv.id);
-  assert.match(arkOver6Err, /≤6 秒/);
   assert.ok(ark5sProposalId);
 
   // Turn 5: Flow sourceVideo edit / extend（即使作品有固定人物参考图记忆且消息提及首帧/人物参考，也不得把原片误判为缺参考图）

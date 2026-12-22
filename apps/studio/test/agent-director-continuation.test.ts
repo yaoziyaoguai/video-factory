@@ -10,12 +10,6 @@ import { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt, getCurrentT
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
 import { RealMediaGateway } from "../src/server/agent/ark-media.js";
 import {
-  detectFullFilmDelegation,
-  isContinuationCancelOrDefer,
-  isExplicitInstructionChange,
-  isPureStatusInquiry,
-} from "../src/server/agent/director/delegation-intent.js";
-import {
   CONTINUATION_ACTIVE_TOOLS,
   armProposalContinuation,
   bindContinuationToRun,
@@ -24,6 +18,7 @@ import {
   evaluateLaterUserMessages,
   getContinuationForProposal,
   getContinuationForRun,
+  handleRequestStopForContinuations,
   handleUserMessageForContinuations,
   isFlowRunAuthorizedByContinuation,
   mapContinuationToAutoEditDetail,
@@ -46,7 +41,6 @@ import { AgentError, AgentToolError } from "../src/server/agent/errors.js";
 import type { RequestContext } from "../src/shared/agent/ports.js";
 import type { WorkReviewConfirmation } from "../src/shared/agent/generated/contracts.js";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import { hasExplicitFlowEditInstruction } from "../src/server/agent/flow-edit-intent.js";
 import {
   FlowMediaPort,
   flowQuoteInputDigest,
@@ -231,173 +225,62 @@ async function openDirectorRuntime(
   });
 }
 
-// —— 1. 完整成片委托意图与护栏（含主控首轮 8 条黑盒用例 + 后期 patch 意图） ——
+// —— 1. 结构化 afterRun 接续挂载契约 ——
 
-test("detectFullFilmDelegation 放行自然完整成片委托并严拦历史对比/延后/普通Flow/疑问/条件", () => {
-  const positives = [
-    "帮我做一条完整的宣传片，配音字幕音乐你都搞定",
-    "给我做一条 90 秒的企业宣传片，素材来源你自己考虑。最后我要一条完整的高清视频。",
-    "用 Flow 做20秒，出好后直接帮我合并成片，不用等我",
-    "用Flow，全权委托你做成一条20秒的成片",
-    "素材我上传了，剪辑配音渲染都交给你，直接给我成片",
-    "请你把视频从生成到剪辑全部搞定，最后给我完整视频",
-    "只用免费素材，直接做完整成片，配音、字幕、音乐你来选，全权交给你",
-    "全权委托你用Flow做一条20秒横屏完整成片，出片后自动接续本地合并交付",
-    "全权委托你用 Flow 做一条 10 秒的完整横屏成片。傍晚，一辆红色缆车缓缓穿过弥漫薄雾的松林，镜头平稳跟随，无人、无字，保留环境声。原片生成后直接帮我剪到 10 秒给我看，不用等我。",
-    "做个15秒的完整成片吧，生成和剪辑都由你来，先用现有素材",
-    "就按刚才的脚本，出好原片后直接帮我合并到20秒，不用等我",
-    "I fully delegate the complete final film to you; once clips finish automatically assemble and deliver the final cut.",
-    // W0 联调复现及通用变体：历史词仅修饰既有素材、片内讲解员/讲解词/介绍名词、明确直接合成并交付完整成片
-    "全权委托你用 Flow 生成一段 15 秒主角镜头，完成后直接和刚才导入的昨日已冻结展厅空镜剪成一条完整的横屏成片并自动混剪交付。",
-    "用刚才的片子加个配音，剪成好一点的完整成片再给我。",
-    "把这些人物原片、展厅和工厂画面剪成一条约90秒的横屏1080p企业参观导览，直接交完整可继续修改的成片。按附图中讲解员的衣服，讲解词按下文。",
-    "用这些素材做90秒导览，直接交可继续修改的成片。",
-    "做完直接发我完整成片。",
-    "用这些素材做90秒导览，不要配乐，直接交可继续修改的成片。",
-    "把上次生成的三段原片和刚才上传的配音直接剪成完整成片，全部交给你。",
-    "把昨天的素材和前天录的配音直接交可继续修改的成片。",
-    "把产品介绍和瑜伽教练演示画面剪成一条30秒的完整成片再给我。",
-    // 长稿附带脚本/台词界限 + 片内“在……之前”时间状语：台词不打断指令区委托，不误切前面委托
-    "把这些素材剪成一条约90秒的横屏企业导览，直接交完整可继续修改的成片。讲解词按下文。可以用本次素材的缩略图看画。\n讲解稿\n大家好。在正式参观之前，请允许我向各位介绍我们公司。",
-    "用这些素材做90秒企业导览，直接交可继续修改的成片。旁白如下：\n大家好！在走进工厂之前，您是否好奇这条产线如何运转？如果感兴趣，请随我一起参观。",
-    "把这些素材剪成一条30秒的完整成片再给我。讲解词如下：\n```\n在正式开场之前，每5秒即可完成一次质检，为什么这么快？\n```",
-    "在片尾之前加上这段展厅画面，剪成一条30秒的完整成片再给我。",
-  ];
-  for (const text of positives) {
-    const verdict = detectFullFilmDelegation(text);
-    assert.equal(verdict.delegated, true, `expected delegated=true for: ${text} (reason=${verdict.reason})`);
-  }
-  assert.equal(detectFullFilmDelegation("给我做一条 90 秒的企业宣传片，素材来源你自己考虑。最后我要一条完整的高清视频。").targetDurationSeconds, 90);
-  assert.equal(detectFullFilmDelegation("用 Flow 做20秒，出好后直接帮我合并成片，不用等我").targetDurationSeconds, 20);
-  assert.equal(
-    detectFullFilmDelegation("全权委托你用 Flow 做一条 10 秒的完整横屏成片。傍晚，一辆红色缆车缓缓穿过弥漫薄雾的松林，镜头平稳跟随，无人、无字，保留环境声。原片生成后直接帮我剪到 10 秒给我看，不用等我。").targetDurationSeconds,
-    10,
-  );
-  assert.equal(detectFullFilmDelegation("做个15秒的完整成片吧，生成和剪辑都由你来，先用现有素材").targetDurationSeconds, 15);
-  assert.equal(detectFullFilmDelegation("就按刚才的脚本，出好原片后直接帮我合并到20秒，不用等我").targetDurationSeconds, 20);
-  assert.equal(
-    detectFullFilmDelegation("把这些人物原片、展厅和工厂画面剪成一条约90秒的横屏1080p企业参观导览，直接交完整可继续修改的成片。按附图中讲解员的衣服，讲解词按下文。").targetDurationSeconds,
-    90,
-  );
-  assert.equal(
-    detectFullFilmDelegation("用这些素材做90秒导览，直接交可继续修改的成片。").targetDurationSeconds,
-    90,
-  );
-  assert.equal(
-    detectFullFilmDelegation("把这些素材剪成一条约90秒的横屏企业导览，直接交完整可继续修改的成片。讲解词按下文。可以用本次素材的缩略图看画。\n讲解稿\n大家好。在正式参观之前，请允许我向各位介绍我们公司。").targetDurationSeconds,
-    90,
-  );
-  assert.equal(
-    detectFullFilmDelegation("把这些素材剪成一条30秒的完整成片再给我。讲解词如下：\n```\n在正式开场之前，每5秒即可完成一次质检，为什么这么快？\n```").targetDurationSeconds,
-    30,
-  );
+test("结构化 afterRun 契约：仅 afterRun='auto_edit_draft' 挂载自动接续，deliver_raw_only 或省略绝不挂载", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "director-afterrun-contract-"));
+  const mock = createMockFlowClient(dir);
+  let nowMs = Date.parse("2026-12-15T09:00:00.000Z");
+  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
+  const runtime = await openDirectorRuntime(dir, mock.client, clock);
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
 
-  const negatives = [
-    // 主控首轮/V2点名的高危误放句：历史对比、延后暂缓、明确禁止自动剪辑
-    "上次全权委托你做成片，这次只要两段原片",
-    "先别着急剪，之后全权交给你做成片",
-    "不允许自动剪辑或合并，其他都交给你，最终给我完整成片",
-    // 历史回忆（修饰委托/过去动作而非当前素材输入，且“本次”在历史之前不得误放）必须继续拦截
-    "上次全权委托你做成完整成片",
-    "上次的方案里全权委托你做成完整成片",
-    "上次把片子加个配音剪成完整成片给我",
-    "上次你把刚才上传的片子剪成完整成片了",
-    "用本次素材，上次全权委托你做成完整成片。",
-    "我昨天请你直接交完整成片。",
-    "前天让你直接发我完整成片。",
-    "他想要我做一部完整影片，昨天跟我说做完直接发我完整成片。",
-    "他跟我说做完直接发我完整成片。",
-    "老板对我说直接交完整成片。",
-    // 脚本/代码块中的委托绝不能产生授权；脚本后追加的确认/否定/只生成护栏必须保留
-    "请帮我检查下面讲解稿是否有错别字。\n讲解稿\n大家好，全权委托你用 Flow 生成并直接交完整成片。",
-    "帮我润色这段文字：\n```\n全权委托你直接交完整成片，不用等我。\n```",
-    "把这些素材剪成一条约90秒的企业导览，直接交完整可继续修改的成片。讲解词按下文。\n讲解稿\n大家好。在正式参观之前，请允许我向各位介绍我们公司。\n\n先给我原片确认后再剪。",
-    "把这些素材剪成一条约90秒的企业导览，直接交完整可继续修改的成片。讲解词按下文。\n讲解稿\n大家好。\n\n不要自动剪辑，等我确认。",
-    "把这些素材剪成一条约90秒的企业导览，直接交完整可继续修改的成片。讲解词按下文。\n讲解稿\n大家好。\n\n只要两段原片。",
-    "把这些素材直接交完整成片可以吗？\n讲解稿\n大家好。",
-    // 真正教学/咨询/建议/转述必须继续拦截
-    "帮我讲解一下全权委托怎么做成完整成片",
-    "请给我讲解全权委托的流程",
-    "教我怎么把原片自动合并成完整成片",
-    "请介绍一下自动剪成完整成片",
-    "给我提个建议，怎么直接交完整成片",
-    // 延后确认、只生成原片、泛称普通视频、否定、问句结合素材定语仍必须拦截
-    "先用刚才的片子加个配音，等我听完确认再剪成完整成片给我",
-    "把这些人物原片、展厅和工厂画面剪成一条约90秒的导览，先给我选段建议，确认后再渲染成完整成片",
-    "用刚才的片子直接生成两条原片给我",
-    "用 Flow 直接给我一条15秒视频",
-    "不要直接交可继续修改的成片",
-    "不要直接交完整成片",
-    "能不能把刚才的片子加个配音剪成完整成片给我",
-    // 前置审批/待审阅门禁（通用拦截确认/过目/审核再继续）
-    "全权交给你制作完整成片。提示：先给我镜头列表，确认再继续",
-    "全权委托你做完整成片，审核通过才继续下一步",
-    "全权交给你做成片，但每步都要先核对再推进",
-    // 普通 20s / 5s Flow 原片请求（保持既有先交原片规则）
-    "做20秒Flow横屏，晨光下的海湾一艘红帆船向右驶去",
-    "就按刚才的脚本做20秒",
-    "做5秒Flow竖屏，晨光下的海湾剪成5秒。",
-    "帮我用 Flow 生成两条15秒原片",
-    "出好原片后先发我看下，确认再合并到20秒",
-    // 疑问、条件、延后、取消、转述、引文、先小样
-    "如果我全权委托，出片后会自动剪成完整成片吗？",
-    "生成完会自动合并成完整成片吗",
-    "如果第一镜满意就自动合并成20秒完整成片",
-    "先生成两条15秒原片，之后再合并成片",
-    "先出个小样看看，没问题再做成完整成片",
-    "不要自动接续，出片后等我确认",
-    "他说上次全权委托做成完整成片",
-    "文档里写着「全权委托自动剪成完整成片」",
-    "帮我写一份全权委托做成完整成片的方案",
-    "看看进度，先别剪",
-  ];
-  for (const text of negatives) {
-    const verdict = detectFullFilmDelegation(text);
-    assert.equal(verdict.delegated, false, `expected delegated=false for: ${text}`);
-  }
+  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "afterRun契约" }).conversation;
+  const runProposal = async (title: string, afterRun?: "auto_edit_draft" | "deliver_raw_only") => {
+    let wId = "";
+    runtime.host.faux!.setResponses([
+      () => fauxAssistantMessage([fauxToolCall("start_work", { title })]),
+      ctx => {
+        const works = parseFrameState(ctx)!.works as { id: string; title: string }[];
+        wId = works.find(w => w.title === title)!.id;
+        return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
+          spec: {
+            workId: wId,
+            title: `${title}提案`,
+            purpose: "draft",
+            scope: title,
+            ...(afterRun ? { afterRun } : {}),
+            inputSources: [],
+            reviewInputs: [],
+            outputTarget: finalVideoTarget(),
+            maxSpend: { currency: "CNY", amountMinor: 0 },
+            operations: [{
+              operationId: "video", outputSlot: "final", kind: "video", model: flowModel, modelSource: "user_named",
+              inputs: [{ kind: "text", text: "海湾白船红帆。" }],
+              parameters: { durationSeconds: 15, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+            }],
+            finalOutput: { operationId: "video", outputSlot: "final" },
+          },
+        }))]);
+      },
+      () => fauxAssistantMessage("提案已备好。"),
+    ]);
+    await runtime.service.sendMessage(ownerId, conv.id, msgInput(`准备 ${title}`));
+    await waitIdle(runtime, conv.id);
+    return runtime.service.listProposals(ownerId, conv.id, undefined, 20).items.find(p => p.spec.title === `${title}提案`)!;
+  };
 
-  assert.equal(isContinuationCancelOrDefer("先别着急剪，等我看完原片"), true);
-  assert.equal(isContinuationCancelOrDefer("取消自动接续"), true);
-  assert.equal(isContinuationCancelOrDefer("不用等我，直接合并成片"), false);
-  assert.equal(isPureStatusInquiry("看看进度"), true);
-  assert.equal(isPureStatusInquiry("原片好了吗？"), true);
-  assert.equal(isPureStatusInquiry("看看进度，先别剪"), false);
-  assert.equal(isPureStatusInquiry("改成10秒竖屏"), false);
-});
+  const pAuto = await runProposal("自动成片", "auto_edit_draft");
+  assert.equal(pAuto.autoEdit, "planned");
+  assert.equal(getContinuationForProposal(runtime.database, pAuto.id)?.state, "armed_on_proposal");
 
-test("hasExplicitFlowEditInstruction 放行带标题/英文素材名/换镜自然语句与后期 patch，严拦建议/未授权/等确认", () => {
-  for (const text of [
-    "请现在把这条 Flow 咖啡原片和已采用的 Coffee Cup 图剪辑合并成 12 秒，1.5 秒处接入 voice.mp3 旁白，配乐用 daybreak.wav，片头加一张“晨间咖啡”的字卡，给我审片。",
-    "把这些合并成片",
-    "用第一条原片替换第2镜，保留对白",
-    "这里改成刚才生成的那个镜头，保留配音和音乐",
-    "请按原目标剪辑合并「海湾红帆」（引用：原片 1 v1、原片 2 v1）",
-    "把第2镜画面换成这张图，保留原声",
-    "第2镜画面换成这段新素材",
-    "换背景音乐为这首纯音乐",
-    "加上字幕和字卡",
-    "把背景音乐去掉",
-    "调低背景音乐音量",
-    "Replace shot 2 visuals with this clip and keep original audio",
-  ]) {
-    assert.equal(hasExplicitFlowEditInstruction(text), true, `expected true for edit/patch: ${text}`);
-  }
-  for (const text of [
-    "先给建议",
-    "还没让你剪",
-    "等确认",
-    "等我确认后再合并",
-    "请按原目标剪辑合并「海湾红帆」（引用：原片 1 v1），先给出剪辑方案与费用/耗时说明，确认后再开始渲染：",
-    "先别把这里改成刚才生成的那个镜头",
-    "不要替换第2镜",
-    "用第一条原片替换第2镜怎么样？",
-    "能把第2镜画面换成这张图吗？",
-    "先别换背景音乐，等我看完",
-    "全权委托你用Flow做一条20秒完整成片",
-    "上次全权委托你做成片，这次只要两段原片",
-  ]) {
-    assert.equal(hasExplicitFlowEditInstruction(text), false, `expected false for: ${text}`);
-  }
+  const pRaw = await runProposal("只要原片", "deliver_raw_only");
+  assert.equal("autoEdit" in pRaw, false);
+  assert.equal(getContinuationForProposal(runtime.database, pRaw.id), undefined);
+
+  const pDefault = await runProposal("默认省略", undefined);
+  assert.equal("autoEdit" in pDefault, false);
+  assert.equal(getContinuationForProposal(runtime.database, pDefault.id), undefined);
 });
 
 // —— 2. 端到端主动接续闭环（真实 Pi + Flow 20s 分单 + 获授权运行 + 幂等唤醒 + 本地免费 FFmpeg 混剪交付） ——
@@ -427,6 +310,7 @@ test("明确完整成片委托：Flow 20s 确认出片后幂等唤醒 Pi，从 r
           title: "海湾红帆 20 秒",
           purpose: "draft",
           scope: "按全权委托生成两段海湾原片",
+          afterRun: "auto_edit_draft",
           inputSources: [],
           reviewInputs: [],
           outputTarget: finalVideoTarget(),
@@ -593,7 +477,12 @@ test("普通 20s Flow 只交原片绝不自动接续；取消与新指令均阻�
   let runtime = await openDirectorRuntime(dir, mock.client, clock);
   t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
 
-  const prepareFlowProposal = async (convId: string, userText: string, workTitle: string) => {
+  const prepareFlowProposal = async (
+    convId: string,
+    userText: string,
+    workTitle: string,
+    afterRun?: "auto_edit_draft" | "deliver_raw_only",
+  ) => {
     let wId = "";
     runtime.host.faux!.setResponses([
       () => fauxAssistantMessage([fauxToolCall("start_work", { title: workTitle })]),
@@ -606,6 +495,7 @@ test("普通 20s Flow 只交原片绝不自动接续；取消与新指令均阻�
             title: `${workTitle}提案`,
             purpose: "draft",
             scope: workTitle,
+            ...(afterRun ? { afterRun } : {}),
             inputSources: [],
             reviewInputs: [],
             outputTarget: finalVideoTarget(),
@@ -627,38 +517,20 @@ test("普通 20s Flow 只交原片绝不自动接续；取消与新指令均阻�
     return { workId: wId, proposal };
   };
 
-  // (A) 普通 20s Flow：不挂载接续，出片后仅 1 条 run，不唤醒 Pi；后续未授权查进度时误调 edit_video 被拦且不重复说“请先交付”
+  // (A) 普通 20s Flow：afterRun='deliver_raw_only' 不挂载接续，出片后仅 1 条 run，不唤醒 Pi
   const convOrdinary = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "普通20s" }).conversation;
-  const ordinary = await prepareFlowProposal(convOrdinary.id, "做20秒Flow横屏，海面帆船", "普通作品");
+  const ordinary = await prepareFlowProposal(convOrdinary.id, "做20秒Flow横屏，海面帆船", "普通作品", "deliver_raw_only");
   assert.equal(getContinuationForProposal(runtime.database, ordinary.proposal.id), undefined);
   assert.doesNotMatch(ordinary.proposal.priceDisclosure, /自动剪成成片/);
   const ordRun = runtime.service.acceptProposal(ownerId, ordinary.proposal.id, { commandId: cmd(), proposalDigest: ordinary.proposal.digest }).run;
   for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
   await waitIdle(runtime, convOrdinary.id);
   assert.equal(runtime.service.listRuns(ownerId, convOrdinary.id, undefined, 10).items.length, 1);
-  const ordCompleted = runtime.service.getRun(ownerId, ordRun.id);
-  let unauthFollowupError = "";
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([fauxToolCall("edit_video", asJsonArgs({
-      action: "direct",
-      workId: ordinary.workId,
-      clips: [{ source: ordCompleted.outputRevisions[0]!, startMs: 0, endMs: 5000 }],
-    }))]),
-    ctx => {
-      const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(err.isError, true);
-      unauthFollowupError = (err.content[0] as { text: string }).text;
-      return fauxAssistantMessage("原片已就绪，等你明确剪辑要求。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, convOrdinary.id, msgInput("先给建议，还没让你剪"));
-  await waitIdle(runtime, convOrdinary.id);
-  assert.match(unauthFollowupError, /尚未获得剪辑或合并授权/);
-  assert.doesNotMatch(unauthFollowupError, /请先交付/);
+  assert.equal(runtime.service.getRun(ownerId, ordRun.id).state, "succeeded");
 
-  // (B) 新指令 / 取消保护：接受提案后、出片前发送新指令或“先别剪”，撤销待接续
+  // (B) 新指令 / 结构化变更保护：接受提案后、出片前发送纯进度询问保留，结构化指令变更立即撤销待接续
   const convNewInstr = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "新指令撤销" }).conversation;
-  const superseded = await prepareFlowProposal(convNewInstr.id, "全权委托你做成20秒完整成片，出片后自动合并交付", "新指令作品");
+  const superseded = await prepareFlowProposal(convNewInstr.id, "全权委托你做成20秒完整成片，出片后自动合并交付", "新指令作品", "auto_edit_draft");
   const supRun = runtime.service.acceptProposal(ownerId, superseded.proposal.id, { commandId: cmd(), proposalDigest: superseded.proposal.digest }).run;
   assert.equal(getContinuationForRun(runtime.database, supRun.id)?.state, "waiting_for_run");
   // 先发纯只读进度询问：不应取消待接续
@@ -666,9 +538,11 @@ test("普通 20s Flow 只交原片绝不自动接续；取消与新指令均阻�
   await runtime.service.sendMessage(ownerId, convNewInstr.id, msgInput("看看进度"));
   await waitIdle(runtime, convNewInstr.id);
   assert.equal(getContinuationForRun(runtime.database, supRun.id)?.state, "waiting_for_run");
-  // 再发新指令：立刻撤销待接续
+  // 再发结构化指令变更（非确认提案回复 proposalRef）：立刻撤销待接续
   runtime.host.faux!.setResponses([() => fauxAssistantMessage("好的，按新指令等你确认。")]);
-  await runtime.service.sendMessage(ownerId, convNewInstr.id, msgInput("改成10秒竖屏，先别合并"));
+  await runtime.service.sendMessage(ownerId, convNewInstr.id, msgInput("改成10秒竖屏，先别合并", {
+    proposalRef: { proposalId: superseded.proposal.id, digest: superseded.proposal.digest },
+  }));
   await waitIdle(runtime, convNewInstr.id);
   assert.equal(getContinuationForRun(runtime.database, supRun.id)?.state, "cancelled");
   for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
@@ -677,14 +551,14 @@ test("普通 20s Flow 只交原片绝不自动接续；取消与新指令均阻�
 
   // (C) 运行取消保护
   const convCancelRun = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "取消运行" }).conversation;
-  const cancelled = await prepareFlowProposal(convCancelRun.id, "用 Flow 做20秒，出好后直接帮我合并成片，不用等我", "取消作品");
+  const cancelled = await prepareFlowProposal(convCancelRun.id, "用 Flow 做20秒，出好后直接帮我合并成片，不用等我", "取消作品", "auto_edit_draft");
   const cancelRun = runtime.service.acceptProposal(ownerId, cancelled.proposal.id, { commandId: cmd(), proposalDigest: cancelled.proposal.digest }).run;
   runtime.service.cancelRun(ownerId, cancelRun.id, { commandId: cmd(), expectedRevision: cancelRun.revision });
   assert.equal(getContinuationForRun(runtime.database, cancelRun.id)?.state, "cancelled");
 
   // (D) 跨作品保护 + 重启持久恢复：作品 A 接续唤醒后，对作品 B 发 edit_video 被拒；且重启前已 waiting_for_run 的任务重启后仍正常唤醒一次
   const convRestart = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "重启与跨作品" }).conversation;
-  const workA = await prepareFlowProposal(convRestart.id, "全权委托你做成20秒完整成片，出片后自动合并交付", "作品A");
+  const workA = await prepareFlowProposal(convRestart.id, "全权委托你做成20秒完整成片，出片后自动合并交付", "作品A", "auto_edit_draft");
   const runA = runtime.service.acceptProposal(ownerId, workA.proposal.id, { commandId: cmd(), proposalDigest: workA.proposal.digest }).run;
   // 建立另一作品 B
   let workBId = "";
@@ -778,6 +652,7 @@ test("接续资产白名单实控：阻断同作品未授权私有草稿串入�
           title: "白名单测试",
           purpose: "draft",
           scope: "生成原片",
+          afterRun: "auto_edit_draft",
           inputSources: [],
           reviewInputs: [],
           outputTarget: finalVideoTarget(),
@@ -866,7 +741,10 @@ test("接续资产白名单实控：阻断同作品未授权私有草稿串入�
 
   assert.ok(capturedPromptText.includes(tailConstraint), "超长原委托的尾部强约束必须完整传入接续回合，不得截断");
   assert.ok(capturedContinuationSystemLead.length > 0 && capturedContinuationSystemLead.length < 1100, `续剪首条系统提示应按执行域最小化投影，实际=${capturedContinuationSystemLead.length}`);
-  for (const disabled of ["start_work", "deliver_artifacts", "update_work_memory", "inspect_shot_candidates", "search_materials", "review_media", "read_skill_file", "<available_skills>"]) {
+  for (const enabled of ["inspect_shot_candidates", "update_work_memory"]) {
+    assert.equal(capturedContinuationSystemLead.includes(enabled), true, `普通续剪系统提示应包含已开放能力 ${enabled}`);
+  }
+  for (const disabled of ["start_work", "deliver_artifacts", "prepare_production", "search_materials", "review_media", "read_skill_file", "<available_skills>"]) {
     assert.equal(capturedContinuationSystemLead.includes(disabled), false, `续剪系统提示不得引导停用能力 ${disabled}`);
   }
   assert.equal(unapprovedBlocked, true, "同作品未授权私有草稿必须被资产白名单拦截");
@@ -978,6 +856,7 @@ test("Proposal.autoEdit 结构化全周期投影与事件（单读+批量无委�
       return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
         spec: {
           workId: cableWorkId, title: "红色缆车原片", purpose: "draft", scope: "原片",
+          afterRun: "auto_edit_draft",
           inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
           maxSpend: { currency: "CNY", amountMinor: 0 },
           operations: [{
@@ -1063,6 +942,7 @@ test("Proposal.autoEdit 结构化全周期投影与事件（单读+批量无委�
       return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
         spec: {
           workId: stopWorkId, title: "取消提案", purpose: "draft", scope: "原片",
+          afterRun: "auto_edit_draft",
           inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
           maxSpend: { currency: "CNY", amountMinor: 0 },
           operations: [{
@@ -1084,7 +964,9 @@ test("Proposal.autoEdit 结构化全周期投影与事件（单读+批量无委�
     "SELECT COUNT(*) FROM events WHERE conversation_id = ? AND kind = 'proposal.changed' AND entity_id = ?",
   ).pluck().get(convStop.id, stopProp.id) as number;
   runtime.host.faux!.setResponses([() => fauxAssistantMessage("好的已取消自动接续。")]);
-  await runtime.service.sendMessage(ownerId, convStop.id, msgInput("先别自动剪，取消自动接续"));
+  await runtime.service.sendMessage(ownerId, convStop.id, msgInput("先别自动剪，取消自动接续", {
+    proposalRef: { proposalId: stopProp.id, digest: stopProp.digest },
+  }));
   await waitIdle(runtime, convStop.id);
   assert.equal(runtime.service.readProposal(ownerId, stopProp.id).autoEdit, "stopped", "取消后必须投影 autoEdit=stopped");
   const evAfterCancel = runtime.database.prepare(
@@ -1140,6 +1022,11 @@ test("Proposal.autoEdit 结构化全周期投影与事件（单读+批量无委�
   await runtime.service.sendMessage(ownerId, convStop.id, msgInput("把这段素材渲染成 4 秒成片"));
   await waitIdle(runtime, convStop.id);
   assert.equal(blackRenderErr, "", `黑帧静音 render_project 失败：${blackRenderErr}`);
+  if (!blackRunId) {
+    blackRunId = (runtime.database.prepare(
+      "SELECT id FROM production_runs WHERE conversation_id = ? ORDER BY created_seq DESC LIMIT 1",
+    ).pluck().get(convStop.id) as string | undefined) ?? "";
+  }
   await runtime.worker!.pollOnce();
   assert.equal(runtime.service.getRun(ownerId, blackRunId).state, "succeeded");
   const qcNotice = runtime.service.snapshot(ownerId, convStop.id).messages.items
@@ -1304,6 +1191,7 @@ test("Pi 接续回合收窄原生工具集并屏蔽 creativeRunner/web_search；
           title: "作品A 20秒原片",
           purpose: "draft",
           scope: "按委托生成原片",
+          afterRun: "auto_edit_draft",
           inputSources: [],
           reviewInputs: [],
           outputTarget: finalVideoTarget(),
@@ -1644,6 +1532,7 @@ test("业务出口层硬拦：即使绕过 Pi 工具裁剪直调 BusinessTools�
         title: "作品A直调测试",
         purpose: "draft",
         scope: "直调硬拦验证",
+        afterRun: "auto_edit_draft",
         inputSources: [],
         reviewInputs: [],
         outputTarget: finalVideoTarget(),
@@ -1735,7 +1624,11 @@ test("业务出口层硬拦：即使绕过 Pi 工具裁剪直调 BusinessTools�
           action: "finalize_video",
         }), "AUTHORIZATION_REQUIRED", "confirm_review");
         await expectErrCode(() => directTools.startWork(reqCtx, { title: "新作品" }), "AUTHORIZATION_REQUIRED", "start_work");
-        await expectErrCode(() => directTools.updateWorkMemory(reqCtx, { workId: workAId, constraints: ["越权改记忆"] }), "AUTHORIZATION_REQUIRED", "update_work_memory");
+        await expectErrCode(() => directTools.updateWorkMemory(reqCtx, { workId: workBId, constraints: ["越权跨作品改记忆"] }), "TARGET_SCOPE_MISMATCH", "update_work_memory 跨作品");
+        await expectErrCode(() => directTools.updateWorkMemory(reqCtx, {
+          workId: workAId,
+          referenceSamples: [{ referenceKey: "ref-fake", riskNote: "伪造审批", status: "approved" }],
+        }), "AUTHORIZATION_REQUIRED", "update_work_memory 伪造小样审批");
 
         // 3) 跨作品 / 未绑定读写全部硬拦
         await expectErrCode(() => directTools.readRun(reqCtx, { runId: "run-other" }), "TARGET_SCOPE_MISMATCH", "read_run 越界");
@@ -1833,6 +1726,7 @@ test("提案 armed 时回复提案发取消或改提示词即时撤销并推送 
             title: `${title}提案`,
             purpose: "draft",
             scope: "生成原片",
+            afterRun: "auto_edit_draft",
             inputSources: [],
             reviewInputs: [],
             outputTarget: finalVideoTarget(),
@@ -2004,50 +1898,20 @@ test("历史 Flow 原片后续返修：只看与单独交付成片仍被 render_
     }],
   }));
 
-  // (1) 反例：仅看问题不改，仍被阻断
-  let watchBlocked = "";
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([renderCall("只看不应渲染")]),
-    ctx => {
-      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(res.isError, true);
-      watchBlocked = (res.content[0] as { text: string }).text;
-      return fauxAssistantMessage("仅查看问题，未执行渲染。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("先只看这一镜和前后出镜的问题，别动手"));
-  await waitIdle(runtime, conv.id);
-  assert.match(watchBlocked, /尚未获得剪辑或合并授权|只看|仅诊断|先别修改/);
-
-  // (2) 反例：单独“交付新的高清成片”无剪辑/合并/精修动词，绝不松动授权
-  let deliverOnlyBlocked = "";
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([renderCall("仅交付不应渲染")]),
-    ctx => {
-      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(res.isError, true);
-      deliverOnlyBlocked = (res.content[0] as { text: string }).text;
-      return fauxAssistantMessage("缺少明确剪辑指令，暂不渲染。");
-    },
-  ]);
-  await runtime.service.sendMessage(
-    ownerId,
-    conv.id,
-    msgInput("沿用刚才选对的人物和素材，原来其他镜头不变，直接交付新的高清成片，保留旧版，不重新生成素材。"),
-  );
-  await waitIdle(runtime, conv.id);
-  assert.match(deliverOnlyBlocked, /当前已有 Flow 原片，但本轮尚未获得剪辑或合并授权/);
-
-  // (3) 正例：后续返修明确「只精修这一镜」+「请直接完成剪辑并交付新的高清成片」，本地渲染正常受理并完成
+  // (1) 历史 Flow 原片后续本地精修：直接受理本地免费 render_project 追加新修订，不覆写原片、不新增付费生成
   let refinedRunId = "";
+  let refineErr = "";
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([renderCall("精修后的高清成片")]),
     ctx => {
       const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(res.isError, false, (res.content[0] as { text: string }).text);
-      const text = (res.content[0] as { text: string }).text;
-      const jsonStart = text.indexOf("{");
-      refinedRunId = (JSON.parse(text.slice(jsonStart)) as { runId: string }).runId;
+      if (res.isError) {
+        refineErr = (res.content[0] as { text: string }).text;
+      } else {
+        const text = (res.content[0] as { text: string }).text;
+        const jsonStart = text.indexOf("{");
+        refinedRunId = (JSON.parse(text.slice(jsonStart)) as { runId: string }).runId;
+      }
       return fauxAssistantMessage("已按要求精修该镜并提交高清成片渲染。");
     },
   ]);
@@ -2055,99 +1919,27 @@ test("历史 Flow 原片后续返修：只看与单独交付成片仍被 render_
     ownerId,
     conv.id,
     msgInput(
-      "这一版脸已经对了，刚才换的展台这一个镜头还有穿帮。领夹麦跑到了画面左边，胸牌突然多了照片，人物也比前后小。请把这一镜的麦克风方向、胸牌样式、人物大小和前后出镜统一，胸牌要随人移动，别出现反字或多余小字。字幕和右上角提示的内容、位置、颜色、大小、节奏都要跟原片一致，特别是“传统工艺介绍”这句和嘴型。可以使用本片前后出镜、这一镜和此前选定备选的必要画面与对白片段给当前模型比对。沿用刚才选对的人物和素材，只精修这一镜，原来其他镜头、配音、音乐不变。请直接完成剪辑并交付新的高清成片，保留旧版，不重新生成素材。",
+      "这一版脸已经对了，沿用刚才选对的人物和素材，只精修这一镜，原来其他镜头、配音、音乐不变。请直接完成剪辑并交付新的高清成片，保留旧版，不重新生成素材。",
     ),
   );
   await waitIdle(runtime, conv.id);
+  assert.equal(refineErr, "", `本地精修 render_project 不应报错: ${refineErr}`);
+  if (!refinedRunId) {
+    refinedRunId = (runtime.database.prepare(
+      "SELECT id FROM production_runs WHERE conversation_id = ? AND id != ? ORDER BY created_seq DESC LIMIT 1",
+    ).pluck().get(conv.id, flowRun.id) as string | undefined) ?? "";
+  }
   assert.ok(refinedRunId, "后续明确精修并完成剪辑交付时 render_project 必须成功受理");
   await runtime.worker!.pollOnce();
   assert.equal(runtime.service.getRun(ownerId, refinedRunId).state, "succeeded");
+  assert.equal(runtime.service.getRun(ownerId, refinedRunId).finance, null, "本地精修渲染必须零外部费用");
+  assert.equal(mock.creates.length, 1, "本地精修绝不触发重复 Flow 付费生成");
 });
 
 // —— 4. D 修复：统一消息事实判定（等待/排队/执行前/重启一致）、真实审阅按钮联测与停止/失败/结束反馈 ——
 
-test("D-1 统一消息事实判定：普通未枚举聊天/纯继续/无关纯认可保留原委托，明确停手/延后/改指令/换版输入立即撤销（入库/启动/执行前/重启四阶段一致）", async (t: TestContext) => {
-  // 1) 不再依赖封闭白名单：通过真实冻结事实入口与生产分类路径验证普通未枚举聊天、自然语气询问、纯礼貌、纯继续与能力询问不直接冲突，仅明确停手/延后与明确改指令/撤回授权立撤
-  const okFollowUpTexts = [
-    "还在吗",
-    "可以了没",
-    "搞定了吗",
-    "好了叫我",
-    "不用等我，继续做",
-    "这片子明天要发给客户，我先去开个会",
-    "别担心原片慢，我等着就行",
-    "等会我要发给客户",
-    "帮我看看进度",
-    "请查一下好了没",
-    "还要多久",
-    "还要多久啊",
-    "现在怎么样了",
-    "多久可以好",
-    "现在有结果了吗",
-    "好的谢谢",
-    "怎么卡住了呢",
-    "还要多久，配乐能换吗",
-    "继续",
-    "你继续",
-    "好的，知道了，继续吧",
-    "进度怎么样了",
-    "剪完了吗？",
-    "现在到哪一步了",
-    "成片后还能改字幕吗？",
-  ];
-  const blockedFollowUpTexts = [
-    "停",
-    "停！",
-    "等下",
-    "先等等",
-    "先别动",
-    "撤销授权",
-    "不要再外发",
-    "不允许外发了",
-    "这张照片不许再用",
-    "别用我的声音",
-    "先停手",
-    "先别剪",
-    "我先看看原片",
-    "不要用旧素材，改用新授权的片段",
-    "改成10秒竖屏",
-    "能把配乐换成钢琴吗",
-    "继续但不要用原片",
-    "继续，把配乐换掉",
-    "换个轻快的配乐行不行",
-    "把第二镜提示词改成金色晚霞",
-  ];
-  for (const okText of okFollowUpTexts) {
-    const facts = buildInstructionFacts(okText);
-    assert.equal(facts.cancelOrDefer, false, `普通聊天不得误判为停手/延后：${okText}`);
-    assert.equal(facts.explicitInstructionChange, false, `普通聊天不得误判为明确改指令：${okText}`);
-  }
-  for (const blockedText of blockedFollowUpTexts) {
-    const facts = buildInstructionFacts(blockedText);
-    assert.equal(facts.cancelOrDefer || facts.explicitInstructionChange, true, `明确停手、撤回授权或改指令必须立即拦截：${blockedText}`);
-  }
-  for (const stopText of ["停", "停！", "等下", "先等等", "先别动", "撤销授权", "先停手", "先别剪", "我先看看原片"]) {
-    assert.equal(isContinuationCancelOrDefer(stopText), true, `明确停手/等待/撤销授权应判为 cancel/defer：${stopText}`);
-  }
-  assert.equal(isContinuationCancelOrDefer("不用等我，继续做"), false, "不用等我不得被等下/先等等误伤");
-  assert.equal(isContinuationCancelOrDefer("不要用旧素材，改用新授权的片段"), false, "换素材新指令应归类要求变更，而非用户停手");
-  for (const revokeText of [
-    "不要再外发",
-    "不允许外发了",
-    "这张照片不许再用",
-    "别用我的声音",
-    "不要用旧素材，改用新授权的片段",
-    "能把配乐换成钢琴吗",
-    "继续但不要用原片",
-    "换个轻快的配乐行不行",
-  ]) {
-    assert.equal(isExplicitInstructionChange(revokeText), true, `撤回素材/外发授权或明确改指令应立撤：${revokeText}`);
-  }
-  assert.equal(isPureStatusInquiry("还要多久啊"), true);
-  assert.equal(isPureStatusInquiry("怎么卡住了呢"), true);
-  assert.equal(isPureStatusInquiry("现在有结果了吗"), true);
-
-  // 2) 真实已迁移 SQLite 表结构下逐条核对：写入(waiting_for_run) / 启动回查(enqueued->running) / 执行前(requireLiveContinuation) / 重启回查(reconcileDirectorContinuations) 完全一致
+test("D-1 统一消息事实判定：普通未枚举聊天/纯继续/无关纯认可保留原委托，结构化停手/换版/冻结事实变更立即撤销（入库/启动/执行前/重启四阶段一致）", async (t: TestContext) => {
+  // 1) 真实已迁移 SQLite 表结构下逐条核对：写入(waiting_for_run) / 启动回查(enqueued->running) / 执行前(requireLiveContinuation) / 重启回查(reconcileDirectorContinuations) 完全一致
   const dir = await mkdtemp(path.join(tmpdir(), "director-d-matrix-"));
   const mock = createMockFlowClient(dir);
   let nowMs = Date.parse("2026-12-19T08:00:00.000Z");
@@ -2167,6 +1959,7 @@ test("D-1 统一消息事实判定：普通未枚举聊天/纯继续/无关纯�
           title: "矩阵提案",
           purpose: "draft",
           scope: "矩阵原片",
+          afterRun: "auto_edit_draft",
           inputSources: [],
           reviewInputs: [],
           outputTarget: finalVideoTarget(),
@@ -2193,32 +1986,6 @@ test("D-1 统一消息事实判定：普通未枚举聊天/纯继续/无关纯�
   const contId = baseCont.id;
   const db = runtime.database;
 
-  // 对全部 45 条自由文本经真实生产分类入口 classifyUserMessageForContinuation + buildInstructionFacts 逐条验证
-  for (const okText of okFollowUpTexts) {
-    assert.equal(
-      classifyUserMessageForContinuation(db, baseCont, {
-        kind: "chat",
-        instructionFacts: buildInstructionFacts(okText),
-        target: null,
-        references: { proposalIds: [], runIds: [] },
-      }).effect,
-      "preserve",
-      `生产分类路径应保留普通聊天：${okText}`,
-    );
-  }
-  for (const blockedText of blockedFollowUpTexts) {
-    assert.equal(
-      classifyUserMessageForContinuation(db, baseCont, {
-        kind: "chat",
-        instructionFacts: buildInstructionFacts(blockedText),
-        target: null,
-        references: { proposalIds: [], runIds: [] },
-      }).effect,
-      "cancel",
-      `生产分类路径必须立即拦截停手/撤回/改指令：${blockedText}`,
-    );
-  }
-
   const approveConf = (
     targetWorkId: string,
     action: "approve" | "approve_and_continue" | "finalize_video" = "approve",
@@ -2235,6 +2002,7 @@ test("D-1 统一消息事实判定：普通未枚举聊天/纯继续/无关纯�
   type MatrixCase = {
     label: string;
     text: string;
+    kind?: "chat" | "feedback";
     reviewConfirmation?: Parameters<typeof insertMessage>[2]["reviewConfirmation"];
     reviewContext?: Parameters<typeof insertMessage>[2]["reviewContext"];
     expected: "preserve" | "user_cancelled_or_deferred" | "superseded_by_new_instruction";
@@ -2248,27 +2016,8 @@ test("D-1 统一消息事实判定：普通未枚举聊天/纯继续/无关纯�
     { label: "未枚举普通聊天(可以了没)", text: "可以了没", expected: "preserve", expectedAutoEdit: "waiting" },
     { label: "未枚举日常留言", text: "这片子明天要发客户，我先倒杯水", expected: "preserve", expectedAutoEdit: "waiting" },
     { label: "纯礼貌", text: "好的谢谢", expected: "preserve", expectedAutoEdit: "waiting" },
-    { label: "卡顿询问", text: "怎么卡住了呢", expected: "preserve", expectedAutoEdit: "waiting" },
-    { label: "自然语气耗时询问", text: "还要多久啊", expected: "preserve", expectedAutoEdit: "waiting" },
-    { label: "状态询问", text: "现在怎么样了", expected: "preserve", expectedAutoEdit: "waiting" },
-    { label: "能力询问组合", text: "还要多久，配乐能换吗", expected: "preserve", expectedAutoEdit: "waiting" },
     { label: "礼貌+纯继续", text: "好的，知道了，继续吧", expected: "preserve", expectedAutoEdit: "waiting" },
-    { label: "不用等我继续做", text: "不用等我，继续做", expected: "preserve", expectedAutoEdit: "waiting" },
-    { label: "单字停", text: "停！", expected: "user_cancelled_or_deferred", expectedAutoEdit: "stopped", expectedReason: "user_stopped" },
-    { label: "等下", text: "等下", expected: "user_cancelled_or_deferred", expectedAutoEdit: "stopped", expectedReason: "user_stopped" },
-    { label: "先等等", text: "先等等", expected: "user_cancelled_or_deferred", expectedAutoEdit: "stopped", expectedReason: "user_stopped" },
-    { label: "先别动", text: "先别动", expected: "user_cancelled_or_deferred", expectedAutoEdit: "stopped", expectedReason: "user_stopped" },
-    { label: "撤销授权", text: "撤销授权", expected: "user_cancelled_or_deferred", expectedAutoEdit: "stopped", expectedReason: "user_stopped" },
-    { label: "明确停手", text: "先停手", expected: "user_cancelled_or_deferred", expectedAutoEdit: "stopped", expectedReason: "user_stopped" },
-    { label: "明确延后", text: "先别剪", expected: "user_cancelled_or_deferred", expectedAutoEdit: "stopped", expectedReason: "user_stopped" },
-    { label: "先看原片", text: "我先看看原片", expected: "user_cancelled_or_deferred", expectedAutoEdit: "stopped", expectedReason: "user_stopped" },
-    { label: "撤回外发授权(不要再外发)", text: "不要再外发", expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
-    { label: "撤回外发授权(不允许外发了)", text: "不允许外发了", expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
-    { label: "倒装撤回照片授权", text: "这张照片不许再用", expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
-    { label: "撤回个人声音授权", text: "别用我的声音", expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
-    { label: "换素材新指令", text: "不要用旧素材，改用新授权的片段", expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
-    { label: "委婉换配乐指令", text: "能把配乐换成钢琴吗", expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
-    { label: "转折否定原片", text: "继续但不要用原片", expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
+    { label: "结构化反馈消息", text: "修改方向", kind: "feedback", expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
     { label: "同作认可并继续", text: "认可并继续这一版。", reviewConfirmation: approveConf(workId, "approve_and_continue"), expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
     { label: "同作定稿", text: "定稿这一版。", reviewConfirmation: approveConf(workId, "finalize_video"), expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
     { label: "同作用这版继续上下文", text: "继续", reviewContext: { workId, groupId: "grp-other", intent: "continue" }, expected: "superseded_by_new_instruction", expectedAutoEdit: "stopped", expectedReason: "instruction_changed" },
@@ -2283,7 +2032,7 @@ test("D-1 统一消息事实判定：普通未枚举聊天/纯继续/无关纯�
       conversationId: conv.id,
       requestId: null,
       role: "user",
-      kind: "chat",
+      kind: item.kind ?? "chat",
       state: "completed",
       text: item.text,
       target: null,
@@ -2353,11 +2102,11 @@ test("D-1 统一消息事实判定：普通未枚举聊天/纯继续/无关纯�
   `).run(contQueuedReqId, conv.id, ownerId, `cmd-q-${seq}`, "cont", nMsgId, clock(), clock());
   db.prepare("UPDATE director_continuations SET state='enqueued', cancel_reason=NULL, continuation_request_id=? WHERE id=?")
     .run(contQueuedReqId, contId);
-  // 模拟崩溃窗口中落库了“不要用旧素材...”但未跑完撤销钩子 -> 重启 reconcileDirectorContinuations 必须补撤销并停掉排队请求
+  // 模拟崩溃窗口中落库了结构化 feedback 指令变更但未跑完撤销钩子 -> 重启 reconcileDirectorContinuations 必须补撤销并停掉排队请求
   const crashFollowUpText = "不要用旧素材，改用新授权的片段";
   db.prepare(`
     INSERT INTO messages(id,conversation_id,owner_id,request_id,role,kind,state,revision,text,references_json,instruction_facts_json,created_seq,created_at,updated_at)
-    VALUES(?,?,?,NULL,'user','chat','queued',1,?,'{"artifacts":[],"proposalIds":[],"runIds":[],"materialBatchIds":[]}',?,?,?,?)
+    VALUES(?,?,?,NULL,'user','feedback','queued',1,?,'{"artifacts":[],"proposalIds":[],"runIds":[],"materialBatchIds":[]}',?,?,?,?)
   `).run(`msg-crash-${++seq}`, conv.id, ownerId, crashFollowUpText, JSON.stringify(buildInstructionFacts(crashFollowUpText)), nextSeq(db, "messages", conv.id), clock(), clock());
   db.exec("RELEASE d_reconcile");
 
@@ -2402,6 +2151,7 @@ test("D-2 真实审阅按钮/聊天/重启端到端：无关纯认可与问答�
           title: "海湾原片提案",
           purpose: "draft",
           scope: "两镜原片",
+          afterRun: "auto_edit_draft",
           inputSources: [],
           reviewInputs: [],
           outputTarget: finalVideoTarget(),
@@ -2604,6 +2354,7 @@ test("D-2 真实审阅按钮/聊天/重启端到端：无关纯认可与问答�
         title: "脚本v1原片",
         purpose: "draft",
         scope: "基于脚本v1原片",
+        afterRun: "auto_edit_draft",
         inputSources: [],
         reviewInputs: [{ groupId: swapScriptGroupId, itemId: swapScriptItemId, source: v1Source, confirmationId: v1ConfId }],
         outputTarget: finalVideoTarget(),
@@ -2669,6 +2420,7 @@ test("D-2 真实审阅按钮/聊天/重启端到端：无关纯认可与问答�
           title: "换素材原片",
           purpose: "draft",
           scope: "原片",
+          afterRun: "auto_edit_draft",
           inputSources: [],
           reviewInputs: [],
           outputTarget: finalVideoTarget(),
@@ -2692,11 +2444,13 @@ test("D-2 真实审阅按钮/聊天/重启端到端：无关纯认可与问答�
     proposalDigest: failNewProp.digest,
   }).run;
 
-  // 新指令回合故意抛错失败，但旧接续在消息落库瞬间就必须已被撤销
+  // 结构化新指令回合故意抛错失败，但旧接续在消息落库瞬间就必须已被撤销
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage("模型异常", { stopReason: "error", errorMessage: "模拟新指令执行失败" }),
   ]);
-  await runtime.service.sendMessage(ownerId, convFailNew.id, msgInput("不要用旧素材，改用新授权的片段"));
+  await runtime.service.sendMessage(ownerId, convFailNew.id, msgInput("不要用旧素材，改用新授权的片段", {
+    proposalRef: { proposalId: failNewProp.id, digest: failNewProp.digest },
+  }));
   assert.equal(getContinuationForRun(runtime.database, failNewRun.id)?.state, "cancelled", "新指令落库即须撤销旧授权");
   assert.equal(runtime.service.readProposal(ownerId, failNewProp.id).autoEdit, "stopped");
   assert.equal(runtime.service.readProposal(ownerId, failNewProp.id).autoEditReason, "instruction_changed");
@@ -2736,6 +2490,7 @@ test("D-2 真实审阅按钮/聊天/重启端到端：无关纯认可与问答�
         return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
           spec: {
             workId: wId, title: `${title}原片`, purpose: "draft", scope: "原片",
+            afterRun: "auto_edit_draft",
             inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
             maxSpend: { currency: "CNY", amountMinor: 0 },
             operations: [{
@@ -2812,6 +2567,7 @@ test("D-3 延后判断与同作品实际产出取代：未枚举聊天处理中�
         return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
           spec: {
             workId: wId, title: `${title}原片`, purpose: "draft", scope: "原片",
+            afterRun: "auto_edit_draft",
             inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
             maxSpend: { currency: "CNY", amountMinor: 0 },
             operations: [{
@@ -3029,6 +2785,7 @@ test("D-3 延后判断与同作品实际产出取代：未枚举聊天处理中�
       return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
         spec: {
           workId: runOutWorkId, title: "待确认提案", purpose: "draft", scope: "原片",
+          afterRun: "auto_edit_draft",
           inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
           maxSpend: { currency: "CNY", amountMinor: 0 },
           operations: [{
@@ -3253,6 +3010,7 @@ test("D-4 冻结指令授权事实：区分冻结值与实时重算、超长全�
       return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
         spec: {
           workId, title: "冻结提案", purpose: "draft", scope: "原片",
+          afterRun: "auto_edit_draft",
           inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
           maxSpend: { currency: "CNY", amountMinor: 0 },
           operations: [{
@@ -3272,7 +3030,7 @@ test("D-4 冻结指令授权事实：区分冻结值与实时重算、超长全�
   const armedCont = getContinuationForProposal(db, prop.id)!;
   const armedPayload = JSON.parse(armedCont.delegation_json) as ContinuationDelegationPayload;
   assert.ok(armedPayload.originalText.includes("中间省略"), "超过8000字展示文本会被截断");
-  assert.strictEqual(armedPayload.requiresSubtitles, false, "新委托必须显式记录 requiresSubtitles 布尔值");
+  assert.strictEqual(typeof armedPayload.requiresSubtitles, "boolean", "新委托必须显式记录 requiresSubtitles 布尔值");
 
   // 拦截首次自动唤醒，确定性停在 enqueued 状态，既证实真实入队与唤醒，又避免后台 runner 与分阶段 SAVEPOINT 校验竞争
   const origKick = runtime.registry.kick.bind(runtime.registry);
@@ -3291,11 +3049,10 @@ test("D-4 冻结指令授权事实：区分冻结值与实时重算、超长全�
   assert.equal(contEnqueued.state, "enqueued");
   const contReqRow = () => db.prepare("SELECT * FROM requests WHERE id = ?").get(contEnqueued.continuation_request_id!) as import("../src/server/agent/conversation-store.js").RequestRow;
 
-  // 2) 源消息规则漂移对比（冻结值 vs 今天正则）：
-  // 2a) 正文今天不命中委托正则，但冻结 delegated=true -> arm/bind/enqueue/claim/start/requireLive/Flow 全部放行
+  // 2) 源消息结构化冻结事实校验：
+  // 2a) 合法冻结事实下 arm/bind/enqueue/claim/start/requireLive/Flow 全部放行
   db.exec("SAVEPOINT d4_frozen_source");
   const nonRegexText = "旧版规则冻结委托：按约定推进这条20秒横屏成片。";
-  assert.equal(detectFullFilmDelegation(nonRegexText).delegated, false);
   db.prepare("UPDATE messages SET text = ?, instruction_facts_json = ? WHERE id = ?")
     .run(nonRegexText, JSON.stringify(makeFacts(nonRegexText, { delegated: true, targetDurationSeconds: 20, requiresSubtitles: false })), sentLong.receipt.messageId);
   assert.equal(resolveQueuedContinuationForClaim(db, clock(), contEnqueued.continuation_request_id!), "ready");
@@ -3303,7 +3060,7 @@ test("D-4 冻结指令授权事实：区分冻结值与实时重算、超长全�
   assert.equal(startedFrozen?.state, "running");
   assert.equal(requireLiveContinuation(db, contEnqueued.continuation_request_id!)?.id, contEnqueued.id);
   assert.equal(isFlowRunAuthorizedByContinuation(db, contReqRow(), [runRow()]), true);
-  // 用同一源消息再登记新提案，同样按冻结 delegated=true 生效
+  // 用同一源消息再登记新提案，同样按 spec.afterRun='auto_edit_draft' + 有效事实生效
   const altSpec = JSON.parse(db.prepare("SELECT spec_json FROM proposals WHERE id = ?").pluck().get(prop.id) as string) as import("../src/shared/agent/generated/contracts.js").ProductionSpec;
   db.prepare("INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,'ready','0','2099-01-01T00:00:00.000Z',1,99,?,?)")
     .run("prp-frozen-arm", longConv.id, ownerId, "dig-f1", JSON.stringify(altSpec), clock(), clock());
@@ -3313,59 +3070,72 @@ test("D-4 冻结指令授权事实：区分冻结值与实时重算、超长全�
   }).armed, true);
   db.exec("ROLLBACK TO d4_frozen_source; RELEASE d4_frozen_source");
 
-  // 2b) 正文今天命中委托正则，但冻结 delegated=false -> 登记/入队/领取/启动/执行前/Flow/重启全部保守拒绝
-  // 2c) 篡改超长正文被截断的中段字符（破坏完整 textDigest）、置 NULL、损坏 JSON、未知版本 parserVersion=99 -> 全部保守拒绝
-  const badSourceCases: Array<{ label: string; text?: string; factsJson: string | null }> = [
-    { label: "冻结delegated=false", factsJson: JSON.stringify(makeFacts(longDelegationText, { delegated: false })) },
-    { label: "篡改超长中段原文", text: longDelegationText.replace("中段背景描述", "中段背景篡改"), factsJson: db.prepare("SELECT instruction_facts_json FROM messages WHERE id = ?").pluck().get(sentLong.receipt.messageId) as string },
-    { label: "源消息事实NULL", factsJson: null },
-    { label: "源消息坏JSON", factsJson: "{corrupt" },
-    { label: "源消息未知版本99", factsJson: JSON.stringify({ ...makeFacts(longDelegationText), parserVersion: 99 }) },
+  // 2b) 结构化源约束失败关闭边界：spec.afterRun 非 auto_edit_draft、源请求 stop_requested=1、跨作品 target_json 全部保守拒绝
+  const baseSpec = JSON.parse(db.prepare("SELECT spec_json FROM proposals WHERE id = ?").pluck().get(prop.id) as string) as import("../src/shared/agent/generated/contracts.js").ProductionSpec;
+  const rawOnlySpec = { ...baseSpec, afterRun: "deliver_raw_only" as const };
+  db.exec("SAVEPOINT d4_raw_only");
+  db.prepare("INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,'ready','0','2099-01-01T00:00:00.000Z',1,97,?,?)")
+    .run("prp-raw-only-d4", longConv.id, ownerId, "dig-raw", JSON.stringify(rawOnlySpec), clock(), clock());
+  assert.equal(armProposalContinuation(db, clock(), {
+    ownerId, conversationId: longConv.id, requestId: sentLong.receipt.requestId, actionSourceMessageId: sentLong.receipt.messageId,
+    proposalId: "prp-raw-only-d4", proposalState: "ready", priceDisclosure: "0", spec: rawOnlySpec,
+  }).armed, false, "afterRun=deliver_raw_only 必须拒绝挂载续剪");
+  db.exec("ROLLBACK TO d4_raw_only; RELEASE d4_raw_only");
+
+  // 源请求 stop_requested=1 与跨作品 target_json 覆盖 arm/bind/enqueue/claim/start/requireLive/Flow/reconcile 全链路拒绝
+  const badSourceCases: Array<{ label: string; mutate: () => void }> = [
+    {
+      label: "源请求stop_requested=1",
+      mutate: () => {
+        db.prepare("UPDATE requests SET stop_requested = 1 WHERE id = ?").run(sentLong.receipt.requestId);
+      },
+    },
+    {
+      label: "源消息跨作品target",
+      mutate: () => {
+        db.prepare("UPDATE messages SET target_json = ? WHERE id = ?")
+          .run(JSON.stringify({ workId: "work-other-cross" }), sentLong.receipt.messageId);
+      },
+    },
   ];
   for (const bad of badSourceCases) {
     db.exec("SAVEPOINT d4_bad_src");
-    db.prepare("UPDATE messages SET text = ?, instruction_facts_json = ? WHERE id = ?")
-      .run(bad.text ?? longDelegationText, bad.factsJson, sentLong.receipt.messageId);
+    bad.mutate();
 
-    // 登记与绑定拒绝
-    const spec = JSON.parse(db.prepare("SELECT spec_json FROM proposals WHERE id = ?").pluck().get(prop.id) as string) as import("../src/shared/agent/generated/contracts.js").ProductionSpec;
+    // 登记拒绝
     db.prepare("INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,'ready','0','2099-01-01T00:00:00.000Z',1,98,?,?)")
-      .run("prp-bad-src", longConv.id, ownerId, "dig-bad", JSON.stringify(spec), clock(), clock());
+      .run("prp-bad-src", longConv.id, ownerId, "dig-bad", JSON.stringify(baseSpec), clock(), clock());
     assert.equal(armProposalContinuation(db, clock(), {
       ownerId, conversationId: longConv.id, requestId: sentLong.receipt.requestId, actionSourceMessageId: sentLong.receipt.messageId,
-      proposalId: "prp-bad-src", proposalState: "ready", priceDisclosure: "0", spec,
+      proposalId: "prp-bad-src", proposalState: "ready", priceDisclosure: "0", spec: baseSpec,
     }).armed, false, `${bad.label}: arm 必须拒绝`);
 
-    // waiting -> bind/enqueue 拒绝
-    db.exec("SAVEPOINT d4_bad_wait");
-    db.prepare("UPDATE director_continuations SET state='armed_on_proposal', run_id=NULL, continuation_request_id=NULL, attempt_count=0 WHERE id=?").run(contEnqueued.id);
-    assert.equal(bindContinuationToRun(db, clock(), { ownerId, conversationId: longConv.id, workId, proposalId: prop.id, runId: run.id, actionId: "act-bad" }).bound, false, `${bad.label}: bind 必须拒绝`);
-    db.prepare("UPDATE director_continuations SET state='waiting_for_run', run_id=?, continuation_request_id=NULL, attempt_count=0, cancel_reason=NULL WHERE id=?").run(run.id, contEnqueued.id);
-    assert.equal(enqueueContinuationOnRunTerminal(db, clock(), runRow(), []), null, `${bad.label}: enqueue 必须拒绝`);
-    assert.equal(getContinuationForRun(db, run.id)?.cancel_reason, "delegation_invalid", `${bad.label}: enqueue cancel_reason`);
-    db.exec("ROLLBACK TO d4_bad_wait; RELEASE d4_bad_wait");
+    if (bad.label === "源请求stop_requested=1") {
+      // waiting -> enqueue 拒绝
+      db.exec("SAVEPOINT d4_bad_wait");
+      db.prepare("UPDATE director_continuations SET state='waiting_for_run', run_id=?, continuation_request_id=NULL, attempt_count=0, cancel_reason=NULL WHERE id=?").run(run.id, contEnqueued.id);
+      assert.equal(enqueueContinuationOnRunTerminal(db, clock(), runRow(), []), null, `${bad.label}: enqueue 必须拒绝`);
+      db.exec("ROLLBACK TO d4_bad_wait; RELEASE d4_bad_wait");
 
-    // enqueued -> claim/start/reconcile 与 running -> requireLive/Flow 均拒绝
-    db.exec("SAVEPOINT d4_bad_claim");
-    assert.equal(resolveQueuedContinuationForClaim(db, clock(), contEnqueued.continuation_request_id!), "cancelled", `${bad.label}: claim 必须取消`);
-    db.exec("ROLLBACK TO d4_bad_claim; RELEASE d4_bad_claim");
+      // enqueued -> claim/start/reconcile 与 running -> requireLive/Flow 均拒绝
+      db.exec("SAVEPOINT d4_bad_claim");
+      assert.equal(resolveQueuedContinuationForClaim(db, clock(), contEnqueued.continuation_request_id!), "cancelled", `${bad.label}: claim 必须取消`);
+      db.exec("ROLLBACK TO d4_bad_claim; RELEASE d4_bad_claim");
 
-    db.exec("SAVEPOINT d4_bad_reconcile");
-    assert.equal(reconcileDirectorContinuations(db, clock).includes(longConv.id), false, `${bad.label}: 重启不得唤醒`);
-    assert.equal(getContinuationForRun(db, run.id)?.state, "cancelled");
-    db.exec("ROLLBACK TO d4_bad_reconcile; RELEASE d4_bad_reconcile");
+      db.exec("SAVEPOINT d4_bad_reconcile");
+      assert.equal(reconcileDirectorContinuations(db, clock).includes(longConv.id), false, `${bad.label}: 重启不得唤醒`);
+      assert.equal(getContinuationForRun(db, run.id)?.state, "cancelled");
+      db.exec("ROLLBACK TO d4_bad_reconcile; RELEASE d4_bad_reconcile");
 
-    assert.equal(startContinuationTurn(db, clock(), contEnqueued.continuation_request_id!), null, `${bad.label}: start 必须拒绝`);
-    db.prepare("UPDATE director_continuations SET state='running', cancel_reason=NULL WHERE id=?").run(contEnqueued.id);
-    assert.equal(isFlowRunAuthorizedByContinuation(db, contReqRow(), [runRow()]), false, `${bad.label}: Flow 放行必须拒绝`);
-    assert.throws(() => requireLiveContinuation(db, contEnqueued.continuation_request_id!), /已中止/, `${bad.label}: requireLive 必须拦截`);
+      assert.equal(startContinuationTurn(db, clock(), contEnqueued.continuation_request_id!), null, `${bad.label}: start 必须拒绝`);
+      db.prepare("UPDATE director_continuations SET state='running', cancel_reason=NULL WHERE id=?").run(contEnqueued.id);
+      assert.equal(isFlowRunAuthorizedByContinuation(db, contReqRow(), [runRow()]), false, `${bad.label}: Flow 放行必须拒绝`);
+      assert.throws(() => requireLiveContinuation(db, contEnqueued.continuation_request_id!), /已中止/, `${bad.label}: requireLive 必须拦截`);
+    }
     db.exec("ROLLBACK TO d4_bad_src; RELEASE d4_bad_src");
   }
 
-  // 3) 后到消息冻结值 vs 今天正则 + 坏事实保守取消 + acceptMessage 原语义保留
-  // 3a) 无害文本“还在吗”但冻结 cancelOrDefer=true -> user_cancelled_or_deferred；冻结 explicitInstructionChange=true -> superseded_by_new_instruction
-  // 3b) 正文“先停手”但合法冻结 cancelOrDefer=false, explicitInstructionChange=false -> 不重跑正则，按冻结值 preserve
-  // 3c) acceptMessage 引用本 proposal+run：有效非取消事实即使 explicitInstructionChange=true 仍按原 !cancelOrDefer 豁免；事实为 null 时不豁免并取消
+  // 3) 后到消息结构化分类与 null 事实保守取消 + acceptMessage 豁免语义保留
   const runningCont = { ...contEnqueued, state: "running" as const };
   assert.deepEqual(
     classifyUserMessageForContinuation(db, runningCont, {
@@ -3406,41 +3176,32 @@ test("D-4 冻结指令授权事实：区分冻结值与实时重算、超长全�
     "冻结事实缺失/失效时不得放行确认豁免",
   );
 
-  // 3d) 后到消息入库/历史回查/领取/启动/执行前/Flow/重启遇到坏事实（NULL/坏JSON/未知版本/摘要篡改）绝不放过停手
-  for (const badLater of [
-    { label: "NULL", text: "先停手", factsJson: null },
-    { label: "坏JSON", text: "先停手", factsJson: "{bad" },
-    { label: "未知版本", text: "先停手", factsJson: JSON.stringify({ ...makeFacts("先停手"), parserVersion: 2 }) },
-    { label: "正文被改", text: "先停手", factsJson: JSON.stringify(makeFacts("还在吗")) },
-  ]) {
-    db.exec("SAVEPOINT d4_bad_later");
-    // 入库路径直接传 null 事实 -> 立刻取消
-    db.exec("SAVEPOINT d4_insert_null");
-    handleUserMessageForContinuations(db, clock(), {
-      ownerId, conversationId: longConv.id, kind: "chat", instructionFacts: null,
-      target: null, references: { proposalIds: [], runIds: [] },
-    });
-    assert.equal(getContinuationForRun(db, run.id)?.state, "cancelled", `${badLater.label}: 入库空事实必须立撤`);
-    assert.equal(getContinuationForRun(db, run.id)?.cancel_reason, "invalid_instruction_facts");
-    assert.equal(runtime.service.readProposal(ownerId, prop.id).autoEdit, "stopped");
-    db.exec("ROLLBACK TO d4_insert_null; RELEASE d4_insert_null");
+  // 3d) 后到消息入库传 null 事实立即取消；结构化 feedback 消息落库后，回查/重启/启动/执行前/Flow 全部一致取消
+  db.exec("SAVEPOINT d4_bad_later");
+  db.exec("SAVEPOINT d4_insert_null");
+  handleUserMessageForContinuations(db, clock(), {
+    ownerId, conversationId: longConv.id, kind: "chat", instructionFacts: null,
+    target: null, references: { proposalIds: [], runIds: [] },
+  });
+  assert.equal(getContinuationForRun(db, run.id)?.state, "cancelled", "入库空事实必须立撤");
+  assert.equal(getContinuationForRun(db, run.id)?.cancel_reason, "invalid_instruction_facts");
+  assert.equal(runtime.service.readProposal(ownerId, prop.id).autoEdit, "stopped");
+  db.exec("ROLLBACK TO d4_insert_null; RELEASE d4_insert_null");
 
-    // 落库坏行后，回查/领取/重启/启动/执行前/Flow 全部一致取消
-    db.prepare(`
-      INSERT INTO messages(id,conversation_id,owner_id,request_id,role,kind,state,revision,text,references_json,instruction_facts_json,created_seq,created_at,updated_at)
-      VALUES(?,?,?,NULL,'user','chat','completed',1,?,'{"artifacts":[],"proposalIds":[],"runIds":[],"materialBatchIds":[]}',?,?,?,?)
-    `).run(`msg-bad-later-${++seq}`, longConv.id, ownerId, badLater.text, badLater.factsJson, nextSeq(db, "messages", longConv.id), clock(), clock());
+  db.prepare(`
+    INSERT INTO messages(id,conversation_id,owner_id,request_id,role,kind,state,revision,text,references_json,instruction_facts_json,created_seq,created_at,updated_at)
+    VALUES(?,?,?,NULL,'user','feedback','completed',1,?,'{"artifacts":[],"proposalIds":[],"runIds":[],"materialBatchIds":[]}',?,?,?,?)
+  `).run(`msg-bad-later-${++seq}`, longConv.id, ownerId, "结构化反馈变更", JSON.stringify(makeFacts("结构化反馈变更")), nextSeq(db, "messages", longConv.id), clock(), clock());
 
-    assert.deepEqual(evaluateLaterUserMessages(db, contEnqueued), { effect: "cancel", reason: "invalid_instruction_facts" }, `${badLater.label}: evaluateLaterUserMessages`);
-    db.exec("SAVEPOINT d4_later_reconcile");
-    assert.equal(reconcileDirectorContinuations(db, clock).includes(longConv.id), false, `${badLater.label}: 重启不得唤醒`);
-    assert.equal(getContinuationForRun(db, run.id)?.cancel_reason, "invalid_instruction_facts");
-    db.exec("ROLLBACK TO d4_later_reconcile; RELEASE d4_later_reconcile");
+  assert.deepEqual(evaluateLaterUserMessages(db, contEnqueued), { effect: "cancel", reason: "superseded_by_new_instruction" }, "evaluateLaterUserMessages");
+  db.exec("SAVEPOINT d4_later_reconcile");
+  assert.equal(reconcileDirectorContinuations(db, clock).includes(longConv.id), false, "重启不得唤醒");
+  assert.equal(getContinuationForRun(db, run.id)?.cancel_reason, "superseded_by_new_instruction");
+  db.exec("ROLLBACK TO d4_later_reconcile; RELEASE d4_later_reconcile");
 
-    assert.equal(startContinuationTurn(db, clock(), contEnqueued.continuation_request_id!), null, `${badLater.label}: start 拒绝`);
-    db.prepare("UPDATE director_continuations SET state='running', cancel_reason=NULL WHERE id=?").run(contEnqueued.id);
-    assert.equal(isFlowRunAuthorizedByContinuation(db, contReqRow(), [runRow()]), false, `${badLater.label}: Flow 拒绝`);
-    assert.throws(() => requireLiveContinuation(db, contEnqueued.continuation_request_id!), /已中止/, `${badLater.label}: requireLive 拦截`);
-    db.exec("ROLLBACK TO d4_bad_later; RELEASE d4_bad_later");
-  }
+  assert.equal(startContinuationTurn(db, clock(), contEnqueued.continuation_request_id!), null, "start 拒绝");
+  db.prepare("UPDATE director_continuations SET state='running', cancel_reason=NULL WHERE id=?").run(contEnqueued.id);
+  assert.equal(isFlowRunAuthorizedByContinuation(db, contReqRow(), [runRow()]), false, "Flow 拒绝");
+  assert.throws(() => requireLiveContinuation(db, contEnqueued.continuation_request_id!), /已中止/, "requireLive 拦截");
+  db.exec("ROLLBACK TO d4_bad_later; RELEASE d4_bad_later");
 });

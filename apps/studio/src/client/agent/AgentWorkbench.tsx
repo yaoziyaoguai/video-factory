@@ -22,13 +22,33 @@ import {
 } from "./work-workbench-model.js";
 import { draftUploads, hasUnclaimedLegacyUploads, isDraftUploadStorageEvent, moveDraftUploads, readRecoverableUploadIntents, retireUploadRecords, sealObservedLegacyUploads, storeUploadReceipt, updateUploadIntent, writeUploadBatch, type HashedUploadIntent, type PendingUploadIntent } from "./draft-uploads.js";
 import { createUploadRecoveryManager, reconcileCompletedUploadReceipt, type UploadRecoveryStatus } from "./upload-recovery.js";
-import { acceptDraftSend, bindWelcomeConversation, claimDraftSend, draftSendScope, isDraftSendStorageEvent, legacyDraftSendId, pendingDraftSends, readDraftSend, readLegacySend, releaseDraftSend, wasDraftAccepted, welcomeConversation, type PendingDraftSend } from "./draft-send.js";
-import type { MessageInput, RequestReceipt, Run, CancelRun, SkillPackageMutation, Work, MaterialBatch, MaterialBatchIndexItem, UploadAttachment, UploadReceipt, EditJob } from "../../shared/agent/generated/contracts.js";
+import {
+  acceptDraftSend,
+  AUTO_SEND_REASONS,
+  bindWelcomeConversation,
+  claimDraftSend,
+  draftSendScope,
+  evaluateAutoSendReservation,
+  isDraftSendStorageEvent,
+  legacyDraftSendId,
+  matchesSelectionKeys,
+  pendingDraftSends,
+  readDraftSend,
+  readLegacySend,
+  releaseDraftSend,
+  resolveConversationContinueCapability,
+  resolveEffectiveMediaOutboundPolicy,
+  wasDraftAccepted,
+  welcomeConversation,
+  type AutoSendReservation,
+  type PendingDraftSend,
+} from "./draft-send.js";
+import type { MediaOutboundPolicy, MessageInput, RequestReceipt, Run, CancelRun, SkillPackageMutation, Work, MaterialBatch, MaterialBatchIndexItem, UploadAttachment, UploadReceipt, EditJob } from "../../shared/agent/generated/contracts.js";
 import type { ReviewNavigation } from "./WorkStagePanel.js";
 import { resolveRunFinishedVideo, type FinishedVideoResolution } from "../../shared/agent/edit-presentation.js";
 import { useEditSession } from "./useEditSession.js";
 import type { FinishedVideoFeedback } from "./EditSuggestions.js";
-import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, Moon, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Search, Sparkles, Sun, Trash2, UserRound, X } from "lucide-react";
+import { ArrowUp, ChevronRight, Cpu, Film, Maximize2, MessageSquare, Moon, PanelLeft, PanelLeftOpen, Paperclip, Pencil, PlugZap, Plus, Search, Shield, Sparkles, Sun, Trash2, UserRound, X } from "lucide-react";
 import { useStudioTheme } from "../theme.js";
 import { subscribeToAuthenticationLoss } from "../auth-api.js";
 import { clearAuthDraftRecovery, consumeAuthDraftRecovery, registerAuthDraftRecoveryProvider } from "../auth-draft-recovery.js";
@@ -276,8 +296,21 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const rememberRevisions = useCallback((id: string, revisions: Record<string, ArtifactRevision>) => {
     setRevisionCache(revisionStore.remember(id, revisions));
   }, [revisionStore]);
-  // 预约按会话隔离。离页或断流后仍可履行预约，null 表示原点击已不能用于本页计时。
-  const [autoSendDrafts, setAutoSendDrafts] = useState<Record<string, { timing: UploadSendReservation | null; selectionKeys: string[] }>>({});
+  // 预约严格绑定 ownerId + conversationId + 原稿正文快照 + 附件集合 + commandId + 隐私策略；
+  // 任何切账号、离页/切会话、401、改稿、改附件或前序未知回执均自动解除代发并保留用户草稿。
+  const [autoSendDrafts, setAutoSendDrafts] = useState<Record<string, AutoSendReservation>>({});
+  const [lockedLocalOnlyRequestIds, setLockedLocalOnlyRequestIds] = useState<Record<string, true>>({});
+  const [isOffline, setIsOffline] = useState(() => typeof navigator !== "undefined" && navigator.onLine === false);
+  useEffect(() => {
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
   const forgetAutoSendTiming = useCallback((id: string) => {
     setAutoSendDrafts(current => current[id]?.timing ? { ...current, [id]: { ...current[id], timing: null } } : current);
   }, []);
@@ -1666,6 +1699,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       throw new Error("首页草稿已变更，已暂停上传。本页文字尚未保存，请核对其他标签页，编辑本页文字后重试。");
     }
     bindWelcomeConversation(sendId, created.id, storageOwner);
+    if (!activeId.current) {
+      draftNavigation.current = { id: created.id };
+    }
     if (move) {
       moveDraftUploads("new", created.id, storageOwner);
       cancelDraftSave("new");
@@ -1675,14 +1711,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       draftCtrl.replaceConversationDraft(created.id, existing ?? draft, { clearWelcome: true, preserveExisting: true });
       setAutoSendDrafts(current => {
         if (current.new === undefined) return current;
-        const next = { ...current, [created.id]: current.new };
+        const next = { ...current, [created.id]: { ...current.new, conversationId: created.id } };
         delete next.new;
         return next;
       });
     }
     refreshDraftUploads();
     if (!activeId.current) {
-      draftNavigation.current = { id: created.id };
       activeId.current = created.id;
       navigate(`/agent/${created.id}`);
     }
@@ -1825,16 +1860,33 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     disarmAutoSend(draftId, reservationChanged);
     if (intent.uploadId && conversationId) agentApi.cancelUploadSession(conversationId, intent.uploadId);
   };
-  const configuredTextModels = useMemo(
-    () => (bootstrap?.models ?? []).filter(entry => entry.kind === "text" && entry.availability === "configured"),
+  const continueCapability = useMemo(
+    () => resolveConversationContinueCapability(bootstrap?.models),
     [bootstrap?.models],
   );
-  const defaultTextModel = configuredTextModels.find(entry => entry.isDefault)
-    ?? bootstrap?.models.find(entry => entry.kind === "text" && entry.isDefault);
-  const canSend = defaultTextModel?.availability === "configured";
-  // 仅聊天输入允许沿用会话选择或直接点名，实际使用哪个模型由服务端决定。
-  const canChatWithoutDefault = !defaultTextModel && configuredTextModels.length > 0;
-  const canSendChat = canSend || canChatWithoutDefault;
+  const configuredTextModels = continueCapability.configuredTextModels;
+  const defaultTextModel = continueCapability.defaultTextModel;
+  const canSend = continueCapability.canContinueDirect;
+  const canChatWithoutDefault = continueCapability.mode === "mention_only";
+  const canSendChat = continueCapability.canSendChat;
+  const activeRequestUserMessage = useMemo(() => {
+    if (!view.activeRequestId) return undefined;
+    return view.requestMessages.find(message => message.requestId === view.activeRequestId && message.role === "user")
+      ?? view.messages.find(message => message.requestId === view.activeRequestId && message.role === "user");
+  }, [view.activeRequestId, view.requestMessages, view.messages]);
+  const activeRequestPolicy: MediaOutboundPolicy | undefined = view.activeRequestId
+    && (lockedLocalOnlyRequestIds[view.activeRequestId] || activeRequestUserMessage?.execution?.mediaOutboundPolicy === "local_only")
+    ? "local_only"
+    : activeRequestUserMessage?.execution?.mediaOutboundPolicy;
+  const {
+    policy: effectiveMediaOutboundPolicy,
+    lockedLocalOnly,
+  } = resolveEffectiveMediaOutboundPolicy({
+    conversationPolicy: view.conversation.mediaOutboundPolicy,
+    activeRequestId: view.activeRequestId,
+    activeRequestPolicy,
+    draftPolicy: currentDraft.mediaOutboundPolicy,
+  });
   const mediaPoolModels = useMemo(
     () => (bootstrap?.models ?? []).filter(entry => entry.kind !== "text" && !entry.features.includes("offline-fixture")),
     [bootstrap?.models],
@@ -1988,27 +2040,28 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     }
   };
 
-  const matchesReservation = (records: readonly { key: string }[], selectionKeys: readonly string[]) =>
-    records.length === selectionKeys.length && records.every((record, index) => record.key === selectionKeys[index]);
-  const reservationChanged = "素材选择已变更，自动发送已取消。请核对附件后重新发送。";
-  const reservationFailed = "部分素材上传失败，自动发送已取消。请重试或移除失败文件后重新发送。";
-  const reservationPendingRecovery = "有素材上传结果待核对，自动发送已取消。请先核对或移除待恢复素材后重新发送。";
-  const reservationStorageUnreadable = "无法读取附件草稿，自动发送已取消。请恢复浏览器本地存储并核对附件后重新发送。";
-  const evaluateAutoSendInvalidation = (
-    reservation: { selectionKeys: readonly string[] },
-    jobs: readonly { id: string; phase: string }[],
-    latest: ReturnType<typeof readDraftUploads>,
-  ): string | null => {
-    if (!latest) return reservationStorageUnreadable;
-    if (!matchesReservation(latest, reservation.selectionKeys)) return reservationChanged;
-    if (jobs.some(job => job.phase === "failed")) return reservationFailed;
-    if (jobs.some(job => job.phase === "selected")) return reservationChanged;
-    if (latest.some(({ intent }) => intent && !jobs.some(job => job.id === intent.commandId))) return reservationPendingRecovery;
+  const reservationChanged = AUTO_SEND_REASONS.changed;
+  const hasUnknownPendingReceipt = Boolean(
+    pendingForComposer
+    || (authPendingCommandCheck && authPendingCommandCheck.conversationId === draftId
+      && (authPendingCommandCheck.status === "checking" || authPendingCommandCheck.status === "unknown")),
+  );
+  const computeAutoSendBlockReason = (): string | null => {
+    if (isOffline) return "当前网络离线，恢复连接后可继续或取消预约。";
+    if (!canSendChat) return continueCapability.reason ?? "当前无可用文本模型，暂不可发送。";
+    if (transition) return "正在切换会话，暂无法自动发送。";
+    if (skillMutation) return "Skill 目录正在更新，完成后再发送。";
+    if (proposalCtrl.confirmationBlocked) return proposalCtrl.replyProposalBlock.notice ?? "提案状态受阻，请先核对提案。";
+    if (sendingNow) return "上一条请求正在发送中。";
     return null;
   };
   const sendMessage = async (mode: "new" | "steer" = "new", retry = false,
-    attachmentTiming?: { clickedAt: number; readyAt: number } | null, reservedChoices?: readonly string[]) => {
-    if (authLostRef.current || !ownsComposer() || sendingNow || sending.current.has(conversationId ?? "new")) return;
+    attachmentTiming?: { clickedAt: number; readyAt: number } | null, reservedChoices?: readonly string[],
+    reservedPolicy?: MediaOutboundPolicy) => {
+    const entryLockKey = conversationId ?? "new";
+    if (authLostRef.current || !ownsComposer() || sendingNow || sending.current.has(entryLockKey)) return;
+    sending.current.add(entryLockKey);
+    try {
     if (skillMutation) { setActionError("Skill 目录正在更新，完成后再发送。聊天草稿已保留。"); return; }
     const draft = currentDraft;
     let previous = retry ? pendingForComposer : undefined;
@@ -2054,14 +2107,22 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       if (latest.some(({ intent }) => intent && !jobs.some(job => job.id === intent.commandId))) {
         setActionError("有上次上传结果待核对的素材：请先选择原文件继续或移除，再发送。"); return;
       }
-      if (reservedChoices && !matchesReservation(latest, reservedChoices)) { setActionError(reservationChanged); return; }
+      if (reservedChoices && !matchesSelectionKeys(latest, reservedChoices)) { setActionError(reservationChanged); return; }
       selectedUploads = latest.flatMap(choice => choice.attachment ? [choice.attachment] : []);
       if (jobs.length > 0) {
         if (jobs.every(job => job.phase === "queued" || job.phase === "uploading")
-          && (draft.text.trim() || selectedUploads.length) && !pendingForComposer) {
+          && (draft.text.trim() || selectedUploads.length) && !hasUnknownPendingReceipt) {
           setActionError("");
           const timing = streamDisconnected ? null : { clickedAt: performance.now(), readyAt: null };
-          const reservation = { timing, selectionKeys: latest.map(choice => choice.key) };
+          const reservation: AutoSendReservation = {
+            ownerId: storageOwner ?? "",
+            conversationId: draftId,
+            draftText: draft.text,
+            selectionKeys: latest.map(choice => choice.key),
+            commandId: visibleDraftSendId,
+            mediaOutboundPolicy: effectiveMediaOutboundPolicy,
+            timing,
+          };
           setAutoSendDrafts(current => current[draftId] === undefined ? { ...current, [draftId]: reservation } : current);
         } else if (jobs.some(job => job.phase === "selected") && draft.text.trim()) {
           setActionError("有待确认上传的素材：请先点击上方「确认拥有或获准使用，上传」，或移除素材后再发送。");
@@ -2091,12 +2152,16 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (!reusing && mode === "steer" && target && (activeMessage?.target?.artifactId !== target.artifactId || activeMessage.target.revisionId !== target.revisionId)) {
       setActionError("这份草稿针对另一份产物，请正常发送为新请求，或先清除修改目标。"); setSendingNow(false); return;
     }
+    const outboundPolicy: MediaOutboundPolicy = lockedLocalOnly
+      ? "local_only"
+      : (reservedPolicy ?? effectiveMediaOutboundPolicy);
     let command: MessageInput = previous?.command ?? {
       ...messageInput(submittedText, mode === "steer" ? activeMessage?.target ?? null : target),
       proposalRef: draft.proposalId && draft.proposalDigest ? { proposalId: draft.proposalId, digest: draft.proposalDigest } : null,
       // G4-2：作品库选材只随 new 请求携带（steer 是对在途请求的补充说明）；重试沿用原命令。
       ...(mode === "new" && draft.librarySelections?.length ? { librarySelections: draft.librarySelections.map(pick => pick.selection) } : {}),
       ...(mode === "new" && selectedUploads.length ? { uploads: selectedUploads.map(item => item.source) } : {}),
+      mediaOutboundPolicy: outboundPolicy,
       skillId: mode === "steer" ? null : skillId, mode, steerRequestId: mode === "steer" ? view.activeRequestId : null,
     };
     const sharedId = previous ? previous.draftSendId : mode === "new" ? visibleDraftSendId : undefined;
@@ -2134,7 +2199,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         id = (await createDraftConversation(sharedId)).id;
         if (reservedChoices) {
           const latest = readDraftUploads(id);
-          if (!latest || !matchesReservation(latest, reservedChoices) || latest.some(choice => choice.intent)) {
+          if (!latest || !matchesSelectionKeys(latest, reservedChoices) || latest.some(choice => choice.intent)) {
             setActionError(reservationChanged); setSendingNow(false); return;
           }
         }
@@ -2175,6 +2240,13 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       const receipt = await agentApi.sendMessages(id, command);
       // 401/登出/卸载后晚到回执绝不得回写本地缓存或污染新会话状态。
       if (authLostRef.current || !mounted.current) return;
+      if (command.mediaOutboundPolicy === "local_only" || receipt.mediaOutboundPolicy === "local_only") {
+        setLockedLocalOnlyRequestIds(current => ({
+          ...current,
+          [receipt.requestId]: true,
+          ...(command.steerRequestId ? { [command.steerRequestId]: true } : {}),
+        }));
+      }
       if (command.mode === "new") bindSubmittedTurnTiming(command.commandId, id, receipt);
       if (sharedId !== undefined) {
         try { acceptDraftSend(sharedScope, sharedId, storageOwner); } catch { /* 已受理；存储失败时仍可凭原命令向服务端核对。 */ }
@@ -2232,19 +2304,49 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       sending.current.delete(id);
       if (mounted.current) setSendingNow(false);
     }
+    } finally {
+      sending.current.delete(entryLockKey);
+    }
   };
 
-  const activeReservationInvalidReason = autoSendReservation
-    ? evaluateAutoSendInvalidation(
-        autoSendReservation,
-        uploads.entries.filter(job => job.owner === draftId),
-        choices,
-      )
+  // 账号切换时立即解除所有预约发送与本机临时锁，绝不跨账号残留。
+  useEffect(() => {
+    setAutoSendDrafts(current => {
+      const armedIds = Object.keys(current);
+      if (!armedIds.length) return current;
+      const owner = storageOwner ?? "";
+      if (armedIds.every(id => current[id]!.ownerId === owner)) return current;
+      const next: Record<string, AutoSendReservation> = {};
+      for (const id of armedIds) {
+        if (current[id]!.ownerId === owner) next[id] = current[id]!;
+      }
+      return next;
+    });
+    setLockedLocalOnlyRequestIds({});
+  }, [storageOwner]);
+
+  const activeAutoSendEval = autoSendReservation
+    ? evaluateAutoSendReservation({
+        reservation: autoSendReservation,
+        authLost: authLostRef.current,
+        currentOwnerId: storageOwner,
+        currentConversationId: draftId,
+        currentPage: page,
+        currentDraftText: currentDraft.text,
+        currentMediaOutboundPolicy: effectiveMediaOutboundPolicy,
+        hasPendingUnknownReceipt: hasUnknownPendingReceipt,
+        jobs: uploads.entries.filter(job => job.owner === draftId),
+        latestUploads: choices,
+        blockReason: computeAutoSendBlockReason(),
+      })
     : null;
+  const activeReservationInvalidReason = activeAutoSendEval?.kind === "disarm" ? activeAutoSendEval.reason : null;
+  const activeAutoSendBlockedReason = activeAutoSendEval?.kind === "blocked" ? activeAutoSendEval.reason : null;
+
   useEffect(() => {
     if (activeReservationInvalidReason) setActionError(activeReservationInvalidReason);
   }, [draftId, activeReservationInvalidReason]);
-  // 摘要、进度、回执仍属同一选择；新增、移除、重选、换序或上传失败都要取消预约并明确提示重新确认。
+  // 严格安全禁代发红线：离页/切会话、切账号、401、改稿、改隐私策略、附件变化/失败、或存在未知回执时一律立即解除预约并保留草稿。
   useEffect(() => {
     setAutoSendDrafts(current => {
       const armedIds = Object.keys(current);
@@ -2252,16 +2354,42 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       let changed = false;
       const next = { ...current };
       for (const id of armedIds) {
-        const jobs = uploads.entries.filter(job => job.owner === id);
-        const latest = readDraftUploads(id);
-        if (evaluateAutoSendInvalidation(next[id]!, jobs, latest) !== null) {
+        const res = next[id]!;
+        const migratingWelcome = draftId === "new" && draftNavigation.current?.id === res.conversationId;
+        const effectiveConversationId = migratingWelcome ? res.conversationId : draftId;
+        const liveDraft = draftsRef.current[id];
+        const evaluation = evaluateAutoSendReservation({
+          reservation: res,
+          authLost: authLostRef.current,
+          currentOwnerId: storageOwner,
+          currentConversationId: effectiveConversationId,
+          currentPage: page,
+          currentDraftText: id === draftId ? currentDraft.text : (liveDraft?.text ?? res.draftText),
+          currentMediaOutboundPolicy: id === draftId ? effectiveMediaOutboundPolicy : (liveDraft?.mediaOutboundPolicy ?? res.mediaOutboundPolicy),
+          hasPendingUnknownReceipt: id === draftId ? hasUnknownPendingReceipt : Boolean(pendingSend[id]),
+          jobs: uploads.entries.filter(job => job.owner === id || (migratingWelcome && job.owner === "new")),
+          latestUploads: readDraftUploads(id),
+          blockReason: null,
+        });
+        if (evaluation.kind === "disarm") {
           delete next[id];
           changed = true;
         }
       }
       return changed ? next : current;
     });
-  }, [uploads.entries, attachmentVersion, readDraftUploads]);
+  }, [
+    uploads.entries,
+    attachmentVersion,
+    readDraftUploads,
+    storageOwner,
+    draftId,
+    page,
+    currentDraft.text,
+    effectiveMediaOutboundPolicy,
+    hasUnknownPendingReceipt,
+    pendingSend,
+  ]);
 
   const stopActive = async () => {
     if (!conversationId || !view.activeRequestId) return true;
@@ -2682,15 +2810,20 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
       return { byConversation };
     });
   }, [conversationId, selection, openRevision, openArtifactHead?.revisionId, page, inspectedRun]);
-  // 预约了「上传完成后自动发送」的当前会话，在待上传队列清零且全部入库后自动触发发送。
+  // 预约了「上传完成后自动发送」的当前会话，在待上传队列清零、安全绑定全部成立且无阻塞后自动触发发送。
   useEffect(() => {
     if (authLostRef.current || !ownsComposer() || !autoSendReservation || pendingFiles.length > 0 || hasPendingRecovery) return;
-    const { timing, selectionKeys } = autoSendReservation;
+    if (!activeAutoSendEval || activeAutoSendEval.kind === "disarm" || activeAutoSendEval.kind === "uploading") return;
+    const { timing, selectionKeys, mediaOutboundPolicy } = autoSendReservation;
     const attachmentTiming = timing === null ? null : { clickedAt: timing.clickedAt, readyAt: timing.readyAt ?? performance.now() };
-    if (!canSendChat || Boolean(skillMutation) || sendingNow || pendingForComposer) {
-      if (attachmentTiming && timing?.readyAt === null) {
+    if (activeAutoSendEval.kind === "blocked") {
+      if (
+        (attachmentTiming && timing?.readyAt === null)
+        || autoSendReservation.blockedReason !== activeAutoSendEval.reason
+      ) {
         setAutoSendDrafts(current => current[draftId] === autoSendReservation
-          ? { ...current, [draftId]: { timing: attachmentTiming, selectionKeys } } : current);
+          ? { ...current, [draftId]: { ...autoSendReservation, timing: attachmentTiming, blockedReason: activeAutoSendEval.reason } }
+          : current);
       }
       return;
     }
@@ -2698,9 +2831,25 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     autoSendTriggered.current.add(autoSendReservation);
     disarmAutoSend(draftId);
     if (currentDraft.text.trim() || readyUploads.length) {
-      void sendMessage("new", false, page === "chat" ? attachmentTiming : null, selectionKeys);
+      void sendMessage("new", false, page === "chat" ? attachmentTiming : null, selectionKeys, mediaOutboundPolicy);
     }
-  }, [transition, autoSendReservation, pendingFiles.length, hasPendingRecovery, draftId, canSendChat, skillMutation, sendingNow, conversationId, pendingForComposer, currentDraft.text, readyUploads.length, page]);
+  }, [
+    transition,
+    autoSendReservation,
+    activeAutoSendEval,
+    pendingFiles.length,
+    hasPendingRecovery,
+    draftId,
+    canSendChat,
+    skillMutation,
+    sendingNow,
+    conversationId,
+    pendingForComposer,
+    currentDraft.text,
+    readyUploads.length,
+    page,
+    isOffline,
+  ]);
   const sortedMessages = useMemo(() => view.messages, [view.messages]);
 
   const openConversation = (id: string) => { abandonTransfer(); preloadWorkStageSurface(); setPage("chat"); setSidebarHidden(true); navigate(`/agent/${id}`); };
@@ -3128,7 +3277,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
         <div className="agent-topbar-title">{renaming?.id === conversationId && renaming.location === "topbar" && conversationId ? <input autoFocus className="agent-rename-input" aria-label="会话名称" value={renaming.title} onChange={event => setRenaming({ id: conversationId, title: event.target.value, location: "topbar" })} onBlur={() => void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision)} onKeyDown={event => { if (event.nativeEvent.isComposing || event.keyCode === 229) return; if (event.key === "Enter") { event.preventDefault(); void commitRename(conversationId, renaming.title.trim() || title, view.conversation.revision); } if (event.key === "Escape") { event.stopPropagation(); setRenaming(null); } }} /> : <h1 onDoubleClick={() => !conversationLoading && conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}>{page === "chat" ? title : framePageTitle[page]}</h1>}</div>
         <button type="button" className="agent-title-rename" aria-label="重命名当前对话" hidden={page !== "chat" || !conversationId} disabled={conversationLoading} onClick={() => conversationId && setRenaming({ id: conversationId, title, location: "topbar" })}><Pencil /></button>
         {compactWork && chatDrawer ? <button type="button" className="agent-icon-button" aria-label="关闭对话" onClick={closeChat}><X /></button> : null}
-        <span className="agent-runtime-label agent-sr-only">{canSend ? `${defaultTextModel.name}${isSimulated ? " · 模拟媒体" : ""}` : canChatWithoutDefault ? "未设置默认文本模型" : "文本模型待配置"}</span>
+        <span className="agent-runtime-label agent-sr-only">{canSend && defaultTextModel ? `${defaultTextModel.name}${isSimulated ? " · 模拟媒体" : ""}` : canChatWithoutDefault ? "未设置默认文本模型" : "文本模型待配置"}</span>
       </header>
             <div className="agent-messages" ref={chatScroll} onScroll={onChatScroll}>
               {view.windowAnchor ? <div className="agent-window-banner" role="status">
@@ -3250,6 +3399,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 <span>已预约：素材上传完成后自动发送本条消息。</span>
                 <button type="button" className="agent-text-link" onClick={() => disarmAutoSend(draftId)}>取消自动发送</button>
               </div> : null}
+              {autoSendArmed && !onlyUploadingPending && activeAutoSendBlockedReason ? <div className="agent-config-note agent-autosend-note blocked" role="status">
+                <span>素材已上传完成，当前受阻未能自动发送：{activeAutoSendBlockedReason}</span>
+                <button type="button" className="agent-text-link" onClick={() => disarmAutoSend(draftId)}>取消预约发送</button>
+              </div> : null}
               {draftCtrl.matchedSlashSkills.length ? <div className="agent-slash-menu" role="listbox" aria-label="快捷选择 Skill">
                 <div className="agent-slash-header"><span>指定本轮 Skill</span><small>↑↓ 选择 · Enter 确认 · Esc 关闭</small></div>
                 {draftCtrl.matchedSlashSkills.map((skill, index) => <button key={skill.id} type="button" role="option" aria-selected={index === draftCtrl.activeSlashIndex} className={`agent-slash-option${skillId === skill.id ? " active" : ""}${index === draftCtrl.activeSlashIndex ? " highlighted" : ""}`} onMouseEnter={() => draftCtrl.setSlashIndex(index)} onMouseDown={event => event.preventDefault()} onClick={() => draftCtrl.selectSlashSkill(skill.id)}>
@@ -3305,7 +3458,19 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                   <input key={`recover-${composerToken}-${routeToken}`} type="file" ref={recoveryFilePicker} hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav" aria-label="选择原文件继续上传"
                     onChange={event => { const file = event.target.files?.[0]; if (file) void resumeWithFile(file); event.target.value = ""; }} />
                   <button type="button" className="agent-library-picker-trigger" aria-label="上传素材" title="上传素材，也可拖入文件或粘贴截图"
-                    disabled={!!transition || sendingNow} onClick={() => filePicker.current?.click()}><Paperclip aria-hidden="true" />上传素材</button></div>
+                    disabled={!!transition || sendingNow} onClick={() => filePicker.current?.click()}><Paperclip aria-hidden="true" />上传素材</button>
+                  <button
+                    type="button"
+                    className={`agent-privacy-toggle${effectiveMediaOutboundPolicy === "local_only" ? " active" : ""}${lockedLocalOnly ? " locked" : ""}`}
+                    aria-pressed={effectiveMediaOutboundPolicy === "local_only"}
+                    aria-label={lockedLocalOnly ? "仅本地处理（已锁定）" : "仅本地处理"}
+                    title={lockedLocalOnly ? "当前请求或会话已锁定仅本地处理，不可中途放宽" : "开启后媒体画面与字幕仅在本地处理，不外发云端模型"}
+                    disabled={!!transition || sendingNow || lockedLocalOnly}
+                    onClick={() => updateDraft({ mediaOutboundPolicy: effectiveMediaOutboundPolicy === "local_only" ? "allow_bound_model" : "local_only" })}
+                  >
+                    <Shield aria-hidden="true" />
+                    <span>{lockedLocalOnly ? "仅本地处理 · 已锁定" : "仅本地处理"}</span>
+                  </button></div>
                   {(() => {
                     const canAutoSendWhileUploading = onlyUploadingPending && Boolean(currentDraft.text.trim() || readyUploads.length);
                     const sendLabel = canAutoSendWhileUploading
@@ -3323,11 +3488,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                       || (canAutoSendWhileUploading && autoSendArmed)
                       || sendingNow
                       || blocksCurrentDraft;
-                    return <div className="agent-send-actions">{view.activeRequestId ? <button type="button" disabled={!!transition || !!currentDraft.proposalId || Boolean(skillMutation) || !currentDraft.text.trim() || sendingNow || Boolean(pendingForComposer)} onClick={() => void sendMessage("steer")} title={activeWork ? `补充正在处理的「${activeWork.title}」` : "补充当前正在处理的请求"}>{activeWork ? `补充「${activeWork.title}」` : "补充当前请求"}</button> : null}<button className="agent-send" data-queued={Boolean(view.activeRequestId || canAutoSendWhileUploading) || undefined} type="button" aria-label={sendLabel} title={sendTitle} onClick={() => void sendMessage()} disabled={sendDisabled}>{canAutoSendWhileUploading ? <span>{autoSendArmed ? "待上传" : "传完发"}</span> : view.activeRequestId ? <span>排队</span> : null}<ArrowUp /></button></div>;
+                    return <div className="agent-send-actions">{view.activeRequestId ? <button type="button" disabled={!!transition || !!currentDraft.proposalId || Boolean(skillMutation) || !currentDraft.text.trim() || sendingNow || Boolean(pendingForComposer)} onClick={event => { if (event.detail < 2) void sendMessage("steer"); }} title={activeWork ? `补充正在处理的「${activeWork.title}」` : "补充当前正在处理的请求"}>{activeWork ? `补充「${activeWork.title}」` : "补充当前请求"}</button> : null}<button className="agent-send" data-queued={Boolean(view.activeRequestId || canAutoSendWhileUploading) || undefined} type="button" aria-label={sendLabel} title={sendTitle} onClick={event => { if (event.detail < 2) void sendMessage(); }} disabled={sendDisabled}>{canAutoSendWhileUploading ? <span>{autoSendArmed ? "待上传" : "传完发"}</span> : view.activeRequestId ? <span>排队</span> : null}<ArrowUp /></button></div>;
                   })()}
                 </div>
               </div>
               {canSendChat ? <div className="agent-composer-footer-meta">
+                {canChatWithoutDefault && continueCapability.reason ? <span className="agent-config-note" role="status">{continueCapability.reason}</span> : null}
                 {mediaPoolModels.length > 0 ? (() => {
                   const defaultModelsSummary = `当前配置默认：${(["video", "music", "image", "speech"] as const)
                     .filter(k => mediaPoolModels.some(m => m.kind === k))

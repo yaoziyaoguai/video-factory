@@ -1,6 +1,6 @@
 import type { PiTextRegistration } from "./text-model-settings.js";
 import { TIKTOK_CREATIVE_CENTER, GOOGLE_TRENDS } from "../../shared/agent/video-topics.js";
-import type { ModelBinding, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
+import type { MediaOutboundPolicy, ModelBinding, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
 import type { SkillPackages } from "./skill-packages.js";
 import { CREATIVE_CWD, CREATIVE_TOOL_NAMES, creativeSkillDirectory, type CreativeRunner, type CreativeToolContext } from "./creative-runner.js";
 import { createHash } from "node:crypto";
@@ -16,18 +16,6 @@ import {
   QC_CONTINUATION_ACTIVE_TOOLS,
   isContinuationActiveToolName,
 } from "./director/continuation.js";
-import { COMPOSE_SUBTITLED_AUDIO_TOOL_NAME, SUBTITLE_FROM_UPLOAD_TOOL_NAME } from "./subtitle-shortcut.js";
-import {
-  DELIVER_TEXT_DRAFT_TOOL_NAME,
-  TEXT_CREATION_TOOLS,
-  type TextCreationDomain,
-} from "./text-creation-domain.js";
-import {
-  EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
-  ORDERED_CUT_TOOLS,
-  SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
-  type OrderedCutDomain,
-} from "./ordered-cut-plan-domain.js";
 import { HistoryImageCache } from "./image-projection.js";
 import {
   createAgentSession, DefaultResourceLoader, formatDimensionNote, formatSkillsForPrompt, ModelRuntime, SessionManager, SettingsManager,
@@ -58,7 +46,7 @@ export const AGENT_SYSTEM_PROMPT = `${SHARED_CORE_SAFETY_PREFIX}
 - 生成与剪辑是两个独立动作，上传不等于开剪。只剪辑/合并已有素材或失败重剪时，先 read_run 核实原片并复用，目标唯一直接执行，不索要脚本或零元确认；本轮明确要求确认后再出片/先看方案/先别渲染时，禁调 edit_video(direct/patch/recut) 或 render_project，精确指令先报切点与音画设定等确认，仅需代为取舍时才用 suggest。
 - 本地剪辑与拼接：多段素材混剪或独立配音合片直接用 render_project（如 mixed_concat）或 edit_video，不为常规拼合搭临时 code_project，也不建零元确认卡；仅改音轨优先保画/直拷贝。存在参考图、脚本文稿或多候选且获本轮授权看帧/核对对白时，先用 inspect_shot_candidates 按版本/digest 实测去重低清关键帧（疑点加密）、对白与连续性，服务端会自动记录取帧收据，依据真实画面判断错人/错衣/动作不连续/旧台词与同人替换（严禁靠文件名或自称，也勿把看过冒充选好）；仅在做真实淘汰/补镜缺口/改判或锁点需跨轮留痕时用 update_work_memory(shotDecisions) 显式记录，普通直剪无需机械抄收据；无合格片先经原提案门 prepare_production 补缺（禁追加付费或无法核验时如实披露缺项）。普通授权混剪看到真实画面后可直接调 render_project（服务端自动复核选镜收据并完成受控入点/timeAnchors/静音空镜有效窗/短尾/配乐/已认可字幕优化，与自动续剪一致，不强制为搬时间线先调 plan_mixed_cut）；仅当用户要求先给方案/确认后再渲染、需显式 cutawayInputs 遮剪同源多段硬跳剪或渲染前需只读测算替代方案时，在工具列表含 plan_mixed_cut 时先调 plan_mixed_cut（可附 shotSelections 收据）测算入点、timeAnchors、授权 B-roll 同源跳剪遮剪、防不足 1s 短尾镜及字幕偏移。全片配音字幕一律经 create_subtitles 校对认可后绑定 parameters.subtitles（严禁手填多条底部 text_patch 模拟字幕，绝不改动已认可或手改字幕轨）。人/物局部一致性（如工牌、徽标、道具）有清晰参考图时，优先用 image_patch 配合归一化 sourceCrop 与 trackRegion:true 自动跟踪（首关键帧给目标局部区），少用粗暴模糊。精确区间用 direct；局部修改先 read_run 读 continuity.editableTimeline，有工程用 patch(runId+baseRevisionId)，孤立 MP4 无工程须明说无底稿并用 patch(workId+sourceVideo) 区间换画保声；裁切用 recut；截静态帧存参考图用 capture_video_frame（仅本地不外发）；取舍去停顿用 suggest（短剧/实拍用 highlights，口播逐字稿/字幕用 speech，先 read 再 revise，不输出内部编号，找回原片指引点「回到原片调整」）。
 - 附件与媒体模型：本条上传附件为已授权素材（图片原生视觉发送，视频首帧可作参考图）。可用模型与状态以 frame-current-state 为准；点名通道/模型只绑精确 mediaModels 并标 modelSource="user_named"，不可用或超限如实列出真实选项，绝不暗换厂商或丢图。询问默认模型时区分「当前配置默认」与历史冻结默认。
-- 付费制作与新配音（含 Edge 免费配音）一律走 prepare_production 提交提案（不拆批绕过授权，不能在对话中自签授权）；明确要求“先做配音和同步字幕，先不渲染”时，“先不渲染”仅暂缓出片，直接提交 kind="speech" 配音提案（必要时先 start_work 建事项，原文经 message_text 或已认可脚本传入），切勿先调用 deliver_artifacts 交文字稿关闭本轮。查状态、失败原因（以 issue 为准）或费用（pending_reconciliation 非未确认）先读 read_proposal/read_run/list_production。选中聊天文字可经 message_text 随提案冻结。提案就绪指引点「确认制作」或回复提案发「确认制作」，不虚称已开始。
+- 付费制作与新配音（含 Edge 免费配音）一律走 prepare_production 提交提案（不拆批绕过授权，不能在对话中自签授权）；整片委托需在 prepare_production 设 spec.afterRun="auto_edit_draft"（仅出原片备选设 "deliver_raw_only"），纯本地完整初剪需自动质检时设 autoQc=true。明确要求“先做配音和同步字幕，先不渲染”时，“先不渲染”仅暂缓出片，直接提交 kind="speech" 配音提案（必要时先 start_work 建事项，原文经 message_text 或已认可脚本传入），切勿先调用 deliver_artifacts 交文字稿关闭本轮。查状态、失败原因（以 issue 为准）或费用（pending_reconciliation 非未确认）先读 read_proposal/read_run/list_production。选中聊天文字可经 message_text 随提案冻结。提案就绪指引点「确认制作」或回复提案发「确认制作」，不虚称已开始。
 - Flow 视频（flow-browser/omni-flash-1.2，点名传 user_named）原生 720p、默认 outputCount=1；纯文或 1–3 参考图支持单 video 分镜，首尾帧/单镜 2–4 候选/单条 ≤15.1s 源视频 edit|extend（禁混图，保原素材）仅单镜；普通原片 purpose="draft"、禁附 render，取回后停等剪辑指令；高清积分与生成报价分开披露、禁现金/4K（详见 flow-video 技能）。
 - 仅当宿主激活 frame-current-state.activeContinuation 时进入受控自动续剪或交付前 QC 回合（按当轮宿主指引与次序执行）；普通对话不自启接续，也不绕过原声与锁点边界。
 - 多源编导与审片：先看 directorContext 并用 update_work_memory 维护同作品约束/衣着/对白/缺口与小样状态（禁跨作品或擅标 approved），先复用与检索适用免费素材再按单镜缺口补齐，风险参考图先出单镜单候选 draft 小样（Flow ≤15s，他渠 ≤6s）；审片返修先用 review_media 本机诊断并查已有备选与底稿，获本轮授权后先核对台词与人物再 read_artifact 逐项比选、选准同镜切点并保原声与硬字幕（详见 multi-source-director 技能）。
@@ -68,35 +56,21 @@ export const AGENT_SYSTEM_PROMPT = `${SHARED_CORE_SAFETY_PREFIX}
 
 export type PiExecutionDomain =
   | "normal"
-  | "shortcut_upload"
-  | "shortcut_continue"
-  | TextCreationDomain
-  | OrderedCutDomain
   | "continuation"
-  | "delivery_qc";
+  | "delivery_qc"
+  /** @deprecated 1B 删除旧窄通道单测前的编译兼容字面量；运行时不再进入此类窄通道。 */
+  | "shortcut_upload"
+  | "shortcut_continue";
 
-const RESTRICTED_DOMAIN_GUIDANCE: Readonly<Record<Exclude<PiExecutionDomain, "normal">, string>> = {
-  shortcut_upload: `- 当前为上传媒体直出字幕草稿受控通道（仅开放 subtitle_from_upload）：按 frame-turn-guidance 直接调用一次 subtitle_from_upload 为服务端绑定媒体生成带时间码字幕草稿，不猜测正文、不重复调用。`,
-  shortcut_continue: `- 当前为已认可字幕配音快捷合成受控通道（仅开放 search_materials、compose_subtitled_audio）：按 frame-turn-guidance 次序，先用 search_materials（kind="video"）检索可 1x 匀速覆盖原声的本轮免费视频候选，再用 compose_subtitled_audio 仅传 candidateIds 完成导入与本地混剪；不回读字幕正文、不改已认可字幕与原音频，渲染状态以 frame-current-state.currentRequestLocalRuns 为准。`,
-  text_draft: `- 当前为纯文字创作受控通道（仅开放 deliver_text_draft）：忠实保留用户要求与文字创作质量，严守仅文字边界，不承诺或触发画面、配音、音乐、字幕或视频生成。\n- 一次调用 deliver_text_draft 完成交付（1-8 项）：入新作品审稿传 newWorkTitle 配 reviewGroups（禁空建，新建组/项省 groupId/itemId）；独立稿可省略。纯口播只交 narrationText 省 text，普通短稿只交 text（不用 sections）；交付后立即停手等审阅。`,
-  text_continue: `- 当前为纯文字续作与修订受控通道（仅开放 deliver_text_draft、read_artifact、read_work）：忠实保留用户要求、既有稿件与文字创作质量，严守仅文字边界，不触发非文字制作。\n- 续作直接复用 frame-current-state.works 既有 workId、inputSources 与精确 confirmationId（reviewInputs），在同作品一次调用 deliver_text_draft（禁另建新作品，新建组/项省 groupId/itemId、禁自编，区别 reviewInputs）；普通/短分镜只交 text，结构化/原分段修订才用 sections；改已有稿或手改后先 read_artifact 再 mode="revise"，交付后停手等审阅。`,
-  ordered_cut_plan: `- 当前为多段上传视频原速无声硬切方案受控通道（仅开放 read_artifact、save_ordered_cut_plan）：严格遵守本轮上传视觉授权，先对每一段分别调 read_artifact 真实查看关键帧（可传 frameTimesMs 覆盖多帧看清画面与运动方向），严禁凭文件名或上传顺序猜测。\n- 看完全部片段关键帧后，仅调一次 save_ordered_cut_plan 按用户要求顺序提交每段的 {tag, description}（使用 read_artifact 返回的精确 sourceTag），由服务端按同一持久顺序生成方案并停手等待用户确认，本轮绝不建作品或渲染。`,
-  ordered_cut_execute: `- 当前为已保存顺序硬切方案的确认直剪受控通道（仅在服务端校验通过时开放 execute_ordered_cut_plan；若存在改序冲突、否定/撤回或方案失效则零渲染工具）：仔细核对 frame-current-state.orderedCut 中的已保存顺序与用户本轮确认消息。\n- 仅当用户明确确认按该顺序执行且无改序、无新增参数/字幕/音轨/素材要求且无歧义时，调用一次 execute_ordered_cut_plan({ planId }) 由服务端直接编译本地无声硬切交付；若存在任何冲突、否定、改序或方案失效，绝不调用该工具，也绝不假装已剪辑，直接简明向用户说明原因并等待明确指示。`,
-  continuation: `- 当前为宿主激活的受控自动续剪阶段（frame-current-state.activeContinuation，仅开放 read_run、read_proposal、read_work、read_artifact、edit_video、render_project）：按本轮宿主接续指令次序，先用 read_run（按需配合 read_proposal、read_work 或允许清单内 read_artifact）核对真实产出、时长、质量提醒与缺口，仅用本次产出与 allowedAssets 免费本地 render_project 或 edit_video(action="direct") 交付，禁以 edit_video(patch/suggest) 改原片，不丢弃需用户确认的配音/字幕与审阅要求。`,
-  delivery_qc: `- 当前为宿主激活的交付前 QC 受控复查阶段（frame-current-state.activeContinuation.deliveryQc，仅开放 read_run、read_proposal、read_work、read_artifact、edit_video、render_project、review_media）：严格跟随本轮宿主接续指令次序，不强加互斥前置步骤；同版补帧或仅复核真帧时直接按宿主目标修订与 frameTimesMs 调 read_artifact（不强迫重走 read_run，不重复采样已核对帧，不越窗、不无故重渲染）；需查时间线或定位缺陷时按宿主指令调 read_run、review_media 或允许清单内 read_artifact；仅在确凿证据且严守原声、锁点与已认可字幕边界时对问题段调一次 edit_video(action="patch")（绑定当前 runId 与 baseRevisionId，保留原版、不重复失败参数）。`,
+const RESTRICTED_DOMAIN_GUIDANCE: Readonly<Record<"continuation" | "delivery_qc", string>> = {
+  continuation: `- 当前为宿主激活的受控自动续剪阶段（frame-current-state.activeContinuation，仅开放 read_run、read_proposal、read_work、read_artifact、inspect_shot_candidates、update_work_memory、create_subtitles、edit_video、render_project）：按本轮宿主接续指令次序，先用 read_run（按需配合 read_proposal、read_work、允许清单内 read_artifact、inspect_shot_candidates 核验选镜与 update_work_memory 留痕）核对真实产出、时长、质量提醒与缺口；需同步字幕时可直接用 create_subtitles 产出并绑定待审头版字幕草稿直出初剪（保留草稿态、不伪造认可、不覆盖已有已认可或手改字幕）；仅用本次产出与 allowedAssets 免费本地 render_project 或 edit_video(action="direct") 交付，禁以 edit_video(patch/suggest) 改原片。`,
+  delivery_qc: `- 当前为宿主激活的交付前 QC 受控复查阶段（frame-current-state.activeContinuation.deliveryQc，仅开放 read_run、read_proposal、read_work、read_artifact、review_media、edit_video）：严格跟随本轮宿主接续指令次序，不强加互斥前置步骤；同版补帧或仅复核真帧时直接按宿主目标修订与 frameTimesMs 调 read_artifact（不强迫重走 read_run，不重复采样已核对帧，不越窗、不无故重渲染）；需查时间线或定位缺陷时按宿主指令调 read_run、review_media 或允许清单内 read_artifact；仅在确凿证据且严守原声、锁点与已认可字幕边界时对问题段调一次 edit_video(action="patch")（绑定当前 runId 与 baseRevisionId，保留原版、不重复失败参数）。`,
 };
 
-export function resolvePiExecutionDomain(turnHooks?: PiTurnDiagnosticHooks): PiExecutionDomain {
+export function resolvePiExecutionDomain(turnHooks?: PiTurnDiagnosticHooks): "normal" | "continuation" | "delivery_qc" {
   if (turnHooks?.isContinuationTurn?.()) {
     return turnHooks.isDeliveryQcTurn?.() ? "delivery_qc" : "continuation";
   }
-  const shortcut = turnHooks?.activeShortcutKind?.() ?? null;
-  if (shortcut === "upload") return "shortcut_upload";
-  if (shortcut === "continue") return "shortcut_continue";
-  const textDomain = turnHooks?.activeTextCreationDomain?.() ?? null;
-  if (textDomain) return textDomain;
-  const orderedCut = turnHooks?.activeOrderedCutDomain?.() ?? null;
-  if (orderedCut) return orderedCut.domain;
   return "normal";
 }
 
@@ -104,7 +78,7 @@ export function buildAgentSystemPrompt(
   hasCreativeRunner: boolean,
   domain: PiExecutionDomain = "normal",
 ): string {
-  if (domain !== "normal") {
+  if (domain === "continuation" || domain === "delivery_qc") {
     return `${SHARED_CORE_SAFETY_PREFIX}\n${RESTRICTED_DOMAIN_GUIDANCE[domain]}`;
   }
   if (!hasCreativeRunner) return AGENT_SYSTEM_PROMPT;
@@ -143,12 +117,14 @@ export interface PiTurnDiagnosticHooks {
   isContinuationTurn?: () => boolean;
   /** 宿主基于数据库真实活跃接续状态判断当前是否处于交付前 QC 复查回合（仅此时允许额外调用 review_media）。 */
   isDeliveryQcTurn?: () => boolean;
-  /** 宿主基于已验证捷径决定返回当前收窄通道类型，供托管工具跳过与 beforeToolCall 纵深防御复用。 */
-  activeShortcutKind?: () => "upload" | "continue" | null;
-  /** 宿主基于冻结授权事实与数据库核验返回当前纯文字创作受限域，供系统提示裁剪与 beforeToolCall 纵深防御复用。 */
-  activeTextCreationDomain?: () => TextCreationDomain | null;
-  /** 宿主基于冻结授权事实与持久化计划核验返回当前顺序硬切受限域（含阻断态），供提示裁剪与 beforeToolCall 纵深防御复用。 */
-  activeOrderedCutDomain?: () => { domain: OrderedCutDomain; canExecute: boolean } | null;
+  /** 宿主查询当前活跃请求的结构化媒体出站策略；为 local_only 时投影阶段 100% 物理剔除全部图像块。 */
+  mediaOutboundPolicy?: () => MediaOutboundPolicy;
+  /** @deprecated 1B 物理删除旧窄通道测试前的过渡占位字段，运行时恒忽略（普通回合一律走 normal 完整工具集）。 */
+  activeShortcutKind?: () => string | null;
+  /** @deprecated 1B 物理删除旧窄通道测试前的过渡占位字段，运行时恒忽略（普通回合一律走 normal 完整工具集）。 */
+  activeTextCreationDomain?: () => string | null;
+  /** @deprecated 1B 物理删除旧窄通道测试前的过渡占位字段，运行时恒忽略（普通回合一律走 normal 完整工具集）。 */
+  activeOrderedCutDomain?: () => { domain: string; canExecute: boolean } | null;
   /** 仅对 CreativeRunner 注入的原生工具（read/write/edit/bash）调用一次，复用宿主同一守卫且不重复包装业务工具。 */
   wrapTool?: (tool: ToolDefinition) => ToolDefinition;
 }
@@ -398,7 +374,7 @@ export class PiRuntimeHost {
         pi.on("before_provider_request", (event, ctx) => {
           turnHooks?.onProviderRequest?.();
           if (ctx.model?.api === "openai-responses") {
-            // 受控自动续剪、交付前 QC 与字幕捷径收窄轮仅限本地白名单工具，跳过托管联网搜索注入。
+            // 受控自动续剪与交付前 QC 后台域仅限本地白名单工具，跳过托管联网搜索注入。
             if (resolvePiExecutionDomain(turnHooks) !== "normal") return;
             const payload = event.payload as { tools?: unknown[]; reasoning?: { effort?: string } };
             // OpenAI 的 GPT-5 在 minimal 档不接受联网工具，保留用户选择的推理档位。
@@ -413,6 +389,7 @@ export class PiRuntimeHost {
           turnHooks?.onProviderResponse?.(event.status);
         });
         pi.on("context", async event => {
+          const isLocalOnly = turnHooks?.mediaOutboundPolicy?.() === "local_only";
           const messages: typeof event.messages = [];
           const currentTurn = findCurrentTurnStartIndex(
             event.messages as readonly { role?: string; customType?: string }[],
@@ -453,6 +430,16 @@ export class PiRuntimeHost {
               continue;
             }
             let content = [...original.content];
+            // 结构化仅本地隐私模式：在本次请求投影副本中将全部图像块替换为纯文本占位，100% 零图像字节出站，不修改持久 JSONL。
+            if (isLocalOnly) {
+              const sanitized = content.map(block =>
+                block.type === "image"
+                  ? { type: "text" as const, text: "[当前处于仅本地隐私模式，图像未向云端模型发送]" }
+                  : block,
+              );
+              messages.push({ ...original, content: sanitized } as typeof original);
+              continue;
+            }
             // 同请求当前轮（含同批并行工具调用）投影去重：仅读取挂在 toolResult.details 上的单向短哈希，
             // 当同请求、同会话、同版本/基线、同授权、同时间、同分辨率、同裁剪的真实图像块已在本轮前文存活
             // 且当前结果未标主动重看时，在本次投影副本中省去重复图像块，绝不改持久 JSONL。
@@ -698,15 +685,8 @@ export class PiRuntimeHost {
     });
     await session.bindExtensions({});
     // Frame 业务合同保留严格原类型；Pi 原生工具使用 SDK 自己的 Schema 与归一化。
-    const internalDomainToolNames = customToolList
-      .filter(tool =>
-        tool.name === DELIVER_TEXT_DRAFT_TOOL_NAME
-        || tool.name === SAVE_ORDERED_CUT_PLAN_TOOL_NAME
-        || tool.name === EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
-      )
-      .map(tool => tool.name);
     const businessToolNames = new Set(
-      [...effectiveToolNames, ...internalDomainToolNames].filter(name => !(CREATIVE_TOOL_NAMES as readonly string[]).includes(name)),
+      effectiveToolNames.filter(name => !(CREATIVE_TOOL_NAMES as readonly string[]).includes(name)),
     );
     const businessToolByName = new Map(
       customToolList.filter(tool => businessToolNames.has(tool.name)).map(tool => [tool.name, tool]),
@@ -727,38 +707,6 @@ export class PiRuntimeHost {
               ? "交付前 QC 复查阶段仅允许使用受控最小本地工具集（核对成片/审片/局部修复），禁止调用该工具。"
               : "自动接续阶段仅允许读取本次绑定运行/提案/作品与允许清单内素材并做本地免费混剪，禁止调用该工具。",
           };
-        }
-      }
-      const shortcutKind = turnHooks?.activeShortcutKind?.() ?? null;
-      if (context.toolCall.name === SUBTITLE_FROM_UPLOAD_TOOL_NAME && shortcutKind !== "upload") {
-        return { block: true, reason: "当前回合未开启上传直出字幕通道，请使用常规工具。" };
-      }
-      if (context.toolCall.name === COMPOSE_SUBTITLED_AUDIO_TOOL_NAME && shortcutKind !== "continue") {
-        return { block: true, reason: "当前回合未开启已认可字幕快捷合成通道，请使用常规工具。" };
-      }
-      const textDomain = turnHooks?.activeTextCreationDomain?.() ?? null;
-      if (context.toolCall.name === DELIVER_TEXT_DRAFT_TOOL_NAME && !textDomain) {
-        return { block: true, reason: "当前回合未开启纯文字创作交付通道，请使用常规工具。" };
-      }
-      if (textDomain && !(TEXT_CREATION_TOOLS[textDomain] as readonly string[]).includes(context.toolCall.name)) {
-        return { block: true, reason: "当前纯文字创作通道仅允许使用本回合开放的文字工具，禁止调用该工具。" };
-      }
-      const orderedCut = turnHooks?.activeOrderedCutDomain?.() ?? null;
-      if (context.toolCall.name === SAVE_ORDERED_CUT_PLAN_TOOL_NAME && orderedCut?.domain !== "ordered_cut_plan") {
-        return { block: true, reason: "当前回合未开启多段顺序硬切方案保存通道，请使用常规工具。" };
-      }
-      if (
-        context.toolCall.name === EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME
-        && (orderedCut?.domain !== "ordered_cut_execute" || !orderedCut.canExecute)
-      ) {
-        return { block: true, reason: "当前回合未开启已确认顺序硬切直剪通道，禁止调用该工具。" };
-      }
-      if (orderedCut) {
-        const allowed = orderedCut.domain === "ordered_cut_execute" && !orderedCut.canExecute
-          ? ([] as readonly string[])
-          : ORDERED_CUT_TOOLS[orderedCut.domain];
-        if (!allowed.includes(context.toolCall.name)) {
-          return { block: true, reason: "当前顺序硬切受限通道不允许调用该工具。" };
         }
       }
       if (businessToolNames.has(context.toolCall.name)) {

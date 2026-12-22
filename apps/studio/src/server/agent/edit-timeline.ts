@@ -406,7 +406,7 @@ async function timeline(
     assets: [...all.values()],
     ...((pars?.assembly === "mixed_concat" || pars?.assembly === "timed_narrated_concat") && pars.subtitles ? {
       subtitles: subtitleText(renderedCues(db, { ownerId: owner, conversationId: run.conversation_id }, run.work_id, pars,
-        new Map(slots.map((slot, i) => [i, slot.blobId]))).cues, "srt"),
+        new Map(slots.map((slot, i) => [i, slot.blobId])), { allowUnapprovedHeadDraft: true }).cues, "srt"),
     } : {}),
   };
 }

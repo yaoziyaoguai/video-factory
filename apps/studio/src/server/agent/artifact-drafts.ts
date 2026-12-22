@@ -2,10 +2,9 @@ import { parseStreamingJson } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ArtifactDraft, ArtifactDraftItem } from "../../shared/agent/generated/contracts.js";
 import { isDuplicatePlainNarration } from "../../shared/agent/markdown.js";
-import { DELIVER_TEXT_DRAFT_TOOL_NAME } from "./text-creation-domain.js";
 import { newAgentId } from "./util.js";
 
-const DRAFT_DELIVERY_TOOL_NAMES = new Set<string>(["deliver_artifacts", DELIVER_TEXT_DRAFT_TOOL_NAME]);
+const DRAFT_DELIVERY_TOOL_NAMES = new Set<string>(["deliver_artifacts"]);
 
 interface DraftStream {
   id: string;

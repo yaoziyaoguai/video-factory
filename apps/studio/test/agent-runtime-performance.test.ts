@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fauxAssistantMessage, fauxToolCall, parseStreamingJson, type FauxResponseStep } from "@earendil-works/pi-ai";
 import type Database from "better-sqlite3";
 import { ArtifactDraftStream, projectDraftItems } from "../src/server/agent/artifact-drafts.js";
-import { DELIVER_TEXT_DRAFT_TOOL_NAME } from "../src/server/agent/text-creation-domain.js";
+const DELIVER_TEXT_DRAFT_TOOL_NAME = "deliver_artifacts";
 import { validatorFor } from "../src/server/agent/validate.js";
 import { imagesForUploads } from "../src/server/agent/conversation-uploads.js";
 import { HistoryImageCache, isVerifiedProjectedImage, readModelImage, resizeImageForModel } from "../src/server/agent/image-projection.js";

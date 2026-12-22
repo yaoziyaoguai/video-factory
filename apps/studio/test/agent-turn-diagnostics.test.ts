@@ -1197,17 +1197,17 @@ it("B1 区分上游响应钩子延迟、首个内容事件(toolcall/thinking/tex
       response.end();
       return;
     }
-    if (callIndex === 3) {
-      // 场景 B：返回 HTTP 200 并建流后未输出任何真实内容即断流
+    if (callIndex === 3 || callIndex === 4) {
+      // 场景 B（首次尝试 + 1 次自动前置重试）：返回 HTTP 200 并建流后未输出任何真实内容即断流
       await sleep(60);
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
       response.flushHeaders();
-      response.write(sseFrame(["response.created", { response: { id: "resp_b1_drop" } }]));
+      response.write(sseFrame(["response.created", { response: { id: `resp_b1_drop_${callIndex}` } }]));
       await sleep(30);
       response.destroy();
       return;
     }
-    if (callIndex === 4) {
+    if (callIndex === 5) {
       // 场景 C 第 1 次尝试：瞬时 HTTP 503 触发前置重试
       await sleep(45);
       response.writeHead(503, { "content-type": "application/json" });
@@ -1266,7 +1266,7 @@ it("B1 区分上游响应钩子延迟、首个内容事件(toolcall/thinking/tex
       assert.match(formattedA, /1st_content=toolcall@\+\d+ms/);
       assert.match(formattedA, /1st_content=thinking@\+\d+ms/);
 
-      // 场景 B：HTTP 200 建流后无内容断流 -> 记录实际响应延迟，内容与首字严格留空
+      // 场景 B：HTTP 200 建流后无内容断流 -> 触发 1 次 pre_output_retry，两次均记录实际响应延迟，内容与首字严格留空
       const sentB = await apiJson("POST", world.baseUrl, `/api/agent/v1/conversations/${convId}/messages`, {
         commandId: nextCmd(),
         text: "测试无内容断流诊断",
@@ -1279,13 +1279,15 @@ it("B1 区分上游响应钩子延迟、首个内容事件(toolcall/thinking/tex
       assert.equal(sentB.status, 202);
       assert.equal(await waitForTerminalRequest(world.db, sentB.body.requestId), "failed");
       const diagB = (await apiJson("GET", world.baseUrl, `/api/agent/v1/requests/${sentB.body.requestId}/diagnostics`)).body.diagnostic as TurnDiagnostic;
-      assert.equal(diagB.upstreamCalls.length, 1);
-      const droppedCall = diagB.upstreamCalls[0]!;
-      assert.equal(droppedCall.responseStatus, 200);
-      assert.ok(droppedCall.responseOffsetMs !== null && droppedCall.responseLatencyMs !== null && droppedCall.responseLatencyMs >= 35);
-      assert.equal(droppedCall.firstContentOffsetMs, null, "无内容断流不得虚报首次内容事件");
-      assert.equal(droppedCall.firstContentKind, null);
-      assert.equal(droppedCall.firstTextOffsetMs, null);
+      assert.equal(diagB.summary.retryCount, 1);
+      assert.equal(diagB.upstreamCalls.length, 2);
+      for (const droppedCall of diagB.upstreamCalls) {
+        assert.equal(droppedCall.responseStatus, 200);
+        assert.ok(droppedCall.responseOffsetMs !== null && droppedCall.responseLatencyMs !== null && droppedCall.responseLatencyMs >= 35);
+        assert.equal(droppedCall.firstContentOffsetMs, null, "无内容断流不得虚报首次内容事件");
+        assert.equal(droppedCall.firstContentKind, null);
+        assert.equal(droppedCall.firstTextOffsetMs, null);
+      }
 
       // 场景 C：首包 503 -> pre_output_retry 重试成功，两次调用各自独立记录延迟与内容信号
       const sentC = await apiJson("POST", world.baseUrl, `/api/agent/v1/conversations/${convId}/messages`, {

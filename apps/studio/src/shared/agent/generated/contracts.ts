@@ -88,6 +88,13 @@ export type ErrorCode =
   | "MEDIA_ARCHIVED"
   | "BUDGET_LIMIT_EXCEEDED";
 /**
+ * 结构化媒体出站隐私策略。allow_bound_model 允许当轮用户挂载、UI 作品库勾选与本会话作品自身产出的媒体发往绑定模型；local_only 物理禁止任何媒体字节（含上传首图、历史图像、抽帧与转写）外发至云端模型。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "MediaOutboundPolicy".
+ */
+export type MediaOutboundPolicy = "allow_bound_model" | "local_only";
+/**
  * 明确继续按钮绑定的审阅事项 ID，必须与 intent=continue 及 source 同进同出。
  */
 export type Id1 = string;
@@ -351,6 +358,7 @@ export type RenderParameters =
       dataCards?: MixedConcatDataCards;
       visualPatches?: MixedConcatVisualPatches;
       audioProtection?: MixedConcatAudioProtection;
+      lipSync?: MixedConcatLipSync;
     }
   | CodeProjectParameters;
 /**
@@ -616,6 +624,24 @@ export type VisualPatchAlign = "left" | "center" | "right";
  * via the `definition` "MixedConcatAudioProtection".
  */
 export type MixedConcatAudioProtection = "copy_if_compatible" | "reencode";
+/**
+ * 结构化口型同步与交付前口型核验开关，取代聊天文本正则猜测。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "MixedConcatLipSync".
+ */
+export type MixedConcatLipSync =
+  | boolean
+  | {
+      enabled: boolean;
+      speakerName?: string;
+      identityReference?: RevisionRef;
+      /**
+       * @minItems 1
+       * @maxItems 24
+       */
+      segmentIndices?: [number, ...number[]];
+    };
 /**
  * 复用 kind=render；每个操作一个主要输出。图片/声音不接受 fps；代码、运行入口和输出路径均从冻结工程解析。
  *
@@ -925,6 +951,7 @@ export type RenderInputParameters =
       dataCards?: MixedConcatDataCards;
       visualPatches?: MixedConcatVisualPatches;
       audioProtection?: MixedConcatAudioProtection;
+      lipSync?: MixedConcatLipSync;
     }
   | CodeProjectParameters;
 /**
@@ -1498,6 +1525,7 @@ export type ToolEditVideo =
       dataCards?: MixedConcatDataCards;
       visualPatches?: EditVisualPatches;
       audioProtection?: MixedConcatAudioProtection;
+      autoQc?: boolean;
     }
   | {
       action: "patch";
@@ -1530,6 +1558,7 @@ export type ToolEditVideo =
       segmentTransforms?: [EditSegmentTransform, ...EditSegmentTransform[]];
       visualPatches?: EditVisualPatches | null;
       audioProtection?: MixedConcatAudioProtection | null;
+      autoQc?: boolean;
     }
   | {
       action: "recut";
@@ -1547,6 +1576,7 @@ export type ToolEditVideo =
        * 从第一段原片入点之前恢复指定毫秒，不改变其余保留段。
        */
       restoreHeadMs?: number;
+      autoQc?: boolean;
     }
   | {
       action: "suggest";
@@ -1664,6 +1694,7 @@ export interface ContractPayloads {
   Target: Target;
   ErrorCode: ErrorCode;
   Error: Error;
+  MediaOutboundPolicy: MediaOutboundPolicy;
   Conversation: Conversation;
   CreateConversation: CreateConversation;
   RenameConversation: RenameConversation;
@@ -1869,6 +1900,7 @@ export interface ContractPayloads {
   RenderDimension: RenderDimension;
   RenderFrameRate: RenderFrameRate;
   RenderInputParameters: RenderInputParameters;
+  MixedConcatLipSync: MixedConcatLipSync;
   OrderedConcatAudioMode: OrderedConcatAudioMode;
   OrderedConcatSegmentIds: OrderedConcatSegmentIds;
   OrderedConcatVisualStyles: OrderedConcatVisualStyles;
@@ -2330,6 +2362,7 @@ export interface Conversation {
   title: string;
   revision: number;
   updatedAt: Time;
+  mediaOutboundPolicy?: MediaOutboundPolicy;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2389,6 +2422,7 @@ export interface MessageInput {
    * @maxItems 24
    */
   uploads?: RevisionRef[];
+  mediaOutboundPolicy?: MediaOutboundPolicy;
 }
 /**
  * 单项或整组准确版本的真实用户认可。没有组版本锁；只认可不排请求，approve_and_continue 按钮仅排一次，finalize_video 只定稿准确最终视频。来源消息/身份由宿主注入。
@@ -2538,6 +2572,7 @@ export interface RequestExecution {
    */
   completionReason?: "finished" | "timeout" | "tool_limit";
   progress: RequestProgress;
+  mediaOutboundPolicy?: MediaOutboundPolicy;
 }
 /**
  * 真实回合步骤的暂态投影，不包含模型思考、工具参数或原始结果；不推进业务事件游标。
@@ -2618,6 +2653,7 @@ export interface RequestReceipt {
   state: "queued" | "running" | "completed" | "stopped" | "failed";
   replayed: boolean;
   runId: Id | null;
+  mediaOutboundPolicy?: MediaOutboundPolicy;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -3498,6 +3534,10 @@ export interface ProductionSpec {
    * @maxItems 24
    */
   selectionSources?: OperationSelectionSource[];
+  /**
+   * 提案执行完毕后的结构化后处理意图：auto_edit_draft 表示完成后自动接续本地混剪/字幕与交付前 QC；deliver_raw_only 或缺省表示仅交付原片/配音候选并停等。
+   */
+  afterRun?: "auto_edit_draft" | "deliver_raw_only";
 }
 /**
  * 已有目标传准确身份；新组/项在同次交付或受理中声明并分配。key 仅本次调用内用于去重分配，返回稳定 id；不创建占位媒体。
@@ -3592,6 +3632,7 @@ export interface ProductionIntent {
   outputTarget?: ReviewTarget | null;
   purpose: CreationPurpose;
   scope: string;
+  afterRun?: "auto_edit_draft" | "deliver_raw_only";
 }
 /**
  * 本次必要且已获真实用户认可的准确版本；不把工程文件、选材或 preview 请求许可伪装成认可。
@@ -4406,6 +4447,7 @@ export interface ToolProductionIntent {
   outputTarget?: ReviewTarget | null;
   purpose: CreationPurpose;
   scope: string;
+  afterRun?: "auto_edit_draft" | "deliver_raw_only";
 }
 /**
  * 仅在用户明确替换某份报价时提供其准确 ID 和 digest。服务端核对同一会话、事项、方案与制作范围后撤销指定旧 ready 报价；普通备选和其他事项不受影响。新额度不足时旧报价仍已撤销，新提案不可执行。此意图不进入媒体执行 spec。
@@ -5204,6 +5246,10 @@ export interface LocalCreationSpec {
     operationId: Id;
     outputSlot: Id;
   };
+  /**
+   * 纯本地完整初剪在无付费提案时显式开启交付前物理质检（Path B delivery_qc）；默认缺省/false 不触发额外后台 QC 回合。
+   */
+  autoQc?: boolean;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -5247,6 +5293,7 @@ export interface ToolRenderProject {
    * @maxItems 24
    */
   operations: [ProjectRenderRequestOperation, ...ProjectRenderRequestOperation[]];
+  autoQc?: boolean;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -5292,6 +5339,22 @@ export interface LibraryAssetVersion {
   finalized: boolean;
   adopted: boolean;
   unreferencedAttempt: boolean;
+  /**
+   * 是否为纯本地 FFmpeg 混剪/局改过渡草稿（L2，默认素材主视图折叠）。
+   */
+  isLocalTransitionDraft?: boolean;
+  /**
+   * 服务端生成的可读脱敏下载文件名（含标题、候选/版本号与真实扩展名）。
+   */
+  downloadFileName?: string;
+  /**
+   * 关联的已封存代码工程修订（未定稿亦可直接导出 archive.zip）。
+   */
+  projectRevision?: RevisionRef | null;
+  /**
+   * 关联的同步字幕修订或带字幕草稿修订（未定稿亦可直接导出 SRT/VTT）。
+   */
+  subtitleRevision?: RevisionRef | null;
 }
 /**
  * 作品库「素材」单个逻辑媒体条目（按原产物或未发布操作聚合全部可用版本，仅含当前 owner 未过期清理且文件可读的媒体）。
@@ -5309,6 +5372,10 @@ export interface LibraryAsset {
   conversationId: Id;
   conversationTitle: string | null;
   createdAt: Time;
+  /**
+   * 整组资产是否均为纯本地 FFmpeg 剪辑过渡草稿（L2）；默认素材主视图折叠，开启 includeLocalDrafts 后展示。
+   */
+  isLocalTransitionDraft?: boolean;
   latestVersion: LibraryAssetVersion;
   /**
    * @minItems 1
@@ -5333,6 +5400,10 @@ export interface LibraryAssetPage {
    * @maxItems 50
    */
   items: LibraryAsset[];
+  /**
+   * 当前筛选条件下归属 L2 纯本地剪辑过渡草稿的条目数（用于默认折叠时提示一键展开数量）。
+   */
+  localDraftCount?: number;
   nextCursor: Cursor | null;
 }
 /**

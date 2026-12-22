@@ -143,6 +143,23 @@ export interface FlowCreateTaskRequest {
 
 export type FlowVideoStage = "generating_bound" | "download_pending";
 
+export interface FlowTaskMediaItem {
+  /** 同批产出序号（1-based；主输出为 1，同批其余候选从 2 起）。 */
+  ordinal: number;
+  mediaSha256?: string;
+  contentType?: string;
+  /** 侧车媒体槽位索引（0-based，默认 ordinal - 1），用于 UDS `GET /tasks/{attemptId}/media?index={mediaIndex}`。 */
+  mediaIndex?: number;
+}
+
+export interface AttemptAdditionalOutputRecord {
+  blobId: string;
+  digest: string;
+  mimeType: string;
+  durationMs: number | null;
+  ordinal: number;
+}
+
 export interface FlowTaskReply {
   attemptId: string;
   taskId?: string;
@@ -159,6 +176,8 @@ export interface FlowTaskReply {
   flowVideoStage?: FlowVideoStage;
   mediaSha256?: string;
   contentType?: string;
+  /** 同批多输出（outputCount > 1）时侧车返回的其余候选媒体条目（ordinal >= 2）。 */
+  additionalMedia?: FlowTaskMediaItem[];
   code?: FlowSidecarCode;
   notSubmitted?: boolean;
 }
@@ -176,7 +195,7 @@ export interface FlowBrowserClient {
   createTask(req: FlowCreateTaskRequest): Promise<FlowTaskReply>;
   getTask(attemptId: string, channel?: FlowChannel): Promise<FlowTaskReply>;
   cancelTask(attemptId: string): Promise<FlowTaskReply>;
-  downloadMedia(attemptId: string, attemptDir: string, expectedSha256?: string | null): Promise<FlowDownloadedMedia>;
+  downloadMedia(attemptId: string, attemptDir: string, expectedSha256?: string | null, mediaIndex?: number): Promise<FlowDownloadedMedia>;
 }
 
 const PRE_SUBMIT_GATE_CODES: ReadonlySet<FlowSidecarCode> = new Set([
@@ -216,6 +235,118 @@ const ALLOWED_FLOW_VIDEO_STAGES: ReadonlySet<FlowVideoStage> = new Set([
   "download_pending",
 ]);
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const ATTEMPT_ADDITIONAL_OUTPUT_MIMES = new Set([
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+  "audio/wav",
+  "audio/mpeg",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+]);
+
+function normalizeAdditionalOutputRecord(raw: unknown): AttemptAdditionalOutputRecord | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const blobId = typeof record.blobId === "string" ? record.blobId.trim() : "";
+  const digest = typeof record.digest === "string" ? record.digest.trim().toLowerCase() : "";
+  const mimeType = typeof record.mimeType === "string" ? record.mimeType.split(";", 1)[0]!.trim().toLowerCase() : "";
+  const ordinal = typeof record.ordinal === "number" && Number.isInteger(record.ordinal) ? record.ordinal : -1;
+  const durationMs = record.durationMs === null || record.durationMs === undefined
+    ? null
+    : typeof record.durationMs === "number" && Number.isFinite(record.durationMs) && record.durationMs >= 0
+      ? Math.round(record.durationMs)
+      : Number.NaN;
+  if (
+    !blobId
+    || blobId.length > 128
+    || !SHA256_RE.test(digest)
+    || !ATTEMPT_ADDITIONAL_OUTPUT_MIMES.has(mimeType)
+    || ordinal < 2
+    || ordinal > 64
+    || (durationMs !== null && !Number.isFinite(durationMs))
+  ) {
+    return null;
+  }
+  return { blobId, digest, mimeType, durationMs, ordinal };
+}
+
+function dedupeAdditionalOutputs(
+  items: readonly AttemptAdditionalOutputRecord[],
+): AttemptAdditionalOutputRecord[] {
+  const byBlob = new Map<string, AttemptAdditionalOutputRecord>();
+  for (const item of items) {
+    const normalized = normalizeAdditionalOutputRecord(item);
+    if (!normalized) continue;
+    const prev = byBlob.get(normalized.blobId);
+    if (!prev || normalized.ordinal < prev.ordinal) {
+      byBlob.set(normalized.blobId, normalized);
+    }
+  }
+  return [...byBlob.values()].sort((a, b) => a.ordinal - b.ordinal || a.blobId.localeCompare(b.blobId));
+}
+
+/** 从 production_attempt_outputs.detail JSON 安全解析同批额外候选输出（兼容旧纯文本或 QC 回执）。 */
+export function parseAttemptAdditionalOutputs(detail: string | null | undefined): AttemptAdditionalOutputRecord[] {
+  if (!detail || typeof detail !== "string") return [];
+  try {
+    const parsed = JSON.parse(detail) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
+    const list = (parsed as Record<string, unknown>).additionalOutputs;
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const out: AttemptAdditionalOutputRecord[] = [];
+    for (const entry of list) {
+      const normalized = normalizeAdditionalOutputRecord(entry);
+      if (normalized) out.push(normalized);
+    }
+    return dedupeAdditionalOutputs(out);
+  } catch {
+    return [];
+  }
+}
+
+/** 将同批额外候选合并写入 production_attempt_outputs.detail JSON，保留既有结构化字段且不改表结构。 */
+export function mergeAttemptAdditionalOutputsDetail(
+  existingDetail: string | null | undefined,
+  additionalOutputs: readonly AttemptAdditionalOutputRecord[],
+): string | undefined {
+  const existingParsed = parseAttemptAdditionalOutputs(existingDetail);
+  const merged = dedupeAdditionalOutputs([...existingParsed, ...additionalOutputs]);
+  if (merged.length === 0) return existingDetail ?? undefined;
+  if (existingDetail && typeof existingDetail === "string") {
+    try {
+      const parsed = JSON.parse(existingDetail) as unknown;
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return canonicalJson({ ...(parsed as Record<string, unknown>), additionalOutputs: merged });
+      }
+    } catch { /* 旧纯文本 detail 不阻断新结构化候选记录 */ }
+  }
+  return canonicalJson({ additionalOutputs: merged });
+}
+
+/** 校验清理后替换 detail 中的 additionalOutputs，保留既有其他 JSON 字段。 */
+export function replaceAttemptAdditionalOutputsDetail(
+  existingDetail: string | null | undefined,
+  validOutputs: readonly AttemptAdditionalOutputRecord[],
+): string | null {
+  const deduped = dedupeAdditionalOutputs(validOutputs);
+  if (existingDetail && typeof existingDetail === "string") {
+    try {
+      const parsed = JSON.parse(existingDetail) as unknown;
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const copy = { ...(parsed as Record<string, unknown>) };
+        if (deduped.length > 0) {
+          copy.additionalOutputs = deduped;
+          return canonicalJson(copy);
+        }
+        delete copy.additionalOutputs;
+        return Object.keys(copy).length > 0 ? canonicalJson(copy) : null;
+      }
+    } catch { /* ignore */ }
+  }
+  return deduped.length > 0 ? canonicalJson({ additionalOutputs: deduped }) : (existingDetail ?? null);
+}
 
 function parseFlowVideoStage(
   value: unknown,
@@ -953,11 +1084,54 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     const observedBalanceAfter = nonNeg(raw.observedBalanceAfter);
     const observedBalanceDelta = balanceOverlap ? undefined : num(raw.observedBalanceDelta);
     const downloadOption = parseDownloadOption(raw.downloadOption, channel);
-    const mediaSha256 = typeof raw.mediaSha256 === "string" && SHA256_RE.test(raw.mediaSha256.trim().toLowerCase())
-      ? raw.mediaSha256.trim().toLowerCase()
-      : undefined;
-    const rawContentType = typeof raw.contentType === "string" ? raw.contentType.split(";", 1)[0]!.trim().toLowerCase() : "";
-    const contentType = ["video/mp4", "video/webm", "audio/wav", "audio/mpeg"].includes(rawContentType) ? rawContentType : undefined;
+    const parseMediaType = (value: unknown): string | undefined => {
+      const rawCt = typeof value === "string" ? value.split(";", 1)[0]!.trim().toLowerCase() : "";
+      return ["video/mp4", "video/webm", "audio/wav", "audio/mpeg"].includes(rawCt) ? rawCt : undefined;
+    };
+    const parseSha = (value: unknown): string | undefined =>
+      typeof value === "string" && SHA256_RE.test(value.trim().toLowerCase()) ? value.trim().toLowerCase() : undefined;
+
+    let mediaSha256 = parseSha(raw.mediaSha256);
+    let contentType = parseMediaType(raw.contentType);
+    const additionalMedia: FlowTaskMediaItem[] = [];
+    const seenIndices = new Set<number>();
+    const pushAdditional = (entry: unknown, fallbackOrdinal: number, fallbackIndex: number): void => {
+      if (additionalMedia.length >= 7) return;
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return;
+      const rec = entry as Record<string, unknown>;
+      const ordinal = typeof rec.ordinal === "number" && Number.isInteger(rec.ordinal) ? rec.ordinal : fallbackOrdinal;
+      const mediaIndex = typeof rec.mediaIndex === "number" && Number.isInteger(rec.mediaIndex)
+        ? rec.mediaIndex
+        : typeof rec.index === "number" && Number.isInteger(rec.index)
+          ? rec.index
+          : fallbackIndex;
+      if (ordinal < 2 || ordinal > 8 || mediaIndex < 1 || mediaIndex > 7 || seenIndices.has(mediaIndex)) return;
+      const itemSha = parseSha(rec.mediaSha256) ?? parseSha(rec.sha256);
+      const itemCt = parseMediaType(rec.contentType);
+      seenIndices.add(mediaIndex);
+      additionalMedia.push({
+        ordinal,
+        mediaIndex,
+        ...(itemSha ? { mediaSha256: itemSha } : {}),
+        ...(itemCt ? { contentType: itemCt } : {}),
+      });
+    };
+    if (Array.isArray(raw.additionalMedia)) {
+      raw.additionalMedia.forEach((entry, idx) => pushAdditional(entry, idx + 2, idx + 1));
+    }
+    const allItems = Array.isArray(raw.mediaItems) ? raw.mediaItems : Array.isArray(raw.outputs) ? raw.outputs : null;
+    if (allItems && allItems.length > 0) {
+      const first = allItems[0];
+      if (typeof first === "object" && first !== null && !Array.isArray(first)) {
+        const rec = first as Record<string, unknown>;
+        if (!mediaSha256) mediaSha256 = parseSha(rec.mediaSha256) ?? parseSha(rec.sha256);
+        if (!contentType) contentType = parseMediaType(rec.contentType);
+      }
+      for (let i = 1; i < allItems.length; i++) {
+        pushAdditional(allItems[i], i + 1, i);
+      }
+    }
+    additionalMedia.sort((a, b) => a.ordinal - b.ordinal || (a.mediaIndex ?? 0) - (b.mediaIndex ?? 0));
     // 官方作品/任务标识限定为不可泄密的不透明稳定标识，拒绝 URL、查询串或任意页面文本。
     const taskId = parseOpaqueId(raw.taskId);
     const code = parseSidecarCode(raw.code) ?? undefined;
@@ -981,6 +1155,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       ...(flowVideoStage !== undefined ? { flowVideoStage } : {}),
       ...(mediaSha256 ? { mediaSha256 } : {}),
       ...(contentType ? { contentType } : {}),
+      ...(additionalMedia.length > 0 ? { additionalMedia } : {}),
       ...(code ? { code } : {}),
       ...(notSubmitted !== undefined ? { notSubmitted } : {}),
     };
@@ -1020,16 +1195,29 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
     return this.parseTaskReply(raw, attemptId, false);
   }
 
-  async downloadMedia(attemptId: string, attemptDir: string, expectedSha256?: string | null): Promise<FlowDownloadedMedia> {
+  async downloadMedia(
+    attemptId: string,
+    attemptDir: string,
+    expectedSha256?: string | null,
+    mediaIndex?: number,
+  ): Promise<FlowDownloadedMedia> {
+    const extraIndex = mediaIndex !== undefined && mediaIndex !== 0 ? mediaIndex : undefined;
+    if (extraIndex !== undefined && (!Number.isInteger(extraIndex) || extraIndex < 1 || extraIndex > 7)) {
+      throw new NonCompliantOutput(`侧车候选媒体索引无效：${String(mediaIndex)}`);
+    }
+    const fileStem = extraIndex !== undefined ? `download-cand-${extraIndex}` : "download";
+    const mediaPath = extraIndex !== undefined
+      ? `/tasks/${encodeURIComponent(attemptId)}/media?index=${extraIndex}`
+      : `/tasks/${encodeURIComponent(attemptId)}/media`;
     await mkdir(attemptDir, { recursive: true, mode: 0o700 });
-    const temporary = path.join(attemptDir, "download.part");
+    const temporary = path.join(attemptDir, `${fileStem}.part`);
     try {
       const result = await new Promise<{ contentType: string; sha256: string; headerSha256: string | null; sizeBytes: number }>((resolve, reject) => {
         const req = http.request(
           {
             socketPath: this.socketPath,
             agent: false,
-            path: `/tasks/${encodeURIComponent(attemptId)}/media`,
+            path: mediaPath,
             method: "GET",
           },
           res => {
@@ -1135,7 +1323,7 @@ export class FlowBrowserUdsClient implements FlowBrowserClient {
       const ext = result.contentType === "audio/wav" ? ".wav"
         : result.contentType === "audio/mpeg" ? ".mp3"
         : result.contentType === "video/webm" ? ".webm" : ".mp4";
-      const finalFile = path.join(attemptDir, `download${ext}`);
+      const finalFile = path.join(attemptDir, `${fileStem}${ext}`);
       await rename(temporary, finalFile);
       return { finalFile, sha256: result.sha256, contentType: result.contentType, sizeBytes: result.sizeBytes };
     } finally {
@@ -2435,16 +2623,169 @@ export class FlowMediaPort implements MediaExecutionPort {
       }
 
       const usage = flowUsageFrom(expectedChannel, quote, reply, isFlowCreditHdAuthorized(op), usageMediaFacts);
-      const commitOutput = (file: typeof prepared, outputDuration: number): ExecutionObservation => {
+      type SettledExtraCandidate = {
+        ordinal: number;
+        prepared: typeof prepared;
+        mimeType: "video/mp4" | "video/webm" | "audio/mpeg" | "audio/wav";
+        durationMs: number;
+      };
+      const settleExtras = async (stagingDir?: string): Promise<SettledExtraCandidate[]> => {
+        const items = reply.additionalMedia ?? [];
+        if (items.length === 0) return [];
+        const settled: SettledExtraCandidate[] = [];
+        const seenOrdinals = new Set<number>();
+        for (const item of items) {
+          if (!Number.isInteger(item.ordinal) || item.ordinal < 2 || item.ordinal > 8 || seenOrdinals.has(item.ordinal)) {
+            continue;
+          }
+          const mediaIndex = item.mediaIndex ?? (item.ordinal - 1);
+          if (!Number.isInteger(mediaIndex) || mediaIndex < 1 || mediaIndex > 7) continue;
+          seenOrdinals.add(item.ordinal);
+          try {
+            let candDownloaded: FlowDownloadedMedia | null = null;
+            if (item.mediaSha256) {
+              const expectedSha = item.mediaSha256.toLowerCase();
+              const exts: readonly { ext: string; contentType: string }[] = op.kind === "video"
+                ? [{ ext: ".mp4", contentType: "video/mp4" }, { ext: ".webm", contentType: "video/webm" }]
+                : [{ ext: ".wav", contentType: "audio/wav" }, { ext: ".mp3", contentType: "audio/mpeg" }];
+              for (const candidate of exts) {
+                const filePath = path.join(attemptDir, `download-cand-${mediaIndex}${candidate.ext}`);
+                if (!existsSync(filePath)) continue;
+                const cached = await this.blobs.prepareFile(filePath);
+                if (cached.sizeBytes > 0 && cached.digest === expectedSha) {
+                  candDownloaded = {
+                    finalFile: filePath,
+                    sha256: cached.digest,
+                    contentType: item.contentType ?? candidate.contentType,
+                    sizeBytes: cached.sizeBytes,
+                  };
+                  break;
+                }
+              }
+            }
+            if (!candDownloaded) {
+              candDownloaded = await this.options.client.downloadMedia(
+                query.attemptId,
+                attemptDir,
+                item.mediaSha256 ?? null,
+                mediaIndex,
+              );
+            }
+            if (!existsSync(candDownloaded.finalFile)) continue;
+            let candMime: "video/mp4" | "video/webm" | "audio/mpeg" | "audio/wav";
+            let candDurationMs: number;
+            let candNeedStrip = false;
+            let candWidth: number | undefined;
+            let candHeight: number | undefined;
+            if (op.kind === "video") {
+              const facts = await probeVideoFile(candDownloaded.finalFile);
+              const { aspectRatio, resolution } = op.parameters;
+              const [landscapeWidth, landscapeHeight] = aspectRatio === "9:16" ? [facts.height, facts.width] : [facts.width, facts.height];
+              const native = landscapeWidth === 1280 && landscapeHeight === 720;
+              const hd = landscapeWidth === 1920 && landscapeHeight === 1080
+                && op.model.providerId === "flow-browser" && op.model.modelId === "omni-flash-1.2"
+                && canonicalJson(query.accountBinding) === canonicalJson(op.model) && reply.attemptId === query.attemptId;
+              if (
+                !(native || hd)
+                || resolution.toLowerCase() !== "720p"
+                || (aspectRatio !== "16:9" && aspectRatio !== "9:16")
+                || (facts.displayWidth ?? facts.width) !== facts.width
+                || (facts.displayHeight ?? facts.height) !== facts.height
+                || facts.mimeType === "video/quicktime"
+              ) {
+                continue;
+              }
+              if (validateFlowVideoOutputDuration(facts, op, sourceVideoDurationMs)) continue;
+              if (op.parameters.audioMode === "native" && audioModeMismatch(facts, "native")) continue;
+              candNeedStrip = op.parameters.audioMode === "none" && facts.hasAudio;
+              candMime = facts.mimeType;
+              candDurationMs = facts.durationMs;
+              candWidth = facts.width;
+              candHeight = facts.height;
+            } else {
+              const facts = await probeAudioOutputFile(candDownloaded.finalFile);
+              const expectedMime = op.parameters.format === "wav" ? "audio/wav" : "audio/mpeg";
+              if (facts.mimeType !== expectedMime) continue;
+              candMime = facts.mimeType;
+              candDurationMs = facts.durationMs;
+            }
+            const candPrepared = await this.blobs.prepareFile(candDownloaded.finalFile);
+            if (candPrepared.digest !== candDownloaded.sha256) continue;
+            if (candNeedStrip && op.kind === "video" && stagingDir) {
+              const target = path.join(stagingDir, `silent-cand-${mediaIndex}${candMime === "video/webm" ? ".webm" : ".mp4"}`);
+              const silent = await copySilentVideo(candPrepared.file, target);
+              if (
+                audioModeMismatch(silent, "none")
+                || validateFlowVideoOutputDuration(silent, op, sourceVideoDurationMs)
+                || silent.mimeType !== candMime
+                || silent.width !== candWidth
+                || silent.height !== candHeight
+                || (silent.displayWidth ?? silent.width) !== silent.width
+                || (silent.displayHeight ?? silent.height) !== silent.height
+              ) {
+                continue;
+              }
+              settled.push({
+                ordinal: item.ordinal,
+                prepared: await this.blobs.prepareFile(target),
+                mimeType: candMime,
+                durationMs: silent.durationMs,
+              });
+            } else {
+              settled.push({
+                ordinal: item.ordinal,
+                prepared: candPrepared,
+                mimeType: candMime,
+                durationMs: candDurationMs,
+              });
+            }
+          } catch (error) {
+            process.emitWarning(
+              `flow-browser 同批额外候选 #${item.ordinal}（attempt ${query.attemptId}）验收或入库跳过: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+        return settled;
+      };
+
+      const commitOutput = (
+        file: typeof prepared,
+        outputDuration: number,
+        settledExtras: readonly SettledExtraCandidate[],
+      ): ExecutionObservation => {
         const run = runRow(this.db, query.runId);
+        const now = this.clock();
         const blob = this.blobs.withRegistration(run.owner_id, run.conversation_id, register => {
           const stored = register(file, mimeType, outputDuration);
-          recordAttemptOutput(this.db, this.clock(), query.attemptId, {
+          const additionalRecords: AttemptAdditionalOutputRecord[] = [];
+          const seenBlobIds = new Set<string>([stored.id]);
+          for (const extra of settledExtras) {
+            const extraStored = register(extra.prepared, extra.mimeType, extra.durationMs);
+            if (seenBlobIds.has(extraStored.id)) continue;
+            seenBlobIds.add(extraStored.id);
+            additionalRecords.push({
+              blobId: extraStored.id,
+              digest: extraStored.digest,
+              mimeType: extraStored.mime_type,
+              durationMs: extraStored.duration_ms,
+              ordinal: extra.ordinal,
+            });
+          }
+          const existingDetail = attemptOutput(this.db, query.attemptId)?.detail ?? null;
+          const mergedDetail = additionalRecords.length > 0
+            ? mergeAttemptAdditionalOutputsDetail(existingDetail, additionalRecords)
+            : undefined;
+          recordAttemptOutput(this.db, now, query.attemptId, {
             ...(query.providerTaskId ? { providerTaskId: query.providerTaskId } : {}),
             blobId: stored.id,
             digest: stored.digest,
             usage,
+            ...(mergedDetail !== undefined ? { detail: mergedDetail } : {}),
           });
+          if (existingDetail !== null && mergedDetail !== undefined && mergedDetail !== existingDetail) {
+            this.db.prepare("UPDATE production_attempt_outputs SET detail = ?, updated_at = ? WHERE attempt_id = ?")
+              .run(mergedDetail, now, query.attemptId);
+          }
           if (balanceOverlap) this.clearOverlappedAttemptBalance(query.attemptId);
           return stored;
         });
@@ -2460,27 +2801,38 @@ export class FlowMediaPort implements MediaExecutionPort {
           usage,
         };
       };
-      if (!stripSound || op.kind !== "video") return commitOutput(prepared, durationMs);
+      const hasExtras = Boolean(reply.additionalMedia?.length);
+      if ((!stripSound || op.kind !== "video") && !(hasExtras && op.kind === "video" && op.parameters.audioMode === "none")) {
+        const settledExtras = hasExtras ? await settleExtras() : [];
+        return commitOutput(prepared, durationMs, settledExtras);
+      }
 
-      // 会员网页可能始终返回带声音的文件。原始回执与用量不变，交付文件按冻结要求单独验收、登记。
+      // 会员网页可能始终返回带声音的文件。原始回执与用量不变，主输出与同批额外候选均按冻结要求单独验收、登记。
       return this.blobs.withStagingDirectory(async directory => {
-        const target = path.join(directory, mimeType === "video/webm" ? "silent.webm" : "silent.mp4");
-        let silent;
-        try {
-          silent = await copySilentVideo(prepared.file, target);
-        } catch (error) {
-          if (error instanceof InvalidVideoFile) return failNonCompliant(error.message);
-          return this.observations.unstableUnknown(query.attemptId, query.providerTaskId,
-            "本地无声封装暂未完成，将用已下载文件继续处理，不重复生成。");
+        let primaryFile = prepared;
+        let primaryDuration = durationMs;
+        if (stripSound && op.kind === "video") {
+          const target = path.join(directory, mimeType === "video/webm" ? "silent.webm" : "silent.mp4");
+          let silent;
+          try {
+            silent = await copySilentVideo(prepared.file, target);
+          } catch (error) {
+            if (error instanceof InvalidVideoFile) return failNonCompliant(error.message);
+            return this.observations.unstableUnknown(query.attemptId, query.providerTaskId,
+              "本地无声封装暂未完成，将用已下载文件继续处理，不重复生成。");
+          }
+          const audioIssue = audioModeMismatch(silent, "none");
+          if (audioIssue) return failNonCompliant(audioIssue);
+          const durationIssue = validateFlowVideoOutputDuration(silent, op, sourceVideoDurationMs);
+          if (durationIssue) return failNonCompliant(durationIssue);
+          if (silent.mimeType !== mimeType || silent.width !== usageMediaFacts.width || silent.height !== usageMediaFacts.height
+              || (silent.displayWidth ?? silent.width) !== silent.width || (silent.displayHeight ?? silent.height) !== silent.height)
+            return failNonCompliant("无声封装后的画面规格与原片不符。");
+          primaryFile = await this.blobs.prepareFile(target);
+          primaryDuration = silent.durationMs;
         }
-        const audioIssue = audioModeMismatch(silent, "none");
-        if (audioIssue) return failNonCompliant(audioIssue);
-        const durationIssue = validateFlowVideoOutputDuration(silent, op, sourceVideoDurationMs);
-        if (durationIssue) return failNonCompliant(durationIssue);
-        if (silent.mimeType !== mimeType || silent.width !== usageMediaFacts.width || silent.height !== usageMediaFacts.height
-            || (silent.displayWidth ?? silent.width) !== silent.width || (silent.displayHeight ?? silent.height) !== silent.height)
-          return failNonCompliant("无声封装后的画面规格与原片不符。");
-        return commitOutput(await this.blobs.prepareFile(target), silent.durationMs);
+        const settledExtras = hasExtras ? await settleExtras(directory) : [];
+        return commitOutput(primaryFile, primaryDuration, settledExtras);
       });
     });
   }

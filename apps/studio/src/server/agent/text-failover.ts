@@ -4,6 +4,7 @@ import type {
 } from "../../shared/agent/generated/contracts.js";
 import { providerAdapters, textBaseUrl } from "../../shared/agent/provider-capabilities.js";
 import { stmt, type AgentDatabase } from "./db.js";
+import { resolveRequestMediaOutboundPolicy } from "./media-outbound-gateway.js";
 import { findNativeTextModel, resolveThinkingLevel, thinkingCapabilityOf } from "./text-model.js";
 import { canonicalJson } from "./util.js";
 
@@ -829,7 +830,24 @@ export function assessDbConversationOutboundRisk(
     MessageInput,
     "uploads" | "librarySelections" | "skillId" | "reviewContext" | "reviewConfirmation" | "proposalRef" | "target"
   >,
+  requestId?: string | null,
 ): string | null {
+  // 最高优先级隐私红线：会话或当前请求处于 local_only 时，严禁任何跨供应商故障切换或冷却规避切商。
+  const convRow = stmt(db, "SELECT 1 FROM conversations WHERE id = ? AND owner_id = ?")
+    .get(conversationId, ownerId);
+  if (convRow) {
+    if (resolveRequestMediaOutboundPolicy(db, { ownerId, conversationId }) === "local_only") {
+      return "media_outbound_local_only";
+    }
+    if (requestId) {
+      const reqRow = stmt(db, "SELECT 1 FROM requests WHERE id = ? AND owner_id = ? AND conversation_id = ?")
+        .get(requestId, ownerId, conversationId);
+      if (reqRow && resolveRequestMediaOutboundPolicy(db, { ownerId, conversationId, requestId }) === "local_only") {
+        return "media_outbound_local_only";
+      }
+    }
+  }
+
   if (currentInput) {
     if (currentInput.uploads && currentInput.uploads.length > 0) return "current_uploads";
     if (currentInput.librarySelections && currentInput.librarySelections.length > 0) return "current_library_selections";

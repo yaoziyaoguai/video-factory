@@ -34,7 +34,7 @@ interface LocalFixture {
   blobs: ProductionBlobs;
   conversationId: string;
   workId: string;
-  makeContext: (userText: string) => RequestContext;
+  makeContext: (userText: string, policy?: "allow_bound_model" | "local_only") => RequestContext;
   seedVideo: (
     file: string,
     durationMs: number,
@@ -60,7 +60,7 @@ async function setupFixture(t: TestContext, prefix: string): Promise<LocalFixtur
   const seeded = seedConfirmedWork(db, now, { ownerId, conversationId });
   let msgCounter = 0;
 
-  const makeContext = (userText: string): RequestContext => {
+  const makeContext = (userText: string, policy: "allow_bound_model" | "local_only" = "allow_bound_model"): RequestContext => {
     msgCounter += 1;
     db.prepare("UPDATE requests SET state = 'completed' WHERE conversation_id = ? AND state = 'running'").run(conversationId);
     const msgId = `msg-${msgCounter}-${newAgentId("m")}`;
@@ -71,9 +71,9 @@ async function setupFixture(t: TestContext, prefix: string): Promise<LocalFixtur
        VALUES(?,?,?,?, 'user','chat','running', ?, ?, ?, ?, ?)`,
     ).run(msgId, conversationId, ownerId, reqId, userText, emptyRefs, nextSeq(db, "messages", conversationId), now, now);
     db.prepare(
-      `INSERT INTO requests(id,conversation_id,owner_id,command_id,message_id,text,mode,state,queue_seq,execution_epoch,created_at,updated_at)
-       VALUES(?,?,?,?,?,?,'new','running',?,1,?,?)`,
-    ).run(reqId, conversationId, ownerId, `cmd-${msgCounter}`, msgId, userText, nextQueueSeq(db, conversationId), now, now);
+      `INSERT INTO requests(id,conversation_id,owner_id,command_id,message_id,text,media_outbound_policy,mode,state,queue_seq,execution_epoch,created_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,'new','running',?,1,?,?)`,
+    ).run(reqId, conversationId, ownerId, `cmd-${msgCounter}`, msgId, userText, policy, nextQueueSeq(db, conversationId), now, now);
     return {
       actorId: ownerId,
       conversationId,
@@ -197,7 +197,7 @@ test("1. 24fps 非四分之一秒切点精确定位、短窗口性能、零闪�
   const shortRes = await runLocalMediaReview(
     fx.db,
     fx.blobs,
-    fx.makeContext(userText),
+    fx.makeContext(userText, "local_only"),
     { artifactId: film.artifactId, revisionId: film.revisionId, rangeMs: { startMs: 33_000, endMs: 37_000 }, includeAsr: true },
     { transcribe: stubAsr },
   );
@@ -590,7 +590,8 @@ test("3. candidateReview 内部协议与隐私/授权硬边界：仅跳过主片
   assert.ok(!JSON.stringify(mainReview.result).includes("区间前词"));
   assert.ok(!JSON.stringify(mainReview.result).includes("区间后切点前词"));
 
-  // 3B) 候选短片（6s）：未传内部 options.candidateReview（即便恶意塞进 input.candidateReview=true）仍被主片 33–37s 范围拒绝且零 ASR！
+  // 3B) 未经 UI 选择器勾选的跨会话 library_import 候选短片：即便恶意塞进 input.candidateReview=true 也严禁启动 ASR 或暴露对白！
+  fx.db.prepare("UPDATE artifact_revisions SET origin_kind = 'library_import' WHERE id = ?").run(candArt.revisionId);
   const callsBeforeBlockedCand = asrCalls;
   const smuggledInput = {
     artifactId: candArt.artifactId,
@@ -605,12 +606,12 @@ test("3. candidateReview 内部协议与隐私/授权硬边界：仅跳过主片
     smuggledInput,
     { transcribe: stubTranscribe },
   );
-  assert.equal(blockedCand.result.speech.status, "not_authorized", "input 夹带 candidateReview 不得生效");
+  assert.equal(blockedCand.result.speech.status, "not_authorized", "未勾选 library_import 即使夹带 input.candidateReview 也绝不得启动 ASR");
   assert.equal(blockedCand.result.speech.segments, undefined);
   assert.equal(asrCalls, callsBeforeBlockedCand);
 
-  // 3C) 由服务端内部 options.candidateReview=true 传入：仅跳过主片 33–37s 错位范围，成功核对候选短片自身对白；
-  // 且当对候选再指定 rangeMs 时仍按候选自身 rangeMs 裁剪。
+  // 3C) 同作品自身产出（非 library_import）在默认 allow_bound_model 下直接支持对白核对，且 rangeMs 精准裁剪。
+  fx.db.prepare("UPDATE artifact_revisions SET origin_kind = 'delivered' WHERE id = ?").run(candArt.revisionId);
   const allowedCand = await runLocalMediaReview(
     fx.db,
     fx.blobs,
@@ -632,51 +633,20 @@ test("3. candidateReview 内部协议与隐私/授权硬边界：仅跳过主片
   assert.deepEqual(scopedCand.result.speech.wordAnchors?.map(w => w.text), ["候选开场"]);
   assert.ok(!JSON.stringify(scopedCand.result).includes("候选尾段"));
 
-  // 3D) candidateReview=true 绝不绕过未授权转写、全局禁外发、硬禁检查与版本号校验。
+  // 3D) local_only 策略下即使传入 options.candidateReview=true 也绝不启动 ASR 或泄漏标题。
   const callsBeforeDenied = asrCalls;
-  const preserveOnlyCand = await runLocalMediaReview(
-    fx.db,
-    fx.blobs,
-    fx.makeContext("33到37秒角色不同，请换掉这一镜，对照前后镜头和原片备选，保留原音、字幕，其他不动"),
-    { artifactId: candArt.artifactId, revisionId: candArt.revisionId, includeAsr: true },
-    { transcribe: stubTranscribe, candidateReview: true },
-  );
-  assert.equal(preserveOnlyCand.result.speech.status, "not_authorized");
-  assert.equal(preserveOnlyCand.result.speech.segments, undefined);
-  assert.equal(preserveOnlyCand.result.verificationBoundary.transcriptExposed, false);
-
   const noOutboundCand = await runLocalMediaReview(
     fx.db,
     fx.blobs,
-    fx.makeContext("不要外发，请核对 33 到 37 秒的对白并对照原片备选"),
+    fx.makeContext("请核对 33 到 37 秒的对白并对照原片备选", "local_only"),
     { artifactId: candArt.artifactId, revisionId: candArt.revisionId, includeAsr: true },
     { transcribe: stubTranscribe, candidateReview: true },
   );
   assert.equal(noOutboundCand.result.speech.status, "not_authorized");
+  assert.equal(noOutboundCand.result.speech.segments, undefined);
+  assert.equal(noOutboundCand.result.verificationBoundary.transcriptExposed, false);
   assert.ok(noOutboundCand.result.candidateAnchors.filter(a => a.kind === "existing_candidate").every(a => a.title === undefined));
-  assert.equal(asrCalls, callsBeforeDenied, "未授权或禁外发场景下即使 candidateReview=true 也绝不启动 ASR");
-
-  await assert.rejects(
-    runLocalMediaReview(
-      fx.db,
-      fx.blobs,
-      fx.makeContext("禁止检查这个视频"),
-      { artifactId: candArt.artifactId, revisionId: candArt.revisionId },
-      { transcribe: stubTranscribe, candidateReview: true },
-    ),
-    (err: unknown) => err instanceof AgentToolError && err.code === "AUTHORIZATION_REQUIRED",
-  );
-
-  await assert.rejects(
-    runLocalMediaReview(
-      fx.db,
-      fx.blobs,
-      fx.makeContext("请核对 v2 的 33 到 37 秒对白并对照原片备选"),
-      { artifactId: candArt.artifactId, revisionId: candArt.revisionId },
-      { transcribe: stubTranscribe, candidateReview: true },
-    ),
-    (err: unknown) => err instanceof AgentToolError && err.code === "INVALID_INPUT",
-  );
+  assert.equal(asrCalls, callsBeforeDenied, "local_only 策略下即使 candidateReview=true 也绝不启动 ASR");
 
   // 非法 rangeMs 依然严格报错（不静默兜底）
   await assert.rejects(

@@ -1567,13 +1567,14 @@ export const agentApi = {
       : coalesceSettingsRead("library-first", () => requestJson<LibraryVideoPage>("GET", "/api/agent/v1/library/videos"), options),
 
   listLibraryAssets: (
-    params: { q?: string; kind?: LibraryAssetMediaKind; source?: LibraryAssetSourceCategory; cursor?: string; limit?: number } = {},
+    params: { q?: string; kind?: LibraryAssetMediaKind; source?: LibraryAssetSourceCategory; includeLocalDrafts?: boolean; cursor?: string; limit?: number } = {},
     signal?: AbortSignal,
   ) => {
     const query = new URLSearchParams();
     if (params.q?.trim()) query.set("q", params.q.trim());
     if (params.kind) query.set("kind", params.kind);
     if (params.source) query.set("source", params.source);
+    if (params.includeLocalDrafts) query.set("includeLocalDrafts", "true");
     if (params.cursor) query.set("cursor", params.cursor);
     if (params.limit !== undefined) query.set("limit", String(params.limit));
     const suffix = query.toString() ? `?${query.toString()}` : "";

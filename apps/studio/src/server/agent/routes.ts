@@ -10,6 +10,7 @@ import { newAgentId } from "./util.js";
 import { createReadStream, statSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { extractVideoFrames, InvalidVideoFile } from "./media-probe.js";
+import { resolveOwnerBlobDownloadDisposition } from "./library-assets.js";
 import { DRAFT_SEND_HEADER, DRAFT_SEND_VERSION } from "../../shared/agent/draft-send-protocol.js";
 
 // /api/agent/v1 的路由与传输层：自鉴权（不依赖旧 app.ts 的 {error} 钩子）、
@@ -261,7 +262,7 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
 
   app.get("/library/assets", async request => {
     const page = pageQuery(request);
-    const raw = request.query as { q?: string; kind?: string; source?: string };
+    const raw = request.query as { q?: string; kind?: string; source?: string; includeLocalDrafts?: string };
     const q = typeof raw.q === "string" && raw.q.trim() ? raw.q.trim() : undefined;
     if (q && q.length > 120) throw new AgentError("INVALID_INPUT", "检索关键词不能超过 120 个字符。");
     const kind = raw.kind === undefined || raw.kind === "" ? undefined : raw.kind;
@@ -272,10 +273,17 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     if (source !== undefined && source !== "flow" && source !== "colab" && source !== "generated" && source !== "upload" && source !== "stock") {
       throw new AgentError("INVALID_INPUT", "素材来源筛选只支持 flow、colab、generated、upload 或 stock。");
     }
+    let includeLocalDrafts: boolean | undefined;
+    if (raw.includeLocalDrafts !== undefined && raw.includeLocalDrafts !== "") {
+      if (raw.includeLocalDrafts === "true" || raw.includeLocalDrafts === "1") includeLocalDrafts = true;
+      else if (raw.includeLocalDrafts === "false" || raw.includeLocalDrafts === "0") includeLocalDrafts = false;
+      else throw new AgentError("INVALID_INPUT", "includeLocalDrafts 参数只支持 true、false、1 或 0。");
+    }
     return service.listLibraryAssets(requireOwner(request), {
       q,
       kind,
       source,
+      includeLocalDrafts,
       cursor: page.cursor,
       limit: page.limit,
     });
@@ -589,10 +597,15 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   });
 
   app.get("/blobs/:blobId/content", async (request, reply) => {
+    const ownerId = requireOwner(request);
     const params = request.params as { blobId: string };
-    const blob = service.readBlob(requireOwner(request), params.blobId);
-    const download = (request.query as { download?: string }).download;
+    const blob = service.readBlob(ownerId, params.blobId);
+    const query = request.query as { download?: string; filename?: string };
+    const download = query.download;
     if (download !== undefined && download !== "1") throw new AgentError("INVALID_INPUT", "下载参数只接受 1。");
+    if (query.filename !== undefined && (typeof query.filename !== "string" || query.filename.length > 160)) {
+      throw new AgentError("INVALID_INPUT", "下载文件名参数无效。");
+    }
     let actualSize: number;
     try {
       actualSize = statSync(blob.path).size;
@@ -606,9 +619,16 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     const extension = inlineMedia.get(mime);
     const script = /(?:java|ecma)script$/.test(mime) || mime === "text/html" || mime === "image/svg+xml";
     reply.type(script ? "text/plain; charset=utf-8" : mime);
-    // 源文件的原名由工程清单提供。省略生成的附件名，让浏览器使用该清单的下载文件名。
-    reply.header("content-disposition", extension && download === undefined
-      ? `inline; filename="${blob.id}.${extension}"` : "attachment");
+    // 非媒体源码文件保持 "attachment"；受控媒体预览返回 inline；显式 ?download=1 自动附带脱敏可读中文/候选文件名（RFC 5987）。
+    const contentDisposition = extension && download === undefined
+      ? `inline; filename="${blob.id}.${extension}"`
+      : download === "1"
+        ? resolveOwnerBlobDownloadDisposition(service.database(), ownerId, blob, {
+            requestedFilename: query.filename,
+            extension,
+          })
+        : "attachment";
+    reply.header("content-disposition", contentDisposition);
     const etag = `"${blob.digest}"`;
     reply.header("accept-ranges", "bytes").header("etag", etag);
     if (extension) reply.header("cache-control", "private, max-age=60, must-revalidate");

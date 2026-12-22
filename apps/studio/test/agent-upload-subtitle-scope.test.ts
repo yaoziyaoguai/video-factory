@@ -904,7 +904,7 @@ test("服务层权威目标/消息检查：补齐无revisionId/旧run/损坏/冲
   } as unknown as RequestContext;
   const contBaseline = resolveWorkScriptBaseline(fx.db, fx.scope, fx.workB, undefined, { context: contCtx });
   assert.equal(contBaseline.sourceKind, "turn_script", "续剪仍按原授权读取源消息新稿");
-  assert.equal(contBaseline.currentText, SCRIPT_B.normalize("NFKC"));
+  assert.equal(contBaseline.currentText, SCRIPT_B);
   const contWrongWork = resolveWorkScriptBaseline(fx.db, fx.scope, fx.workA, undefined, { context: contCtx });
   assert.notEqual(contWrongWork.sourceKind, "turn_script", "续剪不得把乙的新稿串入甲");
   assert.ok(!contWrongWork.currentText?.includes("青岚智造"), "续剪不得跨作品串稿");

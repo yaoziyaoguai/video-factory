@@ -3,11 +3,11 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { MediaContent, SpeechBoundary, SubtitleTrack } from "../../../shared/agent/generated/contracts.js";
+import type { MediaContent, MediaOutboundPolicy, SpeechBoundary, SubtitleTrack } from "../../../shared/agent/generated/contracts.js";
 import type { RequestContext } from "../../../shared/agent/ports.js";
-import { getMessageRow } from "../conversation-store.js";
+import { getMessageRow, getRequestRow } from "../conversation-store.js";
 import { getWorkRow, parseCreationState, requireWork } from "../creative-work.js";
-import type { AgentDatabase } from "../db.js";
+import { stmt, type AgentDatabase } from "../db.js";
 import { AgentError, AgentToolError } from "../errors.js";
 import {
   createAbortError,
@@ -16,6 +16,10 @@ import {
   LOCAL_AV_MEDIA_FORMATS,
   runInMediaLane,
 } from "../local-media-scheduler.js";
+import {
+  checkMediaOutboundAccess,
+  resolveRequestMediaOutboundPolicy,
+} from "../media-outbound-gateway.js";
 import {
   InvalidAudioOutput,
   InvalidVideoFile,
@@ -40,16 +44,96 @@ import {
   type ReusableBoundaryScan,
   type ShotBoundaryAnalysis,
 } from "./cut-boundaries.js";
-import {
-  assessMediaReadIntent,
-  extractExplicitVersionNumbers,
-  isTranscriptInspectionAuthorized,
-  loadConversationVersionEvidenceIfNeeded,
-  type TimeRangeMs,
-} from "./review-intent.js";
 import { readRunContinuityDetail } from "./run-continuity.js";
+import type { TimeRangeMs } from "./shot-evidence-scope.js";
+import {
+  resolveTurnEffectiveInstructionFacts,
+  type ResolveTurnEffectiveInstructionFactsOptions,
+  type TurnEffectiveInstructionFactsResult,
+} from "./turn-work-scope.js";
+import {
+  inspectMessageWorkBindings,
+  inspectStoredWorkBindingJson,
+  inspectTargetObjectWorkBinding,
+  mergeWorkBindingChecks,
+} from "./work-binding.js";
 
 export type { CutBoundaryConfidence, CutBoundaryDetail, RefinedPatchWindow, ShotBoundaryAnalysis };
+
+export interface TurnMediaOutboundGate {
+  ok: boolean;
+  policy: MediaOutboundPolicy;
+  localOnly: boolean;
+  scopeCorrupt: boolean;
+  factsCorrupt: boolean;
+  stopOrCancel: boolean;
+  /** 仅在范围/事实损坏或续剪源无效时为 true（fail-closed 直接阻断）。 */
+  corruptBlocked: boolean;
+  /** 视觉（关键帧/参考图/图片/备选锚点）受 local_only 策略或坏行/续剪停手阻断。 */
+  visualOutboundRestricted: boolean;
+  /** 转写/字幕/对白（ASR 与既有词界）受 local_only 策略或坏行/续剪停手阻断。 */
+  transcriptOutboundRestricted: boolean;
+  turnFacts: TurnEffectiveInstructionFactsResult;
+}
+
+/** 仅当 requests 行存在时返回其 requestId 供网关核对请求级策略与会话归属；合成单测无请求行时回退会话级策略。 */
+function resolveGatewayRequestId(
+  db: AgentDatabase,
+  ownerId: string,
+  requestId: string | null | undefined,
+): string | undefined {
+  if (!requestId) return undefined;
+  const row = stmt(db, "SELECT 1 FROM requests WHERE id = ? AND owner_id = ? LIMIT 1").get(requestId, ownerId);
+  return row ? requestId : undefined;
+}
+
+/**
+ * 供 read_artifact / review_media / inspect_shot_candidates（含普通回合、续剪与 Delivery QC）共用的统一媒体外发门禁：
+ * 确定性接入 media-outbound-gateway（resolveRequestMediaOutboundPolicy）并结合作品范围/请求停止态检查，彻底废除自然语言句法猜测正则。
+ */
+export function resolveTurnMediaOutboundGate(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  options: ResolveTurnEffectiveInstructionFactsOptions,
+  _fallbackText?: string,
+): TurnMediaOutboundGate {
+  const turnFacts = resolveTurnEffectiveInstructionFacts(db, scope, options);
+  const isContinuation = Boolean(options.activeContinuation);
+  const candidateRequestId = options.activeContinuation
+    ? resolveGatewayRequestId(db, scope.ownerId, options.activeContinuation.source_request_id)
+    : (options.allowMissingInitialRow
+      ? resolveGatewayRequestId(db, scope.ownerId, options.requestId)
+      : (options.requestId ?? undefined));
+  const policy = resolveRequestMediaOutboundPolicy(db, {
+    ownerId: scope.ownerId,
+    conversationId: scope.conversationId,
+    ...(candidateRequestId ? { requestId: candidateRequestId } : {}),
+  });
+  const localOnly = policy === "local_only";
+  const activeReqRow = candidateRequestId ? getRequestRow(db, scope.ownerId, candidateRequestId) : undefined;
+  const requestStopped = Boolean(activeReqRow && activeReqRow.stop_requested !== 0);
+  const scopeCorrupt = turnFacts.scopeCorrupt;
+  const factsCorrupt = turnFacts.facts.factsCorrupt;
+  const stopOrCancel =
+    requestStopped
+    || turnFacts.facts.explicitStopOrCancel
+    || turnFacts.facts.newerTightenReason === "stop_or_cancel";
+  const continuationInvalid = isContinuation && !turnFacts.ok;
+  const continuationStopped = isContinuation && stopOrCancel;
+  const corruptBlocked = scopeCorrupt || factsCorrupt || continuationInvalid;
+  return {
+    ok: turnFacts.ok,
+    policy,
+    localOnly,
+    scopeCorrupt,
+    factsCorrupt,
+    stopOrCancel,
+    corruptBlocked,
+    visualOutboundRestricted: corruptBlocked || continuationStopped || localOnly,
+    transcriptOutboundRestricted: corruptBlocked || continuationStopped || localOnly,
+    turnFacts,
+  };
+}
 
 const runExec = promisify(execFile);
 export const ALLOWED_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
@@ -59,8 +143,6 @@ const AUDIO_BUCKET_MS = 250;
 const AUDIO_BUCKET_SAMPLES = 2000; // 8 kHz × 250 ms
 const AUDIO_BUCKET_BYTES = AUDIO_BUCKET_SAMPLES * 2;
 const REVIEW_FFMPEG_TIMEOUT_MS = 120_000;
-export const HARD_FORBID_LOCAL_CHECK_RE =
-  /(?:禁止(?:读|看|检查|审片|诊断)|(?:不要|别|请勿|勿)(?:动|检查|审片|诊断)[^。！？!?\n，,；;]{0,8}(?:这个|这条|该)?(?:视频|素材|成片|原片))/u;
 
 export interface ReviewMediaInput {
   artifactId: string;
@@ -558,7 +640,6 @@ const MAX_SPEECH_SEGMENTS = 24;
 const MAX_SEGMENT_TEXT_CHARS = 48;
 const MAX_WORD_ANCHORS = 48;
 const MAX_WORD_ANCHOR_CHARS = 16;
-const WHOLE_MEDIA_SPEECH_RE = /(?:全片|整片|整条|整段|全程|完整|全部|各段|所有镜头|所有片段|各候选)/u;
 
 type ReferenceSourceKind = "explicit" | "work_script" | "dub_self";
 
@@ -1231,17 +1312,20 @@ export async function runLocalMediaReview(
     transcribe?: typeof transcribeSource;
     /** 仅限服务端内部（pi-tools）受控传入，禁止暴露为工具或模型参数；true 仅跳过非该候选的主片时码范围限制，不绕过本轮真实授权与工具限额。 */
     candidateReview?: boolean | undefined;
+    /** 仅限服务端内部传入（如 Delivery QC 续剪回合），禁止暴露为工具或模型参数。 */
+    activeContinuation?: ResolveTurnEffectiveInstructionFactsOptions["activeContinuation"];
+    /** 仅限服务端内部复用同轮已解析的唯一媒体外发门禁，避免重复查库。 */
+    turnMediaGate?: TurnMediaOutboundGate;
   } = {},
 ): Promise<{ result: ReviewMediaResult; privateEditMedia: boolean }> {
   const scope = { ownerId: context.actorId, conversationId: context.conversationId };
-  const message = getMessageRow(db, scope.ownerId, context.actionSourceMessageId);
+  const sourceMessageId = options.activeContinuation
+    ? options.activeContinuation.source_message_id
+    : context.actionSourceMessageId;
+  const message = getMessageRow(db, scope.ownerId, sourceMessageId);
   const userText = message && message.conversation_id === scope.conversationId && message.role === "user"
     ? message.text
     : "";
-
-  if (HARD_FORBID_LOCAL_CHECK_RE.test(userText)) {
-    throw new AgentToolError("AUTHORIZATION_REQUIRED", "本轮用户明确禁止检查或读取该媒体，已中止本机审片诊断。");
-  }
 
   const { artifact, row: sourceRow, content } = scopedRevision(db, scope, {
     artifactId: input.artifactId,
@@ -1252,25 +1336,60 @@ export async function runLocalMediaReview(
   }
 
   const effectiveWorkId = input.workId ?? artifact.work_id;
-  const versionEvidence = loadConversationVersionEvidenceIfNeeded(
-    db,
-    { ownerId: scope.ownerId, conversationId: scope.conversationId, workId: effectiveWorkId },
-    userText,
-  );
-  const mentionedVersions = extractExplicitVersionNumbers(userText, versionEvidence);
-  if (mentionedVersions.length > 0 && !mentionedVersions.includes(sourceRow.revision_number)) {
-    throw new AgentToolError(
-      "INVALID_INPUT",
-      `本轮用户明确指向版本 v${mentionedVersions.join("/v")}，当前审片目标为 v${sourceRow.revision_number}，请先核对准确版本。`,
-    );
-  }
-
   if (input.workId) {
     requireWork(db, scope.ownerId, scope.conversationId, input.workId);
     if (artifact.work_id && artifact.work_id !== input.workId) {
-      throw new AgentError("INVALID_INPUT", "审片目标属于其他作品，不能跨作品诊断。");
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "审片目标属于其他作品，不能跨作品诊断。");
     }
   }
+
+  const gatewayRequestId = options.activeContinuation
+    ? resolveGatewayRequestId(db, scope.ownerId, options.activeContinuation.source_request_id)
+    : resolveGatewayRequestId(db, scope.ownerId, context.requestId);
+  const activeReqRow = gatewayRequestId ? getRequestRow(db, scope.ownerId, gatewayRequestId) : undefined;
+  const boundCheck = mergeWorkBindingChecks([
+    inspectStoredWorkBindingJson(db, scope, activeReqRow?.target_json),
+    inspectTargetObjectWorkBinding(db, scope, context.target),
+    ...inspectMessageWorkBindings(db, scope, message),
+  ]);
+  if (boundCheck.status === "corrupt_or_conflict") {
+    throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前回合的目标或作品范围记录损坏或存在跨作品冲突，已中止本机审片诊断。");
+  }
+  if (boundCheck.status === "bound" && effectiveWorkId && effectiveWorkId !== boundCheck.workId) {
+    throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前回合已绑定其他作品，不能跨作品诊断。");
+  }
+
+  const turnGate = options.turnMediaGate ?? resolveTurnMediaOutboundGate(
+    db,
+    scope,
+    {
+      ...(options.activeContinuation
+        ? { activeContinuation: options.activeContinuation }
+        : {
+            requestId: context.requestId,
+            ...(context.actionSourceMessageId ? { actionSourceMessageId: context.actionSourceMessageId } : {}),
+            allowMissingInitialRow: true,
+          }),
+      ...(effectiveWorkId ? { targetScope: { workId: effectiveWorkId } } : {}),
+    },
+    userText,
+  );
+  if (turnGate.scopeCorrupt) {
+    throw new AgentToolError("TARGET_SCOPE_MISMATCH", "当前回合的目标或作品范围记录损坏或存在跨作品冲突，已中止本机审片诊断。");
+  }
+  if (turnGate.corruptBlocked) {
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", "本轮用户指令授权事实损坏或不可验证，已中止本机审片诊断，不启动识音或暴露备选信息。");
+  }
+
+  const outboundAccess = checkMediaOutboundAccess(db, {
+    ownerId: scope.ownerId,
+    conversationId: scope.conversationId,
+    ...(gatewayRequestId ? { requestId: gatewayRequestId } : {}),
+    ...(sourceMessageId ? { actionSourceMessageId: sourceMessageId } : {}),
+    artifactId: artifact.id,
+    revisionId: sourceRow.id,
+    boundWorkId: boundCheck.status === "bound" ? boundCheck.workId : effectiveWorkId,
+  });
 
   const blob = blobs.get(scope.ownerId, content.blobId);
   if (blob.conversation_id !== scope.conversationId) {
@@ -1471,10 +1590,11 @@ export async function runLocalMediaReview(
     }
   }
 
-  // —— 受控按需识音与文稿比对：严格校验授权，未授权绝不运行 ASR 也不暴露任何转写/字幕/对白 ——
-  const readGate = assessMediaReadIntent(userText, "video");
-  const subtitleGate = assessMediaReadIntent(userText, "subtitles");
-  const transcriptAuth = isTranscriptInspectionAuthorized(userText);
+  // —— 受控按需识音与文稿比对：统一接入 media-outbound-gateway（local_only / 未经 UI 勾选的 library_import 零外发；allow_bound_model 全轨畅通） ——
+  const turnTranscriptBlocked =
+    turnGate.transcriptOutboundRestricted
+    || outboundAccess.localOnly
+    || !outboundAccess.transcriptAllowed;
   let speechStatus: ReviewMediaResult["speech"]["status"] = "skipped";
   let speechSourceKind: ReviewMediaResult["speech"]["sourceKind"] = "none";
   let speechNote = "本轮未请求口播识音（includeAsr 未开启）。";
@@ -1488,20 +1608,12 @@ export async function runLocalMediaReview(
   let transcriptExposed = false;
 
   if (input.includeAsr) {
-    // 先校验本轮授权区间交集；请求范围完全落在用户授权区间之外时直接拒识且不启动 ASR。
-    // candidateReview=true 仅由服务端内部传入，仅跳过主片时码范围对候选素材的错位限制，绝不绕过本轮真实转写授权、禁外发或限额。
-    const hasScopedSpeechLimit = options.candidateReview !== true
-      && subtitleGate.allowedRangesMs.length > 0
-      && !WHOLE_MEDIA_SPEECH_RE.test(userText);
-    const speechRanges = hasScopedSpeechLimit
-      ? intersectRanges(scopeRangeMs, subtitleGate.allowedRangesMs)
-      : [scopeRangeMs];
-    if (!transcriptAuth.allowed) {
+    const speechRanges: TimeRangeMs[] = [scopeRangeMs];
+    if (turnTranscriptBlocked) {
       speechStatus = "not_authorized";
-      speechNote = transcriptAuth.reason;
-    } else if (hasScopedSpeechLimit && speechRanges.length === 0) {
-      speechStatus = "not_authorized";
-      speechNote = "请求诊断的时间区间超出本轮用户授权查看对白的范围，不执行语音识别或暴露区间外转写。";
+      speechNote = outboundAccess.reason === "cross_session_library_import_unconfirmed"
+        ? "该素材为跨会话引入的 library_import 且未经当轮 UI 选择器勾选，禁止启动识音或外发对白转写。"
+        : "当前请求处于 local_only 本地模式或受门禁限制，不执行语音识别且不暴露词界或转写文本。";
     } else if (!hasAudio) {
       speechStatus = "no_audio";
       speechNote = "该媒体不含音轨，无法执行语音识别。";
@@ -1590,7 +1702,9 @@ export async function runLocalMediaReview(
     }
   }
 
-  candidateAnchors.push(...listExistingCandidateAnchors(db, scope, effectiveWorkId, sourceRow.id, readGate.globalOutboundRestricted));
+  if (!turnGate.visualOutboundRestricted && !outboundAccess.localOnly && outboundAccess.visualAllowed) {
+    candidateAnchors.push(...listExistingCandidateAnchors(db, scope, effectiveWorkId, sourceRow.id, false));
+  }
 
   issues.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
   const suspectRangesMs = extractSuspectRangesFromIssues(issues);

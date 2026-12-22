@@ -29,7 +29,6 @@ import {
   aggregateExplicitCutConstraints,
   hasUserExplicitCutPoints,
   isSegmentLockedByExplicitConstraints,
-  sanitizeInstructionForCutConstraints,
   userForbidsAutoWindowAdjust,
   validateExplicitCutConstraintsForRenderOp,
   validateExplicitCutConstraintsForSegments,
@@ -44,8 +43,26 @@ import {
   type CutBoundaryDetail,
   type DecodedScanFrame,
 } from "./director/cut-boundaries.js";
+import {
+  decisionMatchesBaselineScope,
+  decisionMatchesMediaTarget,
+  hasVerifiablePersistedVisualEvidence,
+  isFrameTimeWithinReceiptAuth,
+  isReceiptEligibleForShotSelection,
+  isTimeInDeclaredDecisionWindow,
+  normalizeDecisionWindow,
+  normalizeShotTimeRanges,
+  normalizeShotUsage,
+  resolveActiveDecisionByScope,
+  resolveEffectiveVisualAuthMode,
+  sourceWindowsOverlap,
+  type DirectorShotTimeRangeMs,
+  type DirectorShotUsagePurpose,
+} from "./director/shot-evidence-scope.js";
+import { resolveWorkSelectionBaseline } from "./director/shot-selection.js";
 import { readWorkDirectorMemoryRow } from "./director/work-memory.js";
 import { AgentError, AgentToolError } from "./errors.js";
+import type { AggregatedSubtitleDecision } from "./instruction-facts.js";
 import { renderSlotRole, validateOperationDag } from "./render-inputs.js";
 import type { VerifiedRenderMediaIndex } from "./render-precheck.js";
 import {
@@ -75,7 +92,6 @@ import {
   type MusicArrangementPlan,
 } from "./music-structure.js";
 import { validateMusicTiming } from "./music-timeline.js";
-import { digestOf } from "./util.js";
 
 /**
  * 本地混剪（mixed_concat）口型/声画节奏对齐、同源硬跳剪修复、短尾镜防护与字幕绑定规划模块。
@@ -84,7 +100,7 @@ import { digestOf } from "./util.js";
  * 2) 仅基于源音与配音词界/包络计算有证据的入点、timeAnchors 与淡入淡出，明确披露 lipSyncCertified=false（不声称音素同步）；
  * 3) 自动精修（render_project）仅限明确委托精剪/旁白口播成片改片或 activeContinuation，不干扰普通拼接、有声原音、片尾 logo/图卡/叠加尾镜与用户显式切点；
  * 4) 同源硬跳剪遮剪仅采用 Pi 显式选定的授权 cutawayInputs，绝不把任意无声输入槽盲目当成语义相关 B-roll；
- * 5) 严禁改动已认可或用户手改的字幕轨、严禁裁切或加速配音、严禁凭空造片；plan_mixed_cut 输出送 render_project 时严格幂等不重复修剪。
+ * 5) 严禁改动已认可或用户手改的字幕轨、严禁裁切或加速配音、严禁凭空造片；plan_mixed_cut 输出送 render_project 时严格无状态幂等。
  */
 
 const SAMPLE_RATE = 8000;
@@ -350,120 +366,41 @@ export interface PlanMixedCutResult {
 export { hasUserExplicitCutPoints, userForbidsAutoWindowAdjust };
 
 /**
- * 识别当前回合是否属于明确委托精剪/口播对口型/旁白成片改片（而非普通机械拼接）。
- * 普通拼接（如“把这两段拼起来”“直接合并”）或仅检查/禁改请求返回 false，确保不干扰无关路径、零额外音频解码开销。
+ * 纯结构化自动精剪启用判断（零自然语言关键词猜测）：
+ * 只要结构化 cutConstraints 未禁止自动调窗（forbidsAutoWindow=false），即交由后续物理信号与参数门控决定。
  */
-export function wantsNarratedAutoPolish(text: string | undefined): boolean {
-  const sanitized = sanitizeInstructionForCutConstraints(text);
-  if (!sanitized) return false;
-  if (userForbidsAutoWindowAdjust(text)) {
-    return false;
-  }
-  return /(?:对口型|口型(?:对齐|同步)?|声画对齐|精剪|自动(?:混剪|剪辑|剪成|合片|对齐)|智能(?:混剪|剪辑)|混剪(?:成片|出片|完整)|配音(?:成片|合片|改片|重剪)|换(?:新)?配音|口播(?:成片|改片|重剪|压缩)|压缩到.{0,8}(?:一分钟|\d+\s*秒)|完整[^。！？!?\n]{0,10}(?:成片|导览|影片)|全权委托|同步配音|lip[\s-]?sync|auto[\s-]?edit)/iu.test(
-    sanitized,
-  );
+export function wantsNarratedAutoPolish(
+  _text: string | undefined,
+  cutConstraints?: Pick<ExplicitCutConstraints, "forbidsAutoWindow">,
+): boolean {
+  return !(cutConstraints?.forbidsAutoWindow ?? false);
 }
 
-/** 识别用户是否明确禁止字幕（防止自动绑定已有字幕违背用户意愿）。 */
-function userForbidsSubtitles(text: string | undefined): boolean {
-  if (!text?.trim()) return false;
-  return /(?:不要|不用|别|无需|无须|不必|不加|不显示|不生成|去掉|取消|删[掉去]?)(?:任何|全部)?(?:中文|英文|双语|配音|软|硬|烧录)?字幕/u.test(text);
+/** 复用结构化字幕轴决策（零自然语言重扫）。 */
+function resolvePlannerSubtitleDecision(
+  subtitleDecision: AggregatedSubtitleDecision | undefined,
+  _requestText: string | undefined,
+): AggregatedSubtitleDecision {
+  return subtitleDecision ?? {
+    mode: "unspecified",
+    requiresSubtitles: false,
+    forbidsSubtitles: false,
+    conflict: false,
+    factsCorrupt: false,
+  };
 }
 
-/** 识别用户是否明确要求成片带字幕。 */
-function userRequestsSubtitles(text: string | undefined): boolean {
-  if (!text?.trim() || userForbidsSubtitles(text)) return false;
-  return /(?:加[上]?|配[上]?|带[上]?|附[上]?|烧录|压[上]?|保留|同步|显示|套用)[^。！？!?\n]{0,8}字幕/u.test(text);
+/** 过渡兼容导出：配乐编剪/选区/闪避由模型显式提交的结构化 music/audioMix 参数决定，不再重扫聊天原文。 */
+export function userForbidsMusicArrangement(_text: string | undefined): boolean {
+  return false;
 }
 
-/** 识别用户是否明确禁止自动编剪/缩编配乐或明确要求仅做机械原样拼接。 */
-export function userForbidsMusicArrangement(text: string | undefined): boolean {
-  if (!text?.trim()) return false;
-  const normalized = text.normalize("NFKC");
-  return (
-    /(?:不要|不用|别|勿|无需|无须|禁止).{0,8}(?:自动)?(?:编剪|缩编|裁[剪切]?|剪[辑切]?|改动?|调整|截短).{0,6}(?:音乐|配乐|背景音乐|主题曲|bgm)/iu.test(normalized)
-    || /(?:音乐|配乐|背景音乐|主题曲|bgm).{0,10}(?:原样|别动|不要剪|不要改|不要缩编|不缩编|直接从头截|从头直接截|只截前|原封不动)/iu.test(normalized)
-    || /(?:原样(?:直接)?(?:拼接|合并)|仅(?:做)?(?:机械|简单)?拼接|(?:不要|不用|别|勿)自动(?:精剪|对齐|修剪|剪辑|编剪))/u.test(normalized)
-    || /\b(?:don'?t|do\s+not|never|no)\s+(?:auto[- ]?)?(?:edit|trim|arrange|cut|shorten)\s+(?:the\s+)?(?:music|bgm|theme|soundtrack)\b/iu.test(normalized)
-  );
+export function hasUserExplicitMusicSelection(_text: string | undefined): boolean {
+  return false;
 }
 
-/** 识别用户原文是否对音乐指定了精确选区（如起止秒数或“只取前 N 秒”），避免覆盖用户选区。 */
-export function hasUserExplicitMusicSelection(text: string | undefined): boolean {
-  if (!text?.trim()) return false;
-  const normalized = text.normalize("NFKC");
-  const timeToken = "(?:\\d{1,2}:\\d{2}(?:\\.\\d{1,3})?|\\d+(?:\\.\\d{1,3})?\\s*(?:秒|s|ms|毫秒))";
-  return (
-    new RegExp(
-      `(?:音乐|配乐|背景音乐|主题曲|bgm)[^。！？!?\\n]{0,18}(?:从\\s*${timeToken}|只取前\\s*\\d+|截取?前\\s*\\d+|${timeToken}\\s*(?:到|至|-|~|—|–|to)\\s*${timeToken})`,
-      "iu",
-    ).test(normalized)
-    || new RegExp(
-      `(?:从\\s*${timeToken}|${timeToken}\\s*(?:到|至|-|~|—|–|to)\\s*${timeToken})[^。！？!?\\n]{0,12}(?:截取?|裁[剪切]?|取用?|播[放]?)(?:音乐|配乐|背景音乐|主题曲|bgm)`,
-      "iu",
-    ).test(normalized)
-    || /\bsourceStartMs\b|\bsourceDurationMs\b/.test(normalized)
-  );
-}
-
-/** 识别用户是否明确禁止配乐对白避让（ducking）。 */
-export function userForbidsMusicDucking(text: string | undefined): boolean {
-  if (!text?.trim()) return false;
-  const normalized = text.normalize("NFKC");
-  return (
-    /(?:不要|不用|别|勿|无需|禁止).{0,8}(?:压低|降低|避让|避开|duck).{0,8}(?:音乐|配乐|背景音乐|主题曲|bgm)/iu.test(normalized)
-    || /(?:音乐|配乐|背景音乐|主题曲|bgm).{0,8}(?:(?:不要|不用|别|勿)(?:压低|降低|避让|duck)|保持原音量|不避让)/iu.test(normalized)
-    || /\b(?:no|don'?t|do\s+not)\s+duck(?:ing)?\b/iu.test(normalized)
-  );
-}
-
-/**
- * 计算混剪核心时间线签名，用于识别 plan_mixed_cut 推荐结果送入 render_project 时跳过重复修剪。
- * 按每段与旁白实际解析到的 InputRef（而非尾随无关槽位）计算，确保后续追加 BGM、已认可字幕或角标贴片时仍命中已规划时间线。
- */
-export function mixedCutPlanSignature(
-  inputs: readonly InputRef[],
-  params: {
-    fps: number;
-    segments: readonly MixedSegment[];
-    narration?: MixedConcatNarration | undefined;
-  },
-): string {
-  const resolveRef = (slot: number): InputRef | null => inputs[slot] ?? null;
-  return digestOf({
-    fps: params.fps,
-    segments: params.segments.map(seg =>
-      seg.kind === "image"
-        ? {
-            kind: "image",
-            input: resolveRef(seg.inputSlot),
-            durationMs: seg.durationMs,
-            fitMode: seg.fitMode ?? null,
-            kenBurns: seg.kenBurns ?? null,
-            flipHorizontal: Boolean(seg.flipHorizontal),
-          }
-        : {
-            kind: "video",
-            input: resolveRef(seg.inputSlot),
-            startMs: seg.startMs,
-            durationMs: seg.durationMs,
-            originalGain: seg.originalGain ?? 1,
-            pictureSource: seg.pictureSource
-              ? { input: resolveRef(seg.pictureSource.inputSlot), startMs: seg.pictureSource.startMs }
-              : null,
-            framing: seg.framing ?? null,
-            timeAnchors: seg.timeAnchors ?? null,
-            flipHorizontal: Boolean(seg.flipHorizontal),
-          },
-    ),
-    narration: params.narration
-      ? {
-          input: resolveRef(params.narration.inputSlot),
-          timelineStartMs: params.narration.timelineStartMs,
-          gain: params.narration.gain,
-        }
-      : null,
-  });
+export function userForbidsMusicDucking(_text: string | undefined): boolean {
+  return false;
 }
 
 /** 纯本机 20ms RMS 音频包络分析（仅返回数值区间，绝不泄漏原声或转写文本）。 */
@@ -888,13 +825,13 @@ export function alignTalkingSegmentToDub(options: AlignSegmentOptions): {
   }
 
   const firstDub = dubPhrases[0]!;
-  // 在请求入点局部邻域内找对应源发声起点，防止在多句长片里误跳到无关句段
+  // 在请求入点局部邻域内找对应有效发声段（要求单段发声持续 >120ms 且优先匹配距离 requestedStartMs + firstDub.startMs 最近者，保证不动点幂等）
   const searchMinMs = requestedStartMs === 0 ? 0 : Math.max(0, requestedStartMs - 900);
   const searchMaxMs = requestedStartMs === 0
-    ? Math.min(sourceDurationMs, 3200)
-    : Math.min(sourceDurationMs, requestedStartMs + 2200);
+    ? Math.min(sourceDurationMs, Math.max(3200, firstDub.startMs + 900))
+    : Math.min(sourceDurationMs, Math.max(requestedStartMs + 2200, requestedStartMs + firstDub.startMs + 900));
   const candidateSrcPhrases = sourceActivity.intervals.filter(
-    iv => iv.endMs > requestedStartMs + 120 && iv.startMs >= searchMinMs && iv.startMs <= searchMaxMs,
+    iv => iv.endMs - iv.startMs > 120 && iv.endMs > requestedStartMs + 120 && iv.startMs >= searchMinMs && iv.startMs <= searchMaxMs,
   );
   if (candidateSrcPhrases.length === 0) {
     return {
@@ -913,12 +850,22 @@ export function alignTalkingSegmentToDub(options: AlignSegmentOptions): {
     };
   }
 
-  const firstSrc = candidateSrcPhrases[0]!;
-  // 当段首紧接空镜遮剪回切且原片与配音在 t=0 均已处于句中发声状态时，以当前入点为有效句中衔接起点，绝不倒退回跳到已遮剪部分
-  const effectiveFirstSrcStart =
-    firstDub.startMs === 0 && firstSrc.startMs < requestedStartMs && firstSrc.endMs > requestedStartMs + 120
+  const effectiveStartOf = (iv: { startMs: number; endMs: number }): number =>
+    firstDub.startMs === 0 && iv.startMs < requestedStartMs && iv.endMs > requestedStartMs + 120
       ? requestedStartMs
-      : firstSrc.startMs;
+      : iv.startMs;
+  const targetOnsetMs = requestedStartMs + firstDub.startMs;
+  let firstSrc = candidateSrcPhrases[0]!;
+  let bestDist = Math.abs(effectiveStartOf(firstSrc) - targetOnsetMs);
+  for (let i = 1; i < candidateSrcPhrases.length; i++) {
+    const cand = candidateSrcPhrases[i]!;
+    const dist = Math.abs(effectiveStartOf(cand) - targetOnsetMs);
+    if (dist < bestDist) {
+      firstSrc = cand;
+      bestDist = dist;
+    }
+  }
+  const effectiveFirstSrcStart = effectiveStartOf(firstSrc);
   const beforeOffsetMs = Math.round(Math.abs((effectiveFirstSrcStart - requestedStartMs) - firstDub.startMs));
 
   const rawAlignedStartMs = Math.round(effectiveFirstSrcStart - firstDub.startMs);
@@ -1215,6 +1162,8 @@ interface VerifiedSlotRef {
   slot: number;
   blobId: string;
   digest: string;
+  /** 仅针对已核 artifact_revision 记录修订摘要，用于保留历史同修订物理锁（绝不用于视觉证据授权）。 */
+  revisionDigest?: string;
   contentVersionKey: string;
   mimeType: string;
   filePath: string;
@@ -1330,6 +1279,7 @@ function verifyInputSlots(
         slot,
         blobId,
         digest: blob.digest,
+        revisionDigest: rev.digest,
         contentVersionKey: `rev:${ref.artifactId}:${ref.revisionId}:${blob.digest}`,
         mimeType: blob.mime_type,
         filePath: blobs.filePath(blob.digest),
@@ -1453,7 +1403,7 @@ function resolveProjectFutureVideoSlots(
         if (blobId) realSlots.set(slot, blobId);
       }
       try {
-        renderedCues(db, scope, workId, params, realSlots);
+        renderedCues(db, scope, workId, params, realSlots, { allowUnapprovedHeadDraft: true });
       } catch (error) {
         if (error instanceof AgentError && error.message.includes("字幕音源不在这版剪辑的旁白或原声片段中")) {
           throw new AgentToolError(
@@ -1875,6 +1825,10 @@ export function chooseSilentBrollStartMs(options: {
   usedRanges?: ReadonlyArray<readonly [number, number]>;
   requiredCheckedTimesMs?: readonly number[];
   inspectedTimesMs?: readonly number[];
+  rejectedRanges?: readonly DirectorShotTimeRangeMs[];
+  restrictedAuthRangesMs?: readonly DirectorShotTimeRangeMs[];
+  /** true 表示该素材仅有离散单点视觉授权、无全片或连续区间授权，严禁以单点包络冒充已审连续区间自动移窗。 */
+  hasPointOnlyVisualAuth?: boolean;
 }): {
   startMs: number;
   defectsAvoided: string[];
@@ -1889,7 +1843,11 @@ export function chooseSilentBrollStartMs(options: {
     usedRanges = [],
     requiredCheckedTimesMs = [],
     inspectedTimesMs = [],
+    rejectedRanges = [],
+    restrictedAuthRangesMs = [],
+    hasPointOnlyVisualAuth = false,
   } = options;
+  if (hasPointOnlyVisualAuth && restrictedAuthRangesMs.length === 0) return null;
   if (profile.evidenceStatus !== "available" || requestedDurationMs <= 0) return null;
   const effectiveEndMs = Math.min(sourceDurationMs, profile.scannedEndMs);
   const maxStartMs = effectiveEndMs - requestedDurationMs;
@@ -1952,11 +1910,16 @@ export function chooseSilentBrollStartMs(options: {
     push(cut.beforeMs - requestedDurationMs);
     push(cut.atMs - requestedDurationMs - pad);
   }
+  for (const rej of rejectedRanges) {
+    push(rej.endMs);
+    push(rej.endMs + pad);
+    push(rej.startMs - requestedDurationMs);
+  }
   const gridStep = Math.max(200, Math.floor(maxStartMs / 24));
   for (let t = gridStep; t < maxStartMs; t += gridStep) push(t);
 
-  // 已审选镜点保护：原窗内已审点绝不能因滑窗被丢弃。
-  const baseRequiredChecked = requiredCheckedTimesMs.filter(t => t >= base.startMs && t <= base.endMs);
+  // 已审选镜点保护：原窗采用半开 [startMs, endMs) 口径，尾帧不误锁，窗内已审点绝不因滑窗被丢弃。
+  const baseRequiredChecked = requiredCheckedTimesMs.filter(t => isTimeInDeclaredDecisionWindow(t, base));
   const sortedInspected = [...inspectedTimesMs].sort((a, b) => a - b);
   let inspectedEnvelopeMin = 0;
   let inspectedEnvelopeMax = effectiveEndMs;
@@ -1975,11 +1938,23 @@ export function chooseSilentBrollStartMs(options: {
     if (Math.abs(candStart - base.startMs) < BROLL_MIN_SHIFT_MS) continue;
     const candEnd = candStart + requestedDurationMs;
     if (candEnd > effectiveEndMs) continue;
-    if (baseRequiredChecked.length > 0 && baseRequiredChecked.some(t => t < candStart || t > candEnd)) {
+    // 绝不将空镜窗口滑入已被淘汰的源窗区间
+    if (rejectedRanges.some(r => candStart < r.endMs && candEnd > r.startMs)) {
+      continue;
+    }
+    // 仅具受限视觉授权范围时，候选窗不得越出授权区间
+    if (
+      restrictedAuthRangesMs.length > 0
+      && !restrictedAuthRangesMs.some(r => candStart >= r.startMs && candEnd <= r.endMs)
+    ) {
+      continue;
+    }
+    const candWindow = { startMs: candStart, endMs: candEnd };
+    if (baseRequiredChecked.length > 0 && baseRequiredChecked.some(t => !isTimeInDeclaredDecisionWindow(t, candWindow))) {
       continue;
     }
     if (sortedInspected.length > 0) {
-      const coversInspected = sortedInspected.some(t => t >= candStart && t <= candEnd);
+      const coversInspected = sortedInspected.some(t => isTimeInDeclaredDecisionWindow(t, candWindow));
       if (!coversInspected || candStart < inspectedEnvelopeMin || candEnd > inspectedEnvelopeMax) {
         continue;
       }
@@ -2199,6 +2174,8 @@ interface CorePlanContext {
   futureVideoSlots?: ReadonlySet<number>;
   /** 自动续剪阶段传入允许自动绑定的已冻结字幕修订集合；未传表示普通回合不额外受冻结白名单限制。 */
   allowedSubtitleRevisionIds?: ReadonlySet<string>;
+  /** 优先消费本回合已冻结字幕轴决策，避免重读拼接文本。 */
+  subtitleDecision?: AggregatedSubtitleDecision;
   signal?: AbortSignal;
 }
 
@@ -2243,102 +2220,216 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
     Boolean(lockedFlags[index]) || isSegmentLockedByExplicitConstraints(cutConstraints, index);
   let changed = false;
 
-  // 只读本作品记忆中的选镜决定与已授权取帧收据，保护已有选窗语义、物理锁点、对白镜头与已审点（不外发任何内容）。
+  // 只读本作品记忆中的选镜决定与已授权取帧收据，复用 director/shot-evidence-scope 统一归并、基线与可核真帧校验。
   const workMemory = readWorkDirectorMemoryRow(ctx.db, ctx.scope.ownerId, ctx.scope.conversationId, ctx.workId)?.memory;
-  // 按时序汇总每个素材最新的有效 verdict，避免早先 selected 覆盖后来的改判；物理锁点复用至全部精剪阶段。
-  const effectiveSelectedDecisions = (() => {
-    const ordered = (workMemory?.shotDecisions ?? [])
-      .map((d, idx) => ({ d, idx }))
-      .sort((a, b) => {
-        const ta = a.d.decidedAt ?? "";
-        const tb = b.d.decidedAt ?? "";
-        return ta !== tb ? ta.localeCompare(tb) : a.idx - b.idx;
-      });
-    const latestByKey = new Map<string, typeof ordered[number]["d"]>();
-    for (const { d } of ordered) {
-      const key = `${d.shotLabel}\0${d.revisionId ?? d.blobId ?? d.digest}`;
-      latestByKey.set(key, d);
-    }
-    return [...latestByKey.values()].filter(d => d.verdict === "selected");
-  })();
-  const isSlotPhysicallyLockedByWorkMemory = (slot: number): boolean => {
+  const hasMemoryDecisionsOrReceipts = Boolean(
+    (workMemory?.shotDecisions?.length ?? 0) > 0 || (workMemory?.evidenceReceipts?.length ?? 0) > 0,
+  );
+  const workBaselineScope = hasMemoryDecisionsOrReceipts
+    ? (() => {
+        const baseline = resolveWorkSelectionBaseline(
+          ctx.db,
+          ctx.blobs,
+          ctx.scope,
+          ctx.workId,
+          ctx.requestText !== undefined ? { userText: ctx.requestText } : {},
+        );
+        return {
+          scriptDigest: baseline.script.scriptDigest,
+          referenceDigests: baseline.referenceDigests,
+        };
+      })()
+    : { scriptDigest: null, referenceDigests: [] as string[] };
+  const activeDecisions = hasMemoryDecisionsOrReceipts
+    ? [...resolveActiveDecisionByScope(workMemory?.shotDecisions ?? []).activeByScope.values()].map(e => e.decision)
+    : [];
+  const matchesPhysicalCutLock = (
+    d: (typeof activeDecisions)[number],
+    mediaTarget: { revisionId: string | null; blobId: string; blobDigest: string },
+    revisionDigest: string | undefined,
+    segWindow: DirectorShotTimeRangeMs,
+    allowedUsages: ReadonlySet<DirectorShotUsagePurpose>,
+  ): boolean => {
+    if (d.verdict !== "selected" || d.lockCut !== true) return false;
+    if (!usageAllowed(d.usage, allowedUsages)) return false;
+    if (!sourceWindowsOverlap(d, segWindow)) return false;
+    if (d.blobId && d.blobId !== mediaTarget.blobId) return false;
+    if (d.revisionId && mediaTarget.revisionId && d.revisionId !== mediaTarget.revisionId) return false;
+    if (decisionMatchesMediaTarget(d, mediaTarget)) return true;
+    // 兼容历史人工物理锁（digest 记录为 revision.digest）：仅保护同修订同素材切点不漂移，
+    // 不因脚本/参考基线变更或缺少 evidenceReceipts 失效，且绝不用于视觉授权。
+    return (
+      Boolean(mediaTarget.revisionId && d.revisionId === mediaTarget.revisionId)
+      && Boolean(d.blobId && d.blobId === mediaTarget.blobId)
+      && revisionDigest !== undefined
+      && d.digest === revisionDigest
+    );
+  };
+  const usageAllowed = (usage: DirectorShotUsagePurpose | undefined, allowedUsages: ReadonlySet<DirectorShotUsagePurpose>) =>
+    allowedUsages.has(normalizeShotUsage(usage));
+  // 复用既有选镜收据准入规则，额外仅放行当前槽允许的 cutaway，防止 reference / qc_review 等非选镜收据干扰选窗。
+  const receiptAllowedForWindow = (
+    receiptUsage: DirectorShotUsagePurpose | undefined,
+    allowedUsages: ReadonlySet<DirectorShotUsagePurpose>,
+  ): boolean =>
+    isReceiptEligibleForShotSelection(receiptUsage)
+    || (receiptUsage === "cutaway" && allowedUsages.has("cutaway"));
+  const MAIN_SHOT_USAGES = new Set<DirectorShotUsagePurpose>(["shot_selection"]);
+  const CUTAWAY_SHOT_USAGES = new Set<DirectorShotUsagePurpose>(["cutaway", "shot_selection"]);
+
+  const isSlotPhysicallyLockedByWorkMemory = (slot: number, segWindow: DirectorShotTimeRangeMs): boolean => {
     const info = verifiedSlots.get(slot);
-    if (!info || effectiveSelectedDecisions.length === 0) return false;
+    if (!info || activeDecisions.length === 0) return false;
     const ref = inputs[slot];
-    const refRevId = ref?.kind === "artifact_revision" ? ref.revisionId : undefined;
-    return effectiveSelectedDecisions.some(d => {
-      const matched = d.digest === info.digest
-        || (d.blobId !== undefined && d.blobId === info.blobId)
-        || (refRevId !== undefined && d.revisionId === refRevId);
-      return matched && (d.lockCut === true || d.startMs !== undefined || d.endMs !== undefined);
+    const refRevId = ref?.kind === "artifact_revision" ? ref.revisionId : null;
+    const mediaTarget = { revisionId: refRevId, blobId: info.blobId, blobDigest: info.digest };
+    return activeDecisions.some(d => {
+      if (matchesPhysicalCutLock(d, mediaTarget, info.revisionDigest, segWindow, MAIN_SHOT_USAGES)) {
+        return true;
+      }
+      if (d.verdict !== "selected") return false;
+      if (!usageAllowed(d.usage, MAIN_SHOT_USAGES)) return false;
+      if (!decisionMatchesBaselineScope(d, workBaselineScope, "select_or_gap")) return false;
+      if (!decisionMatchesMediaTarget(d, mediaTarget)) return false;
+      if (!sourceWindowsOverlap(d, segWindow)) return false;
+      const selectedWin = normalizeDecisionWindow(d);
+      return selectedWin.startMs !== undefined || selectedWin.endMs !== undefined;
     });
   };
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     if (seg.kind !== "video" || lockedFlags[i]) continue;
     const visSlot = seg.pictureSource?.inputSlot ?? seg.inputSlot;
-    if (isSlotPhysicallyLockedByWorkMemory(visSlot)) {
+    const visStart = seg.pictureSource?.startMs ?? seg.startMs;
+    const visEnd = visStart + timeAnchorsSourceSpanMs(seg.timeAnchors, seg.durationMs);
+    if (isSlotPhysicallyLockedByWorkMemory(visSlot, { startMs: visStart, endMs: visEnd })) {
       lockedFlags[i] = true;
     }
   }
-  const resolveClipMemoryConstraints = (slot: number, media: ResolvedSlotMedia): {
+  const resolveClipMemoryConstraints = (
+    slot: number,
+    media: ResolvedSlotMedia,
+    segWindow: DirectorShotTimeRangeMs,
+    allowedUsages: ReadonlySet<DirectorShotUsagePurpose>,
+  ): {
     lockedByDecision: boolean;
     dialogueVerified: boolean;
+    rejectedFullClip: boolean;
+    rejectedRanges: DirectorShotTimeRangeMs[];
     requiredCheckedTimesMs: number[];
     inspectedTimesMs: number[];
+    restrictedAuthRangesMs: DirectorShotTimeRangeMs[];
+    hasPointOnlyVisualAuth: boolean;
   } => {
     if (!workMemory) {
-      return { lockedByDecision: false, dialogueVerified: false, requiredCheckedTimesMs: [], inspectedTimesMs: [] };
+      return {
+        lockedByDecision: false,
+        dialogueVerified: false,
+        rejectedFullClip: false,
+        rejectedRanges: [],
+        requiredCheckedTimesMs: [],
+        inspectedTimesMs: [],
+        restrictedAuthRangesMs: [],
+        hasPointOnlyVisualAuth: false,
+      };
     }
     const ref = inputs[slot];
-    const refRevId = ref?.kind === "artifact_revision" ? ref.revisionId : undefined;
+    const refRevId = ref?.kind === "artifact_revision" ? ref.revisionId : null;
+    const mediaTarget = { revisionId: refRevId, blobId: media.blobId, blobDigest: media.digest };
     let lockedByDecision = false;
     let dialogueVerified = false;
+    let rejectedFullClip = false;
+    const rejectedRanges: DirectorShotTimeRangeMs[] = [];
     const requiredChecked = new Set<number>();
     const inspected = new Set<number>();
-    for (const d of workMemory.shotDecisions ?? []) {
-      const matched = d.digest === media.digest
-        || (d.blobId !== undefined && d.blobId === media.blobId)
-        || (refRevId !== undefined && d.revisionId === refRevId);
-      if (!matched) continue;
-      if (d.verdict === "selected") {
-        if (d.lockCut === true || d.startMs !== undefined || d.endMs !== undefined) {
-          lockedByDecision = true;
-        }
-        for (const t of d.checkedTimesMs ?? []) {
-          if (Number.isFinite(t) && t >= 0) {
-            requiredChecked.add(t);
-            inspected.add(t);
+    let hasFullVisualReceipt = false;
+    let hasPointVisualReceipt = false;
+    const restrictedAuthRanges: DirectorShotTimeRangeMs[] = [];
+
+    for (const d of activeDecisions) {
+      if (matchesPhysicalCutLock(d, mediaTarget, media.revisionDigest, segWindow, allowedUsages)) {
+        lockedByDecision = true;
+        continue;
+      }
+      if (!usageAllowed(d.usage, allowedUsages)) continue;
+      if (!decisionMatchesBaselineScope(d, workBaselineScope, d.verdict === "rejected" ? "reject" : "select_or_gap")) {
+        continue;
+      }
+      if (!decisionMatchesMediaTarget(d, mediaTarget)) continue;
+      if (d.verdict === "rejected") {
+        const normWin = normalizeDecisionWindow(d);
+        if (normWin.startMs !== undefined && normWin.endMs !== undefined) {
+          rejectedRanges.push({ startMs: normWin.startMs, endMs: normWin.endMs });
+        } else if (normWin.startMs !== undefined) {
+          // 仅给 startMs 表示半开淘汰窗 [startMs, +∞)：按已核媒体 durationMs 闭合，与显式 endMs=durationMs 保持一致。
+          if (normWin.startMs === 0) {
+            rejectedFullClip = true;
+          } else if (media.durationMs > normWin.startMs) {
+            rejectedRanges.push({ startMs: normWin.startMs, endMs: media.durationMs });
           }
+        } else if (d.startMs === undefined && d.endMs === undefined) {
+          rejectedFullClip = true;
         }
-      } else if (d.visualVerified) {
-        for (const t of d.checkedTimesMs ?? []) {
-          if (Number.isFinite(t) && t >= 0) inspected.add(t);
+        continue;
+      }
+      if (!sourceWindowsOverlap(d, segWindow)) continue;
+      const selectedWin = normalizeDecisionWindow(d);
+      if (selectedWin.startMs !== undefined || selectedWin.endMs !== undefined) {
+        lockedByDecision = true;
+      }
+      for (const t of d.checkedTimesMs ?? []) {
+        if (Number.isFinite(t) && t >= 0) {
+          requiredChecked.add(t);
         }
       }
     }
     for (const r of workMemory.evidenceReceipts ?? []) {
-      const matched = r.blobDigest === media.digest
-        || r.blobId === media.blobId
-        || (refRevId !== undefined && r.revisionId === refRevId);
+      if (!receiptAllowedForWindow(r.usage, allowedUsages)) continue;
+      const matched = decisionMatchesMediaTarget(
+        { revisionId: r.revisionId, blobId: r.blobId, digest: r.blobDigest },
+        mediaTarget,
+      );
       if (!matched) continue;
+      if (!decisionMatchesBaselineScope(r, workBaselineScope, "select_or_gap")) continue;
+      const receiptOverlapsWindow = !r.sourceWindowMs || sourceWindowsOverlap(r.sourceWindowMs, segWindow);
       if (
-        r.dialogueStatus === "verified_match"
-        || r.dialogueStatus === "stale_script_match"
-        || r.dialogueStatus === "mismatch"
+        receiptOverlapsWindow
+        && (
+          r.dialogueStatus === "verified_match"
+          || r.dialogueStatus === "stale_script_match"
+          || r.dialogueStatus === "mismatch"
+        )
       ) {
         dialogueVerified = true;
       }
-      if (!r.visualSentToModel) continue;
-      for (const t of r.sampledTimesMs ?? []) {
-        if (Number.isFinite(t) && t >= 0) inspected.add(t);
+      // 严守可核持久化视觉证据边界：缺 frames/sentAt/visualAuthMode 或过期基线的历史旧收据绝不假装真帧或扩权；
+      // 复用 resolveEffectiveVisualAuthMode 严格区分 full / ranges / points，离散单点绝不合并成 [] 等同 full。
+      if (!hasVerifiablePersistedVisualEvidence(r)) continue;
+      const effectiveMode = resolveEffectiveVisualAuthMode(r.visualSentToModel, r);
+      if (effectiveMode === "full") {
+        hasFullVisualReceipt = true;
+      } else if (effectiveMode === "ranges") {
+        for (const rng of normalizeShotTimeRanges(r.authorizedRangesMs) ?? []) {
+          restrictedAuthRanges.push(rng);
+        }
+      } else if (effectiveMode === "points") {
+        hasPointVisualReceipt = true;
+      }
+      for (const f of r.frames ?? []) {
+        if (f.sentAt?.trim() && f.frameDigest.trim() && isFrameTimeWithinReceiptAuth(f.timeMs, r)) {
+          inspected.add(f.timeMs);
+        }
       }
     }
     return {
       lockedByDecision,
       dialogueVerified,
+      rejectedFullClip,
+      rejectedRanges,
       requiredCheckedTimesMs: [...requiredChecked].sort((a, b) => a - b),
       inspectedTimesMs: [...inspected].sort((a, b) => a - b),
+      restrictedAuthRangesMs: hasFullVisualReceipt ? [] : restrictedAuthRanges,
+      hasPointOnlyVisualAuth: !hasFullVisualReceipt && restrictedAuthRanges.length === 0 && hasPointVisualReceipt,
     };
   };
 
@@ -2708,8 +2799,16 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       let brollStart = findUnusedSourceWindow(brollUsedRanges, brollMedia.durationMs, bridgeMs);
       if (brollStart === null) continue;
       if ((ctx.allowSilentBrollWindowing ?? true) && !forbidsAutoWindow && brollMedia.durationMs - bridgeMs >= MIN_BROLL_HEADROOM_MS) {
-        const memConstraint = resolveClipMemoryConstraints(brollSlot, brollMedia);
-        if (!memConstraint.lockedByDecision && !memConstraint.dialogueVerified) {
+        const memConstraint = resolveClipMemoryConstraints(brollSlot, brollMedia, {
+          startMs: brollStart,
+          endMs: brollStart + bridgeMs,
+        }, CUTAWAY_SHOT_USAGES);
+        if (
+          !memConstraint.lockedByDecision
+          && !memConstraint.dialogueVerified
+          && !memConstraint.rejectedFullClip
+          && !memConstraint.hasPointOnlyVisualAuth
+        ) {
           const brollProfile = await scanSilentBrollVisualProfile(brollMedia, {
             ...(ctx.signal ? { signal: ctx.signal } : {}),
           });
@@ -2721,6 +2820,9 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
             usedRanges: brollUsedRanges,
             requiredCheckedTimesMs: memConstraint.requiredCheckedTimesMs,
             inspectedTimesMs: memConstraint.inspectedTimesMs,
+            rejectedRanges: memConstraint.rejectedRanges,
+            restrictedAuthRangesMs: memConstraint.restrictedAuthRangesMs,
+            hasPointOnlyVisualAuth: memConstraint.hasPointOnlyVisualAuth,
           });
           if (brollChoice) brollStart = brollChoice.startMs;
         }
@@ -2952,12 +3054,18 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
     }
   }
 
-  // 7) 语音字幕绑定、偏移与反批量 text_patch 护栏（严禁修改已认可或用户手改字幕轨、严禁违背“不要字幕”、严禁误删非配音底部数据卡！）
+  // 7) 纯结构化语音字幕绑定、偏移、待审草稿直出与反批量 text_patch 护栏
   const timelineOffsetMs = narration?.timelineStartMs ?? 0;
-  const workConstraintsForbidSubs =
-    !userRequestsSubtitles(ctx.requestText)
-    && (workMemory?.constraints ?? []).some(c => userForbidsSubtitles(c));
-  const forbidsSubs = userForbidsSubtitles(ctx.requestText) || workConstraintsForbidSubs;
+  const subtitleDecision = resolvePlannerSubtitleDecision(ctx.subtitleDecision, ctx.requestText);
+  const requestsSubsByTurn =
+    subtitleDecision.requiresSubtitles
+    && !subtitleDecision.forbidsSubtitles
+    && !subtitleDecision.conflict
+    && !subtitleDecision.factsCorrupt;
+  const forbidsSubs =
+    subtitleDecision.forbidsSubtitles
+    || subtitleDecision.conflict
+    || subtitleDecision.factsCorrupt;
   const narrationRefTexts: string[] = [];
   if (narration && narration.gain > 0 && narrationVerified) {
     if (narrationVerified.dub?.text) narrationRefTexts.push(narrationVerified.dub.text);
@@ -2972,34 +3080,59 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
   let subtitlePlan: SubtitlePlanReport;
 
   if (subtitles) {
-    const cueCount = workSubStatus.status === "approved" ? workSubStatus.cueCount : undefined;
-    const firstCueStartMs = workSubStatus.status === "approved" && workSubStatus.cues.length
-      ? workSubStatus.cues[0]!.startMs + timelineOffsetMs
-      : undefined;
-    const lastCueEndMs = workSubStatus.status === "approved" && workSubStatus.cues.length
-      ? workSubStatus.cues[workSubStatus.cues.length - 1]!.endMs + timelineOffsetMs
-      : undefined;
-    subtitlePlan = {
-      status: "already_bound",
-      timelineOffsetMs,
-      approvedTrackRef: subtitles.track,
-      ...(cueCount !== undefined ? { cueCount } : {}),
-      ...(firstCueStartMs !== undefined ? { firstCueStartMs } : {}),
-      ...(lastCueEndMs !== undefined ? { lastCueEndMs } : {}),
-      note: `已绑定作品内已认可字幕轨（成片自动偏移 +${timelineOffsetMs}ms），原样保留已校对内容，勿再手填 text_patch。`,
-    };
+    // 保护作品下已认可或用户手改同源字幕不被未审/旧版静默覆盖；同源新待审草稿允许直接绑定直出初剪草稿（保持草稿态，绝不伪造 approved）。
+    if (
+      (workSubStatus.status === "approved" || (workSubStatus.status === "draft_pending_approval" && workSubStatus.manualEdited))
+      && workSubStatus.trackRef.revisionId !== subtitles.track.revisionId
+    ) {
+      const label = workSubStatus.status === "approved" ? "已认可字幕轨" : "用户手改字幕草稿";
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        `当前作品同音源已存在${label} v${workSubStatus.revisionNumber}（artifactId="${workSubStatus.trackRef.artifactId}", revisionId="${workSubStatus.trackRef.revisionId}"），禁止用其他未审草稿或旧版（${subtitles.track.revisionId}）静默覆盖。`,
+      );
+    }
+    if (workSubStatus.status === "draft_pending_approval" && workSubStatus.trackRef.revisionId === subtitles.track.revisionId) {
+      const firstCueStartMs = workSubStatus.cues.length ? workSubStatus.cues[0]!.startMs + timelineOffsetMs : undefined;
+      const lastCueEndMs = workSubStatus.cues.length ? workSubStatus.cues[workSubStatus.cues.length - 1]!.endMs + timelineOffsetMs : undefined;
+      subtitlePlan = {
+        status: "already_bound",
+        timelineOffsetMs,
+        draftTrackRef: subtitles.track,
+        manualEdited: workSubStatus.manualEdited,
+        cueCount: workSubStatus.cueCount,
+        ...(firstCueStartMs !== undefined ? { firstCueStartMs } : {}),
+        ...(lastCueEndMs !== undefined ? { lastCueEndMs } : {}),
+        note: `已绑定同源待审字幕草稿 v${workSubStatus.revisionNumber} 用于初剪成片草稿（自动偏移 +${timelineOffsetMs}ms，保持草稿态，未伪造认可记录）。`,
+      };
+    } else {
+      const cueCount = workSubStatus.status === "approved" ? workSubStatus.cueCount : undefined;
+      const firstCueStartMs = workSubStatus.status === "approved" && workSubStatus.cues.length
+        ? workSubStatus.cues[0]!.startMs + timelineOffsetMs
+        : undefined;
+      const lastCueEndMs = workSubStatus.status === "approved" && workSubStatus.cues.length
+        ? workSubStatus.cues[workSubStatus.cues.length - 1]!.endMs + timelineOffsetMs
+        : undefined;
+      subtitlePlan = {
+        status: "already_bound",
+        timelineOffsetMs,
+        approvedTrackRef: subtitles.track,
+        ...(cueCount !== undefined ? { cueCount } : {}),
+        ...(firstCueStartMs !== undefined ? { firstCueStartMs } : {}),
+        ...(lastCueEndMs !== undefined ? { lastCueEndMs } : {}),
+        note: `已绑定作品内字幕轨（成片自动偏移 +${timelineOffsetMs}ms），原样保留已校对内容，勿再手填 text_patch。`,
+      };
+    }
   } else if ((!narration || !narrationVerified) && !workSubFromOriginalAudio) {
     subtitlePlan = {
       status: "no_narration",
       timelineOffsetMs: 0,
-      note: "当前方案无独立配音轨；若需原声字幕请先调用 create_subtitles 校对认可后绑定 subtitles。",
+      note: "当前方案无独立配音轨；若需原声字幕请先调用 create_subtitles 生成字幕轨后绑定 subtitles。",
     };
   } else if (forbidsSubs) {
-    // 明确禁止字幕时绝不自动绑定 subtitles；若仍用大量与配音内容相符的底部 text_patch 偷渡全片字幕则明确拒单
     if (ctx.enforceBulkTextPatchGuard && bulkTextPatches.isBulkEmulation) {
       throw new AgentToolError(
         "INVALID_INPUT",
-        `本轮用户明确要求不要字幕，禁止用 ${bulkTextPatches.indices.size} 条与配音相符的底部 text_patch 模拟全片字幕，请移除模拟字幕贴片后重试（非字幕类数据卡或角标不受影响）。`,
+        `当前字幕策略已禁止字幕，请移除 ${bulkTextPatches.indices.size} 条与配音相符的底部模拟字幕 text_patch 后重试（非字幕类数据卡或角标不受影响）。`,
       );
     }
     subtitlePlan = {
@@ -3007,7 +3140,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       timelineOffsetMs,
       ...(workSubStatus.status === "approved" ? { approvedTrackRef: workSubStatus.trackRef, cueCount: workSubStatus.cueCount } : {}),
       ...(workSubStatus.status === "draft_pending_approval" ? { draftTrackRef: workSubStatus.trackRef, cueCount: workSubStatus.cueCount } : {}),
-      note: "当前用户或作品约束明确要求不要字幕，未自动绑定字幕轨。",
+      note: "当前字幕策略明确要求无字幕，未自动绑定字幕轨。",
     };
   } else if (workSubStatus.status === "approved") {
     const allowedByFreeze =
@@ -3023,11 +3156,10 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       && (
         bulkTextPatches.isBulkEmulation
         || !ctx.enforceBulkTextPatchGuard
-        || (ctx.allowSegmentOptimization && userRequestsSubtitles(ctx.requestText))
+        || (ctx.allowSegmentOptimization && requestsSubsByTurn)
       );
     let canProjectOriginalSub = true;
     if (shouldBindApproved && workSubFromOriginalAudio) {
-      // 原声字幕自动绑定前先按现有 renderedCues 核验投影合法性，防止跨剪点破坏原本能产出的操作
       const realSlots = new Map<number, string>();
       for (const [slot, info] of verifiedSlots.entries()) realSlots.set(slot, info.blobId);
       try {
@@ -3035,7 +3167,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
           assembly: "mixed_concat",
           segments: segments as MixedConcatSegments,
           subtitles: { track: workSubStatus.trackRef, mode: "burn_in" },
-        }, realSlots);
+        }, realSlots, { allowUnapprovedHeadDraft: true });
       } catch {
         canProjectOriginalSub = false;
       }
@@ -3067,55 +3199,94 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
         ? `检测到 ${replacedCount} 条与配音文案相符的底部模拟字幕 text_patch，已自动改绑本作品已认可字幕轨 v${workSubStatus.revisionNumber}（${workSubStatus.cueCount} 条，自动偏移 +${timelineOffsetMs}ms，零改动已校对文案）并保留其余角标/数据卡贴片。`
         : `本作品已有已认可字幕轨 v${workSubStatus.revisionNumber}（${workSubStatus.cueCount} 条，成片自动偏移 +${timelineOffsetMs}ms），直接绑定 parameters.subtitles 即可，绝不改写已校对轨、绝不用 text_patch 手填字幕。`,
     };
+  } else if (workSubStatus.status === "draft_pending_approval") {
+    // 禁止用批量底部 text_patch 偷渡模拟全片字幕；应显式通过 parameters.subtitles 绑定待审字幕草稿或认可后再渲染。
+    if (ctx.enforceBulkTextPatchGuard && bulkTextPatches.isBulkEmulation) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        `当前作品已有待审字幕草稿 v${workSubStatus.revisionNumber}（${workSubStatus.cueCount} 条${workSubStatus.manualEdited ? "，含用户手改" : ""}），请直接通过 parameters.subtitles 绑定该待审字幕草稿渲染初剪草稿（或认可后再渲染），不要用 ${bulkTextPatches.indices.size} 条底部 text_patch 模拟全片字幕。`,
+      );
+    }
+    // 解除旧阻断：允许 plan_mixed_cut 或已委托优化绑定同源待审字幕草稿直出初剪成片草稿（保持草稿态，绝不伪造 approved）。
+    const allowedByFreeze =
+      !ctx.allowedSubtitleRevisionIds || ctx.allowedSubtitleRevisionIds.has(workSubStatus.trackRef.revisionId);
+    const shouldBindDraft =
+      allowedByFreeze
+      && (
+        !ctx.enforceBulkTextPatchGuard
+        || (ctx.allowSegmentOptimization && requestsSubsByTurn)
+      );
+    let canProjectOriginalDraft = true;
+    if (shouldBindDraft && workSubFromOriginalAudio) {
+      const realSlots = new Map<number, string>();
+      for (const [slot, info] of verifiedSlots.entries()) realSlots.set(slot, info.blobId);
+      try {
+        renderedCues(ctx.db, ctx.scope, ctx.workId, {
+          assembly: "mixed_concat",
+          segments: segments as MixedConcatSegments,
+          subtitles: { track: workSubStatus.trackRef, mode: "burn_in" },
+        }, realSlots, { allowUnapprovedHeadDraft: true });
+      } catch {
+        canProjectOriginalDraft = false;
+      }
+    }
+    if (shouldBindDraft && canProjectOriginalDraft) {
+      subtitles = { track: workSubStatus.trackRef, mode: "burn_in" };
+      changed = true;
+    }
+    const firstCueStartMs = workSubStatus.cues[0] ? workSubStatus.cues[0]!.startMs + timelineOffsetMs : 0;
+    const lastCueEndMs = workSubStatus.cues.at(-1) ? workSubStatus.cues.at(-1)!.endMs + timelineOffsetMs : 0;
+    const maxCueDurationMs = Math.max(0, ...workSubStatus.cues.map(c => c.endMs - c.startMs));
+    subtitlePlan = {
+      status: "draft_pending_approval",
+      timelineOffsetMs,
+      draftTrackRef: workSubStatus.trackRef,
+      manualEdited: workSubStatus.manualEdited,
+      cueCount: workSubStatus.cueCount,
+      firstCueStartMs,
+      lastCueEndMs,
+      maxCueDurationMs,
+      note: shouldBindDraft && canProjectOriginalDraft
+        ? `已直接绑定本作品同源待审字幕草稿 v${workSubStatus.revisionNumber}（${workSubStatus.cueCount} 条${workSubStatus.manualEdited ? "，保留用户手改" : ""}，自动偏移 +${timelineOffsetMs}ms）用于初剪成片草稿，保持草稿态供用户审阅（未伪造认可记录）。`
+        : `本作品已有同源待审字幕草稿 v${workSubStatus.revisionNumber}（${workSubStatus.cueCount} 条${workSubStatus.manualEdited ? "，保留用户手改" : ""}），可直接绑定 parameters.subtitles 渲染初剪成片草稿（保持草稿态，绝不伪造认可记录）。`,
+    };
   } else {
     if (ctx.enforceBulkTextPatchGuard && bulkTextPatches.isBulkEmulation) {
-      const hint = workSubStatus.status === "draft_pending_approval"
-        ? `当前作品已有待审字幕草稿 v${workSubStatus.revisionNumber}（${workSubStatus.cueCount} 条${workSubStatus.manualEdited ? "，含用户手改" : ""}），请引导用户在工作台认可该字幕后再经 parameters.subtitles 烧录，不要用 ${bulkTextPatches.indices.size} 条底部 text_patch 模拟全片字幕。`
-        : `不要用 ${bulkTextPatches.indices.size} 条底部 text_patch 模拟全片配音字幕；请先对配音修订调用 create_subtitles 生成按词界与语意断句的同步字幕轨供用户核对认可，再经 parameters.subtitles 自动偏移渲染（text_patch 仅用于角标、数据卡或单镜硬字幕恢复）。`;
-      throw new AgentToolError("INVALID_INPUT", hint);
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        `不要用 ${bulkTextPatches.indices.size} 条底部 text_patch 模拟全片配音字幕；请先对配音修订调用 create_subtitles 生成按词界与语意断句的同步字幕轨，再经 parameters.subtitles 自动偏移渲染（text_patch 仅用于角标、数据卡或单镜硬字幕恢复）。`,
+      );
     }
-
-    if (workSubStatus.status === "draft_pending_approval") {
-      subtitlePlan = {
-        status: "draft_pending_approval",
-        timelineOffsetMs,
-        draftTrackRef: workSubStatus.trackRef,
-        manualEdited: workSubStatus.manualEdited,
-        cueCount: workSubStatus.cueCount,
-        note: `当前作品已有未认可字幕草稿 v${workSubStatus.revisionNumber}（${workSubStatus.cueCount} 条${workSubStatus.manualEdited ? "，保留用户手改" : ""}），请待用户认可后绑定 parameters.subtitles（自动偏移 +${timelineOffsetMs}ms），切勿手填多条 text_patch 替代字幕轨。`,
-      };
-    } else {
-      let previewCount: number | undefined;
-      let previewFirst: number | undefined;
-      let previewLast: number | undefined;
-      let previewMaxDur: number | undefined;
-      if (narration && narrationVerified?.dub?.boundaries.length) {
-        narrationMedia ??= await getSlotMedia(narration.inputSlot);
-        if (narrationMedia?.kind === "audio") {
-          narrationDurationMs = narrationMedia.durationMs;
-          const previewCues = speechCues(
-            { words: narrationVerified.dub.boundaries, starts: [], ends: [] },
-            narrationMedia.durationMs,
-            narrationVerified.dub.text,
-          );
-          previewCount = previewCues.length;
-          previewFirst = previewCues[0] ? previewCues[0]!.startMs + timelineOffsetMs : undefined;
-          previewLast = previewCues.at(-1) ? previewCues.at(-1)!.endMs + timelineOffsetMs : undefined;
-          previewMaxDur = Math.max(0, ...previewCues.map(c => c.endMs - c.startMs));
-        }
+    let previewCount: number | undefined;
+    let previewFirst: number | undefined;
+    let previewLast: number | undefined;
+    let previewMaxDur: number | undefined;
+    if (narration && narrationVerified?.dub?.boundaries.length) {
+      narrationMedia ??= await getSlotMedia(narration.inputSlot);
+      if (narrationMedia?.kind === "audio") {
+        narrationDurationMs = narrationMedia.durationMs;
+        const previewCues = speechCues(
+          { words: narrationVerified.dub.boundaries, starts: [], ends: [] },
+          narrationMedia.durationMs,
+          narrationVerified.dub.text,
+        );
+        previewCount = previewCues.length;
+        previewFirst = previewCues[0] ? previewCues[0]!.startMs + timelineOffsetMs : undefined;
+        previewLast = previewCues.at(-1) ? previewCues.at(-1)!.endMs + timelineOffsetMs : undefined;
+        previewMaxDur = Math.max(0, ...previewCues.map(c => c.endMs - c.startMs));
       }
-      subtitlePlan = {
-        status: "needs_create_subtitles",
-        timelineOffsetMs,
-        ...(previewCount !== undefined ? { cueCount: previewCount } : {}),
-        ...(previewFirst !== undefined ? { firstCueStartMs: previewFirst } : {}),
-        ...(previewLast !== undefined ? { lastCueEndMs: previewLast } : {}),
-        ...(previewMaxDur !== undefined ? { maxCueDurationMs: previewMaxDur } : {}),
-        note: previewCount !== undefined
-          ? `配音自带词级边界，调用 create_subtitles 可直接产出约 ${previewCount} 条适读字幕（成片将自动偏移 +${timelineOffsetMs}ms），认可后绑定 parameters.subtitles，请勿手填批量 text_patch。`
-          : "当前配音尚未生成字幕轨；若需同步字幕，请先调用 create_subtitles 生成草稿供用户校对认可后绑定 parameters.subtitles，请勿手填批量 text_patch。",
-      };
     }
+    subtitlePlan = {
+      status: "needs_create_subtitles",
+      timelineOffsetMs,
+      ...(previewCount !== undefined ? { cueCount: previewCount } : {}),
+      ...(previewFirst !== undefined ? { firstCueStartMs: previewFirst } : {}),
+      ...(previewLast !== undefined ? { lastCueEndMs: previewLast } : {}),
+      ...(previewMaxDur !== undefined ? { maxCueDurationMs: previewMaxDur } : {}),
+      note: previewCount !== undefined
+        ? `配音自带词级边界，调用 create_subtitles 可直接产出约 ${previewCount} 条适读字幕草稿（成片将自动偏移 +${timelineOffsetMs}ms），随后绑定 parameters.subtitles 渲染初剪草稿，请勿手填批量 text_patch。`
+        : "当前配音尚未生成字幕轨；若需同步字幕，请先调用 create_subtitles 生成字幕草稿后绑定 parameters.subtitles，请勿手填批量 text_patch。",
+    };
   }
 
   // 7b) 统一静音空镜非零有效窗选择（旁白与无旁白精剪共用此唯一入口，位于遮剪/尾镜/伪字幕清理之后，确保段索引与视觉贴片一致）：
@@ -3193,8 +3364,16 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
         });
         continue;
       }
-      const memConstraint = resolveClipMemoryConstraints(seg.inputSlot, visMedia);
-      if (memConstraint.lockedByDecision || memConstraint.dialogueVerified) {
+      const memConstraint = resolveClipMemoryConstraints(seg.inputSlot, visMedia, {
+        startMs: 0,
+        endMs: seg.durationMs,
+      }, MAIN_SHOT_USAGES);
+      if (
+        memConstraint.lockedByDecision
+        || memConstraint.dialogueVerified
+        || memConstraint.rejectedFullClip
+        || memConstraint.hasPointOnlyVisualAuth
+      ) {
         brollWindows.push({
           segmentIndex: i,
           inputSlot: seg.inputSlot,
@@ -3205,7 +3384,11 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
           sourceDurationMs: visMedia.durationMs,
           reason: memConstraint.dialogueVerified
             ? "该素材存在对白核验记录，不视作静音空镜，保留原 0 起点。"
-            : "已存在明确的选镜窗口或锁点记录，保留原 0 起点。",
+            : memConstraint.rejectedFullClip
+              ? "该素材整条已被淘汰，不自动调整入点。"
+              : memConstraint.hasPointOnlyVisualAuth
+                ? "该素材仅有离散单点视觉授权，无可证明的连续区间覆盖，保守保留原 0 起点。"
+                : "已存在明确的选镜窗口或锁点记录，保留原 0 起点。",
         });
         continue;
       }
@@ -3234,6 +3417,9 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
         usedRanges: usedBrollRangesByBlob.get(visMedia.blobId) ?? [],
         requiredCheckedTimesMs: memConstraint.requiredCheckedTimesMs,
         inspectedTimesMs: memConstraint.inspectedTimesMs,
+        rejectedRanges: memConstraint.rejectedRanges,
+        restrictedAuthRangesMs: memConstraint.restrictedAuthRangesMs,
+        hasPointOnlyVisualAuth: memConstraint.hasPointOnlyVisualAuth,
       });
       if (!choice) {
         const hadAnyDefectSignal =
@@ -3512,7 +3698,12 @@ export async function planMixedCut(
   blobs: ProductionBlobs,
   scope: { ownerId: string; conversationId: string },
   input: PlanMixedCutInput,
-  options: { requestText?: string; cutConstraints?: ExplicitCutConstraints; signal?: AbortSignal } = {},
+  options: {
+    requestText?: string;
+    subtitleDecision?: AggregatedSubtitleDecision;
+    cutConstraints?: ExplicitCutConstraints;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<PlanMixedCutResult> {
   requireWork(db, scope.ownerId, scope.conversationId, input.workId);
   if (!input.segments.length || input.segments.length > MAX_MIXED_SEGMENTS) {
@@ -3588,6 +3779,7 @@ export async function planMixedCut(
     scope,
     workId: input.workId,
     ...(options.requestText !== undefined ? { requestText: options.requestText } : {}),
+    ...(options.subtitleDecision !== undefined ? { subtitleDecision: options.subtitleDecision } : {}),
     cutConstraints,
     inputs: mergedInputs,
     ...(extraCutaways.length ? { explicitCutawaySlotStart: extraStart } : {}),
@@ -3690,10 +3882,10 @@ export async function refineMixedConcatForRender(
   probes: ReadonlyMap<string, RenderFileProbe>,
   options: {
     requestText?: string;
+    subtitleDecision?: AggregatedSubtitleDecision;
     cutConstraints?: ExplicitCutConstraints;
     parent?: string;
     mediaIndex?: VerifiedRenderMediaIndex;
-    alreadyPlannedKeys?: ReadonlySet<string>;
     allowedSubtitleRevisionIds?: ReadonlySet<string>;
     signal?: AbortSignal;
   } = {},
@@ -3701,6 +3893,12 @@ export async function refineMixedConcatForRender(
   if (options.parent) return input;
 
   const cutConstraints = options.cutConstraints ?? aggregateExplicitCutConstraints(options.requestText ? [options.requestText] : []);
+  const subtitleDecision = resolvePlannerSubtitleDecision(options.subtitleDecision, options.requestText);
+  const requestsSubsByTurn =
+    subtitleDecision.requiresSubtitles
+    && !subtitleDecision.forbidsSubtitles
+    && !subtitleDecision.conflict
+    && !subtitleDecision.factsCorrupt;
 
   // 在优化任意前置操作前先按权威图校验一次性核验整批多操作 operation_output 合法性与不支持组合，避免先耗资源分析前置 op 再报错。
   const futureSlotsByOpId = resolveProjectFutureVideoSlots(
@@ -3720,7 +3918,7 @@ export async function refineMixedConcatForRender(
       continue;
     }
     const params = op.parameters;
-    // 无论是否命中 plannedMixedCutKeys 或 audioProtection 快路径，首次渲染优化前均须严格校验真正源步（不拿原片切点误校验两步叠层全长 operation_output）
+    // 无论是否命中 audioProtection 快路径，首次渲染优化前均须严格校验真正源步（不拿原片切点误校验两步叠层全长 operation_output）
     validateExplicitCutConstraintsForRenderOp(cutConstraints, op, input.operations);
     const futureVideoSlots = futureSlotsByOpId.get(op.operationId) ?? new Set<number>();
     if (params.audioProtection === "copy_if_compatible") {
@@ -3732,13 +3930,6 @@ export async function refineMixedConcatForRender(
     const opWidth = params.width ?? 1920;
     const opHeight = params.height ?? 1080;
     const totalDurationMs = params.segments.reduce((sum, s) => sum + s.durationMs, 0);
-    const planSig = mixedCutPlanSignature(op.inputs, {
-      fps: opFps,
-      segments: params.segments,
-      narration: params.narration,
-    });
-    const planKey = `${scope.ownerId}:${scope.conversationId}:${input.workId}:${planSig}`;
-    const alreadyPlanned = Boolean(options.alreadyPlannedKeys?.has(planKey));
 
     const probeOfSlot = (slot: number): RenderFileProbe | undefined => {
       if (futureVideoSlots.has(slot)) return undefined;
@@ -3780,8 +3971,7 @@ export async function refineMixedConcatForRender(
       && audibleOriginalCount >= 2;
     const hasSubtitleBindCandidate =
       !params.subtitles
-      && !userForbidsSubtitles(options.requestText)
-      && userRequestsSubtitles(options.requestText)
+      && requestsSubsByTurn
       && (hasAudibleNarration || audibleOriginalCount > 0);
     const hasZeroStartSilentBrollCandidate = params.segments.some(s => {
       if (s.kind !== "video" || futureVideoSlots.has(s.inputSlot)) return false;
@@ -3790,11 +3980,10 @@ export async function refineMixedConcatForRender(
       const p = probeOfSlot(s.inputSlot);
       return p ? (p.ok && p.kind === "video" && !p.hasAudio) : s.originalGain === 0;
     });
+    // 编译严格无状态幂等，直接消费冻结的 cutConstraints，不重复重判禁自动调窗
     const autoPolishAuthorized =
-      !alreadyPlanned
-      && wantsNarratedAutoPolish(options.requestText)
-      && !cutConstraints.hasExplicitCutPoints
-      && !cutConstraints.forbidsAutoWindow;
+      wantsNarratedAutoPolish(options.requestText, cutConstraints)
+      && !cutConstraints.hasExplicitCutPoints;
     const allowSegmentOptimization =
       autoPolishAuthorized
       && (
@@ -3845,6 +4034,7 @@ export async function refineMixedConcatForRender(
       scope,
       workId: input.workId,
       ...(options.requestText !== undefined ? { requestText: options.requestText } : {}),
+      subtitleDecision,
       cutConstraints,
       inputs: op.inputs,
       segments: params.segments,

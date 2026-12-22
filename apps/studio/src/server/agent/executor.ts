@@ -1,18 +1,20 @@
 import { imagesForUploads } from "./conversation-uploads.js";
+import { resolveRequestMediaOutboundPolicy } from "./media-outbound-gateway.js";
 import type { ProductionBlobs } from "./production-blobs.js";
+import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import type { AgentSession, AgentSessionEvent, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { ArtifactDraftStream } from "./artifact-drafts.js";
 import { AgentError, AgentToolError, type AgentErrorCode } from "./errors.js";
 import type { AgentDatabase } from "./db.js";
 import { splitUtf16Safe, type EventHub } from "./event-log.js";
 import type { PiModelSelection, PiRuntimeHost, ConversationSession } from "./pi-runtime.js";
-import { buildTextDraftDeliveryTool, type ActiveRequestContext, type CrashPointHook } from "./pi-tools.js";
+import type { ActiveRequestContext, CrashPointHook } from "./pi-tools.js";
 import type {
   ContextStatus, RequestProgress, RequestProgressStep, SubtitleReceipt, Target, ModelBinding, ModelEntry, FeedbackNote, LibrarySelection, ReviewConfirmation, ReviewContext, UploadAttachment,
 } from "../../shared/agent/generated/contracts.js";
 import {
   claimNextRequest, emptyReferences, finalizeRequestMessages, getConversation, getMessageRow, insertMessage,
-  markRequestTerminal, nextSeq, projectBoundContinueContext, touchConversation, saveAssistantMessage, recordRequestProgress, type RequestRow,
+  markRequestTerminal, nextSeq, touchConversation, saveAssistantMessage, recordRequestProgress, type RequestRow,
 } from "./conversation-store.js";
 import { batchReadRevisionDigests } from "./artifact-store.js";
 import { getWorkRow, listWorkRows, relatedWorkFeedback, batchWorkProjections, requireWork, verifyMessageContinueBindings } from "./creative-work.js";
@@ -23,12 +25,9 @@ import {
   type SubtitleDeliveryStatus,
 } from "./subtitle-service.js";
 import { syncSubtitleDeliveryMemory } from "./director/work-memory.js";
-import { readInstructionFacts } from "./instruction-facts.js";
-import { isSubtitleGoalSequenceEligible } from "./subtitle-delivery-finish.js";
 import { CREATIVE_TOOL_NAMES, type CreativeSkill, type CreativeToolContext } from "./creative-runner.js";
 import { confirmationWorkQuery, readTurnDirectorContext, readTurnEnvelope, referencedTurnProposals } from "./turn-context.js";
 import {
-  assertContinuationToolAllowed,
   CONTINUATION_ACTIVE_TOOLS,
   QC_CONTINUATION_ACTIVE_TOOLS,
   finishContinuationTurn,
@@ -45,8 +44,6 @@ import {
   toActiveContinuationContext,
   type ContinuationDelegationPayload,
 } from "./director/continuation.js";
-import { runLocalMediaReview, type ReviewMediaInput } from "./director/media-review.js";
-import type { RequestContext } from "../../shared/agent/ports.js";
 import { digestOf, type AgentClock } from "./util.js";
 import {
   recommendCrossProviderTextModel,
@@ -85,43 +82,9 @@ import {
   inspectRenderDeliveryStatus,
   inspectRequestLocalRenderStatuses,
   parseVerifiedDownloadProgress,
-  SHORTCUT_ONLY_TOOL_NAMES,
   shouldEmitDownloadProgress,
-  SUBTITLE_SHORTCUT_TOOLS,
-  verifyLocalRenderRunForFastFinish,
   type DownloadProgressThrottleState,
 } from "./fast-turn-controls.js";
-import {
-  COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
-  resolveApprovedSubtitleContinueButton,
-  resolveSubtitleShortcut,
-  SUBTITLE_FROM_UPLOAD_TOOL_NAME,
-  type SubtitleShortcutResolution,
-} from "./subtitle-shortcut.js";
-import {
-  buildCompactTextFrameContext,
-  DELIVER_TEXT_DRAFT_TOOL_NAME,
-  formatTextDeliveryReply,
-  inspectTextDeliveryStatus,
-  isTextCreationCandidateMessage,
-  resolveTextCreationDomain,
-  TEXT_CREATION_TOOLS,
-  type TextCreationResolution,
-} from "./text-creation-domain.js";
-import {
-  buildCompactOrderedCutContext,
-  EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
-  formatOrderedCutDeliveryReply,
-  formatOrderedCutPlanReply,
-  ORDERED_CUT_TOOLS,
-  orderedCutSourceKey,
-  resolveOrderedCutDomain,
-  SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
-  verifyOrderedCutRunForFastFinish,
-  verifyPersistedOrderedCutPlanForFastFinish,
-  type InspectedOrderedCutSource,
-  type OrderedCutResolution,
-} from "./ordered-cut-plan-domain.js";
 
 // 每会话一个 runner：串行领取队列（单前台写入者），持有一个 Pi 会话。
 // steer/stop 都先在事务里验证再作用到内存状态；current 在 prompt 返回后同步清空，
@@ -148,8 +111,6 @@ export interface ExecutorOptions {
   mediaModels?: () => ModelEntry[];
   productionAvailable?: boolean;
   toolFactory: (holder: { current: ActiveRequestContext | null }) => ToolDefinition[];
-  /** 可选顺序硬切受限域内部工具工厂（仅装配了 blobs + production 时注册，默认非活跃）。 */
-  orderedCutToolsFactory?: (holder: { current: ActiveRequestContext | null }) => ToolDefinition[];
   /** 隔离创作环境的 Skill 资源目录；提供时原生创作工具按当前明确作品绑定工作区。 */
   creativeSkills?: () => CreativeSkill[];
   /** 作品库选材输入准备（§11.7 来源6/7）：回合开始且动作来源消息明确指向作品时触发；不提供时无输入准备。 */
@@ -169,53 +130,40 @@ type AbortReason = "timeout" | "tool_limit" | "tool_loop" | "stopped_pending" | 
 // 绝不限制正常长回合、轮询等待、参数/版本变化或有实际进展的调用。
 const SAME_CAUSE_RETRY_LIMIT = 3;
 
-// 同回合若已执行下列写入/制作/确认类工具，说明本轮属于复合工作流，create_subtitles 成功后不走单目标快收尾。
-const COMPOSITE_WORKFLOW_TOOLS = new Set([
-  "deliver_artifacts",
-  DELIVER_TEXT_DRAFT_TOOL_NAME,
-  SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
-  EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
-  "prepare_production",
-  "edit_video",
-  "render_project",
+// 已清退的四块外挂受限窄通道内部工具名集合：ensureSession 注册工具时一律过滤，绝不再挂载到 Pi 会话中。
+const NARROW_DOMAIN_TOOL_NAMES = new Set<string>([
+  "deliver_text_draft",
+  "save_ordered_cut_plan",
+  "execute_ordered_cut_plan",
+  "subtitle_from_upload",
   "compose_subtitled_audio",
-  "publish_project",
-  "confirm_review",
-  "record_work_feedback",
-  "dub_free",
-  "write",
-  "edit",
-  "bash",
 ]);
 
 // 同回合若已先执行下列其他交付/制作/确认/编辑类工具，说明本轮含多步骤或多任务，
-// 后续 render_project / compose_subtitled_audio 成功后不提前程序收尾，交回模型统一说明。
+// 后续 render_project 成功后不提前程序收尾，交回模型统一说明。
 const RENDER_INCOMPATIBLE_PRIOR_TOOLS = new Set([
   "deliver_artifacts",
-  DELIVER_TEXT_DRAFT_TOOL_NAME,
-  SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
-  EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
   "prepare_production",
   "edit_video",
   "render_project",
-  "compose_subtitled_audio",
   "confirm_review",
   "record_work_feedback",
   "dub_free",
   "create_subtitles",
-  "subtitle_from_upload",
 ]);
 
-function isRenderFastFinishBatch(toolNames: readonly string[]): boolean {
+type FastFinishCandidate = { kind: "render"; runId: string; workId: string; toolCallId: string };
+
+/** 仅允许标准工具 render_project（单独或同批配对 update_work_memory）进入统一快收尾候选；create_subtitles 绝不强停抢跑。 */
+function fastFinishPrimaryToolInBatch(toolNames: readonly string[]): "render_project" | null {
   if (toolNames.length === 1) {
-    return toolNames[0] === "render_project" || toolNames[0] === "compose_subtitled_audio";
+    return toolNames[0] === "render_project" ? "render_project" : null;
   }
-  if (toolNames.length === 2) {
-    const renderCount = toolNames.filter(name => name === "render_project" || name === "compose_subtitled_audio").length;
-    const memoryCount = toolNames.filter(name => name === "update_work_memory").length;
-    return renderCount === 1 && memoryCount === 1;
+  if (toolNames.length === 2 && toolNames.includes("update_work_memory")) {
+    const primary = toolNames.find(name => name !== "update_work_memory");
+    return primary === "render_project" ? "render_project" : null;
   }
-  return false;
+  return null;
 }
 const DETERMINISTIC_LOOP_ERROR_CODES = new Set<AgentErrorCode>([
   "INVALID_INPUT",
@@ -282,33 +230,517 @@ interface PendingPreValidationCall {
   sourceMessageId: string;
 }
 
+interface ToolFailureScope {
+  workId: string | null;
+  artifactId: string | null;
+  runId: string | null;
+}
+
 interface ToolRetryGuardState {
   failureCounts: Map<string, number>;
-  lastReadResultDigests: Map<string, string>;
+  failureScopes: Map<string, ToolFailureScope>;
+  lastReadProgressFingerprints: Map<string, string>;
+  lastWriteProgressFingerprints: Map<string, string>;
+  seenBusinessVersions: Set<string>;
   /** 仅记录尚未进入 wrapGuardedTool 的工具调用去动态参数哈希；进入 wrapper 或结束时立即删除，避免双重计数。 */
   pendingValidationCalls: Map<string, PendingPreValidationCall>;
   lastSourceMessageId: string;
   abortContext: ToolLoopAbortContext | null;
-  /** 本回合已观测到的真实进展序号（实质写入、首次不同参数纯读、或纯读观测到状态变化时递增），仅用于重置无进展期间的跨步恢复预算。 */
+  /** 本回合已观测到的真实业务进展序号（仅在真实新业务版本、运行终态跃迁或新选镜/采样证据入库时递增）。 */
   recoveryProgressSeq: number;
 }
 
-interface OrderedCutPlanSourceTag {
-  tag: string;
-  artifactId: string;
-  revisionId: string;
-  digest: string;
+const TRANSIENT_PROGRESS_RESULT_KEYS = new Set([
+  "elapsedMs",
+  "elapsed_ms",
+  "waitedMs",
+  "waited_ms",
+  "waitMs",
+  "wait_ms",
+  "latencyMs",
+  "latency_ms",
+  "updatedAt",
+  "updated_at",
+  "checkedAt",
+  "checked_at",
+  "createdAt",
+  "created_at",
+  "recordedAt",
+  "recorded_at",
+  "receiptId",
+  "receipt_id",
+  "commandId",
+  "command_id",
+  "requestId",
+  "request_id",
+  "toolCallId",
+  "tool_call_id",
+  "timestamp",
+  "sentAt",
+  "sent_at",
+  "pollCount",
+  "poll_count",
+  "polls",
+  "serverTime",
+  "server_time",
+  "now",
+  "expiresAt",
+  "expires_at",
+  "wokeBy",
+  "waitReason",
+  "progressLabel",
+]);
+
+const PROSE_ONLY_SUGGEST_KEYS = new Set([
+  "summary",
+  "reason",
+  "note",
+  "notes",
+  "remarks",
+  "explanation",
+  "message",
+  "text",
+  "description",
+  "hint",
+  "rationale",
+  "comment",
+]);
+
+const POLLING_NOISE_TEXT_RE = /(?:\b(?:elapsed|waited|latency|poll(?:Count)?)\s*[:=]\s*\d+\s*(?:ms|s)?\b|已等待\s*\d+(?:\.\d+)?\s*(?:毫秒|秒|分钟)|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z|\b(?:rcpt|receipt|cmd|req|tc)[-_][A-Za-z0-9_-]{3,}\b)/gi;
+
+export function stripTransientProgressNoise(value: unknown, extraStripKeys?: ReadonlySet<string>): unknown {
+  if (typeof value === "string") {
+    return value.replace(POLLING_NOISE_TEXT_RE, "<transient>").replace(/\s+/g, " ").trim();
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => stripTransientProgressNoise(item, extraStripKeys));
+  }
+  if (value === null || typeof value !== "object") return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (item === undefined || TRANSIENT_PROGRESS_RESULT_KEYS.has(key) || extraStripKeys?.has(key)) continue;
+    out[key] = stripTransientProgressNoise(item, extraStripKeys);
+  }
+  return out;
 }
 
-interface OrderedCutPlanEvidenceScope {
-  requestId: string;
-  executionEpoch: number;
-  actorId: string;
-  conversationId: string;
-  messageId: string;
-  sourceTags: ReadonlyMap<string, OrderedCutPlanSourceTag>;
-  /** 仅记录本身份下经 read_artifact 真实核验并返回帧的调用快照（toolCallId -> 来源），退出域或新轮即清空。 */
-  inspectedByToolCallId: Map<string, InspectedOrderedCutSource>;
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function tryParseResultPayload(result: unknown): {
+  details: Record<string, unknown> | null;
+  parsedText: Record<string, unknown> | null;
+  rawText: string | null;
+  imageCount: number;
+} {
+  const rec = asRecord(result);
+  const details = asRecord(rec?.details);
+  const rawText = extractToolResultText(result);
+  let imageCount = 0;
+  if (Array.isArray(rec?.content)) {
+    for (const block of rec.content) {
+      if (asRecord(block)?.type === "image") imageCount += 1;
+    }
+  }
+  let parsedText: Record<string, unknown> | null = null;
+  if (rawText) {
+    const trimmed = rawText.trim();
+    const jsonStart = trimmed.indexOf("{");
+    if (jsonStart >= 0) {
+      try {
+        parsedText = asRecord(JSON.parse(trimmed.slice(jsonStart)));
+      } catch {
+        parsedText = null;
+      }
+    }
+  }
+  return { details, parsedText, rawText, imageCount };
+}
+
+function extractFailureScope(rawArgs: unknown, payload?: Record<string, unknown> | null): ToolFailureScope {
+  const a = asRecord(rawArgs);
+  const spec = asRecord(a?.spec);
+  const p = payload ?? null;
+  const art = asRecord(p?.artifact);
+  return {
+    workId: asNonEmptyString(a?.workId) ?? asNonEmptyString(spec?.workId) ?? asNonEmptyString(p?.workId),
+    artifactId: asNonEmptyString(a?.artifactId) ?? asNonEmptyString(art?.artifactId) ?? asNonEmptyString(p?.artifactId),
+    runId: asNonEmptyString(a?.runId) ?? asNonEmptyString(p?.runId) ?? (asNonEmptyString(p?.id)?.startsWith("run") ? asNonEmptyString(p?.id) : null),
+  };
+}
+
+function scopesCompatibleForReset(failureScope: ToolFailureScope | undefined, progressScope: ToolFailureScope): boolean {
+  if (!failureScope) return true;
+  if (failureScope.workId && progressScope.workId && failureScope.workId !== progressScope.workId) return false;
+  if (failureScope.runId && progressScope.runId && failureScope.runId !== progressScope.runId) return false;
+  if (
+    !failureScope.workId
+    && !progressScope.workId
+    && failureScope.artifactId
+    && progressScope.artifactId
+    && failureScope.artifactId !== progressScope.artifactId
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export interface SubstantiveToolProgressEvaluation {
+  kind: "none" | "read_snapshot" | "write_mutation";
+  readKey?: string;
+  writeKey?: string;
+  fingerprint?: string;
+  versionTokens: string[];
+  evidenceTokens: string[];
+  /** 对纯读是否构成非轮询的新业务证据或终态状态。 */
+  isTerminalOrOutputRead?: boolean;
+  /** 对写入工具（如 edit_video(suggest) / update_work_memory）是否包含实质计划或证据字段。 */
+  substantiveWrite: boolean;
+  scope: ToolFailureScope;
+}
+
+function collectVersionTokensFromPayload(payload: Record<string, unknown> | null): string[] {
+  if (!payload) return [];
+  const tokens: string[] = [];
+  const push = (prefix: string, val: unknown) => {
+    const s = asNonEmptyString(val);
+    if (s) tokens.push(`${prefix}:${s}`);
+  };
+  push("rev", payload.revisionId);
+  push("run", payload.runId);
+  push("blob", payload.blobId);
+  push("work", payload.workId && payload.created === true ? payload.workId : null);
+  push("conf", payload.confirmationId);
+  push("fb", payload.feedbackId);
+  push("batch", payload.batchId);
+  const propId = asNonEmptyString(payload.proposalId);
+  if (propId) {
+    const dig = asNonEmptyString(payload.digest);
+    tokens.push(dig ? `proposal:${propId}:${dig}` : `proposal:${propId}`);
+  }
+  const artifact = asRecord(payload.artifact);
+  if (artifact) push("rev", artifact.revisionId);
+  if (Array.isArray(payload.revisions)) {
+    for (const item of payload.revisions) {
+      const r = asRecord(item);
+      if (r) push("rev", r.revisionId);
+    }
+  }
+  if (Array.isArray(payload.outputRevisions)) {
+    for (const item of payload.outputRevisions) {
+      const r = asRecord(item);
+      if (r) push("rev", r.revisionId);
+    }
+  }
+  if (asRecord(payload.run)) {
+    push("run", asRecord(payload.run)!.id);
+  }
+  if (asRecord(payload.proposal)) {
+    const p = asRecord(payload.proposal)!;
+    const id = asNonEmptyString(p.id);
+    const dig = asNonEmptyString(p.digest);
+    if (id) tokens.push(dig ? `proposal:${id}:${dig}` : `proposal:${id}`);
+  }
+  return [...new Set(tokens)];
+}
+
+/**
+ * 统一提取工具成功返回后的实质业务版本与证据指纹：
+ * - 纯读工具剥离 elapsedMs / updatedAt / checkedAt / receiptId / 轮询耗时文案等瞬态噪声，仅比对实质业务状态；
+ * - 写入/规划工具按真实新 revisionId / proposalId / runId / blobId / 选镜证据 / 实质方案变更计量，
+ *   拒绝因 update_work_memory 无关备注、重复 edit_video(suggest) 方案或全文变短而误判进展。
+ */
+export function extractSubstantiveBusinessProgress(
+  toolName: string,
+  rawArgs: unknown,
+  result: unknown,
+): SubstantiveToolProgressEvaluation {
+  const pureRead = isPureReadToolCall(toolName, rawArgs);
+  const argsRec = asRecord(rawArgs);
+  const substantiveArgs = stripNonSubstantiveToolArgs(rawArgs ?? null);
+  const { details, parsedText, rawText, imageCount } = tryParseResultPayload(result);
+  const payload = parsedText ?? details;
+  const scope = extractFailureScope(rawArgs, payload);
+
+  if (pureRead) {
+    const readKey = digestOf({ tool: toolName, args: substantiveArgs });
+    const evidenceTokens: string[] = [];
+    let canonicalReadState: unknown;
+    let isTerminalOrOutputRead = false;
+
+    if (toolName === "read_run" && payload) {
+      const state = asNonEmptyString(payload.state);
+      const outputRevs = Array.isArray(payload.outputRevisions)
+        ? payload.outputRevisions.map(r => {
+            const rr = asRecord(r);
+            return rr ? { artifactId: rr.artifactId ?? null, revisionId: rr.revisionId ?? null } : r;
+          })
+        : [];
+      const operations = Array.isArray(payload.operations)
+        ? payload.operations.map(op => {
+            const o = asRecord(op);
+            return o ? { id: o.id ?? o.operationId ?? null, state: o.state ?? null, outputRevisionId: o.outputRevisionId ?? null, outputBlobId: o.outputBlobId ?? null } : op;
+          })
+        : [];
+      const attempts = Array.isArray(payload.attempts)
+        ? payload.attempts.map(att => {
+            const a = asRecord(att);
+            return a ? { id: a.id ?? null, state: a.state ?? null, outputRevisionId: a.outputRevisionId ?? null, outputBlobId: a.outputBlobId ?? null } : att;
+          })
+        : [];
+      canonicalReadState = {
+        id: payload.id ?? null,
+        state,
+        billingFinal: payload.billingFinal ?? null,
+        outputRevisions: outputRevs,
+        operations,
+        attempts,
+      };
+      isTerminalOrOutputRead = outputRevs.length > 0 || state === "succeeded" || state === "failed" || state === "cancelled";
+      if (state === "succeeded" && outputRevs.length > 0) {
+        for (const r of outputRevs) {
+          const revId = asNonEmptyString(asRecord(r)?.revisionId);
+          if (revId) evidenceTokens.push(`run_out:${payload.id ?? ""}:${revId}`);
+        }
+      }
+    } else if (toolName === "read_proposal" && payload) {
+      canonicalReadState = {
+        id: payload.id ?? null,
+        state: payload.state ?? null,
+        digest: payload.digest ?? null,
+        revision: payload.revision ?? null,
+        runId: payload.runId ?? null,
+      };
+      isTerminalOrOutputRead = payload.state === "accepted" || payload.state === "rejected" || payload.state === "expired";
+    } else if (toolName === "list_production" && payload) {
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      canonicalReadState = items.map(item => {
+        const rec = asRecord(item);
+        return rec
+          ? { id: rec.id ?? null, state: rec.state ?? null, digest: rec.digest ?? null, revision: rec.revision ?? null, outputRevisions: rec.outputRevisions ?? null }
+          : item;
+      });
+    } else if (toolName === "read_work" && payload) {
+      const groups = Array.isArray(payload.reviewGroups)
+        ? payload.reviewGroups.map(g => {
+            const gr = asRecord(g);
+            return gr
+              ? {
+                  id: gr.id ?? null,
+                  items: Array.isArray(gr.items)
+                    ? gr.items.map(it => {
+                        const ir = asRecord(it);
+                        return ir
+                          ? {
+                              id: ir.id ?? null,
+                              draft: asRecord(ir.draft)?.revisionId ?? null,
+                              approved: asRecord(ir.approved)?.revisionId ?? null,
+                              confirmationId: ir.confirmationId ?? null,
+                            }
+                          : it;
+                      })
+                    : [],
+                }
+              : g;
+          })
+        : [];
+      canonicalReadState = { id: payload.id ?? null, revision: payload.revision ?? null, stage: payload.stage ?? null, reviewGroups: groups };
+      isTerminalOrOutputRead = Boolean(asNonEmptyString(payload.id));
+    } else if (toolName === "read_artifact") {
+      const revId = asNonEmptyString(payload?.revisionId) ?? asNonEmptyString(details?.revisionId) ?? asNonEmptyString(argsRec?.revisionId);
+      const artId = asNonEmptyString(payload?.artifactId) ?? asNonEmptyString(details?.artifactId) ?? asNonEmptyString(argsRec?.artifactId);
+      const frameTimes = Array.isArray(argsRec?.frameTimesMs) ? argsRec.frameTimesMs : [];
+      canonicalReadState = {
+        artifactId: artId,
+        revisionId: revId,
+        digest: payload?.digest ?? details?.digest ?? null,
+        format: payload?.format ?? asRecord(payload?.content)?.format ?? null,
+        imageCount,
+        frameTimes,
+        body: payload ? stripTransientProgressNoise(payload) : stripTransientProgressNoise(rawText),
+      };
+      isTerminalOrOutputRead = imageCount > 0 || Boolean(revId);
+      if (imageCount > 0 || asRecord(payload?.content)?.format === "subtitles") {
+        evidenceTokens.push(`read_artifact:${artId ?? ""}:${revId ?? ""}:${digestOf(frameTimes)}:img${imageCount}`);
+      }
+    } else if (toolName === "inspect_shot_candidates" && payload) {
+      const candidates = Array.isArray(payload.candidates)
+        ? payload.candidates.map(c => {
+            const cr = asRecord(c);
+            const ref = asRecord(cr?.ref);
+            const frames = Array.isArray(cr?.sampledFrames)
+              ? cr.sampledFrames.map(f => asRecord(f)?.timeMs ?? null)
+              : [];
+            const dialogue = asRecord(cr?.dialogueEvidence);
+            const visualSent = Boolean(cr?.visualSent);
+            const transcriptExposed = Boolean(cr?.transcriptExposed);
+            const revId = asNonEmptyString(ref?.revisionId) ?? asNonEmptyString(ref?.blobId) ?? "";
+            if (visualSent || transcriptExposed) {
+              evidenceTokens.push(`shot_cand:${revId}:v${visualSent ? 1 : 0}:t${transcriptExposed ? 1 : 0}:${frames.join(",")}`);
+            }
+            return {
+              ref: { artifactId: ref?.artifactId ?? null, revisionId: ref?.revisionId ?? null, blobId: ref?.blobId ?? null },
+              visualSent,
+              transcriptExposed,
+              frames,
+              dialogueStatus: dialogue?.status ?? null,
+            };
+          })
+        : [];
+      canonicalReadState = {
+        workId: payload.workId ?? scope.workId,
+        pagination: asRecord(payload.candidatePagination)
+          ? {
+              offset: asRecord(payload.candidatePagination)!.offset ?? null,
+              limit: asRecord(payload.candidatePagination)!.limit ?? null,
+              coveredThrough: asRecord(payload.candidatePagination)!.coveredThrough ?? null,
+            }
+          : null,
+        candidates,
+      };
+      isTerminalOrOutputRead = evidenceTokens.length > 0;
+    } else if (toolName === "review_media") {
+      canonicalReadState = stripTransientProgressNoise(payload ?? rawText);
+      const revId = asNonEmptyString(payload?.revisionId) ?? asNonEmptyString(details?.revisionId) ?? asNonEmptyString(argsRec?.revisionId);
+      if (revId) {
+        evidenceTokens.push(`review_media:${revId}:${digestOf(canonicalReadState)}`);
+        isTerminalOrOutputRead = true;
+      }
+    } else {
+      canonicalReadState = {
+        details: details ? stripTransientProgressNoise(details) : null,
+        payload: parsedText ? stripTransientProgressNoise(parsedText) : (rawText ? stripTransientProgressNoise(rawText) : null),
+        imageCount,
+      };
+      if (imageCount > 0) {
+        evidenceTokens.push(`read_img:${toolName}:${readKey}:${imageCount}`);
+        isTerminalOrOutputRead = true;
+      } else if ((toolName === "read" || toolName === "read_skill_file") && (payload !== null || Boolean(rawText && rawText.trim().length > 0))) {
+        isTerminalOrOutputRead = true;
+      }
+    }
+
+    return {
+      kind: "read_snapshot",
+      readKey,
+      fingerprint: digestOf(canonicalReadState),
+      versionTokens: [],
+      evidenceTokens: [...new Set(evidenceTokens)],
+      isTerminalOrOutputRead,
+      substantiveWrite: false,
+      scope,
+    };
+  }
+
+  // —— 写入 / 规划 / 记忆类工具 ——
+  if (toolName === "update_work_memory") {
+    const rawDecisions = Array.isArray(argsRec?.shotDecisions) ? argsRec.shotDecisions : [];
+    const normalizedDecisions = rawDecisions
+      .map(item => asRecord(item))
+      .filter((item): item is Record<string, unknown> => item !== null)
+      .map(d => ({
+        artifactId: d.artifactId ?? null,
+        revisionId: d.revisionId ?? null,
+        digest: d.digest ?? null,
+        verdict: d.verdict ?? null,
+        lockCut: d.lockCut ?? null,
+        startMs: d.startMs ?? null,
+        endMs: d.endMs ?? null,
+        shotLabel: d.shotLabel ?? null,
+      }));
+    if (normalizedDecisions.length === 0) {
+      // 仅更新备注/约束/摘要等无关文字而未改变业务版本或选镜证据：不构成实质进展。
+      return {
+        kind: "none",
+        versionTokens: [],
+        evidenceTokens: [],
+        substantiveWrite: false,
+        scope,
+      };
+    }
+    const writeKey = `update_work_memory:${scope.workId ?? "none"}`;
+    return {
+      kind: "write_mutation",
+      writeKey,
+      fingerprint: digestOf(normalizedDecisions),
+      versionTokens: [],
+      evidenceTokens: [`work_memory_decisions:${scope.workId ?? ""}:${digestOf(normalizedDecisions)}`],
+      substantiveWrite: true,
+      scope,
+    };
+  }
+
+  if (toolName === "edit_video" && argsRec?.action === "suggest") {
+    // edit_video(suggest) 仅输出剪辑建议草稿，既未提交新业务修订/渲染任务也未采集新视听证据；
+    // 剥离纯说明文案保留可比对指纹，但始终不计为真实业务进展，绝不清零其他工具的同因失败累计。
+    const strippedPlan = stripTransientProgressNoise(payload ?? argsRec, PROSE_ONLY_SUGGEST_KEYS);
+    const writeKey = `edit_video:suggest:${scope.workId ?? "none"}`;
+    return {
+      kind: "none",
+      writeKey,
+      fingerprint: digestOf(strippedPlan),
+      versionTokens: [],
+      evidenceTokens: [],
+      substantiveWrite: false,
+      scope,
+    };
+  }
+
+  const versionTokens = [
+    ...collectVersionTokensFromPayload(details),
+    ...collectVersionTokensFromPayload(parsedText),
+  ];
+  const uniqueVersions = [...new Set(versionTokens)];
+  if (toolName === "start_work") {
+    const wid = asNonEmptyString(details?.workId) ?? asNonEmptyString(parsedText?.workId) ?? asNonEmptyString(asRecord(parsedText?.work)?.id);
+    if (wid && !uniqueVersions.includes(`work:${wid}`)) uniqueVersions.push(`work:${wid}`);
+  }
+  if (uniqueVersions.length > 0) {
+    return {
+      kind: "write_mutation",
+      writeKey: `${toolName}:${scope.workId ?? "none"}`,
+      fingerprint: digestOf(uniqueVersions),
+      versionTokens: uniqueVersions,
+      evidenceTokens: [],
+      substantiveWrite: true,
+      scope,
+    };
+  }
+
+  // 原生创作工具（write/edit/bash）或其他不带 DB 修订号的实质写入：按去瞬态噪声后的参数+结果指纹判断是否真实变更。
+  if (NATIVE_CREATIVE_TOOL_NAMES.has(toolName)) {
+    const targetPath = asNonEmptyString(argsRec?.path) ?? asNonEmptyString(argsRec?.file_path) ?? "";
+    const writeKey = `${toolName}:${targetPath || asNonEmptyString(argsRec?.command) || "exec"}`;
+    const fingerprint = digestOf({
+      args: stripTransientProgressNoise(substantiveArgs),
+      out: stripTransientProgressNoise(payload ?? rawText),
+    });
+    return {
+      kind: "write_mutation",
+      writeKey,
+      fingerprint,
+      versionTokens: [],
+      evidenceTokens: [],
+      substantiveWrite: true,
+      scope,
+    };
+  }
+
+  // 未产生新业务版本或新证据的空写入/重放：不计进展。
+  return {
+    kind: "none",
+    versionTokens: [],
+    evidenceTokens: [],
+    substantiveWrite: false,
+    scope,
+  };
 }
 
 export function stripNonSubstantiveToolArgs(value: unknown): unknown {
@@ -520,17 +952,15 @@ const TOOL_NAMES = [
   "read_artifact", "deliver_artifacts", "prepare_production", "publish_project", "render_project", "edit_video",
   "read_proposal", "read_run", "list_production", "list_library_assets", "import_library_asset",
   "search_materials", "read_material_batch", "read_trends", "import_material", "dub_free", "create_subtitles",
-  "subtitle_from_upload", "compose_subtitled_audio",
   "start_work", "read_work", "confirm_review", "record_work_feedback", "update_work_memory", "capture_video_frame", "review_media", "inspect_shot_candidates", "read_skill_file",
 ] as const;
 
 const TOOL_PROGRESS_LABELS: Record<string, string> = {
   search_materials: "搜索素材", read_material_batch: "核对素材", import_material: "导入素材",
-  read_trends: "读取选题参考", read_artifact: "查看作品内容", deliver_artifacts: "交付新版本", [DELIVER_TEXT_DRAFT_TOOL_NAME]: "交付文字草稿",
-  [SAVE_ORDERED_CUT_PLAN_TOOL_NAME]: "保存剪辑方案", [EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME]: "按方案本地剪辑",
+  read_trends: "读取选题参考", read_artifact: "查看作品内容", deliver_artifacts: "交付新版本",
   edit_video: "处理剪辑请求", publish_project: "保存制作工程", render_project: "提交视频渲染", prepare_production: "准备制作提案",
   read_run: "检查制作进展", list_production: "检查制作记录", list_library_assets: "查找作品库素材", import_library_asset: "本地复用作品库素材", read_proposal: "核对制作提案",
-  dub_free: "生成配音", create_subtitles: "识别音轨并生成字幕", subtitle_from_upload: "识别音轨并生成字幕", compose_subtitled_audio: "导入素材并合成成片",
+  dub_free: "生成配音", create_subtitles: "识别音轨并生成字幕",
   start_work: "准备作品", read_work: "核对作品版本",
   confirm_review: "记录认可", record_work_feedback: "记录修改意见", update_work_memory: "更新作品创作记忆", capture_video_frame: "截取视频静态帧", review_media: "本机核对画面和声音", inspect_shot_candidates: "实测选镜与核对关键帧", read_skill_file: "读取创作方法",
   read: "读取创作文件", write: "编写创作文件", edit: "修改创作文件", bash: "执行创作步骤",
@@ -598,205 +1028,26 @@ export class ConversationRunner {
     this.sessionHandle = null;
     this.normalActiveToolNames = null;
     this.subscribed = false;
-    this.orderedCutPlanScope = null;
-  }
-
-  private clearOrderedCutPlanState(): void {
-    this.orderedCutPlanScope = null;
-    if (this.holder.current) {
-      delete this.holder.current.orderedCutPlanSourceTags;
-      delete this.holder.current.orderedCutInspectedSources;
-    }
-  }
-
-  private recordOrderedCutPlanInspection(toolCallId: string, result: unknown): void {
-    const scope = this.orderedCutPlanScope;
-    const active = this.holder.current;
-    if (
-      !scope
-      || !active
-      || this.activeOrderedCut?.domain !== "ordered_cut_plan"
-      || active.requestId !== scope.requestId
-      || active.executionEpoch !== scope.executionEpoch
-      || active.actorId !== scope.actorId
-      || active.conversationId !== scope.conversationId
-      || active.actionSourceMessageId !== scope.messageId
-    ) {
-      return;
-    }
-    const details = (result as { details?: unknown } | null)?.details as {
-      artifactId?: unknown;
-      revisionId?: unknown;
-      sourceTag?: unknown;
-    } | undefined;
-    if (
-      !details
-      || typeof details.artifactId !== "string"
-      || typeof details.revisionId !== "string"
-      || typeof details.sourceTag !== "string"
-    ) {
-      return;
-    }
-    const sourceKey = orderedCutSourceKey(details.artifactId, details.revisionId);
-    const bound = scope.sourceTags.get(sourceKey);
-    const inspected = active.orderedCutInspectedSources?.get(sourceKey);
-    if (
-      !bound
-      || !inspected
-      || bound.tag !== details.sourceTag
-      || inspected.tag !== bound.tag
-      || inspected.artifactId !== bound.artifactId
-      || inspected.revisionId !== bound.revisionId
-      || inspected.digest !== bound.digest
-      || inspected.frameCount <= 0
-    ) {
-      return;
-    }
-    const content = (result as { content?: unknown } | null)?.content;
-    const blocks = Array.isArray(content) ? content : [];
-    const expectedHeader = orderedCutSourceHeader(bound);
-    const hasVerifiedHeader = blocks.some(block =>
-      typeof block === "object"
-      && block !== null
-      && (block as { type?: unknown }).type === "text"
-      && (block as { text?: unknown }).text === expectedHeader,
-    );
-    if (!hasVerifiedHeader) return;
-    const imageCount = blocks.filter(block =>
-      typeof block === "object" && block !== null && (block as { type?: unknown }).type === "image",
-    ).length;
-    scope.inspectedByToolCallId.set(toolCallId, {
-      tag: bound.tag,
-      artifactId: bound.artifactId,
-      revisionId: bound.revisionId,
-      digest: bound.digest,
-      frameCount: imageCount > 0 ? imageCount : inspected.frameCount,
-    });
   }
 
   private applyTurnToolPolicy(
     session: AgentSession,
     isContinuation: boolean,
-    shortcut: SubtitleShortcutResolution | null = null,
     isDeliveryQc = false,
-    textCreation: TextCreationResolution | null = null,
-    orderedCut: OrderedCutResolution | null = null,
-    rewindPreserve?: { leafBeforePrompt: string | null },
   ): void {
-    const prevOrderedCutScope = rewindPreserve ? this.orderedCutPlanScope : null;
     const baseline = (this.normalActiveToolNames ?? session.getActiveToolNames())
-      .filter(name => !SHORTCUT_ONLY_TOOL_NAMES.has(name));
+      .filter(name => !NARROW_DOMAIN_TOOL_NAMES.has(name));
     this.normalActiveToolNames = baseline;
-    this.activeShortcut = null;
-    this.activeTextCreation = null;
-    this.activeOrderedCut = null;
-    this.clearOrderedCutPlanState();
 
-    let target: readonly string[] = baseline;
-    let selectedMode: "baseline" | "continuation" | "shortcut" | "text_creation" | "ordered_cut" = "baseline";
-    if (isContinuation) {
-      // 普通续剪严格保留原 6 工具白名单；仅交付前 QC 阶段额外开放本机 review_media。
-      const allowed = isDeliveryQc ? QC_CONTINUATION_ACTIVE_TOOLS : CONTINUATION_ACTIVE_TOOLS;
-      target = allowed.filter(name => baseline.includes(name));
-      selectedMode = "continuation";
-    } else if (shortcut) {
-      const registered = new Set(session.getAllTools().map(tool => tool.name));
-      const required = SUBTITLE_SHORTCUT_TOOLS[shortcut.kind];
-      if (required.every(name => registered.has(name))) {
-        target = required;
-        selectedMode = "shortcut";
-      }
-    } else if (textCreation) {
-      const registered = new Set(session.getAllTools().map(tool => tool.name));
-      const required = TEXT_CREATION_TOOLS[textCreation.domain];
-      if (required.every(name => registered.has(name))) {
-        target = required;
-        selectedMode = "text_creation";
-      }
-    } else if (orderedCut) {
-      const registered = new Set(session.getAllTools().map(tool => tool.name));
-      const required = orderedCut.domain === "ordered_cut_execute" && !orderedCut.canExecute
-        ? ([] as readonly string[])
-        : ORDERED_CUT_TOOLS[orderedCut.domain];
-      if (required.every(name => registered.has(name))) {
-        target = required;
-        selectedMode = "ordered_cut";
-      }
-    }
+    // 所有非后台接续的普通用户回合 100% 运行在完整的 Pi normal 标准业务工具集下；
+    // 仅后台激活的 continuation 与 delivery_qc 两个受控域按白名单收窄工具集。
+    const target: readonly string[] = isContinuation
+      ? (isDeliveryQc ? QC_CONTINUATION_ACTIVE_TOOLS : CONTINUATION_ACTIVE_TOOLS).filter(name => baseline.includes(name))
+      : baseline;
 
     const current = session.getActiveToolNames();
     if (current.length !== target.length || current.some((name, index) => name !== target[index])) {
       session.setActiveToolsByName([...target]);
-    }
-    if (selectedMode === "shortcut" && shortcut) {
-      const activeAfter = session.getActiveToolNames();
-      const matched = activeAfter.length === target.length && target.every((name, index) => activeAfter[index] === name);
-      if (matched) {
-        this.activeShortcut = shortcut;
-      } else {
-        session.setActiveToolsByName([...baseline]);
-      }
-    } else if (selectedMode === "text_creation" && textCreation) {
-      const activeAfter = session.getActiveToolNames();
-      const matched = activeAfter.length === target.length && target.every((name, index) => activeAfter[index] === name);
-      if (matched) {
-        this.activeTextCreation = textCreation;
-      } else {
-        session.setActiveToolsByName([...baseline]);
-      }
-    } else if (selectedMode === "ordered_cut" && orderedCut) {
-      const activeAfter = session.getActiveToolNames();
-      const matched = activeAfter.length === target.length && target.every((name, index) => activeAfter[index] === name);
-      if (matched) {
-        this.activeOrderedCut = orderedCut;
-        if (orderedCut.domain === "ordered_cut_plan" && this.holder.current) {
-          const active = this.holder.current;
-          const nextSourceTags = new Map<string, OrderedCutPlanSourceTag>(
-            orderedCut.uploads.map(u => [
-              orderedCutSourceKey(u.artifactId, u.revisionId),
-              { tag: u.tag, artifactId: u.artifactId, revisionId: u.revisionId, digest: u.digest },
-            ]),
-          );
-          const canPreserveOnRewind = Boolean(
-            rewindPreserve
-            && prevOrderedCutScope
-            && this.current?.requestId === orderedCut.requestId
-            && !this.current.abortReason
-            && active.requestId === orderedCut.requestId
-            && active.requestId === prevOrderedCutScope.requestId
-            && active.executionEpoch === prevOrderedCutScope.executionEpoch
-            && active.actorId === prevOrderedCutScope.actorId
-            && active.conversationId === prevOrderedCutScope.conversationId
-            && active.actionSourceMessageId === orderedCut.messageId
-            && active.actionSourceMessageId === prevOrderedCutScope.messageId
-            && sameOrderedCutPlanSourceTags(prevOrderedCutScope.sourceTags, nextSourceTags),
-          );
-          const preserved = canPreserveOnRewind && rewindPreserve && prevOrderedCutScope
-            ? collectSurvivingOrderedCutInspectedSources(
-                session,
-                rewindPreserve.leafBeforePrompt,
-                prevOrderedCutScope.inspectedByToolCallId,
-                nextSourceTags,
-              )
-            : {
-                inspectedSources: new Map<string, InspectedOrderedCutSource>(),
-                survivingByToolCallId: new Map<string, InspectedOrderedCutSource>(),
-              };
-          active.orderedCutPlanSourceTags = nextSourceTags;
-          active.orderedCutInspectedSources = preserved.inspectedSources;
-          this.orderedCutPlanScope = {
-            requestId: orderedCut.requestId,
-            executionEpoch: active.executionEpoch,
-            actorId: active.actorId,
-            conversationId: active.conversationId,
-            messageId: orderedCut.messageId,
-            sourceTags: nextSourceTags,
-            inspectedByToolCallId: preserved.survivingByToolCallId,
-          };
-        }
-      } else {
-        session.setActiveToolsByName([...baseline]);
-      }
     }
   }
 
@@ -818,7 +1069,7 @@ export class ConversationRunner {
     const selection = session.model ? { model: session.model, thinkingLevel: session.thinkingLevel } : null;
     await session.reload();
     if (selection) await this.options.host.applySessionModel(session, selection);
-    this.normalActiveToolNames = session.getActiveToolNames().filter(name => !SHORTCUT_ONLY_TOOL_NAMES.has(name));
+    this.normalActiveToolNames = session.getActiveToolNames().filter(name => !NARROW_DOMAIN_TOOL_NAMES.has(name));
     this.restoreNormalTools();
   }
 
@@ -845,7 +1096,10 @@ export class ConversationRunner {
     if (existing && existing.lastSourceMessageId === sourceMessageId) return existing;
     const guard: ToolRetryGuardState = {
       failureCounts: new Map(),
-      lastReadResultDigests: new Map(),
+      failureScopes: new Map(),
+      lastReadProgressFingerprints: new Map(),
+      lastWriteProgressFingerprints: new Map(),
+      seenBusinessVersions: new Set(),
       pendingValidationCalls: existing?.pendingValidationCalls ?? new Map(),
       lastSourceMessageId: sourceMessageId,
       abortContext: null,
@@ -855,15 +1109,27 @@ export class ConversationRunner {
     return guard;
   }
 
+  private clearFailureCountsForProgress(guard: ToolRetryGuardState, progressScope: ToolFailureScope): void {
+    for (const key of [...guard.failureCounts.keys()]) {
+      const fScope = guard.failureScopes.get(key);
+      if (scopesCompatibleForReset(fScope, progressScope)) {
+        guard.failureCounts.delete(key);
+        guard.failureScopes.delete(key);
+      }
+    }
+  }
+
   private recordToolLoopFailure(
     requestId: string,
     guard: ToolRetryGuardState,
     failureKey: string,
     context: ToolLoopAbortContext,
+    scope?: ToolFailureScope,
   ): boolean {
     if (this.current?.requestId !== requestId || this.current.abortReason) return false;
     const nextCount = (guard.failureCounts.get(failureKey) ?? 0) + 1;
     guard.failureCounts.set(failureKey, nextCount);
+    if (scope) guard.failureScopes.set(failureKey, scope);
     if (nextCount >= SAME_CAUSE_RETRY_LIMIT) {
       guard.abortContext = context;
       this.endEarly("tool_loop");
@@ -905,7 +1171,13 @@ export class ConversationRunner {
             causeHash: classified.causeHash,
             source: sourceMessageId,
           });
-          return this.recordToolLoopFailure(current.requestId, guard, failureKey, classified.context);
+          return this.recordToolLoopFailure(
+            current.requestId,
+            guard,
+            failureKey,
+            classified.context,
+            extractFailureScope(args[1]),
+          );
         };
         this.toolCallCounts.set(current.requestId, count + 1);
         try {
@@ -928,50 +1200,12 @@ export class ConversationRunner {
               }
             }
           }
-          // 交付前 QC 阶段受控桥接（绝不放宽普通续剪或普通对话）：
-          // 1) review_media：以真实源用户消息为权限依据执行本机审片诊断；
-          // 2) edit_video(patch) 统一收口到 BusinessTools.editVideo（按真实基版修订取时间轴、准入事务内动态复核并记录指纹），此处不再重复校验。
-          const activeQcCont = kind === "business" && this.holder.current?.continuation && isDeliveryQcContinuation(this.holder.current.continuation)
-            ? getContinuationForRequest(this.options.db, current.requestId)
-            : undefined;
-          let result: Awaited<ReturnType<ToolDefinition["execute"]>>;
-          if (activeQcCont && tool.name === "review_media" && this.options.blobs) {
-            const reviewArgs = (args[1] ?? {}) as ReviewMediaInput;
-            const sig = args[2] instanceof AbortSignal ? args[2] : undefined;
-            assertContinuationToolAllowed(this.options.db, current.requestId, "review_media", {
-              workId: reviewArgs.workId ?? null,
-              targetArtifactId: reviewArgs.artifactId,
-              targetRevisionId: reviewArgs.revisionId,
-            });
-            const reviewCtx = {
-              actorId: activeQcCont.owner_id,
-              conversationId: activeQcCont.conversation_id,
-              requestId: current.requestId,
-              executionEpoch: current.epoch,
-              toolCallId,
-              target: this.holder.current.target,
-              actionSourceMessageId: activeQcCont.source_message_id,
-            } as RequestContext;
-            const reviewed = await runLocalMediaReview(
-              this.options.db,
-              this.options.blobs,
-              reviewCtx,
-              { ...reviewArgs, workId: reviewArgs.workId ?? activeQcCont.work_id },
-              { ...(sig ? { signal: sig } : {}) },
-            );
-            result = {
-              content: [{ type: "text" as const, text: JSON.stringify(reviewed.result) }],
-              details: {
-                privateEditMedia: reviewed.privateEditMedia,
-                artifactId: reviewed.result.artifactId,
-                revisionId: reviewed.result.revisionId,
-              },
-            };
-          } else {
-            result = await tool.execute(...args);
-          }
+          // 交付前 QC 的 review_media 与 edit_video(patch) 均统一收口到 BusinessTools 标准工具链
+          // （保留 activeContinuation / turnMediaGate / transcribe 与准入事务复核），此处不再重复旁路拦截。
+          const result = await tool.execute(...args);
           const resultError = extractToolResultErrorMessage(result);
           if (resultError !== null) {
+            this.fastFinishCandidate = null;
             if (!pureRead) this.priorWriteToolFailedInTurn = true;
             // 如原生 bash 非零退出以 isError:true 返回：按失败计入同因守卫，绝不视作成功进展。
             if (recordDeterministicFailure(new Error(resultError))) {
@@ -980,57 +1214,63 @@ export class ConversationRunner {
             return result;
           }
           if (this.current?.requestId === current.requestId && !this.current.abortReason) {
-            if (!pureRead) {
-              // 写入/推进类操作成功视为真实进展，清零同因失败累计、旧只读快照并推进跨步恢复进度。
-              guard.failureCounts.clear();
-              guard.lastReadResultDigests.clear();
-              guard.recoveryProgressSeq += 1;
-            } else {
-              const readKey = digestOf({ tool: tool.name, args: substantiveArgs });
-              const resultDigest = digestOf(result);
-              const prevDigest = guard.lastReadResultDigests.get(readKey);
-              guard.lastReadResultDigests.set(readKey, resultDigest);
-              if (prevDigest === undefined) {
-                // 首次不同素材/参数的有效纯读仅推进跨步恢复进度，不可清理既有确定性工具失败计数。
+            const progress = extractSubstantiveBusinessProgress(tool.name, args[1], result);
+            if (progress.kind === "write_mutation" && progress.substantiveWrite) {
+              const unseenVersions = progress.versionTokens.filter(tok => !guard.seenBusinessVersions.has(tok));
+              const unseenEvidence = progress.evidenceTokens.filter(tok => !guard.seenBusinessVersions.has(tok));
+              let advanced = false;
+              if (progress.versionTokens.length > 0) {
+                if (unseenVersions.length > 0) {
+                  for (const tok of unseenVersions) guard.seenBusinessVersions.add(tok);
+                  advanced = true;
+                }
+              } else if (progress.writeKey && progress.fingerprint) {
+                const prevFp = guard.lastWriteProgressFingerprints.get(progress.writeKey);
+                guard.lastWriteProgressFingerprints.set(progress.writeKey, progress.fingerprint);
+                if (prevFp !== progress.fingerprint) {
+                  for (const tok of unseenEvidence) guard.seenBusinessVersions.add(tok);
+                  advanced = true;
+                }
+              }
+              if (advanced) {
+                this.clearFailureCountsForProgress(guard, progress.scope);
+                guard.lastReadProgressFingerprints.clear();
                 guard.recoveryProgressSeq += 1;
-              } else if (prevDigest !== resultDigest) {
-                // 同一纯读参数观测到真实新状态变化：既清零确定性失败累计，也推进跨步恢复进度。
-                guard.failureCounts.clear();
+              }
+            } else if (progress.kind === "read_snapshot" && progress.readKey && progress.fingerprint) {
+              const prevFp = guard.lastReadProgressFingerprints.get(progress.readKey);
+              guard.lastReadProgressFingerprints.set(progress.readKey, progress.fingerprint);
+              const unseenEvidence = progress.evidenceTokens.filter(tok => !guard.seenBusinessVersions.has(tok));
+              for (const tok of unseenEvidence) guard.seenBusinessVersions.add(tok);
+              if (prevFp !== undefined && prevFp !== progress.fingerprint) {
+                // 同一查询观测到实质业务状态跃迁（如运行终态变化/新输出修订）：按目标清理失败累计并推进恢复进度。
+                this.clearFailureCountsForProgress(guard, progress.scope);
+                guard.recoveryProgressSeq += 1;
+              } else if (unseenEvidence.length > 0) {
+                // 首次获取到真实新选镜/采样帧/转写证据：按目标清理失败累计并推进恢复进度。
+                this.clearFailureCountsForProgress(guard, progress.scope);
+                guard.recoveryProgressSeq += 1;
+              } else if (prevFp === undefined && progress.isTerminalOrOutputRead) {
+                // 首次读到已终结/含产出的业务状态仅推进跨步恢复进度，不清理无关确定性失败计数。
                 guard.recoveryProgressSeq += 1;
               }
             }
           }
           if (kind === "business") {
-            if (
-              this.orderedCutPlanScope !== null
-              && tool.name === "read_artifact"
-              && toolCallId
-              && this.current?.requestId === current.requestId
-              && !this.current.abortReason
-            ) {
-              this.recordOrderedCutPlanInspection(toolCallId, result);
-            }
             this.options.hub.notifyCommitted(this.conversationId);
-          }
-          if (COMPOSITE_WORKFLOW_TOOLS.has(tool.name)) {
-            this.priorCompositeToolInTurn = true;
           }
           let terminateResult: typeof result | null = null;
           if (
             kind === "business"
-            && (tool.name === "create_subtitles" || tool.name === SUBTITLE_FROM_UPLOAD_TOOL_NAME)
+            && tool.name === "create_subtitles"
             && this.current?.requestId === current.requestId
             && !this.current.abortReason
           ) {
-            const candidate = this.resolveSubtitleFastFinishCandidate(current.requestId, current.epoch, toolCallId, result);
-            if (candidate) {
-              this.subtitleFastFinish = candidate;
-              // 复用 Pi 原生工具批终止语义：同批仅此工具且无后续 steer 时，持久化 toolResult 后直接结束，不再发起二次模型请求。
-              terminateResult = { ...result, terminate: true };
-            }
+            // 阶段 2B：彻底解除 create_subtitles 强停抢跑；仅同步字幕派生记忆，让 Pi 自然决定结束回复或同轮继续渲染初剪成片。
+            this.syncSubtitleMemoryFromToolResult(result);
           } else if (
             kind === "business"
-            && (tool.name === "render_project" || tool.name === COMPOSE_SUBTITLED_AUDIO_TOOL_NAME)
+            && tool.name === "render_project"
             && this.current?.requestId === current.requestId
             && !this.current.abortReason
           ) {
@@ -1038,49 +1278,13 @@ export class ConversationRunner {
             if (typeof runId === "string" && runId) {
               this.localRenderRunIdsInTurn.push(runId);
             }
-            const candidate = this.resolveRenderFastFinishCandidate(current.requestId, current.epoch, toolCallId, tool.name, result);
+            const candidate = this.resolveRenderFastFinishCandidate(current.requestId, current.epoch, toolCallId, result);
             if (candidate) {
-              this.renderFastFinish = candidate;
+              this.fastFinishCandidate = candidate;
               terminateResult = { ...result, terminate: true };
-            }
-          } else if (
-            kind === "business"
-            && tool.name === DELIVER_TEXT_DRAFT_TOOL_NAME
-            && this.current?.requestId === current.requestId
-            && !this.current.abortReason
-          ) {
-            const candidate = this.resolveTextDeliveryFastFinishCandidate(current.requestId, current.epoch, toolCallId, result);
-            if (candidate) {
-              this.textDeliveryFastFinish = candidate;
-              // 复用 Pi 原生工具批终止语义：确有合法单一交付回执且无额外问题/插话时直接收尾，免去二次模型往返。
-              terminateResult = { ...result, terminate: true };
-            }
-          } else if (
-            kind === "business"
-            && tool.name === SAVE_ORDERED_CUT_PLAN_TOOL_NAME
-            && this.current?.requestId === current.requestId
-            && !this.current.abortReason
-          ) {
-            const candidate = this.resolveOrderedCutPlanFastFinishCandidate(current.requestId, current.epoch, toolCallId, result);
-            if (candidate) {
-              this.orderedCutPlanFastFinish = candidate;
-              // 严格按同一持久化方案序列生成用户可见建议并立即停手等确认，杜绝口头与落库脱节。
-              terminateResult = { ...result, terminate: true };
-            }
-          } else if (
-            kind === "business"
-            && tool.name === EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME
-            && this.current?.requestId === current.requestId
-            && !this.current.abortReason
-          ) {
-            const runId = (result as { details?: { runId?: unknown } } | null)?.details?.runId;
-            if (typeof runId === "string" && runId) {
-              this.localRenderRunIdsInTurn.push(runId);
-            }
-            const candidate = this.resolveOrderedCutExecuteFastFinishCandidate(current.requestId, current.epoch, toolCallId, result);
-            if (candidate) {
-              this.orderedCutExecuteFastFinish = candidate;
-              terminateResult = { ...result, terminate: true };
+            } else {
+              this.fastFinishCandidate = null;
+              this.renderBatchFastFinishRejected = true;
             }
           } else if (
             kind === "business"
@@ -1088,18 +1292,21 @@ export class ConversationRunner {
             && this.current?.requestId === current.requestId
             && !this.current.abortReason
             && this.lastAssistantToolCallNames.length === 2
-            && isRenderFastFinishBatch(this.lastAssistantToolCallNames)
-            && this.resolveRenderFastFinishWorkId(current.requestId, current.epoch) !== null
+            && !this.renderBatchFastFinishRejected
           ) {
-            // Pi 的 shouldTerminateToolBatch 要求同批所有工具均返回 terminate:true；
-            // 同批配对的 render_project / compose_subtitled_audio 若失败、非 production、作品不一致或不满足条件则不设 terminate，绝不误停。
-            terminateResult = { ...result, terminate: true };
+            const pairedPrimary = fastFinishPrimaryToolInBatch(this.lastAssistantToolCallNames);
+            if (pairedPrimary && this.canEnterFastFinish(current.requestId, current.epoch, pairedPrimary)) {
+              // Pi 的 shouldTerminateToolBatch 要求同批所有工具均返回 terminate:true；
+              // 同批配对的 render_project 若失败、非 production 或未通过数据库核验则不设 terminate，绝不误停。
+              terminateResult = { ...result, terminate: true };
+            }
           }
           if (RENDER_INCOMPATIBLE_PRIOR_TOOLS.has(tool.name) && toolCallId) {
             this.completedRenderIncompatibleCallIds.add(toolCallId);
           }
           return terminateResult ?? result;
         } catch (error) {
+          this.fastFinishCandidate = null;
           if (!pureRead) this.priorWriteToolFailedInTurn = true;
           if (recordDeterministicFailure(error)) {
             throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合因同一操作反复以同一原因失败且无新进展已中止。");
@@ -1116,29 +1323,14 @@ export class ConversationRunner {
       await this.options.host.applySessionModel(this.sessionHandle.session, selection);
       return this.sessionHandle.session;
     }
-    const baseTools = this.options.toolFactory(this.holder);
-    // 独立内部纯文字交付工具与顺序硬切工具仅在 Pi 会话注册处追加（默认非活跃，不进入 buildAgentTools 普通白名单）。
-    const internalTextTools = baseTools.some(tool => tool.name === "deliver_artifacts")
-      && !baseTools.some(tool => tool.name === DELIVER_TEXT_DRAFT_TOOL_NAME)
-      ? [buildTextDraftDeliveryTool(
-        this.holder,
-        this.options.db,
-        this.options.clock,
-        this.options.crashPoint,
-        () => this.currentActiveTextContinueResolution(),
-      )]
-      : [];
-    const internalOrderedCutTools = this.options.orderedCutToolsFactory
-      ? this.options.orderedCutToolsFactory(this.holder).filter(
-          tool => !baseTools.some(existing => existing.name === tool.name),
-        )
-      : [];
-    const internalTools = [...internalTextTools, ...internalOrderedCutTools];
+    // 仅注册标准业务工具，彻底剔除四块外挂窄通道内部隐藏工具。
+    const baseTools = this.options.toolFactory(this.holder)
+      .filter(tool => !NARROW_DOMAIN_TOOL_NAMES.has(tool.name));
     const handle = await this.options.host.openConversationSession(
       this.conversationId,
       piSessionId,
-      [...baseTools, ...internalTools].map(tool => this.wrapGuardedTool(tool, "business")),
-      [...TOOL_NAMES, ...internalTools.map(tool => tool.name)],
+      baseTools.map(tool => this.wrapGuardedTool(tool, "business")),
+      [...TOOL_NAMES],
       selection,
       recoveryCheckpoint,
       () => this.currentContext(),
@@ -1149,16 +1341,15 @@ export class ConversationRunner {
         onProviderResponse: status => this.nativeTiming?.onProviderResponse(status),
         isContinuationTurn: () => Boolean(this.holder.current?.continuation),
         isDeliveryQcTurn: () => isDeliveryQcContinuation(this.holder.current?.continuation),
-        activeShortcutKind: () => this.activeShortcut?.kind ?? null,
-        activeTextCreationDomain: () => this.activeTextCreation?.domain ?? null,
-        activeOrderedCutDomain: () => this.activeOrderedCut
-          ? {
-              domain: this.activeOrderedCut.domain,
-              canExecute: this.activeOrderedCut.domain === "ordered_cut_execute"
-                ? this.activeOrderedCut.canExecute
-                : true,
-            }
-          : null,
+        mediaOutboundPolicy: () => {
+          const active = this.holder.current;
+          if (!active || !this.options.db.open) return "allow_bound_model";
+          return resolveRequestMediaOutboundPolicy(this.options.db, {
+            ownerId: active.actorId,
+            conversationId: this.conversationId,
+            requestId: active.requestId,
+          });
+        },
         wrapTool: tool => this.wrapGuardedTool(tool, "native"),
       },
     );
@@ -1167,7 +1358,7 @@ export class ConversationRunner {
       this.subscribed = true;
     }
     this.sessionHandle = handle;
-    this.normalActiveToolNames = handle.session.getActiveToolNames().filter(name => !SHORTCUT_ONLY_TOOL_NAMES.has(name));
+    this.normalActiveToolNames = handle.session.getActiveToolNames().filter(name => !NARROW_DOMAIN_TOOL_NAMES.has(name));
     this.restoreNormalTools();
     return handle.session;
   }
@@ -1193,18 +1384,7 @@ export class ConversationRunner {
       if (index !== -1) {
         const [entry] = this.pendingSteerSources.splice(index, 1);
         const messageId = entry!.accept();
-        this.subtitleFastFinish = null;
-        this.renderFastFinish = null;
-        this.textDeliveryFastFinish = null;
-        this.orderedCutPlanFastFinish = null;
-        this.orderedCutExecuteFastFinish = null;
-        this.clearOrderedCutPlanState();
-        if (this.activeShortcut || this.activeTextCreation || this.activeOrderedCut) {
-          this.activeShortcut = null;
-          this.activeTextCreation = null;
-          this.activeOrderedCut = null;
-          this.restoreNormalTools();
-        }
+        this.fastFinishCandidate = null;
         this.holder.current.actionSourceMessageId = messageId;
         // 新消息带明确作品时按它重新明确：本回合先前的激活让位（§11.6 S7）；
         // 无明确指向时保留当前激活，也不经旧 request target 拉回旧目标。
@@ -1224,11 +1404,8 @@ export class ConversationRunner {
       this.reportModelProgress("等待模型响应");
     }
     if (event.type === "message_start" && event.message.role === "assistant") {
-      this.subtitleFastFinish = null;
-      this.renderFastFinish = null;
-      this.textDeliveryFastFinish = null;
-      this.orderedCutPlanFastFinish = null;
-      this.orderedCutExecuteFastFinish = null;
+      this.fastFinishCandidate = null;
+      this.renderBatchFastFinishRejected = false;
       this.replaceDelta = true;
       this.stepStreamedText = false;
       this.stepToolCalls = 0;
@@ -1238,27 +1415,15 @@ export class ConversationRunner {
       if (delta.type === "thinking_start") this.reportModelProgress("分析下一步");
       if (delta.type === "text_start") this.reportModelProgress("生成回复");
       if (delta.type === "toolcall_start" || delta.type === "toolcall_delta" || delta.type === "toolcall_end") {
-        // 一旦流内出现工具调用片段（含 deliver_artifacts / deliver_text_draft 半截草稿参数），
+        // 一旦流内出现工具调用片段（含 deliver_artifacts 半截草稿参数），
         // 即便异常 message_end 未产出完整 toolCall，也禁止跨供应商重发；不影响普通同线路既有重试策略。
         this.streamedToolCallOrDraft = true;
       }
       if (delta.type === "toolcall_start") this.reportModelProgress("准备工具操作");
     }
     if (event.type === "tool_execution_start" && !current.abortReason && this.holder.current && event.toolCallId) {
-      if (this.subtitleFastFinish && event.toolCallId !== this.subtitleFastFinish.toolCallId) {
-        this.subtitleFastFinish = null;
-      }
-      if (this.renderFastFinish && !this.lastAssistantToolCallIds.has(event.toolCallId)) {
-        this.renderFastFinish = null;
-      }
-      if (this.textDeliveryFastFinish && event.toolCallId !== this.textDeliveryFastFinish.toolCallId) {
-        this.textDeliveryFastFinish = null;
-      }
-      if (this.orderedCutPlanFastFinish && event.toolCallId !== this.orderedCutPlanFastFinish.toolCallId) {
-        this.orderedCutPlanFastFinish = null;
-      }
-      if (this.orderedCutExecuteFastFinish && event.toolCallId !== this.orderedCutExecuteFastFinish.toolCallId) {
-        this.orderedCutExecuteFastFinish = null;
+      if (this.fastFinishCandidate && !this.lastAssistantToolCallIds.has(event.toolCallId)) {
+        this.fastFinishCandidate = null;
       }
       const sourceMessageId = this.holder.current.actionSourceMessageId;
       const guard = this.getOrCreateToolRetryGuard(requestId, sourceMessageId);
@@ -1303,11 +1468,7 @@ export class ConversationRunner {
     if (event.type === "tool_execution_end" && event.toolCallId) {
       this.downloadProgressStates.delete(event.toolCallId);
       if (event.isError === true) {
-        this.subtitleFastFinish = null;
-        this.renderFastFinish = null;
-        this.textDeliveryFastFinish = null;
-        this.orderedCutPlanFastFinish = null;
-        this.orderedCutExecuteFastFinish = null;
+        this.fastFinishCandidate = null;
       }
       const existingGuard = this.toolRetryGuards.get(requestId);
       const pending = existingGuard?.pendingValidationCalls.get(event.toolCallId);
@@ -1336,12 +1497,9 @@ export class ConversationRunner {
       const candidate: unknown = event.type === "tool_execution_start"
         ? event.args?.workId
           ?? (["read", "write", "edit", "bash"].includes(event.toolName) ? this.currentCreativeContext()?.workId : undefined)
-          ?? (event.toolName === "compose_subtitled_audio" || event.toolName === "subtitle_from_upload" ? this.currentTurnWorkId() : undefined)
-        : prior?.workId ?? ((event.toolName === "start_work" || event.toolName === "subtitle_from_upload" || event.toolName === "compose_subtitled_audio" || event.toolName === EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME) && !event.isError
+        : prior?.workId ?? (event.toolName === "start_work" && !event.isError
           ? event.result?.details?.workId
-          : event.toolName === DELIVER_TEXT_DRAFT_TOOL_NAME && !event.isError
-            ? event.result?.details?.reviewTargets?.[0]?.workId
-            : undefined);
+          : undefined);
       const work = typeof candidate === "string" && this.holder.current && this.options.db.open
         ? getWorkRow(this.options.db, this.holder.current.actorId, candidate) : undefined;
       const workId = work?.conversation_id === this.conversationId ? work.id : undefined;
@@ -1431,19 +1589,11 @@ export class ConversationRunner {
   private lastAssistantToolCallCount = 0;
   private lastAssistantToolCallNames: string[] = [];
   private lastAssistantToolCallIds = new Set<string>();
-  private priorCompositeToolInTurn = false;
+  private renderBatchFastFinishRejected = false;
   private readonly completedRenderIncompatibleCallIds = new Set<string>();
   private readonly localRenderRunIdsInTurn: string[] = [];
   private priorWriteToolFailedInTurn = false;
-  private activeShortcut: SubtitleShortcutResolution | null = null;
-  private activeTextCreation: TextCreationResolution | null = null;
-  private activeOrderedCut: OrderedCutResolution | null = null;
-  private orderedCutPlanScope: OrderedCutPlanEvidenceScope | null = null;
-  private subtitleFastFinish: { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null = null;
-  private renderFastFinish: { runId: string; workId: string; toolCallId: string; toolName: "render_project" | "compose_subtitled_audio" } | null = null;
-  private textDeliveryFastFinish: { receiptId: string; toolCallId: string } | null = null;
-  private orderedCutPlanFastFinish: { planId: string; toolCallId: string } | null = null;
-  private orderedCutExecuteFastFinish: { planId: string; workId: string; runId: string; toolCallId: string } | null = null;
+  private fastFinishCandidate: FastFinishCandidate | null = null;
   private readonly downloadProgressStates = new Map<string, DownloadProgressThrottleState>();
   private assistantEnd: { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null = null;
   /** 本回合最近一次原生边界事件（失败归因用；见 onSessionEvent 顶部说明）。 */
@@ -1626,7 +1776,7 @@ export class ConversationRunner {
     this.current.abortReason = reason;
     this.nativeTiming?.markAborted();
     this.draftStream?.close();
-    this.orderedCutPlanScope = null;
+    this.fastFinishCandidate = null;
     this.holder.current = null;
     this.wakeRunWaiters(reason === "stopped_pending" ? "stopped" : "lease_lost");
     this.retryAbort?.abort();
@@ -1694,22 +1844,9 @@ export class ConversationRunner {
   // 再次会话唯一作品。原消息 target 只负责初始化——成功激活后不能在每次
   // 原生调用时被它重新覆盖；不明确时只读 Skill 资源，不进入工程。每次原生
   // 调用重新解析，不捕获首次的作品闭包；无指向的后续调用不覆盖激活（§11.6 S7）。
-  private currentTurnWorkId(): string | undefined {
-    const current = this.current;
-    if (!current || !this.holder.current || !this.options.db.open) return undefined;
-    if (this.activeShortcut?.kind === "continue") return this.activeShortcut.workId;
-    if (this.holder.current.activatedWorkId) return this.holder.current.activatedWorkId;
-    const request = this.freshRequest(current.requestId);
-    if (!request) return undefined;
-    const message = this.options.db.prepare("SELECT target_json, feedback_json, review_context_json FROM messages WHERE id=?")
-      .get(this.holder.current.actionSourceMessageId) as { target_json: string | null; feedback_json: string | null; review_context_json: string | null } | undefined;
-    if (!message) return undefined;
-    return this.explicitWorkId(request, message, this.holder.current.actionSourceMessageId) ?? undefined;
-  }
-
   private currentCreativeContext(): CreativeToolContext | null {
     const current = this.current;
-    if (!current || current.abortReason || !this.holder.current || this.holder.current.continuation || this.activeShortcut || this.activeTextCreation || this.activeOrderedCut) return null;
+    if (!current || current.abortReason || !this.holder.current || this.holder.current.continuation) return null;
     const request = this.freshRequest(current.requestId);
     if (!request || request.state !== "running" || request.execution_epoch !== current.epoch || request.stop_requested) return null;
     const message = this.options.db.prepare("SELECT target_json, feedback_json, review_context_json FROM messages WHERE id=?")
@@ -1763,56 +1900,6 @@ export class ConversationRunner {
     const feedback = relatedWorkFeedback(this.options.db, this.conversationId,
       { workIds: referencedWorkIds, artifactIds: [...artifactIds] });
     const activeCont = this.holder.current.continuation;
-    const activeTextCreation = this.activeTextCreation
-      && !activeCont
-      && this.activeTextCreation.requestId === request.id
-      && this.activeTextCreation.messageId === this.holder.current.actionSourceMessageId
-      ? this.activeTextCreation
-      : null;
-    if (activeTextCreation) {
-      const compactContext = buildCompactTextFrameContext({
-        conversationId: this.conversationId,
-        requestId: request.id,
-        actionSourceMessageId: this.holder.current.actionSourceMessageId,
-        deliveryClosed: request.delivery_closed === 1,
-        turnAuthorization: envelope.turnAuthorization.guidance,
-        editingWorkId,
-        target,
-        reviewConfirmation: message.review_confirmation_json ? JSON.parse(message.review_confirmation_json) as ReviewConfirmation : null,
-        reviewContext,
-        feedback,
-        works,
-        referencedWorkIds,
-        artifacts,
-        lockedArtifactIds: envelope.locks,
-      });
-      const turnAuthGuidance = envelope.turnAuthorization.guidance;
-      const turnAuthNotice = turnAuthGuidance.reason
-        ? `\n[frame-turn-authorization] stopPoint=${turnAuthGuidance.stopPoint}：${turnAuthGuidance.reason}`
-        : "";
-      return `[frame-current-state]${JSON.stringify(compactContext)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。${turnAuthNotice}\n[frame-turn-guidance]\n${activeTextCreation.hint}`;
-    }
-    const activeOrderedCut = this.activeOrderedCut
-      && !activeCont
-      && this.activeOrderedCut.requestId === request.id
-      && this.activeOrderedCut.messageId === this.holder.current.actionSourceMessageId
-      ? this.activeOrderedCut
-      : null;
-    if (activeOrderedCut) {
-      const compactContext = buildCompactOrderedCutContext({
-        conversationId: this.conversationId,
-        requestId: request.id,
-        actionSourceMessageId: this.holder.current.actionSourceMessageId,
-        deliveryClosed: request.delivery_closed === 1,
-        turnAuthorization: envelope.turnAuthorization.guidance,
-        resolution: activeOrderedCut,
-      });
-      const turnAuthGuidance = envelope.turnAuthorization.guidance;
-      const turnAuthNotice = turnAuthGuidance.reason
-        ? `\n[frame-turn-authorization] stopPoint=${turnAuthGuidance.stopPoint}：${turnAuthGuidance.reason}`
-        : "";
-      return `[frame-current-state]${JSON.stringify(compactContext)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。${turnAuthNotice}\n[frame-turn-guidance]\n${activeOrderedCut.hint}`;
-    }
     const referencedProposals = referencedTurnProposals(this.options.db, request.owner_id, this.conversationId, references.proposalIds);
     const activeContinuations = envelope.activeContinuations;
     const enabledFreeKinds = [...new Set(envelope.services.flatMap(service => service.kinds))];
@@ -1905,15 +1992,6 @@ export class ConversationRunner {
       ...(activeContinuations.length > 0 ? { activeContinuations } : {}),
       ...(directorContext ? { directorContext } : {}),
     };
-    const activeShortcut = this.activeShortcut
-      && !activeCont
-      && this.activeShortcut.requestId === request.id
-      && this.activeShortcut.messageId === this.holder.current.actionSourceMessageId
-      ? this.activeShortcut
-      : null;
-    const shortcutNotice = activeShortcut
-      ? `\n[frame-turn-guidance]\n${activeShortcut.hint}`
-      : "";
     const turnAuthGuidance = !activeCont ? envelope.turnAuthorization.guidance : null;
     const turnAuthNotice = turnAuthGuidance?.reason
       ? `\n[frame-turn-authorization] stopPoint=${turnAuthGuidance.stopPoint}：${turnAuthGuidance.reason}`
@@ -1927,7 +2005,7 @@ export class ConversationRunner {
     const localRunNotice = currentRequestLocalRuns.length > 0
       ? "\n本请求已受理的本地渲染实时状态见 currentRequestLocalRuns；回复时请严格依据该实时状态与真实产物，未终结时仅陈述不含时态的已提交事实并引导查看工作台实时状态卡，不得凭旧 queued 回执催等或误称成功。"
       : "";
-    return `[frame-current-state]${JSON.stringify(context)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。${turnAuthNotice}${contDurationNotice}${shortcutNotice}${localRunNotice}`;
+    return `[frame-current-state]${JSON.stringify(context)}\n这是本请求的当前业务状态，历史状态记录不代表当前事实；业务工具仍以数据库校验为准，模型输出不是制作授权。${turnAuthNotice}${contDurationNotice}${localRunNotice}`;
   }
 
   private async runTurn(request: RequestRow, epoch: number, claimedAt: string, claimPerfNow = performance.now()): Promise<void> {
@@ -1937,10 +2015,8 @@ export class ConversationRunner {
     this.streamedToolCallOrDraft = false;
     this.stepStreamedText = false; this.stepToolCalls = 0;
     this.lastAssistantToolCallCount = 0; this.lastAssistantToolCallNames = []; this.lastAssistantToolCallIds = new Set();
-    this.priorCompositeToolInTurn = false; this.completedRenderIncompatibleCallIds.clear(); this.localRenderRunIdsInTurn.length = 0; this.priorWriteToolFailedInTurn = false;
-    this.activeShortcut = null; this.activeTextCreation = null; this.activeOrderedCut = null;
-    this.subtitleFastFinish = null; this.renderFastFinish = null; this.textDeliveryFastFinish = null;
-    this.orderedCutPlanFastFinish = null; this.orderedCutExecuteFastFinish = null;
+    this.renderBatchFastFinishRejected = false; this.completedRenderIncompatibleCallIds.clear(); this.localRenderRunIdsInTurn.length = 0; this.priorWriteToolFailedInTurn = false;
+    this.fastFinishCandidate = null;
     this.downloadProgressStates.clear();
     this.progressSequence = 0; this.progressSteps = []; this.replaceDelta = true;
     this.lastNativeBoundary = null;
@@ -1976,10 +2052,8 @@ export class ConversationRunner {
         return;
       }
       // 领取后再次核对明确继续绑定的审阅来源，防止排队期间换稿或改版后仍继续执行旧版。
-      let initialMessageForShortcut: ReturnType<typeof getMessageRow> | undefined;
       if (!startedContinuation) {
         const initialMessage = getMessageRow(this.options.db, request.owner_id, request.message_id);
-        initialMessageForShortcut = initialMessage;
         try {
           verifyMessageContinueBindings(this.options.db, {
             ownerId: request.owner_id,
@@ -2168,41 +2242,7 @@ export class ConversationRunner {
         recovery = conversation.pi_checkpoint_json;
       }
       const session = await this.ensureSession(conversation.pi_session_id, recovery, selection);
-      const hasShortcutTrigger = Boolean(
-        initialMessageForShortcut
-        && (
-          (initialMessageForShortcut.uploads_json !== null && initialMessageForShortcut.uploads_json !== "[]")
-          || projectBoundContinueContext(initialMessageForShortcut) !== null
-        ),
-      );
-      const shortcut = !startedContinuation
-        && hasShortcutTrigger
-        && request.skill_id === null
-        && this.pendingSteerSources.length === 0
-        && this.steering.size === 0
-        ? resolveSubtitleShortcut(this.options.db, request.id, request.message_id)
-        : null;
-      const hasTextCreationTrigger = Boolean(
-        initialMessageForShortcut && isTextCreationCandidateMessage(initialMessageForShortcut),
-      );
-      const textCreation = !startedContinuation
-        && !shortcut
-        && hasTextCreationTrigger
-        && request.skill_id === null
-        && this.pendingSteerSources.length === 0
-        && this.steering.size === 0
-        ? resolveTextCreationDomain(this.options.db, request.id, request.message_id)
-        : null;
-      const orderedCut = !startedContinuation
-        && !shortcut
-        && !textCreation
-        && Boolean(this.options.orderedCutToolsFactory)
-        && request.skill_id === null
-        && this.pendingSteerSources.length === 0
-        && this.steering.size === 0
-        ? resolveOrderedCutDomain(this.options.db, request.id, request.message_id, initialMessageForShortcut)
-        : null;
-      this.applyTurnToolPolicy(session, Boolean(startedContinuation), shortcut, isDeliveryQcContinuation(startedContinuation), textCreation, orderedCut);
+      this.applyTurnToolPolicy(session, Boolean(startedContinuation), isDeliveryQcContinuation(startedContinuation));
       const before = this.freshRequest(request.id);
       if (!before || before.state !== "running" || before.execution_epoch !== epoch || before.stop_requested) {
         outcome = "stopped";
@@ -2229,7 +2269,15 @@ export class ConversationRunner {
             const uploads: UploadAttachment[] = message.uploads_json ? JSON.parse(message.uploads_json) : [];
             const prompt = uploads.length ? `${ready.text}\n[本条消息附带的创作者素材] ${JSON.stringify(uploads)}` : ready.text;
             if (uploads.length && !this.options.blobs) throw new Error("上传素材存储未装配。");
-            const images = uploads.length ? await imagesForUploads(this.options.blobs!, ready.owner_id, uploads) : [];
+            // 统一接入底层媒体出站网关：local_only 策略下物理阻断当轮上传图片提取与出站。
+            const requestOutboundPolicy = resolveRequestMediaOutboundPolicy(this.options.db, {
+              ownerId: ready.owner_id,
+              conversationId: this.conversationId,
+              requestId: ready.id,
+            });
+            const images = uploads.length && requestOutboundPolicy !== "local_only"
+              ? await imagesForUploads(this.options.blobs!, ready.owner_id, uploads)
+              : [];
             if (this.current?.abortReason) throw new AgentError("REQUEST_NOT_RUNNING", "该请求已停止。");
             const leafBeforePrompt = session.sessionManager.getLeafId();
             const promptText = skill ? `/skill:${skill.name} ${prompt}` : prompt;
@@ -2248,25 +2296,13 @@ export class ConversationRunner {
             const isTurnAbortingOrStopped = () =>
               Boolean(this.currentAbortReason()) || Boolean(this.freshRequest(request.id)?.stop_requested);
             // session.navigateTree 内部调用 _restoreToolsFromTranscript() 会将未在 system 提及的 customTools 重新激活；
-            // 回卷后复用既有 applyTurnToolPolicy 重申当前真实策略，尊重停止状态与 steer 已恢复的普通工具集。
-            // 仅同轮步骤回卷（保留本轮已读 toolResult）时允许按分支存活结果保留 ordered_cut_plan 已看帧证据。
-            const reapplyTurnToolPolicyAfterRewind = (preserveMidTurnEvidence: boolean) => {
-              if (isTurnAbortingOrStopped()) {
-                this.clearOrderedCutPlanState();
-                return;
-              }
-              const steerActiveOrApplied = this.pendingSteerSources.length > 0
-                || this.steering.size > 0
-                || hasSessionQueuedSteer()
-                || this.holder.current?.actionSourceMessageId !== request.message_id;
+            // 回卷后复用既有 applyTurnToolPolicy 重申当前真实策略（普通回合保持完整工具集，后台接续保持受控白名单）。
+            const reapplyTurnToolPolicyAfterRewind = () => {
+              if (isTurnAbortingOrStopped()) return;
               this.applyTurnToolPolicy(
                 session,
                 Boolean(startedContinuation),
-                steerActiveOrApplied ? null : this.activeShortcut,
                 isDeliveryQcContinuation(startedContinuation),
-                steerActiveOrApplied ? null : this.activeTextCreation,
-                steerActiveOrApplied ? null : this.activeOrderedCut,
-                !steerActiveOrApplied && preserveMidTurnEvidence ? { leafBeforePrompt } : undefined,
               );
             };
 
@@ -2403,8 +2439,8 @@ export class ConversationRunner {
             if (
               requestFailoverPlan?.selectionMode === "default"
               && requestFailoverPlan.failoverEligible
+              && requestOutboundPolicy !== "local_only"
               && !startedContinuation
-              && !shortcut
               && ready.skill_id === null
               && uploads.length === 0
               && activeDomain
@@ -2419,7 +2455,13 @@ export class ConversationRunner {
                 ? activeCooldownForRoute(this.options.db, request.owner_id, activeRoute, liveRoutes, this.options.clock())
                 : null;
               if (activeCooldown !== null) {
-                const dbRisk = assessDbConversationOutboundRisk(this.options.db, request.owner_id, this.conversationId);
+                const dbRisk = assessDbConversationOutboundRisk(
+                  this.options.db,
+                  request.owner_id,
+                  this.conversationId,
+                  undefined,
+                  request.id,
+                );
                 const piRisk = dbRisk === null ? assessLivePiBranchOutboundRisk(session) : dbRisk;
                 if (piRisk === null) {
                   const avoidTriedDomains = new Set<string>(attemptedDomains);
@@ -2461,7 +2503,9 @@ export class ConversationRunner {
                 let useContinuation = false;
                 let stepRetryCount = 0;
                 let lastStepToolCount = 0;
-                // 跨步恢复上限仅约束连续无实质进展期间，避免长任务在多次真实进展后提前耗尽恢复机会。
+                // 区分单步网络重试 stepRetryCount 与跨步无进展兜底 stalledRecoveries：
+                // - 跨过工具步进入新模型生成时重置单步 stepRetryCount；
+                // - stalledRecoveries 仅在发生真实业务版本推进或新增实质证据（recoveryProgressSeq 递增）时清零。
                 let stalledRecoveries = 0;
                 let lastRecoveryProgressSeq = 0;
                 const maxStalledRecoveries = retryPolicy.maxRetries + 3;
@@ -2508,6 +2552,7 @@ export class ConversationRunner {
                   if (currentRecoveryProgressSeq > lastRecoveryProgressSeq) {
                     lastRecoveryProgressSeq = currentRecoveryProgressSeq;
                     stalledRecoveries = 0;
+                    stepRetryCount = 0;
                   }
                   const end = this.assistantEnd as { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null;
                   const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
@@ -2592,8 +2637,8 @@ export class ConversationRunner {
                     && !selfAborted
                     && !stopRequested
                     && !hasFailoverSideEffects
+                    && requestOutboundPolicy !== "local_only"
                     && !startedContinuation
-                    && !shortcut
                     && ready.skill_id === null
                     && uploads.length === 0
                     && requestFailoverPlan?.selectionMode === "default"
@@ -2613,7 +2658,13 @@ export class ConversationRunner {
                         activeRoutes: liveRoutesForFailure,
                       });
                     }
-                    const dbRisk = assessDbConversationOutboundRisk(this.options.db, request.owner_id, this.conversationId);
+                    const dbRisk = assessDbConversationOutboundRisk(
+                      this.options.db,
+                      request.owner_id,
+                      this.conversationId,
+                      undefined,
+                      request.id,
+                    );
                     const piRisk = dbRisk === null ? assessLivePiBranchOutboundRisk(session) : dbRisk;
                     if (piRisk === null) {
                       liveRoutesForFailure ??= listActiveTextRoutes(this.options.db);
@@ -2640,7 +2691,7 @@ export class ConversationRunner {
                             break;
                           }
                           if (!rewound) break;
-                          reapplyTurnToolPolicyAfterRewind(false);
+                          reapplyTurnToolPolicyAfterRewind();
                           rewoundForFailover = true;
                         }
                         if (!isFailoverGuardClear()) break;
@@ -2699,7 +2750,7 @@ export class ConversationRunner {
                       preOutputRetryError = rawError;
                       break;
                     }
-                    if (rewound) reapplyTurnToolPolicyAfterRewind(canContinueMidTurn && !canRetryPreOutput);
+                    if (rewound) reapplyTurnToolPolicyAfterRewind();
                     if (rewound && stepRetryCount < maxStepRetries && stalledRecoveries < maxStalledRecoveries) {
                       const baseDelayMs = retryPolicy.delaysMs[Math.min(stepRetryCount, retryPolicy.delaysMs.length - 1)] ?? 2000;
                       const delayMs = failureCategory === "malformed_tool_call" ? Math.min(baseDelayMs, 800) : baseDelayMs;
@@ -2766,90 +2817,37 @@ export class ConversationRunner {
           const end = this.assistantEnd as { text: string; stopReason: string; errorMessage?: string; durationMs?: number } | null;
           // 自身超限/停止引发的中止可能以 error stopReason 收尾，不算供应商失败；结局由下方 abortReason 归类。
           const selfAborted = this.current?.requestId === request.id && this.current.abortReason !== null;
-          const fastFinish = this.subtitleFastFinish as { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null;
-          const renderFinish = this.renderFastFinish as { runId: string; workId: string; toolCallId: string; toolName: "render_project" | "compose_subtitled_audio" } | null;
-          const textFinish = this.textDeliveryFastFinish as { receiptId: string; toolCallId: string } | null;
-          const orderedPlanFinish = this.orderedCutPlanFastFinish as { planId: string; toolCallId: string } | null;
-          const orderedExecFinish = this.orderedCutExecuteFastFinish as { planId: string; workId: string; runId: string; toolCallId: string } | null;
-          const liveBeforeFastFinish = (fastFinish || renderFinish || textFinish || orderedPlanFinish || orderedExecFinish)
+          const fastFinish = this.fastFinishCandidate as FastFinishCandidate | null;
+          const liveBeforeFastFinish = fastFinish
             ? this.freshRequest(request.id)
             : undefined;
           const canCommitDeterministicFinish = Boolean(
-            this.options.db.open
+            fastFinish
+            && fastFinish.kind === "render"
+            && this.options.db.open
             && !preOutputRetryTimedOut
             && !selfAborted
+            && !this.priorWriteToolFailedInTurn
+            && end?.stopReason !== "error"
             && outcome === "completed"
             && liveBeforeFastFinish?.state === "running"
             && liveBeforeFastFinish.execution_epoch === epoch
             && !liveBeforeFastFinish.stop_requested
             && this.pendingSteerSources.length === 0
+            && this.steering.size === 0
             && session.pendingMessageCount === 0
             && !session.agent.hasQueuedMessages(),
           );
-          const verifiedTextStatus = canCommitDeterministicFinish && textFinish
-            ? inspectTextDeliveryStatus(
-                this.options.db,
-                { ownerId: request.owner_id, conversationId: this.conversationId },
-                request.id,
-                textFinish.receiptId,
-              )
-            : null;
-          const verifiedOrderedCutPlan = canCommitDeterministicFinish && orderedPlanFinish
-            ? verifyPersistedOrderedCutPlanForFastFinish(
-                this.options.db,
-                { ownerId: request.owner_id, conversationId: this.conversationId },
-                request.id,
-                orderedPlanFinish.planId,
-              )
-            : null;
-          const verifiedOrderedCutRun = canCommitDeterministicFinish && orderedExecFinish
-            ? verifyOrderedCutRunForFastFinish(
-                this.options.db,
-                { ownerId: request.owner_id, conversationId: this.conversationId, requestId: request.id },
-                orderedExecFinish.runId,
-                orderedExecFinish.workId,
-                orderedExecFinish.planId,
-              )
-            : null;
           if (canCommitDeterministicFinish && fastFinish) {
-            // 收尾前重读数据库实时状态，捕获用户在收尾前刚保存 v2 或已认可等并发变化。
-            const liveStatus = inspectSubtitleDeliveryStatus(
-              this.options.db,
-              { ownerId: request.owner_id, conversationId: this.conversationId },
-              fastFinish.receipt,
-            );
-            const memoryNotice = this.syncSubtitleMemoryWithVisibility(request.owner_id, fastFinish.workId, liveStatus);
-            if (memoryNotice) failureNotice = memoryNotice;
-            assistantText = formatSubtitleDeliveryReply(liveStatus, { mode: "direct", includeReviewNotice: true });
-            const piHistoryText = formatSubtitleDeliveryReply(liveStatus, { mode: "direct", includeReviewNotice: false });
-            this.appendDeterministicAssistantHistory(session, selection, piHistoryText);
-          } else if (canCommitDeterministicFinish && renderFinish) {
             // 收尾前重读数据库实时 run 状态与真实产物，绝不凭旧 queued 工具回执催等或误称成功。
             const liveRenderStatus = inspectRenderDeliveryStatus(
               this.options.db,
               { ownerId: request.owner_id, conversationId: this.conversationId },
-              renderFinish.runId,
+              fastFinish.runId,
             );
             assistantText = liveRenderStatus
               ? formatRenderDeliveryReply(liveRenderStatus)
               : "已提交本地渲染任务；实时进度与成片结果请以当前作品工作台状态卡为准。";
-            this.appendDeterministicAssistantHistory(session, selection, assistantText);
-          } else if (verifiedTextStatus) {
-            // 仅在数据库实证核验单一正式文字交付回执完整落库后确定性收尾。
-            assistantText = formatTextDeliveryReply(verifiedTextStatus);
-            this.appendDeterministicAssistantHistory(session, selection, assistantText);
-          } else if (verifiedOrderedCutPlan) {
-            // 严格按同一持久化顺序生成用户可见方案并停等确认，本轮 0 渲染。
-            assistantText = formatOrderedCutPlanReply(verifiedOrderedCutPlan);
-            this.appendDeterministicAssistantHistory(session, selection, assistantText);
-          } else if (verifiedOrderedCutRun) {
-            // 次轮确认后直剪：读取实时 run 状态，直接展示结果，不再二次索要确认。
-            const liveOrderedStatus = inspectRenderDeliveryStatus(
-              this.options.db,
-              { ownerId: request.owner_id, conversationId: this.conversationId },
-              verifiedOrderedCutRun.runId,
-            );
-            assistantText = formatOrderedCutDeliveryReply(verifiedOrderedCutRun.plan, liveOrderedStatus);
             this.appendDeterministicAssistantHistory(session, selection, assistantText);
           } else if (preOutputRetryTimedOut) {
             // 零输出瞬时上游失败后在回卷/退避窗口内触达超时：如实落 failed 并保留上游失败提示，不可误判 completed。
@@ -2906,16 +2904,8 @@ export class ConversationRunner {
       this.session?.clearQueue();
       this.restoreNormalTools();
       this.pendingSteerSources.length = 0;
-      this.activeShortcut = null;
-      this.activeTextCreation = null;
-      this.activeOrderedCut = null;
-      this.clearOrderedCutPlanState();
-      this.subtitleFastFinish = null;
-      this.renderFastFinish = null;
-      this.textDeliveryFastFinish = null;
-      this.orderedCutPlanFastFinish = null;
-      this.orderedCutExecuteFastFinish = null;
-      this.priorCompositeToolInTurn = false;
+      this.fastFinishCandidate = null;
+      this.renderBatchFastFinishRejected = false;
       this.completedRenderIncompatibleCallIds.clear();
       this.localRenderRunIdsInTurn.length = 0;
       this.priorWriteToolFailedInTurn = false;
@@ -3011,8 +3001,12 @@ export class ConversationRunner {
     return false;
   }
 
-  private resolveRenderFastFinishWorkId(requestId: string, epoch: number): string | null {
-    if (!this.options.db.open) return null;
+  private canEnterFastFinish(
+    requestId: string,
+    epoch: number,
+    primaryTool: "render_project",
+  ): boolean {
+    if (!this.options.db.open) return false;
     const active = this.holder.current;
     if (
       !active
@@ -3021,11 +3015,12 @@ export class ConversationRunner {
       || active.requestId !== requestId
       || active.executionEpoch !== epoch
     ) {
-      return null;
+      return false;
     }
-    if (this.hasPriorRenderIncompatibleTool() || this.priorWriteToolFailedInTurn) return null;
-    if (!isRenderFastFinishBatch(this.lastAssistantToolCallNames)) return null;
-    if (this.pendingSteerSources.length > 0 || (this.session?.pendingMessageCount ?? 0) > 0 || this.session?.agent.hasQueuedMessages()) return null;
+    if (this.priorWriteToolFailedInTurn) return false;
+    if (this.hasPriorRenderIncompatibleTool()) return false;
+    if (fastFinishPrimaryToolInBatch(this.lastAssistantToolCallNames) !== primaryTool) return false;
+    if (this.hasPendingSteer()) return false;
     const liveReq = this.freshRequest(requestId);
     if (
       !liveReq
@@ -3038,106 +3033,44 @@ export class ConversationRunner {
       || liveReq.skill_id !== null
       || active.actionSourceMessageId !== liveReq.message_id
     ) {
-      return null;
+      return false;
     }
-    // 仅允许精确字幕继续按钮（含一步「认可并继续」与原两步继续）对应的单目标续作触发 terminate；
-    // 任何夹带其他任务/自由文本或非字幕继续的请求均走完整 Pi + 实时状态投影。
-    if (
-      this.activeShortcut?.kind === "continue"
-      && this.activeShortcut.requestId === requestId
-      && this.activeShortcut.messageId === liveReq.message_id
-    ) {
-      return this.activeShortcut.workId;
-    }
-    const userRowIds = this.options.db.prepare(`
-      SELECT id FROM messages
-      WHERE conversation_id = ? AND owner_id = ? AND request_id = ? AND role = 'user'
-      ORDER BY created_seq ASC, rowid ASC
-    `).all(this.conversationId, liveReq.owner_id, requestId) as Array<{ id: string }>;
-    if (userRowIds.length !== 1 || userRowIds[0]?.id !== liveReq.message_id) return null;
-    const userRow = getMessageRow(this.options.db, liveReq.owner_id, liveReq.message_id);
-    if (
-      !userRow
-      || userRow.conversation_id !== this.conversationId
-      || userRow.request_id !== requestId
-      || userRow.role !== "user"
-      || userRow.kind !== "chat"
-      || userRow.target_json !== null
-      || userRow.feedback_json !== null
-      || (userRow.library_selections_json !== null && userRow.library_selections_json !== "[]")
-      || (userRow.uploads_json !== null && userRow.uploads_json !== "[]")
-    ) {
-      return null;
-    }
-    const approved = resolveApprovedSubtitleContinueButton(
-      this.options.db,
-      { ownerId: liveReq.owner_id, conversationId: this.conversationId },
-      userRow,
-    );
-    return approved ? approved.work.id : null;
+    return true;
   }
 
   private resolveRenderFastFinishCandidate(
     requestId: string,
     epoch: number,
     toolCallId: string,
-    toolName: "render_project" | "compose_subtitled_audio",
     toolResult: unknown,
-  ): { runId: string; workId: string; toolCallId: string; toolName: "render_project" | "compose_subtitled_audio" } | null {
-    const expectedWorkId = this.resolveRenderFastFinishWorkId(requestId, epoch);
-    if (!expectedWorkId) return null;
+  ): FastFinishCandidate | null {
+    if (!this.canEnterFastFinish(requestId, epoch, "render_project")) return null;
     const active = this.holder.current;
     if (!active) return null;
     const details = (toolResult as { details?: unknown } | null)?.details as { runId?: unknown } | undefined;
     if (!details || typeof details.runId !== "string" || !details.runId) return null;
-    const verified = verifyLocalRenderRunForFastFinish(
+    const runMeta = this.options.db.prepare(`
+      SELECT id, work_id FROM production_runs
+      WHERE id = ? AND owner_id = ? AND conversation_id = ? AND proposal_id IS NULL AND source_request_id = ?
+    `).get(details.runId, active.actorId, this.conversationId, requestId) as { id: string; work_id: string } | undefined;
+    if (!runMeta || !runMeta.work_id) return null;
+    const verifiedStatus = inspectRenderDeliveryStatus(
       this.options.db,
-      { ownerId: active.actorId, conversationId: this.conversationId, requestId },
-      details.runId,
-      expectedWorkId,
+      { ownerId: active.actorId, conversationId: this.conversationId },
+      runMeta.id,
     );
-    if (!verified) return null;
+    if (!verifiedStatus || verifiedStatus.workId !== runMeta.work_id || verifiedStatus.purpose !== "production") return null;
     return {
-      runId: verified.runId,
-      workId: verified.workId,
+      kind: "render",
+      runId: runMeta.id,
+      workId: runMeta.work_id,
       toolCallId,
-      toolName,
     };
   }
 
-  private resolveSubtitleFastFinishCandidate(
-    requestId: string,
-    epoch: number,
-    toolCallId: string,
-    toolResult: unknown,
-  ): { receipt: SubtitleReceipt; workId: string; toolCallId: string } | null {
-    if (!this.options.db.open) return null;
+  private syncSubtitleMemoryFromToolResult(toolResult: unknown): void {
     const active = this.holder.current;
-    if (
-      !active
-      || active.continuation
-      || active.conversationId !== this.conversationId
-      || active.requestId !== requestId
-      || active.executionEpoch !== epoch
-    ) {
-      return null;
-    }
-    if (this.priorCompositeToolInTurn) return null;
-    if (this.lastAssistantToolCallCount !== 1) return null;
-    if (this.pendingSteerSources.length > 0 || (this.session?.pendingMessageCount ?? 0) > 0 || this.session?.agent.hasQueuedMessages()) return null;
-    const liveReq = this.freshRequest(requestId);
-    if (
-      !liveReq
-      || liveReq.owner_id !== active.actorId
-      || liveReq.conversation_id !== this.conversationId
-      || liveReq.state !== "running"
-      || liveReq.execution_epoch !== epoch
-      || liveReq.stop_requested
-      || liveReq.delivery_closed
-      || liveReq.skill_id !== null
-    ) {
-      return null;
-    }
+    if (!active || !this.options.db.open) return;
     const details = (toolResult as { details?: unknown } | null)?.details as Partial<SubtitleReceipt> | undefined;
     if (
       !details
@@ -3145,258 +3078,37 @@ export class ConversationRunner {
       || !details.workId
       || !details.artifact
       || typeof details.artifact.artifactId !== "string"
+      || !details.artifact.artifactId
       || typeof details.artifact.revisionId !== "string"
+      || !details.artifact.revisionId
       || typeof details.revisionNumber !== "number"
     ) {
-      return null;
+      return;
     }
-    // 仅从本请求已入库 user/chat 消息读取冻结授权事实，绝不重算原文；
-    // 任一消息缺失、损坏、版本未知或摘要不符均交回 Pi 正常推进。
-    const userRows = this.options.db.prepare(`
-      SELECT id, text, instruction_facts_json FROM messages
-      WHERE conversation_id = ? AND owner_id = ? AND request_id = ? AND role = 'user' AND kind = 'chat'
-      ORDER BY created_seq ASC
-    `).all(this.conversationId, liveReq.owner_id, requestId) as Array<{
-      id: string;
-      text: string;
-      instruction_facts_json: string | null;
-    }>;
-    if (userRows.length === 0 || !userRows.some(row => row.id === liveReq.message_id)) return null;
-    const goals = userRows.map(row => readInstructionFacts(row)?.subtitleGoal ?? null);
-    if (!isSubtitleGoalSequenceEligible(goals)) return null;
-    return {
-      receipt: details as SubtitleReceipt,
-      workId: details.workId,
-      toolCallId,
-    };
-  }
-
-  /** 仅在当前回合处于活跃内部 text_continue 且无中止/插话排队时暴露给 deliver_text_draft 核验唯一认可绑定。 */
-  private currentActiveTextContinueResolution(): TextCreationResolution | null {
-    const active = this.holder.current;
-    const textCreation = this.activeTextCreation;
-    if (
-      !active
-      || active.continuation
-      || !this.current
-      || this.current.abortReason !== null
-      || !textCreation
-      || textCreation.domain !== "text_continue"
-      || textCreation.approvedBinding === null
-      || textCreation.requestId !== active.requestId
-      || textCreation.messageId !== active.actionSourceMessageId
-      || this.pendingSteerSources.length > 0
-      || this.steering.size > 0
-      || (this.session?.pendingMessageCount ?? 0) > 0
-      || this.session?.agent.hasQueuedMessages()
-    ) {
-      return null;
-    }
-    return textCreation;
-  }
-
-  private resolveTextDeliveryFastFinishCandidate(
-    requestId: string,
-    epoch: number,
-    toolCallId: string,
-    toolResult: unknown,
-  ): { receiptId: string; toolCallId: string } | null {
-    if (!this.options.db.open) return null;
-    const active = this.holder.current;
-    const textCreation = this.activeTextCreation;
-    if (
-      !active
-      || active.continuation
-      || active.conversationId !== this.conversationId
-      || active.requestId !== requestId
-      || active.executionEpoch !== epoch
-      || !textCreation
-      || !textCreation.fastFinishEligible
-      || textCreation.requestId !== requestId
-      || textCreation.messageId !== active.actionSourceMessageId
-    ) {
-      return null;
-    }
-    if (this.priorWriteToolFailedInTurn) return null;
-    if (this.lastAssistantToolCallCount !== 1) return null;
-    if (
-      this.pendingSteerSources.length > 0
-      || (this.session?.pendingMessageCount ?? 0) > 0
-      || this.session?.agent.hasQueuedMessages()
-    ) {
-      return null;
-    }
-    const liveReq = this.freshRequest(requestId);
-    if (
-      !liveReq
-      || liveReq.owner_id !== active.actorId
-      || liveReq.conversation_id !== this.conversationId
-      || liveReq.state !== "running"
-      || liveReq.execution_epoch !== epoch
-      || liveReq.stop_requested
-      || liveReq.delivery_closed !== 1
-      || liveReq.skill_id !== null
-      || active.actionSourceMessageId !== liveReq.message_id
-    ) {
-      return null;
-    }
-    const details = (toolResult as { details?: unknown } | null)?.details as {
-      receiptId?: unknown;
-      requestId?: unknown;
-      deliveryClosed?: unknown;
-      revisions?: unknown;
-    } | undefined;
-    if (
-      !details
-      || typeof details.receiptId !== "string"
-      || !details.receiptId
-      || details.requestId !== requestId
-      || details.deliveryClosed !== true
-      || !Array.isArray(details.revisions)
-      || details.revisions.length === 0
-    ) {
-      return null;
-    }
-    // 实证核对数据库真实交付表、修订内容与审阅组绑定均完整有效，才允许提前收尾。
-    const verified = inspectTextDeliveryStatus(
-      this.options.db,
-      { ownerId: active.actorId, conversationId: this.conversationId },
-      requestId,
-      details.receiptId,
-    );
-    if (!verified) return null;
-    return {
-      receiptId: verified.receiptId,
-      toolCallId,
-    };
-  }
-
-  private resolveOrderedCutPlanFastFinishCandidate(
-    requestId: string,
-    epoch: number,
-    toolCallId: string,
-    toolResult: unknown,
-  ): { planId: string; toolCallId: string } | null {
-    if (!this.options.db.open) return null;
-    const active = this.holder.current;
-    const orderedCut = this.activeOrderedCut;
-    if (
-      !active
-      || active.continuation
-      || active.conversationId !== this.conversationId
-      || active.requestId !== requestId
-      || active.executionEpoch !== epoch
-      || !orderedCut
-      || orderedCut.domain !== "ordered_cut_plan"
-      || !orderedCut.fastFinishEligible
-      || orderedCut.requestId !== requestId
-      || orderedCut.messageId !== active.actionSourceMessageId
-    ) {
-      return null;
-    }
-    if (this.lastAssistantToolCallCount !== 1) return null;
-    if (
-      this.pendingSteerSources.length > 0
-      || (this.session?.pendingMessageCount ?? 0) > 0
-      || this.session?.agent.hasQueuedMessages()
-    ) {
-      return null;
-    }
-    const liveReq = this.freshRequest(requestId);
-    if (
-      !liveReq
-      || liveReq.owner_id !== active.actorId
-      || liveReq.conversation_id !== this.conversationId
-      || liveReq.state !== "running"
-      || liveReq.execution_epoch !== epoch
-      || liveReq.stop_requested
-      || liveReq.delivery_closed
-      || liveReq.skill_id !== null
-      || active.actionSourceMessageId !== liveReq.message_id
-    ) {
-      return null;
-    }
-    const details = (toolResult as { details?: unknown } | null)?.details as { planId?: unknown } | undefined;
-    if (!details || typeof details.planId !== "string" || !details.planId) return null;
-    const verified = verifyPersistedOrderedCutPlanForFastFinish(
-      this.options.db,
-      { ownerId: active.actorId, conversationId: this.conversationId },
-      requestId,
-      details.planId,
-    );
-    return verified ? { planId: verified.planId, toolCallId } : null;
-  }
-
-  private resolveOrderedCutExecuteFastFinishCandidate(
-    requestId: string,
-    epoch: number,
-    toolCallId: string,
-    toolResult: unknown,
-  ): { planId: string; workId: string; runId: string; toolCallId: string } | null {
-    if (!this.options.db.open) return null;
-    const active = this.holder.current;
-    const orderedCut = this.activeOrderedCut;
-    if (
-      !active
-      || active.continuation
-      || active.conversationId !== this.conversationId
-      || active.requestId !== requestId
-      || active.executionEpoch !== epoch
-      || !orderedCut
-      || orderedCut.domain !== "ordered_cut_execute"
-      || !orderedCut.canExecute
-      || !orderedCut.fastFinishEligible
-      || orderedCut.requestId !== requestId
-      || orderedCut.messageId !== active.actionSourceMessageId
-    ) {
-      return null;
-    }
-    if (this.lastAssistantToolCallCount !== 1) return null;
-    if (
-      this.pendingSteerSources.length > 0
-      || (this.session?.pendingMessageCount ?? 0) > 0
-      || this.session?.agent.hasQueuedMessages()
-    ) {
-      return null;
-    }
-    const liveReq = this.freshRequest(requestId);
-    if (
-      !liveReq
-      || liveReq.owner_id !== active.actorId
-      || liveReq.conversation_id !== this.conversationId
-      || liveReq.state !== "running"
-      || liveReq.execution_epoch !== epoch
-      || liveReq.stop_requested
-      || liveReq.delivery_closed
-      || liveReq.skill_id !== null
-      || active.actionSourceMessageId !== liveReq.message_id
-    ) {
-      return null;
-    }
-    const details = (toolResult as { details?: unknown } | null)?.details as {
-      planId?: unknown;
-      workId?: unknown;
-      runId?: unknown;
-    } | undefined;
-    if (
-      !details
-      || typeof details.planId !== "string"
-      || typeof details.workId !== "string"
-      || typeof details.runId !== "string"
-      || details.planId !== orderedCut.plan.planId
-    ) {
-      return null;
-    }
-    const verified = verifyOrderedCutRunForFastFinish(
-      this.options.db,
-      { ownerId: active.actorId, conversationId: this.conversationId, requestId },
-      details.runId,
+    const persisted = this.options.db.prepare(`
+      SELECT r.content_json FROM artifact_revisions r
+      JOIN artifacts a ON a.id = r.artifact_id
+      WHERE r.id = ? AND r.artifact_id = ? AND a.owner_id = ? AND a.conversation_id = ? AND a.work_id = ?
+    `).get(
+      details.artifact.revisionId,
+      details.artifact.artifactId,
+      active.actorId,
+      this.conversationId,
       details.workId,
-      details.planId,
+    ) as { content_json: string } | undefined;
+    if (!persisted) return;
+    try {
+      const content = JSON.parse(persisted.content_json) as { format?: unknown };
+      if (content.format !== "subtitles") return;
+    } catch {
+      return;
+    }
+    const liveStatus = inspectSubtitleDeliveryStatus(
+      this.options.db,
+      { ownerId: active.actorId, conversationId: this.conversationId },
+      details as SubtitleReceipt,
     );
-    return verified
-      ? { planId: verified.plan.planId, workId: verified.workId, runId: verified.runId, toolCallId }
-      : null;
+    this.syncSubtitleMemoryWithVisibility(active.actorId, details.workId, liveStatus);
   }
 
   private syncSubtitleMemoryWithVisibility(
@@ -3529,19 +3241,7 @@ export class ConversationRunner {
         source.accept();
         accepted = true;
         this.wakeRunWaiters("steer");
-        this.subtitleFastFinish = null;
-        this.renderFastFinish = null;
-        this.textDeliveryFastFinish = null;
-        this.orderedCutPlanFastFinish = null;
-        this.orderedCutExecuteFastFinish = null;
-        // 捷径或受限域一旦受理中途插话，立刻恢复普通活动工具集，确保 Pi prepareNextTurn 向模型声明完整能力。
-        this.clearOrderedCutPlanState();
-        if (this.activeShortcut || this.activeTextCreation || this.activeOrderedCut) {
-          this.activeShortcut = null;
-          this.activeTextCreation = null;
-          this.activeOrderedCut = null;
-          this.restoreNormalTools();
-        }
+        this.fastFinishCandidate = null;
         return "applied";
       } finally {
         const index = this.pendingSteerSources.indexOf(source);
@@ -3647,158 +3347,6 @@ async function rewindTrailingFailedStep(session: AgentSession, leafBeforePrompt:
   if (!parent || parent.type !== "message" || parent.message.role !== "toolResult") return false;
   const result = await session.navigateTree(parent.id);
   return !result.cancelled;
-}
-
-function orderedCutSourceHeader(source: OrderedCutPlanSourceTag): string {
-  return `[sourceTag=${source.tag} artifactId=${source.artifactId} revisionId=${source.revisionId} digest=${source.digest.slice(0, 12)}]`;
-}
-
-function sameOrderedCutPlanSourceTags(
-  left: ReadonlyMap<string, OrderedCutPlanSourceTag>,
-  right: ReadonlyMap<string, OrderedCutPlanSourceTag>,
-): boolean {
-  if (left.size !== right.size) return false;
-  for (const [key, a] of left) {
-    const b = right.get(key);
-    if (
-      !b
-      || a.tag !== b.tag
-      || a.artifactId !== b.artifactId
-      || a.revisionId !== b.revisionId
-      || a.digest !== b.digest
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// 复用 Pi 原生分支与会话投影：仅保留严格位于本轮首条 user 之后、未经历 steer/分支摘要/压缩抹除、
-// 且对应 assistant toolCall 与已核验 read_artifact toolResult 均仍存活的已看帧证据。
-function collectSurvivingOrderedCutInspectedSources(
-  session: AgentSession,
-  leafBeforePrompt: string | null,
-  recordedByToolCallId: ReadonlyMap<string, InspectedOrderedCutSource>,
-  sourceTags: ReadonlyMap<string, OrderedCutPlanSourceTag>,
-): {
-  inspectedSources: Map<string, InspectedOrderedCutSource>;
-  survivingByToolCallId: Map<string, InspectedOrderedCutSource>;
-} {
-  const inspectedSources = new Map<string, InspectedOrderedCutSource>();
-  const survivingByToolCallId = new Map<string, InspectedOrderedCutSource>();
-  if (recordedByToolCallId.size === 0 || sourceTags.size === 0) {
-    return { inspectedSources, survivingByToolCallId };
-  }
-  const branch = session.sessionManager.getBranch();
-  const startIdx = leafBeforePrompt === null
-    ? 0
-    : branch.findIndex(entry => entry.id === leafBeforePrompt) + 1;
-  if (leafBeforePrompt !== null && startIdx === 0) {
-    return { inspectedSources, survivingByToolCallId };
-  }
-  const turnBranch = branch.slice(startIdx);
-  const firstUserIdx = turnBranch.findIndex(entry => entry.type === "message" && entry.message.role === "user");
-  if (firstUserIdx < 0) {
-    return { inspectedSources, survivingByToolCallId };
-  }
-  const afterUserEntries = turnBranch.slice(firstUserIdx + 1);
-  if (afterUserEntries.some(entry =>
-    (entry.type === "message" && entry.message.role === "user")
-    || entry.type === "branch_summary",
-  )) {
-    return { inspectedSources, survivingByToolCallId };
-  }
-  const turnEntryIds = new Set(afterUserEntries.map(entry => entry.id));
-  const projection = session.sessionManager.buildSessionProjection();
-  const validReadToolCallIds = new Set<string>();
-  const sourcesWithLiveImage = new Set<string>();
-
-  for (const projected of projection.entries) {
-    if (!turnEntryIds.has(projected.sourceEntry.id)) continue;
-    for (const msg of projected.messages) {
-      if (msg.role === "assistant") {
-        if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
-        if (!Array.isArray(msg.content)) continue;
-        for (const block of msg.content) {
-          if (
-            typeof block === "object"
-            && block !== null
-            && (block as { type?: unknown }).type === "toolCall"
-            && (block as { name?: unknown }).name === "read_artifact"
-            && typeof (block as { id?: unknown }).id === "string"
-            && (block as { id: string }).id
-          ) {
-            validReadToolCallIds.add((block as { id: string }).id);
-          }
-        }
-        continue;
-      }
-      if (
-        msg.role !== "toolResult"
-        || msg.toolName !== "read_artifact"
-        || msg.isError
-        || typeof msg.toolCallId !== "string"
-        || !validReadToolCallIds.has(msg.toolCallId)
-      ) {
-        continue;
-      }
-      const recorded = recordedByToolCallId.get(msg.toolCallId);
-      if (!recorded || recorded.frameCount <= 0) continue;
-      const details = msg.details as {
-        artifactId?: unknown;
-        revisionId?: unknown;
-        sourceTag?: unknown;
-      } | undefined;
-      if (
-        !details
-        || details.artifactId !== recorded.artifactId
-        || details.revisionId !== recorded.revisionId
-        || details.sourceTag !== recorded.tag
-      ) {
-        continue;
-      }
-      const sourceKey = orderedCutSourceKey(recorded.artifactId, recorded.revisionId);
-      const bound = sourceTags.get(sourceKey);
-      if (
-        !bound
-        || bound.tag !== recorded.tag
-        || bound.artifactId !== recorded.artifactId
-        || bound.revisionId !== recorded.revisionId
-        || bound.digest !== recorded.digest
-      ) {
-        continue;
-      }
-      const expectedHeader = orderedCutSourceHeader(bound);
-      const content = Array.isArray(msg.content) ? msg.content : [];
-      const hasVerifiedHeader = content.some(block =>
-        typeof block === "object"
-        && block !== null
-        && (block as { type?: unknown }).type === "text"
-        && (block as { text?: unknown }).text === expectedHeader,
-      );
-      if (!hasVerifiedHeader) continue;
-      const hasImageBlock = content.some(block =>
-        typeof block === "object"
-        && block !== null
-        && (block as { type?: unknown }).type === "image",
-      );
-      if (hasImageBlock) {
-        sourcesWithLiveImage.add(sourceKey);
-      } else if (!sourcesWithLiveImage.has(sourceKey)) {
-        continue;
-      }
-      survivingByToolCallId.set(msg.toolCallId, { ...recorded });
-      const prev = inspectedSources.get(sourceKey);
-      inspectedSources.set(sourceKey, {
-        tag: recorded.tag,
-        artifactId: recorded.artifactId,
-        revisionId: recorded.revisionId,
-        digest: recorded.digest,
-        frameCount: Math.max(prev?.frameCount ?? 0, recorded.frameCount),
-      });
-    }
-  }
-  return { inspectedSources, survivingByToolCallId };
 }
 
 // 原生用户消息的文本形状（string 或内容块）；只用于把 steering 文本匹配回已持久化消息。
@@ -4059,11 +3607,39 @@ export function classifyProviderFailure(
     }
     return { category: "bad_request", notice: BAD_REQUEST_NOTICE };
   }
-  if (HTTP_5XX_STATUS_IN_TEXT_RE.test(scanText) || /UNAVAILABLE|overloaded|high demand|at capacity|server_busy|internal error|bad gateway|service unavailable/i.test(scanText)) {
+  if (HTTP_5XX_STATUS_IN_TEXT_RE.test(scanText) || /\bUNAVAILABLE\b|bad gateway/i.test(scanText)) {
     return { category: "upstream_unavailable", notice: UPSTREAM_UNAVAILABLE_NOTICE };
   }
-  if (/ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|fetch failed|ended before message_stop|ended without a finish reason|finish_reason:\s*network_error|other side closed/i.test(scanText)) {
+  if (/\b(?:ECONNRESET|ETIMEDOUT|EPIPE)\b/i.test(scanText)) {
     return { category: "network_interrupted", notice: NETWORK_INTERRUPTED_NOTICE };
+  }
+  // 复用 Pi SDK 原生瞬态错误判定器（自动排除配额/账单耗尽并覆盖通用上游拥塞与流断连语义），删除宿主重复手写正则。
+  const piProbe: AssistantMessage = {
+    role: "assistant",
+    content: [],
+    api: "openai-completions",
+    provider: "unknown",
+    model: "unknown",
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "error",
+    errorMessage: scanText,
+    timestamp: 0,
+  };
+  if (isRetryableAssistantError(piProbe)) {
+    if (/network|connection|socket|fetch|stream|ended|timed?\s*out|timeout|other side closed|ENOTFOUND|EAI_AGAIN|websocket|http\/?2|reset before headers|terminated/i.test(scanText)) {
+      return { category: "network_interrupted", notice: NETWORK_INTERRUPTED_NOTICE };
+    }
+    if (/429|rate.?limit|too many requests|ResourceExhausted/i.test(scanText)) {
+      return { category: "rate_limited", notice: RATE_LIMITED_NOTICE };
+    }
+    return { category: "upstream_unavailable", notice: UPSTREAM_UNAVAILABLE_NOTICE };
   }
   return null;
 }

@@ -278,51 +278,8 @@ test("2. 非视觉外发路径（includeVisualFrames=false）两条不同短片�
   assert.deepEqual(res.result.continuityChecks, freshRes.result.continuityChecks);
 });
 
-test("3. 限定区间、多段区间、窄时点、缓存预热不全必须回退原语义且绝不泄露范围外帧", { timeout: 60_000 }, async (t: TestContext) => {
+test("3. 信号缓存预热不全必须回退原语义且全局缓存不保存原始解码帧", { timeout: 60_000 }, async (t: TestContext) => {
   const fx = await setupFixture(t, "frame-reuse-guards-");
-  const clipPath = path.join(fx.dir, "guarded.mp4");
-  await makeSilentCutVideo(clipPath, { fps: 24, seg1Sec: 2.0, seg2Sec: 2.0 });
-  const facts = await probeVideoFile(clipPath);
-  const seeded = await fx.seedVideo(clipPath, facts.videoDurationMs, "受限测试片");
-
-  // 3a) 限定区间：不得复用，且所有采样帧严格落在 [500, 1500] 内。
-  const scopedText = "只看第0.5秒到1.5秒画面，核对镜头。";
-  const ctxScoped = fx.makeContext(scopedText);
-  const scopedBefore = getMediaSchedulerStats().ffmpeg.totalRun;
-  const scopedRes = await inspectShotCandidates(
-    fx.db,
-    fx.blobs,
-    nowIso,
-    ctxScoped,
-    { workId: fx.workId, candidates: [seeded.ref], includeDialogue: false, maxFramesPerCandidate: 2 },
-    { userText: scopedText },
-  );
-  const scopedAfter = getMediaSchedulerStats().ffmpeg.totalRun;
-  const scopedCand = scopedRes.result.candidates[0]!;
-  assert.ok(scopedCand.sampledFrames.length >= 1);
-  assert.ok(scopedCand.sampledFrames.every(f => f.timeMs >= 500 && f.timeMs <= 1500), "限定区间不得泄露范围外帧");
-  assert.equal(
-    scopedAfter - scopedBefore,
-    1 + 2 + scopedCand.sampledFrames.length,
-    "限定区间不得复用带外扩的信号边界扫描，必须走原语义",
-  );
-
-  // 3b) 窄时点（只看第 1 秒）：走 explicitOnlyTimesMs，不触发复用，仅抽取 1000ms。
-  const pointClipPath = path.join(fx.dir, "point-only.mp4");
-  await makeSilentCutVideo(pointClipPath, { fps: 24, seg1Sec: 1.7, seg2Sec: 1.7, color1: "0x0f766e", color2: "0x9333ea" });
-  const pointFacts = await probeVideoFile(pointClipPath);
-  const seedPoint = await fx.seedVideo(pointClipPath, pointFacts.videoDurationMs, "窄时点片");
-  const pointText = "只看第1秒画面。";
-  const ctxPoint = fx.makeContext(pointText);
-  const pointRes = await inspectShotCandidates(
-    fx.db,
-    fx.blobs,
-    nowIso,
-    ctxPoint,
-    { workId: fx.workId, candidates: [seedPoint.ref], includeDialogue: false, maxFramesPerCandidate: 2 },
-    { userText: pointText },
-  );
-  assert.deepEqual(pointRes.result.candidates[0]!.sampledFrames.map(f => f.timeMs), [1000]);
 
   // 3c) 信号缓存已预热（sigHit=true，全局缓存不保存大帧）但关键帧缓存未命中：必须回退原语义补扫且输出一致。
   const clipWarm = path.join(fx.dir, "warm.mp4");

@@ -225,6 +225,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
     intent: ToolRenderProject,
     probes?: Map<string, RenderFileProbe>,
     parent?: string,
+    options?: { allowUnapprovedHeadDraft?: boolean },
   ): LocalCreationReceipt {
     if (!this.enabled) throw new AgentError("CAPABILITY_UNAVAILABLE", "制作能力尚未接入，暂不能受理这次本地制作。");
     if (!this.db.inTransaction) throw new Error("admitLocalRenderInTransaction 必须在 SQLite 事务内调用。");
@@ -340,7 +341,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       operationId: operation.operationId, outputSlot: operation.outputSlot, inputs: operation.inputs,
       kind: "render", model: null, maxCreateAttempts: 1, parameters: operation.parameters,
     }));
-    const { validation, renderParameters, musicSources } = normalizeOperationInputs(this.db, scope, inputSources, requestedOperations, catalog, probes, this.blobs,work.id);
+    const { validation, renderParameters, musicSources } = normalizeOperationInputs(this.db, scope, inputSources, requestedOperations, catalog, probes, this.blobs, work.id, options);
     const operations: LocalRenderOperation[] = [];
     const projectArtifactIds: string[] = [];
     for (const operation of intent.operations) {
@@ -361,7 +362,8 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       requestSource: { requestId: request.requestId, messageId: request.messageId },
       scope: intent.scope, purpose: intent.purpose, inputSources, reviewInputs,
       operations: operations as LocalCreationSpec["operations"],
-      finalOutput: { operationId: lastOperation.operationId, outputSlot: lastOperation.outputSlot } };
+      finalOutput: { operationId: lastOperation.operationId, outputSlot: lastOperation.outputSlot },
+      ...(intent.autoQc !== undefined ? { autoQc: intent.autoQc } : {}) };
     validateProductionAudio(this.db, spec);
     // 元数据实际变化才升组版本；同一受理内同组只升一次（新事项沿既有直接提升）。
     for (const changed of metadataChanged) changed.revision += 1;
@@ -393,10 +395,10 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
 
   // render_project 的本地受理（§4.2.1）：免费动作不建提案/授权/账单；真实请求来源由调用方从
   // 当前请求注入。目标在同一事务内解析或分配并随操作冻结，新事项尚无草稿、只展示“制作中”。
-  admitLocalRender(ownerId: string, conversationId: string, request: { requestId: string; messageId: string }, intent: ToolRenderProject, probes?: Map<string, RenderFileProbe>, parent?: string): LocalCreationReceipt {
+  admitLocalRender(ownerId: string, conversationId: string, request: { requestId: string; messageId: string }, intent: ToolRenderProject, probes?: Map<string, RenderFileProbe>, parent?: string, options?: { allowUnapprovedHeadDraft?: boolean }): LocalCreationReceipt {
     if (!this.enabled) throw new AgentError("CAPABILITY_UNAVAILABLE", "制作能力尚未接入，暂不能受理这次本地制作。");
     const receipt = this.db.transaction(() =>
-      this.admitLocalRenderInTransaction(ownerId, conversationId, request, intent, probes, parent),
+      this.admitLocalRenderInTransaction(ownerId, conversationId, request, intent, probes, parent, options),
     ).immediate();
     this.notifyLocalRenderCommitted(conversationId);
     return receipt;

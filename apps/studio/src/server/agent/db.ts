@@ -1074,6 +1074,27 @@ export const MIGRATIONS: readonly {
     )`,
     `CREATE INDEX idx_request_text_failover_conv_owner ON request_text_failover(conversation_id, owner_id)`,
   ] },
+  {
+    version: 46,
+    statements: [],
+    data: db => {
+      // 结构化媒体出站隐私策略列（幂等追加，兼容回滚重开）；默认 allow_bound_model，可选 local_only。
+      const convCols = db.prepare("PRAGMA table_info(conversations)").all() as Array<{ name: string }>;
+      if (!convCols.some(col => col.name === "media_outbound_policy")) {
+        db.exec(
+          `ALTER TABLE conversations ADD COLUMN media_outbound_policy TEXT NOT NULL DEFAULT 'allow_bound_model'
+             CHECK (media_outbound_policy IN ('allow_bound_model', 'local_only'))`,
+        );
+      }
+      const reqCols = db.prepare("PRAGMA table_info(requests)").all() as Array<{ name: string }>;
+      if (!reqCols.some(col => col.name === "media_outbound_policy")) {
+        db.exec(
+          `ALTER TABLE requests ADD COLUMN media_outbound_policy TEXT NOT NULL DEFAULT 'allow_bound_model'
+             CHECK (media_outbound_policy IN ('allow_bound_model', 'local_only'))`,
+        );
+      }
+    },
+  },
 ];
 
 const INSTRUCTION_FACTS_BACKFILL_BATCH_SIZE = 200;

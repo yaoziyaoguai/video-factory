@@ -265,24 +265,30 @@ export function WorkStageSurface({
     {!workMode && !activeEditJob && artifacts.length ? <div className="agent-artifact-tabs" data-work-mode={workMode || undefined} aria-label="当前会话产物">{artifacts.map(artifact => { const activeTab = !inspectedRun && selection?.artifactId === artifact.id; return <button type="button" key={artifact.id} aria-label={artifact.title} title={artifact.title} aria-pressed={activeTab} onClick={() => onOpenArtifact(artifact.id)}>{activeTab ? <motion.span layoutId="agent-artifact-tab-pill" className="agent-artifact-tab-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}<span className="agent-artifact-icon"><ArtifactIcon kind={artifact.kind} /></span><span><strong>{artifact.title}</strong><small>{originalLabels.get(`${artifact.id}:${artifact.revisionId}`) ?? stageOwnedLabel(works, artifact)}就绪</small></span>{unreadArtifactIds?.includes(artifact.id) ? <span className="agent-output-badge">有更新</span> : null}</button>; })}{artifactCursor ? <button type="button" onClick={() => onLoadMoreOutputs("artifacts")}>更多产物</button> : null}</div> : null}
     <div className="agent-workspace-scroll" data-mode={workMode ? "work" : undefined} data-proposals-open={workMode && proposalsOpen || undefined}>
       {activeEditJob && editSession ? <Suspense fallback={<StageSkeleton />}>
-        <EditReviewStage
-          session={editSession}
-          job={activeEditJob}
-          work={works.find(item => item.id === activeEditJob.workId)}
-          artifacts={artifacts}
-          revisions={revisionCache}
-          runs={runs}
-          referenceErrors={referenceErrors}
-          finishedFeedback={finishedVideoFeedback?.jobId === activeEditJob.id ? finishedVideoFeedback : null}
-          narrow={narrow}
-          onBack={onCloseEdit}
-          openArtifact={onOpenArtifact}
-          openRun={onOpenRun}
-          onPlayFinished={onPlayEditFinished}
-          onSelectCandidate={onSelectFinishedCandidate}
-          onContinueModify={onContinueEditModify}
-          onOpenFinishedRecut={onOpenFinishedRecut}
-        />
+        <div className="agent-fine-edit-shell" data-testid="fine-edit-panel">
+          <div className="agent-fine-edit-header">
+            <strong>精细选段调整</strong>
+            <button type="button" className="agent-text-link" onClick={onCloseEdit}>收起精细选段调整</button>
+          </div>
+          <EditReviewStage
+            session={editSession}
+            job={activeEditJob}
+            work={works.find(item => item.id === activeEditJob.workId)}
+            artifacts={artifacts}
+            revisions={revisionCache}
+            runs={runs}
+            referenceErrors={referenceErrors}
+            finishedFeedback={finishedVideoFeedback?.jobId === activeEditJob.id ? finishedVideoFeedback : null}
+            narrow={narrow}
+            onBack={onCloseEdit}
+            openArtifact={onOpenArtifact}
+            openRun={onOpenRun}
+            onPlayFinished={onPlayEditFinished}
+            onSelectCandidate={onSelectFinishedCandidate}
+            onContinueModify={onContinueEditModify}
+            onOpenFinishedRecut={onOpenFinishedRecut}
+          />
+        </div>
       </Suspense>
       : selectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={onCloseRun}>回到作品</button></header><RunCard key={selectedRun.id} run={selectedRun} onCancel={onCancelRun} onOpen={onOpenArtifact} simulated={isSimulated} proposals={proposals} artifacts={artifacts} revisions={revisionCache} works={works} onRetry={onRetryReferences} />
         {runs.length > 1 || runCursor ? <details className="agent-run-history"><summary>其他制作记录</summary><div className="agent-production-actions">{runs.filter(run => run.id !== selectedRun.id).map(run => <button key={run.id} type="button" onClick={() => onOpenRun(run.id)}>{run.title}</button>)}{runCursor ? <button type="button" onClick={() => onLoadMoreOutputs("runs")}>更早的制作</button> : null}</div></details> : null}</article>
@@ -352,6 +358,23 @@ export function WorkStageSurface({
       {works.length ? <div style={workMode ? { display: "contents" } : undefined} hidden={!workMode} inert={!workMode || undefined}><WorkCenter key={conversationId} active={page === "chat" && workMode}
         toolbar={<div className="agent-center-tools">
           {compactProgress}
+          {(() => {
+            const targetWorkId = selectedWorkId ?? lastSelectedWorkId ?? works[0]?.id ?? null;
+            const stageEditJob = editSession?.jobs.find(job => job.workId === targetWorkId && job.state === "ready")
+              ?? editSession?.jobs.find(job => job.workId === targetWorkId && (job.state === "running" || job.state === "queued"))
+              ?? editSession?.jobs.find(job => job.workId === targetWorkId)
+              ?? null;
+            return stageEditJob && onOpenEditJob ? (
+              <button
+                type="button"
+                className="agent-open-fine-edit"
+                aria-expanded={Boolean(activeEditJob)}
+                onClick={() => onOpenEditJob(stageEditJob.id, { workId: stageEditJob.workId })}
+              >
+                精细选段调整
+              </button>
+            ) : null;
+          })()}
           {runs.length ? <button type="button" className="agent-open-runs" title={`制作记录 · ${runs.length}`} aria-label={`制作记录 · ${runs.length}`} onClick={() => onOpenRun(runs[0]!.id)}><Film /><span className="agent-open-runs-label">制作记录</span></button> : null}
           {compactWork && chatHidden ? <button type="button" className="agent-open-chat" aria-label={chatUnread ? "展开对话（有新回复）" : undefined} onClick={onShowChat}><MessageSquare />对话{chatUnread ? <span className="agent-chat-dot" aria-hidden="true" /> : null}</button> : null}
           {!compactWork ? focusButton : null}

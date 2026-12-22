@@ -6,7 +6,9 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import type { RenderParameters, ToolRenderProject } from "../src/shared/agent/generated/contracts.js";
-import { getArtifactRow, insertRevision, MIXED_CATALOG_KEY } from "../src/server/agent/artifact-store.js";
+import { getArtifactRow, insertRevision, MIXED_CATALOG_KEY, type RenderFileProbe } from "../src/server/agent/artifact-store.js";
+import { openAgentDatabase } from "../src/server/agent/db.js";
+import { ProductionBlobs } from "../src/server/agent/production-blobs.js";
 import {
   emptyReferences,
   insertMessage,
@@ -20,6 +22,7 @@ import {
   SCAN_RGB_BYTES,
   type DecodedScanFrame,
 } from "../src/server/agent/director/cut-boundaries.js";
+import { emptyExplicitCutConstraints } from "../src/server/agent/cut-point-constraints.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
 import {
@@ -181,14 +184,138 @@ test("pure temporal guards: unavailable evidence, maxFrames truncation boundary,
   });
   assert.ok(scopedAllowed && scopedAllowed.startMs >= 1200 && scopedAllowed.startMs <= 2200);
 
-  // 4) 共用门禁：仅检查/禁改/零点锁/原样拼接均拦截，明确精剪放行
-  assert.equal(userForbidsAutoWindowAdjust("仅检查这段空镜有没有黑屏"), true);
-  assert.equal(wantsNarratedAutoPolish("仅检查这段精剪效果，先别改"), false);
-  assert.equal(userForbidsAutoWindowAdjust("保留片头不要跳过，自动精剪"), true);
-  assert.equal(userForbidsAutoWindowAdjust("必须从 0 秒开始剪"), true);
-  assert.equal(userForbidsAutoWindowAdjust("把两段按顺序直接拼接"), true);
-  assert.equal(userForbidsAutoWindowAdjust("帮我检查并自动精剪成完整成片"), false);
-  assert.equal(wantsNarratedAutoPolish("帮我检查并自动精剪成完整成片"), true);
+  // 3b) 半开源窗 [startMs, endMs) 边界（与 isTimeInDeclaredDecisionWindow 一致）：尾帧绝不能冒充窗内已看/已审点，也绝不能被原窗右端误锁
+  assert.equal(
+    chooseSilentBrollStartMs({
+      sourceDurationMs: 8000,
+      requestedDurationMs: 4000,
+      profile: headBlackProfile,
+      rejectedRanges: [{ startMs: 5200, endMs: 8000 }],
+      inspectedTimesMs: [5200],
+    }),
+    null,
+    "仅在候选窗右端 t=5200ms 有抽帧时，不可冒充半开窗 [1200, 5200) 内已看帧",
+  );
+  const inspectedInsideHalfOpen = chooseSilentBrollStartMs({
+    sourceDurationMs: 8000,
+    requestedDurationMs: 4000,
+    profile: headBlackProfile,
+    rejectedRanges: [{ startMs: 5200, endMs: 8000 }],
+    inspectedTimesMs: [1200, 5199],
+  });
+  assert.ok(inspectedInsideHalfOpen && inspectedInsideHalfOpen.startMs === 1200, "严格落在 [1200, 5200) 内的抽帧应允许移窗");
+
+  const tailBlackFrames: DecodedScanFrame[] = [];
+  for (let t = 0; t < 8000; t += 200) {
+    tailBlackFrames.push(t >= 6800 ? makeSolidFrame(t, 0, 0, 0) : makeMovingFrame(t, t / 200));
+  }
+  const tailBlackProfile = analyzeSilentBrollFrames(tailBlackFrames, 8000);
+  assert.equal(
+    chooseSilentBrollStartMs({
+      sourceDurationMs: 8000,
+      requestedDurationMs: 4000,
+      currentStartMs: 4000,
+      profile: tailBlackProfile,
+      rejectedRanges: [{ startMs: 4000, endMs: 8000 }],
+      requiredCheckedTimesMs: [4000],
+    }),
+    null,
+    "排除 [4000, 8000) 后仅剩 [0, 4000)，原窗已审点 4000ms 位于半开窗右边界外，绝不可冒充窗内已保留",
+  );
+  const tailLegalContrast = chooseSilentBrollStartMs({
+    sourceDurationMs: 8000,
+    requestedDurationMs: 4000,
+    currentStartMs: 4000,
+    profile: tailBlackProfile,
+    rejectedRanges: [{ startMs: 4001, endMs: 8000 }],
+    requiredCheckedTimesMs: [4000],
+  });
+  assert.ok(
+    tailLegalContrast && tailLegalContrast.startMs === 1,
+    "排除 [4001, 8000) 时 [1, 4001) 严格包含已审点 4000ms 且不重叠淘汰窗，作为合法对照应允许滑窗到 1ms",
+  );
+
+  const longHeadBlackFrames: DecodedScanFrame[] = [];
+  for (let t = 0; t < 9000; t += 200) {
+    longHeadBlackFrames.push(t < 4200 ? makeSolidFrame(t, 0, 0, 0) : makeMovingFrame(t, t / 200));
+  }
+  const longHeadBlackProfile = analyzeSilentBrollFrames(longHeadBlackFrames, 9000);
+  const tailNotLocked = chooseSilentBrollStartMs({
+    sourceDurationMs: 9000,
+    requestedDurationMs: 4000,
+    currentStartMs: 0,
+    profile: longHeadBlackProfile,
+    requiredCheckedTimesMs: [4000],
+  });
+  assert.ok(tailNotLocked && tailNotLocked.startMs >= 4200, "原窗 [0, 4000) 右边界尾帧 4000ms 不属于原窗内，不得被误锁阻断滑向干净后段");
+  assert.equal(
+    chooseSilentBrollStartMs({
+      sourceDurationMs: 9000,
+      requestedDurationMs: 4000,
+      currentStartMs: 0,
+      profile: longHeadBlackProfile,
+      requiredCheckedTimesMs: [3999],
+    }),
+    null,
+    "严格位于原窗 [0, 4000) 内的 3999ms 仍须锁定，禁止滑窗丢失",
+  );
+
+  // 3c) A11 单点视觉授权（points）绝不可当作连续区间或全片放行移窗；合法 ranges / 无视觉收据仍正常移窗
+  assert.equal(
+    chooseSilentBrollStartMs({
+      sourceDurationMs: 8000,
+      requestedDurationMs: 4000,
+      profile: headBlackProfile,
+      inspectedTimesMs: [1500],
+      hasPointOnlyVisualAuth: true,
+    }),
+    null,
+    "单点视觉授权 [1500] 绝不可把包络当连续区间自动移窗",
+  );
+  assert.equal(
+    chooseSilentBrollStartMs({
+      sourceDurationMs: 8000,
+      requestedDurationMs: 4000,
+      profile: headBlackProfile,
+      inspectedTimesMs: [1000, 5000],
+      hasPointOnlyVisualAuth: true,
+    }),
+    null,
+    "双单点视觉授权 [1000, 5000] 包络再宽也无可证明连续覆盖，必须保留原切点",
+  );
+  const legalRangeShift = chooseSilentBrollStartMs({
+    sourceDurationMs: 8000,
+    requestedDurationMs: 4000,
+    profile: headBlackProfile,
+    inspectedTimesMs: [1500, 4500],
+    restrictedAuthRangesMs: [{ startMs: 1200, endMs: 5200 }],
+    hasPointOnlyVisualAuth: false,
+  });
+  assert.ok(legalRangeShift && legalRangeShift.startMs === 1200, "合法连续区间授权 [1200, 5200] 应允许移入该区间");
+  assert.equal(
+    chooseSilentBrollStartMs({
+      sourceDurationMs: 8000,
+      requestedDurationMs: 4000,
+      profile: headBlackProfile,
+      inspectedTimesMs: [1500, 4500],
+      restrictedAuthRangesMs: [{ startMs: 1200, endMs: 3500 }],
+      hasPointOnlyVisualAuth: false,
+    }),
+    null,
+    "连续授权区间短于请求时长时不可越界移窗",
+  );
+
+  // 4) 共用门禁：结构化冻结 cutConstraints.forbidsAutoWindow 严格控制自动精修
+  assert.equal(
+    wantsNarratedAutoPolish("帮我检查并自动精剪成完整成片", { forbidsAutoWindow: true }),
+    false,
+    "冻结 forbidsAutoWindow=true 必须直接阻断自动精修",
+  );
+  assert.equal(
+    wantsNarratedAutoPolish("保留片头不要跳过，自动精剪成完整成片", { forbidsAutoWindow: false }),
+    true,
+    "冻结 forbidsAutoWindow=false 时允许自动精修",
+  );
 });
 
 test("real planning & render linkage: silent B-roll non-zero windows, weak evidence, constraints & idempotency", async () => {
@@ -423,13 +550,12 @@ test("real planning & render linkage: silent B-roll non-zero windows, weak evide
     assert.deepEqual(guardedStarts, [0, 0, 300, 0, 0, 0]);
     assert.equal(planGuarded.brollWindows?.find(w => w.segmentIndex === 5)?.status, "preserved_constraint");
 
-    // 4) 显式用户切点 / 仅检查 / 原样拼接 / 保留片头：planMixedCut 与 refineMixedConcatForRender 均不改动
-    for (const guardText of [
-      "第 1 段从 0.0 秒裁到 4.0 秒",
-      "仅检查这段空镜有没有黑屏",
-      "保留片头不要跳过，自动精剪",
-      "把这两段按顺序直接拼接",
-    ]) {
+    // 4) 结构化显式切点锁 / forbidsAutoWindow：planMixedCut 与 refineMixedConcatForRender 均不改动入点
+    for (const [label, cutConstraints] of [
+      ["lockAllSegments=true", { lockAllSegments: true, hasExplicitCutPoints: true, shotLocks: [], lockedShotIndices: [], forbidsAutoWindow: false, unscopedSourceRangesMs: [], timelineLockedRangesMs: [], invalidCutSpecs: [] }],
+      ["forbidsAutoWindow=true", { lockAllSegments: false, hasExplicitCutPoints: false, shotLocks: [], lockedShotIndices: [], forbidsAutoWindow: true, unscopedSourceRangesMs: [], timelineLockedRangesMs: [], invalidCutSpecs: [] }],
+      ["lockedShotIndices=[1]", { lockAllSegments: false, hasExplicitCutPoints: true, shotLocks: [], lockedShotIndices: [1], forbidsAutoWindow: false, unscopedSourceRangesMs: [], timelineLockedRangesMs: [], invalidCutSpecs: [] }],
+    ] as const) {
       const guardedPlan = await planMixedCut(
         db,
         blobs,
@@ -440,14 +566,14 @@ test("real planning & render linkage: silent B-roll non-zero windows, weak evide
           segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 0 }],
           fps: 24,
         },
-        { requestText: guardText },
+        { cutConstraints: { ...cutConstraints, shotLocks: [], lockedShotIndices: [...cutConstraints.lockedShotIndices], unscopedSourceRangesMs: [], timelineLockedRangesMs: [], invalidCutSpecs: [] } },
       );
       assert.equal(
         guardedPlan.recommendedParameters.segments[0]!.kind === "video"
           ? guardedPlan.recommendedParameters.segments[0]!.startMs
           : -1,
         0,
-        `约束文案“${guardText}”下不得移动入点`,
+        `结构化约束 ${label} 下不得移动入点`,
       );
     }
 
@@ -522,6 +648,213 @@ test("real planning & render linkage: silent B-roll non-zero windows, weak evide
     assert.equal(memSegs[1]!.kind === "video" ? memSegs[1]!.startMs : -1, 0, "对白核验镜头不得误移");
     assert.ok(memSegs[2]!.kind === "video" && memSegs[2]!.startMs >= 1000, "未受限空镜仍正常移开黑头");
 
+    // 5b) 半开淘汰窗 rejected={startMs:4000} 与等价有界 rejected={startMs:4000,endMs:8000} 选窗一致；
+    //     非选镜用途收据（reference / qc_review / cutaway）不得污染主镜选窗
+    const origMemoryRow = db.prepare("SELECT memory_json FROM director_work_memory WHERE work_id = ?").get(work.id) as { memory_json: string };
+    const planBlackBothWithMemory = async (memoryPayload: Record<string, unknown>) => {
+      db.prepare("UPDATE director_work_memory SET memory_json = ? WHERE work_id = ?").run(JSON.stringify(memoryPayload), work.id);
+      const res = await planMixedCut(
+        db,
+        blobs,
+        scope,
+        {
+          workId: work.id,
+          inputs: [mBlackBoth.ref],
+          segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 0 }],
+          fps: 24,
+        },
+        { requestText: "自动精剪成完整成片" },
+      );
+      const seg0 = res.recommendedParameters.segments[0]!;
+      return seg0.kind === "video" ? seg0.startMs : -1;
+    };
+    const baseEmptyMem = {
+      characters: [],
+      dialogues: [],
+      shots: [],
+      constraints: [],
+      referenceSamples: [],
+      shotDecisions: [],
+      evidenceReceipts: [],
+    };
+    try {
+      const startFree = await planBlackBothWithMemory(baseEmptyMem);
+      assert.ok(startFree >= 1000, `无约束应移开黑头，实际 ${startFree}`);
+
+      const startOnlyRej = await planBlackBothWithMemory({
+        ...baseEmptyMem,
+        shotDecisions: [{
+          shotLabel: "rej-half-open",
+          receiptId: "rcpt-rej-1",
+          artifactId: mBlackBoth.artifactId,
+          revisionId: mBlackBoth.revisionId,
+          blobId: mBlackBoth.blobId,
+          digest: mBlackBoth.digest,
+          startMs: 4000,
+          verdict: "rejected",
+          rationale: "4秒起画面淘汰",
+          visualVerified: true,
+        }],
+      });
+      const boundedRej = await planBlackBothWithMemory({
+        ...baseEmptyMem,
+        shotDecisions: [{
+          shotLabel: "rej-bounded",
+          receiptId: "rcpt-rej-2",
+          artifactId: mBlackBoth.artifactId,
+          revisionId: mBlackBoth.revisionId,
+          blobId: mBlackBoth.blobId,
+          digest: mBlackBoth.digest,
+          startMs: 4000,
+          endMs: 8000,
+          verdict: "rejected",
+          rationale: "4-8秒画面淘汰",
+          visualVerified: true,
+        }],
+      });
+      assert.equal(boundedRej, 0, "有界淘汰 [4000,8000) 应保留 [0,4000)");
+      assert.equal(startOnlyRej, boundedRej, "半开淘汰 {startMs:4000} 必须与 {startMs:4000,endMs:8000} 一致保留 [0,4000)");
+
+      const startWithNonSelectionReceipts = await planBlackBothWithMemory({
+        ...baseEmptyMem,
+        evidenceReceipts: [
+          {
+            receiptId: "rcpt-ref-only",
+            usage: "reference",
+            artifactId: mBlackBoth.artifactId,
+            revisionId: mBlackBoth.revisionId,
+            blobId: mBlackBoth.blobId,
+            blobDigest: mBlackBoth.digest,
+            mediaKind: "video",
+            frames: [{ timeMs: 200, frameDigest: "f-ref", sentAt: now }],
+            visualSentToModel: true,
+            visualAuthMode: "ranges",
+            authorizedRangesMs: [{ startMs: 0, endMs: 2000 }],
+            transcriptExposed: false,
+            dialogueStatus: "verified_match",
+            referenceDigests: [],
+            scriptDigest: null,
+            inspectedAt: now,
+          },
+          {
+            receiptId: "rcpt-qc-only",
+            usage: "qc_review",
+            artifactId: mBlackBoth.artifactId,
+            revisionId: mBlackBoth.revisionId,
+            blobId: mBlackBoth.blobId,
+            blobDigest: mBlackBoth.digest,
+            mediaKind: "video",
+            frames: [{ timeMs: 300, frameDigest: "f-qc", sentAt: now }],
+            visualSentToModel: true,
+            visualAuthMode: "ranges",
+            authorizedRangesMs: [{ startMs: 0, endMs: 2000 }],
+            transcriptExposed: false,
+            dialogueStatus: "verified_match",
+            referenceDigests: [],
+            scriptDigest: null,
+            inspectedAt: now,
+          },
+          {
+            receiptId: "rcpt-cutaway-only",
+            usage: "cutaway",
+            artifactId: mBlackBoth.artifactId,
+            revisionId: mBlackBoth.revisionId,
+            blobId: mBlackBoth.blobId,
+            blobDigest: mBlackBoth.digest,
+            mediaKind: "video",
+            frames: [{ timeMs: 400, frameDigest: "f-cut", sentAt: now }],
+            visualSentToModel: true,
+            visualAuthMode: "ranges",
+            authorizedRangesMs: [{ startMs: 0, endMs: 2000 }],
+            transcriptExposed: false,
+            dialogueStatus: "verified_match",
+            referenceDigests: [],
+            scriptDigest: null,
+            inspectedAt: now,
+          },
+        ],
+      });
+      assert.equal(startWithNonSelectionReceipts, startFree, "reference/qc_review/非主镜 cutaway 收据不得干扰主镜滑窗选点");
+
+      // A11 真实空镜对照：单点/双单点 points 收据禁止移窗，合法 ranges / full 收据允许移窗
+      const startWithSinglePoint = await planBlackBothWithMemory({
+        ...baseEmptyMem,
+        evidenceReceipts: [{
+          receiptId: "rcpt-point-1",
+          usage: "visual_read",
+          artifactId: mBlackBoth.artifactId,
+          revisionId: mBlackBoth.revisionId,
+          blobId: mBlackBoth.blobId,
+          blobDigest: mBlackBoth.digest,
+          mediaKind: "video",
+          frames: [{ timeMs: 1500, frameDigest: "f-pt-1", sentAt: now }],
+          visualSentToModel: true,
+          visualAuthMode: "points",
+          authorizedTimesMs: [1500],
+          transcriptExposed: false,
+          dialogueStatus: "no_speech",
+          referenceDigests: [],
+          scriptDigest: null,
+          inspectedAt: now,
+        }],
+      });
+      assert.equal(startWithSinglePoint, 0, "单点视觉授权收据不得触发无声空镜自动移窗");
+
+      const startWithDualPoints = await planBlackBothWithMemory({
+        ...baseEmptyMem,
+        evidenceReceipts: [{
+          receiptId: "rcpt-point-2",
+          usage: "visual_read",
+          artifactId: mBlackBoth.artifactId,
+          revisionId: mBlackBoth.revisionId,
+          blobId: mBlackBoth.blobId,
+          blobDigest: mBlackBoth.digest,
+          mediaKind: "video",
+          frames: [
+            { timeMs: 1000, frameDigest: "f-pt-a", sentAt: now },
+            { timeMs: 5000, frameDigest: "f-pt-b", sentAt: now },
+          ],
+          visualSentToModel: true,
+          visualAuthMode: "points",
+          authorizedTimesMs: [1000, 5000],
+          transcriptExposed: false,
+          dialogueStatus: "no_speech",
+          referenceDigests: [],
+          scriptDigest: null,
+          inspectedAt: now,
+        }],
+      });
+      assert.equal(startWithDualPoints, 0, "双单点视觉授权收据绝不可凭包络滑入未授权区间");
+
+      const startWithLegalRange = await planBlackBothWithMemory({
+        ...baseEmptyMem,
+        evidenceReceipts: [{
+          receiptId: "rcpt-range-legal",
+          usage: "visual_read",
+          artifactId: mBlackBoth.artifactId,
+          revisionId: mBlackBoth.revisionId,
+          blobId: mBlackBoth.blobId,
+          blobDigest: mBlackBoth.digest,
+          mediaKind: "video",
+          frames: [
+            { timeMs: 1500, frameDigest: "f-rng-1", sentAt: now },
+            { timeMs: 4500, frameDigest: "f-rng-2", sentAt: now },
+          ],
+          visualSentToModel: true,
+          visualAuthMode: "ranges",
+          authorizedRangesMs: [{ startMs: 1200, endMs: 5200 }],
+          transcriptExposed: false,
+          dialogueStatus: "no_speech",
+          referenceDigests: [],
+          scriptDigest: null,
+          inspectedAt: now,
+        }],
+      });
+      assert.equal(startWithLegalRange, 1200, "合法连续区间视觉授权 [1200, 5200] 应允许避黑滑窗");
+    } finally {
+      db.prepare("UPDATE director_work_memory SET memory_json = ? WHERE work_id = ?").run(origMemoryRow.memory_json, work.id);
+    }
+
     // 6) 未授权跨作品空镜仍被拒绝；取消信号直接向上传播（绝不 catch 伪装无瑕）
     await assert.rejects(
       () =>
@@ -595,8 +928,9 @@ test("real planning & render linkage: silent B-roll non-zero windows, weak evide
 
     const untouchedPlain = await refineMixedConcatForRender(db, blobs, scope, renderInput, new Map(), {
       requestText: "把素材按顺序直接拼接",
+      cutConstraints: { ...emptyExplicitCutConstraints(), forbidsAutoWindow: true },
     });
-    assert.equal(untouchedPlain, renderInput, "普通拼接不得改写");
+    assert.equal(untouchedPlain, renderInput, "结构化 forbidsAutoWindow=true 不得改写");
 
     const refinedAuto = await refineMixedConcatForRender(db, blobs, scope, renderInput, new Map(), {
       requestText: "自动精剪成完整成片",
@@ -665,6 +999,14 @@ test("real planning & render linkage: silent B-roll non-zero windows, weak evide
       ? piPlan.recommendedParameters.segments[0]!.startMs
       : -1;
     assert.ok(plannedStartMs >= 1000 && plannedStartMs + 4000 <= 6800);
+
+    // 阶段 1B：默认 allow_bound_model 下多视频作品渲染前先通过 inspectShotCandidates 看实帧取得物理选镜收据
+    const inspected = await tools.inspectShotCandidates(reqCtx, {
+      workId: work.id,
+      candidates: [mBlackBoth.ref],
+      includeVisualFrames: true,
+    });
+    assert.ok(inspected.blocks.some(b => b.type === "image"), "应成功抽取并留存真实物理核验帧");
 
     const receipt = await tools.renderProject(reqCtx, {
       workId: work.id,
@@ -852,4 +1194,275 @@ test("F2 scan timeout isolation: internal TimeoutError/AbortError(cause=TimeoutE
   });
   assert.equal(pOk.evidenceStatus, "available");
   assert.equal(calls, 3);
+});
+
+test("A11 point-only visual auth: 首剪/重复/冷读单点保原切点，合法区间/全片/无视觉收据正常移窗，用户锁点不受损", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "agent-a11-broll-point-auth-"));
+  const dbPath = path.join(dir, "agent.db");
+  const blobDir = path.join(dir, "blobs");
+  const now = "2026-12-22T12:30:00.000Z";
+  const ownerId = "owner-a11-broll";
+  const convId = "conv-a11-broll";
+  let db = openAgentDatabase(dbPath);
+  try {
+    db.prepare(
+      `INSERT INTO conversations(id, owner_id, title, created_seq, pi_session_id, created_at, updated_at)
+       VALUES (?, ?, 'A11单点视觉授权移窗', 1, 'pi-a11-broll', ?, ?)`,
+    ).run(convId, ownerId, now, now);
+    const work = createWork(db, now, { ownerId, conversationId: convId }, "A11空镜作品");
+    const blobs = new ProductionBlobs(db, blobDir, () => now);
+    const saved = blobs.persist(ownerId, convId, Buffer.from("synthetic-silent-broll-a11-clip"), "video/mp4", 8000);
+    const artId = newAgentId("art");
+    db.prepare(
+      `INSERT INTO artifacts(id, conversation_id, owner_id, title, kind, work_id, head_revision_id, head_revision_number, created_seq, created_at, updated_at)
+       VALUES (?, ?, ?, '无声空镜', 'video', ?, NULL, 0, ?, ?, ?)`,
+    ).run(artId, convId, ownerId, work.id, nextSeq(db, "artifacts", convId), now, now);
+    const rev = insertRevision(
+      db,
+      now,
+      getArtifactRow(db, ownerId, artId)!,
+      null,
+      { title: "无声空镜", kind: "video", content: { format: "media", blobId: saved.id, mimeType: "video/mp4", durationMs: 8000 } },
+      null,
+      "user_upload",
+    );
+    const revId = rev.id;
+    const ref = { kind: "artifact_revision" as const, artifactId: artId, revisionId: revId, digest: rev.digest };
+    const probes = new Map<string, RenderFileProbe>([
+      [saved.id, { ok: true, kind: "video", durationMs: 8000, videoDurationMs: 8000, hasAudio: false, width: 320, height: 180 }],
+    ]);
+
+    // 预置 0..1000ms 片头黑屏、1200..8000ms 正常运动的低清扫描画像（复用现有扫描入口，零外部进程）
+    const headBlackFrames: DecodedScanFrame[] = [];
+    for (let t = 0; t < 8000; t += 200) {
+      headBlackFrames.push(t < 1000 ? makeSolidFrame(t, 0, 0, 0) : makeMovingFrame(t, t / 200));
+    }
+    const seeded = await scanSilentBrollVisualProfile(
+      { filePath: blobs.filePath(saved.digest), digest: saved.digest, durationMs: 8000 },
+      { decodeFrames: async () => headBlackFrames },
+    );
+    assert.equal(seeded.evidenceStatus, "available");
+
+    const buildProject = (): ToolRenderProject => ({
+      workId: work.id,
+      title: "a11-broll-point-auth",
+      scope: "验证单点视觉授权移窗边界",
+      purpose: "draft",
+      inputSources: [ref],
+      reviewInputs: [],
+      operations: [{
+        operationId: "op-a11-broll",
+        outputSlot: "final",
+        inputs: [ref],
+        parameters: {
+          assembly: "mixed_concat",
+          format: "mp4",
+          width: 640,
+          height: 360,
+          fps: 24,
+          segmentIds: ["broll-0"],
+          segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 0 }],
+        },
+        target: {
+          group: { mode: "create", key: "g-a11", title: "成片", nextIntent: null },
+          item: { mode: "create", key: "i-a11", label: "空镜", role: "video", required: false },
+        },
+      }],
+    });
+
+    const writeMemory = (targetDb: typeof db, mem: Record<string, unknown>) => {
+      targetDb.prepare(
+        `INSERT INTO director_work_memory(work_id, owner_id, conversation_id, revision, memory_json, updated_at)
+         VALUES (?, ?, ?, 1, ?, ?)
+         ON CONFLICT(work_id) DO UPDATE SET memory_json = excluded.memory_json, revision = revision + 1, updated_at = excluded.updated_at`,
+      ).run(work.id, ownerId, convId, JSON.stringify(mem), now);
+    };
+
+    const runStartMs = async (targetDb: typeof db): Promise<number> => {
+      const targetBlobs = new ProductionBlobs(targetDb, blobDir, () => now);
+      const refined = await refineMixedConcatForRender(
+        targetDb,
+        targetBlobs,
+        { ownerId, conversationId: convId },
+        buildProject(),
+        probes,
+        { requestText: "自动精剪成完整成片" },
+      );
+      const seg = (refined.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>).segments[0]!;
+      return seg.kind === "video" ? seg.startMs : -1;
+    };
+
+    const baseMem = {
+      characters: [],
+      dialogues: [],
+      shots: [],
+      constraints: [],
+      referenceSamples: [],
+      shotDecisions: [] as Record<string, unknown>[],
+      evidenceReceipts: [] as Record<string, unknown>[],
+    };
+    const makeReceipt = (overrides: Record<string, unknown>) => ({
+      receiptId: newAgentId("rcpt"),
+      usage: "visual_read",
+      artifactId: artId,
+      revisionId: revId,
+      blobId: saved.id,
+      blobDigest: saved.digest,
+      mediaKind: "video",
+      visualSentToModel: true,
+      transcriptExposed: false,
+      dialogueStatus: "no_speech",
+      referenceDigests: [],
+      scriptDigest: null,
+      inspectedAt: now,
+      ...overrides,
+    });
+
+    // 1) 无视觉收据（纯本地静音空镜）：首剪仍正常滑窗避黑，不破坏本地能力
+    writeMemory(db, baseMem);
+    const localStart = await runStartMs(db);
+    assert.ok(localStart >= 1000 && localStart <= 4000, `无视觉收据本地空镜应避黑移窗，实际 ${localStart}`);
+
+    // 2) 首剪 + 重复执行：单点 visualAuthMode="points" ([1500]) 严禁移窗
+    writeMemory(db, {
+      ...baseMem,
+      evidenceReceipts: [
+        makeReceipt({
+          visualAuthMode: "points",
+          authorizedTimesMs: [1500],
+          frames: [{ timeMs: 1500, frameDigest: "sha256:pt1500", sentAt: now }],
+        }),
+      ],
+    });
+    assert.equal(await runStartMs(db), 0, "首剪单点视觉授权必须保留原 0 起点");
+    assert.equal(await runStartMs(db), 0, "重复规划单点视觉授权仍须保留原 0 起点");
+
+    // 3) 冷读重连 SQLite：双单点 visualAuthMode="points" ([1000, 5000]) 包络宽达全片仍严禁移窗
+    writeMemory(db, {
+      ...baseMem,
+      evidenceReceipts: [
+        makeReceipt({
+          visualAuthMode: "points",
+          authorizedTimesMs: [1000, 5000],
+          frames: [
+            { timeMs: 1000, frameDigest: "sha256:pt1000", sentAt: now },
+            { timeMs: 5000, frameDigest: "sha256:pt5000", sentAt: now },
+          ],
+        }),
+      ],
+    });
+    db.close();
+    db = openAgentDatabase(dbPath);
+    assert.equal(await runStartMs(db), 0, "冷读双单点视觉授权绝不可冒充连续区间移窗");
+
+    // 4) 畸形/旧格式 visualAuthMode="full" 但携带 authorizedTimesMs=[1500]：由 resolveEffectiveVisualAuthMode 判为 points，严禁膨胀成 full
+    writeMemory(db, {
+      ...baseMem,
+      evidenceReceipts: [
+        makeReceipt({
+          visualAuthMode: "full",
+          authorizedTimesMs: [1500],
+          frames: [{ timeMs: 1500, frameDigest: "sha256:pt-full-guard", sentAt: now }],
+        }),
+      ],
+    });
+    assert.equal(await runStartMs(db), 0, "携带 authorizedTimesMs 的 full 标记绝不可膨胀为全片移窗");
+
+    // 5) 合法连续区间对照（与双单点完全相同的抽帧时点 [1500, 4500]）：ranges [1200, 5200] 允许移入 1200；窄区间 [1200, 3000] 拒绝移窗
+    writeMemory(db, {
+      ...baseMem,
+      evidenceReceipts: [
+        makeReceipt({
+          visualAuthMode: "ranges",
+          authorizedRangesMs: [{ startMs: 1200, endMs: 5200 }],
+          frames: [
+            { timeMs: 1500, frameDigest: "sha256:rng1500", sentAt: now },
+            { timeMs: 4500, frameDigest: "sha256:rng4500", sentAt: now },
+          ],
+        }),
+      ],
+    });
+    assert.equal(await runStartMs(db), 1200, "合法连续区间授权 [1200, 5200] 应正常移窗至 1200ms");
+
+    writeMemory(db, {
+      ...baseMem,
+      evidenceReceipts: [
+        makeReceipt({
+          visualAuthMode: "ranges",
+          authorizedRangesMs: [{ startMs: 1200, endMs: 3000 }],
+          frames: [{ timeMs: 1500, frameDigest: "sha256:rng-narrow", sentAt: now }],
+        }),
+      ],
+    });
+    assert.equal(await runStartMs(db), 0, "不足请求时长的连续授权区间不得越界移窗");
+
+    // 6) 点收据 + 合法连续区间收据并存：仅允许在合法区间内移窗（绝不借 6500ms 单点越出 [1200, 5200]）
+    writeMemory(db, {
+      ...baseMem,
+      evidenceReceipts: [
+        makeReceipt({
+          visualAuthMode: "points",
+          authorizedTimesMs: [6500],
+          frames: [{ timeMs: 6500, frameDigest: "sha256:pt6500", sentAt: now }],
+        }),
+        makeReceipt({
+          visualAuthMode: "ranges",
+          authorizedRangesMs: [{ startMs: 1200, endMs: 5200 }],
+          frames: [
+            { timeMs: 1500, frameDigest: "sha256:rng1500-mix", sentAt: now },
+            { timeMs: 4500, frameDigest: "sha256:rng4500-mix", sentAt: now },
+          ],
+        }),
+      ],
+    });
+    assert.equal(await runStartMs(db), 1200, "单点与合法连续区间并存时仅允许在合法区间内移窗");
+
+    // 7) 合法全片 visualAuthMode="full" 对照正常移窗；用户原有物理锁点仍优先锁定 0 起点
+    writeMemory(db, {
+      ...baseMem,
+      evidenceReceipts: [
+        makeReceipt({
+          visualAuthMode: "full",
+          frames: [
+            { timeMs: 1500, frameDigest: "sha256:full1500", sentAt: now },
+            { timeMs: 4500, frameDigest: "sha256:full4500", sentAt: now },
+          ],
+        }),
+      ],
+    });
+    const fullStart = await runStartMs(db);
+    assert.ok(fullStart >= 1000 && fullStart <= 4000, `合法 full 视觉授权应允许避黑移窗，实际 ${fullStart}`);
+
+    writeMemory(db, {
+      ...baseMem,
+      shotDecisions: [{
+        shotLabel: "shot-lock-0",
+        receiptId: "rcpt-lock-0",
+        usage: "shot_selection",
+        artifactId: artId,
+        revisionId: revId,
+        blobId: saved.id,
+        digest: saved.digest,
+        startMs: 0,
+        endMs: 4000,
+        verdict: "selected",
+        lockCut: true,
+        rationale: "人工锁点",
+        visualVerified: true,
+      }],
+      evidenceReceipts: [
+        makeReceipt({
+          visualAuthMode: "full",
+          frames: [
+            { timeMs: 1500, frameDigest: "sha256:full-locked-1", sentAt: now },
+            { timeMs: 4500, frameDigest: "sha256:full-locked-2", sentAt: now },
+          ],
+        }),
+      ],
+    });
+    assert.equal(await runStartMs(db), 0, "用户原有锁点即便有 full 收据仍必须严格锁定 0 起点");
+  } finally {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -8,6 +8,7 @@ import { projectFileMime } from "../../shared/agent/project-files.js";
 import { AudioSummaryView, MediaSourceDetails } from "./AudioSummaryView.js";
 import {
   describeAutoEditHint,
+  describeProposalAfterRunBadge,
   getProposalAutoEdit,
   getProposalAutoEditReason,
   resolveUniqueRunningUnknownVideo,
@@ -1190,8 +1191,17 @@ export const ProposalCard = memo(function ProposalCard({
     && quoteExpired,
   );
 
+  const afterRunBadge = describeProposalAfterRunBadge(proposal);
   return <div className="frame-production-proposal" data-state={proposal.state}>
-    <header><strong>{proposal.spec.title}</strong><span>{statusLabel}</span></header>
+    <header>
+      <strong>{proposal.spec.title}</strong>
+      <div className="agent-proposal-header-meta">
+        {afterRunBadge ? (
+          <span className="agent-proposal-after-run" data-mode={afterRunBadge.mode}>{afterRunBadge.label}</span>
+        ) : null}
+        <span>{statusLabel}</span>
+      </div>
+    </header>
     {(() => {
       if (candidatePlan) {
         return <FlowOriginalSummary
@@ -1557,7 +1567,8 @@ export const ProposalCard = memo(function ProposalCard({
         <button
           type="button"
           disabled={!startable || !onAccept || busy}
-          onClick={() => onAccept?.(proposal)}
+          onClick={event => { if (event.detail < 2) onAccept?.(proposal); }}
+          onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
           title={!onAccept ? "制作能力尚未接入" : undefined}
         >
           {confirmButtonLabel}

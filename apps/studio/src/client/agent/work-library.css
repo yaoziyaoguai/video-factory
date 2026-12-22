@@ -364,6 +364,37 @@
 }
 .agent-library-assets { display: flex; flex-direction: column; gap: 14px; }
 .agent-library-asset-filters { flex: 1; }
+.agent-library-draft-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-sm);
+  background: var(--frame-surface);
+  font-size: 12.5px;
+  color: var(--frame-ink);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.agent-library-draft-toggle:hover {
+  background: var(--frame-soft);
+  border-color: var(--frame-line-strong);
+}
+.agent-library-draft-toggle[data-checked="true"] {
+  border-color: var(--frame-accent);
+  background: var(--frame-soft);
+}
+.agent-library-draft-toggle input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--frame-accent);
+}
+.agent-library-asset-card[data-draft="true"] {
+  border-style: dashed;
+}
 .agent-library-asset-grid,
 .agent-library-asset-picker-list {
   list-style: none;

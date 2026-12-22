@@ -27,6 +27,7 @@ import {
   runRow,
   snapshotFor,
 } from "./production-store.js";
+import { resolveCanonicalRenderOperation } from "./run-output-locator.js";
 import { scopedRevision, validateSubtitleCommand } from "./subtitle-service.js";
 
 const REMIX_LABEL_MAX_LENGTH = 240;
@@ -156,31 +157,36 @@ export function frozenEdit(
   if (run.owner_id !== ownerId)
     throw new AgentError("NOT_FOUND", "没有找到这次制作。");
   const operationRows = operationsFor(db, runId);
-  const operation = operationRows.find(
+  const matchedOps = operationRows.filter(
     (op) => op.output_revision_id === revisionId,
   );
-  if (!operation || operation.state !== "succeeded") return null;
+  if (matchedOps.length !== 1) return null;
+  const operation = matchedOps[0]!;
+  if (operation.state !== "succeeded") return null;
   const snapshot = snapshotFor(db, run).spec;
-  const op = snapshot.operations.find(
+  const matchedSpecs = snapshot.operations.filter(
     (item) => item.operationId === operation.id,
   );
+  if (matchedSpecs.length !== 1) return null;
+  const op = matchedSpecs[0]!;
   const output = operationOutputRevision(db, runId, operation.id);
-  if (
-    !op ||
-    op.kind !== "render" ||
-    !output?.creation_binding_json ||
-    (op.parameters.assembly !== "mixed_concat" &&
-      op.parameters.assembly !== "timed_narrated_concat")
-  )
-    return null;
+  if (!output?.creation_binding_json) return null;
+  const operationStatesById = new Map(operationRows.map(row => [row.id, row.state] as const));
+  const canonical = resolveCanonicalRenderOperation({
+    targetOp: op,
+    allOperations: snapshot.operations,
+    operationStatesById,
+    mode: "flatten_edit",
+  });
+  if (canonical.kind !== "resolved") return null;
   const scope = { ownerId, conversationId: run.conversation_id };
   const binding: CreationBinding = JSON.parse(output.creation_binding_json);
-  const parameters = op.parameters;
+  const parameters = canonical.parameters;
   const inputs: InputRef[] = [],
     slots = new Map<number, string>(),
     lengths = new Map<number, number | null>(),
     labels = new Map<number, string>();
-  for (const [slot, input] of op.inputs.entries()) {
+  for (const [slot, input] of canonical.inputs.entries()) {
     let ref: InputRef = input,
       blobId: string;
     if (input.kind === "operation_output") {
@@ -240,7 +246,7 @@ export function frozenEdit(
         )
       : (labels.get(s.inputSlot) ?? `镜头 ${i + 1}`);
     return {
-      id: parameters.segmentIds?.[i] ?? `cut-${i + 1}`,
+      id: parameters.segmentIds[i]!,
       label,
       kind: s.kind,
       startMs: s.kind === "video" ? s.startMs : 0,
@@ -249,31 +255,17 @@ export function frozenEdit(
       originalGain:
         s.kind === "image"
           ? null
-          : parameters.assembly === "timed_narrated_concat"
-            ? 0
-            : "originalGain" in s && typeof s.originalGain === "number"
-              ? s.originalGain
-              : 1,
+          : "originalGain" in s && typeof s.originalGain === "number"
+            ? s.originalGain
+            : 1,
     };
   });
-  const narration =
-    parameters.assembly === "mixed_concat"
-      ? parameters.narration
-      : {
-          inputSlot: parameters.narrationInputSlot,
-          timelineStartMs: 0,
-          gain: 1,
-        };
-  const music =
-    parameters.assembly === "mixed_concat" ? parameters.music : undefined;
-  const audioMix =
-    parameters.assembly === "mixed_concat" ? parameters.audioMix : undefined;
-  const dataCards =
-    parameters.assembly === "mixed_concat" ? parameters.dataCards : undefined;
-  const visualPatches =
-    parameters.assembly === "mixed_concat" ? parameters.visualPatches : undefined;
-  const audioProtection =
-    parameters.assembly === "mixed_concat" ? parameters.audioProtection : undefined;
+  const narration = parameters.narration;
+  const music = parameters.music;
+  const audioMix = parameters.audioMix;
+  const dataCards = parameters.dataCards;
+  const visualPatches = parameters.visualPatches;
+  const audioProtection = parameters.audioProtection;
   const view: Extract<RemixTimeline, { available: true }> = {
     available: true,
     revision: run.revision,
@@ -302,6 +294,8 @@ export function frozenEdit(
     dataCards,
     visualPatches,
     audioProtection,
+    hasExplicitSegmentIds: canonical.hasExplicitSegmentIds,
+    legacySegmentIdsByIndex: canonical.legacySegmentIdsByIndex,
     output: rowToArtifactRevision(output),
   };
 }

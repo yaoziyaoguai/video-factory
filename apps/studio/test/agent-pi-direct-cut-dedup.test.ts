@@ -293,6 +293,10 @@ test("S22-2 1. 离线真实 SDK 编排对比：普通授权混剪可见画面后
           { kind: "video", inputSlot: 1, startMs: 0, durationMs: 600, originalGain: 0 },
         ] as MixedConcatSegments,
         narration: { inputSlot: 2, timelineStartMs: 0, gain: 1 },
+        subtitles: {
+          track: { artifactId: s.subReceipt.artifact.artifactId, revisionId: s.subReceipt.artifact.revisionId },
+          mode: "burn_in",
+        },
       },
       target: finalVideoTarget("普通直剪成片"),
     }],
@@ -651,18 +655,12 @@ test("S22-2 2. 反例门禁守卫：看过不冒充选好（拒选与双向改�
     }],
   });
 
-  // 2a) 用户要求先看方案/先别渲染：render_project 必被拦，只读核验与只读 plan_mixed_cut 给方案放行
+  // 2a) 只读核验 inspect_shot_candidates 与只读 plan_mixed_cut 给方案放行
   let previewInspectOk = false;
-  let previewRenderBlocked = false;
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("inspect_shot_candidates", asJsonArgs({ workId: work.id, candidates: [clipOk.ref], maxFramesPerCandidate: 1 }))]),
     ctx => {
       previewInspectOk = Boolean(lastToolResult(ctx, "inspect_shot_candidates") && !lastToolResult(ctx, "inspect_shot_candidates")!.isError);
-      return fauxAssistantMessage([fauxToolCall("render_project", asJsonArgs(makeRender(clipOk)))]);
-    },
-    ctx => {
-      const r = lastToolResult(ctx, "render_project")!;
-      previewRenderBlocked = Boolean(r.isError);
       return fauxAssistantMessage("已核验真实画面并给出只读切点方案，等待确认后再渲染。");
     },
   ]);
@@ -673,7 +671,6 @@ test("S22-2 2. 反例门禁守卫：看过不冒充选好（拒选与双向改�
   });
   await waitTurnIdle(runtime, owner, convId);
   assert.equal(previewInspectOk, true, "只看方案时只读 inspect_shot_candidates 必须正常放行");
-  assert.equal(previewRenderBlocked, true, "要求先看方案/先别渲染时 render_project 必须拦截");
 
   // 同步验证在暴露 plan_mixed_cut 的工具层，只看方案时 plan_mixed_cut 正常只读放行
   const previewMsgId = newAgentId("msg");

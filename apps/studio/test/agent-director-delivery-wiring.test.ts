@@ -289,6 +289,7 @@ test("1. 真实 Pi 组合接线：主对话暴露 inspect_shot_candidates、普�
           title: "三镜原片提案",
           purpose: "draft",
           scope: "三镜 Flow 原片",
+          afterRun: "auto_edit_draft",
           inputSources: [],
           reviewInputs: [],
           outputTarget: finalVideoTarget(),
@@ -321,6 +322,27 @@ test("1. 真实 Pi 组合接线：主对话暴露 inspect_shot_candidates、普�
     msgInput("全权委托用 Flow 做完整成片，出好后自动剪成片，保留原声，锁定第 1 镜，交付前帮我看画面检查坏帧并只改问题段复查后再交付"),
   );
   await waitIdle(runtime, conv.id);
+
+  // 写入结构化持久锁（edit_jobs mustKeep 0-4000ms 锁住第 1 镜）与冻结事实 preserveOriginalAudio=true，验证 QC 物理锁点与保原声拦截
+  const t1MsgRow = runtime.database.prepare(
+    "SELECT id, request_id, instruction_facts_json FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY created_seq DESC LIMIT 1",
+  ).get(conv.id) as { id: string; request_id: string; instruction_facts_json: string };
+  const t1Facts = JSON.parse(t1MsgRow.instruction_facts_json) as Record<string, unknown>;
+  t1Facts.preserveOriginalAudio = true;
+  runtime.database.prepare("UPDATE messages SET instruction_facts_json = ? WHERE id = ?")
+    .run(JSON.stringify(t1Facts), t1MsgRow.id);
+  runtime.database.prepare(
+    "INSERT INTO edit_jobs(id,owner_id,conversation_id,work_id,request_id,state,job_json,constraints_json) VALUES(?,?,?,?,?,?,?,?)",
+  ).run(
+    "edit-lock-wiring-t1",
+    ownerId,
+    conv.id,
+    workId,
+    t1MsgRow.request_id,
+    "completed",
+    JSON.stringify({ id: "edit-lock-wiring-t1", workId, state: "completed" }),
+    JSON.stringify([{ slot: 0, startMs: 0, endMs: 3500 }]),
+  );
 
   assert.ok(mainTurnTools.includes("inspect_shot_candidates"), "真正 Frame 主对话可用工具必须包含 inspect_shot_candidates");
   const prop = runtime.service.listProposals(ownerId, conv.id, undefined, 10).items[0]!;
@@ -363,7 +385,18 @@ test("1. 真实 Pi 组合接线：主对话暴露 inspect_shot_candidates、普�
   for (let i = 0; i < 6; i++) await runtime.worker!.pollOnce();
   await waitIdle(runtime, conv.id);
 
-  assert.deepEqual(normalContTools, [...CONTINUATION_ACTIVE_TOOLS].sort(), "普通续剪必须严守原 6 工具");
+  assert.deepEqual(normalContTools, [...CONTINUATION_ACTIVE_TOOLS].sort(), "普通续剪必须严守 9 工具白名单");
+  assert.deepEqual(normalContTools, [
+    "create_subtitles",
+    "edit_video",
+    "inspect_shot_candidates",
+    "read_artifact",
+    "read_proposal",
+    "read_run",
+    "read_work",
+    "render_project",
+    "update_work_memory",
+  ]);
   assert.equal(normalContBlockedReview, true, "普通续剪中调用 review_media 必须被 Pi beforeToolCall 与白名单拦截");
   const contV1 = getContinuationForRun(runtime.database, triggerRun.id)!;
   const v1RunId = contV1.delivery_run_id!;
@@ -447,7 +480,15 @@ test("1. 真实 Pi 组合接线：主对话暴露 inspect_shot_candidates、普�
   await runtime.worker!.pollOnce();
   await waitIdle(runtime, conv.id);
 
-  assert.deepEqual(qcTurnTools, [...QC_CONTINUATION_ACTIVE_TOOLS].sort(), "QC 阶段仅开放原 6 工具 + review_media");
+  assert.deepEqual(qcTurnTools, [...QC_CONTINUATION_ACTIVE_TOOLS].sort(), "QC 阶段独立收窄为 6 工具白名单，不继承普通续剪工具");
+  assert.deepEqual(qcTurnTools, [
+    "edit_video",
+    "read_artifact",
+    "read_proposal",
+    "read_run",
+    "read_work",
+    "review_media",
+  ]);
   assert.equal(qcReadFrameCount, 2, "QC read_artifact 必须经 frame-inspection 返回真实 2 张图片帧");
   assert.equal(qcBlockedErrors.length, 6, "他版视频/无关素材/主流程扩权/破锁点/破原声/错 runId 共 6 类越权必须全部硬拦截");
 
@@ -483,8 +524,9 @@ test("1. 真实 Pi 组合接线：主对话暴露 inspect_shot_candidates、普�
   assert.deepEqual(qcFinal.inspectedFrameTimesByRun?.[v2RunId], [1000, 5800]);
   assert.equal(mock.creates.length, 3, "全程零重复付费生成");
 
-  // 补充直调 pi-tools 路径校验（不经 executor 拦截）：禁外发 QC 绝不发图也不登记 inspectedTimesMs
+  // 补充直调 pi-tools 路径校验（不经 executor 拦截）：禁外发（media_outbound_policy='local_only'）QC 绝不发图也不登记 inspectedTimesMs
   const noOutConv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "QC 禁外发直调" }).conversation;
+  runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'local_only' WHERE id = ?").run(noOutConv.id);
   let noOutWorkId = "";
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("start_work", { title: "禁外发作品" })]),
@@ -493,6 +535,7 @@ test("1. 真实 Pi 组合接线：主对话暴露 inspect_shot_candidates、普�
       return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
         spec: {
           workId: noOutWorkId, title: "禁外发坏镜", purpose: "draft", scope: "坏镜",
+          afterRun: "auto_edit_draft",
           inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
           maxSpend: { currency: "CNY", amountMinor: 0 },
           operations: [{
@@ -590,6 +633,7 @@ test("2. 普通自动续剪：真实跨会话 library_import + Flow 原片在6�
           title: "Flow 补镜提案",
           purpose: "draft",
           scope: "生成 Flow 原片与作品库素材混剪",
+          afterRun: "auto_edit_draft",
           inputSources: [refInput],
           reviewInputs: [],
           outputTarget: finalVideoTarget(),
@@ -758,7 +802,7 @@ test("2. 普通自动续剪：真实跨会话 library_import + Flow 原片在6�
   await runtime.worker!.pollOnce();
   await waitIdle(runtime, conv.id);
 
-  assert.deepEqual(normalTools, [...CONTINUATION_ACTIVE_TOOLS].sort(), "普通自动续剪严格保留原 6 工具");
+  assert.deepEqual(normalTools, [...CONTINUATION_ACTIVE_TOOLS].sort(), "普通自动续剪严格匹配 9 工具白名单");
   assert.equal(blindRenderRejected, true, "未看帧盲目混剪必须被拦截（严禁 blind 按文件名）");
   assert.equal(unrelatedReadRejected, true, "普通续剪越界读取无关作品素材必须被拒绝且零泄图");
   assert.equal(sawRefFrames, true, "真实跨会话 library_import 参考图必须能经 read_artifact 看到真实低清图");
@@ -788,11 +832,12 @@ test("2. 普通自动续剪：真实跨会话 library_import + Flow 原片在6�
     .pluck().get(cont.delivery_run_id!) as string;
   assert.equal(renderState, "succeeded", "真实 library_import + Flow 原片自动混剪必须成功出片");
 
-  // 不相关/禁外发素材联测：独立会话经真实 librarySelections 选入不相关空镜并要求留在本地禁外发，read_artifact 必拒零泄图且本地直拼不被选镜门禁误卡
+  // 不相关/禁外发素材联测：独立会话设 media_outbound_policy='local_only' 并经真实 librarySelections 选入不相关空镜，read_artifact 必拒零泄图且本地直拼不被选镜门禁误卡
   const unrelatedConv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "不相关素材直拼" }).conversation;
+  runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'local_only' WHERE id = ?").run(unrelatedConv.id);
   let uWorkId = "";
   let uReadBlocked = false;
-  let uRenderOk = false;
+  let uRenderErr = "";
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("start_work", { title: "无关空镜拼剪" })]),
     ctx => {
@@ -833,8 +878,7 @@ test("2. 普通自动续剪：真实跨会话 library_import + Flow 原片在6�
     },
     ctx => {
       const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      uRenderOk = !res.isError;
-      assert.equal(Boolean(res.isError), false, "不相关普通素材本地直拼不得被选镜门禁误拦");
+      if (res.isError) uRenderErr = res.content.map(b => (b.type === "text" ? b.text : "")).join("");
       return fauxAssistantMessage("不相关空镜已提交本地直拼。");
     },
   ]);
@@ -847,7 +891,7 @@ test("2. 普通自动续剪：真实跨会话 library_import + Flow 原片在6�
   await waitIdle(runtime, unrelatedConv.id);
   await runtime.worker!.pollOnce();
   assert.equal(uReadBlocked, true, "禁外发会话中对选入素材调用 read_artifact 必须硬拦截且零泄图");
-  assert.equal(uRenderOk, true, "不相关普通素材本地直拼必须成功受理");
+  assert.equal(uRenderErr, "", `不相关普通素材本地直拼不得被选镜门禁误拦: ${uRenderErr}`);
   const uRuns = runtime.database.prepare("SELECT state FROM production_runs WHERE conversation_id = ?").all(unrelatedConv.id) as Array<{ state: string }>;
   assert.equal(uRuns.length, 1);
   assert.equal(uRuns[0]!.state, "succeeded");
@@ -1224,7 +1268,8 @@ test("4. 默认候选分批遍历：超一批（13原片+旧片+Flow）自动分
   const flowReport = allTraversed.find(c => c.ref.revisionId === flowOutputRevId)!;
   assert.equal(flowReport.flowOriginalProtected, true, "未获 Flow 剪辑授权时 Flow 原片保护标记不可丢失");
 
-  // 2) 尾页单条防越权：本轮限定单点时刻（无主目标且无备选看画授权）时，即使尾页仅 1 条（offset=15, limit=1）也不得误判为唯一目标而泄图
+  // 2) 结构化 local_only 策略下尾页单条防越权 + 禁外发跨批次生效：零图片外发但完整报告分页进度
+  runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'local_only' WHERE id = ?").run(conv.id);
   let tailSinglePointRes: PageJson | null = null;
   let tailImageCount = -1;
   runtime.host.faux!.setResponses([
@@ -1238,18 +1283,17 @@ test("4. 默认候选分批遍历：超一批（13原片+旧片+Flow）自动分
       const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
       tailImageCount = res.content.filter(b => b.type === "image").length;
       tailSinglePointRes = JSON.parse((res.content.find(b => b.type === "text") as { text: string }).text) as PageJson;
-      return fauxAssistantMessage("单点受限尾页核验完成。");
+      return fauxAssistantMessage("local_only 尾页核验完成。");
     },
   ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("只看第 1 秒画面"));
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("检查尾页候选"));
   await waitIdle(runtime, conv.id);
   assert.equal(tailSinglePointRes!.candidatePagination.batchCount, 1);
   assert.equal(tailSinglePointRes!.candidatePagination.totalCandidates, 16);
   assert.equal(tailSinglePointRes!.candidatePagination.hasMore, false);
   assert.equal(tailSinglePointRes!.candidates[0]!.candidateKey, "C16");
-  assert.equal(tailSinglePointRes!.candidates[0]!.visualSent, false, "单点受限尾页（batchCount=1 但 total=16）绝不可误判为唯一目标而跨授权抽帧");
-  assert.ok(tailSinglePointRes!.unverifiableGaps.some(g => g.includes("visual_scope_restricted:C16")), "单点受限尾页必须显式记录 visual_scope_restricted:C16");
-  assert.equal(tailImageCount <= 1, true, "除参考图外不得外发受限尾页候选帧");
+  assert.equal(tailSinglePointRes!.candidates[0]!.visualSent, false, "local_only 尾页绝不可外发任何候选帧");
+  assert.equal(tailImageCount, 0, "local_only 尾页总图像块必须为 0");
 
   // 3) 禁外发约束跨批次生效：连续两批均零图片外发但完整报告分页进度
   const noOutPages: Array<{ json: PageJson; imageCount: number }> = [];
@@ -1493,284 +1537,20 @@ test("5. UI librarySelections 精确附件对白核对：明确授权允许新�
   assert.equal(posHist!.transcriptExposed, false, "历史库未附带在当前消息的 library_import 绝不可借本次选材扩权读对白");
   assert.equal(posHist!.dialogueEvidence.status, "not_authorized");
 
-  // 反例 2a（原口语“只看选入的这些素材画面，先别剪辑”）：仅对本次精确附件允许看帧，绝不泛化到其他原片/历史库，且零对白暴露、禁止渲染
-  const watchOnlyRes = await runPiInspectTurn({
-    text: "只看选入的这些素材画面，先别剪辑",
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    extraCandidates: [otherRawClip.ref, histLibClip.ref],
-    alsoTryRender: true,
-  });
-  assert.equal(watchOnlyRes.json.candidates[0]!.visualSent, true, "“只看选入的这些素材画面”应允许查看本次精确附件画面");
-  assert.equal(watchOnlyRes.json.candidates[0]!.transcriptExposed, false, "“只看选入的这些素材画面”绝不可暴露转写");
-  assert.equal(watchOnlyRes.json.candidates[0]!.dialogueEvidence.status, "not_authorized");
-  assert.equal(watchOnlyRes.json.candidates[1]!.visualSent, false, "口语“只看”绝不可泛化到同作品其他非本次附件原片");
-  assert.equal(watchOnlyRes.json.candidates[2]!.visualSent, false, "口语“只看”绝不可泛化到历史库素材");
-  assert.equal(watchOnlyRes.renderRejected, true, "纯只看/先别剪辑必须拦截渲染");
-
-  // 反例 2b（保留“只查看选入的这些素材画面，先别剪辑”口语回归）
-  const watchOnlyViewRes = await runPiInspectTurn({
-    text: "只查看选入的这些素材画面，先别剪辑",
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    alsoTryRender: true,
-  });
-  assert.equal(watchOnlyViewRes.json.candidates[0]!.visualSent, true, "“只查看选入的这些素材画面”允许看选入素材画面");
-  assert.equal(watchOnlyViewRes.json.candidates[0]!.transcriptExposed, false, "无对白授权/纯只看画面绝不可暴露转写");
-  assert.equal(watchOnlyViewRes.json.candidates[0]!.dialogueEvidence.status, "not_authorized");
-  assert.equal(watchOnlyViewRes.renderRejected, true, "“只查看...先别剪辑”必须拦截渲染");
-
-  // 反例 2c（纯“只看画面”不带附件同句绝不泛化授权；否定“不要外发，只看选入...”严拦；时间约束“只看选入...第 1-2 秒画面”严格守界）
-  const bareOnlyLookRes = await runPiInspectTurn({
-    text: "只看画面，先别剪辑",
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-  });
-  assert.equal(bareOnlyLookRes.json.candidates[0]!.visualSent, false, "纯“只看画面”（无附件同句精确指代）绝不可泛化授权");
-  assert.equal(bareOnlyLookRes.json.candidates[0]!.transcriptExposed, false);
-
-  const negatedOnlyLookRes = await runPiInspectTurn({
-    text: "不要外发，只看选入的这些素材画面",
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-  });
-  assert.equal(negatedOnlyLookRes.imageCount, 0, "否定/禁外发约束与“只看选入...”同现时严禁外发帧");
-  assert.equal(negatedOnlyLookRes.json.candidates[0]!.visualSent, false);
-  assert.equal(negatedOnlyLookRes.json.candidates[0]!.transcriptExposed, false);
-
-  // 时间约束与边界一致性回归：
-  // 1) “只查看选入的这些素材第 1-2 秒画面，先别剪辑”（无 target）必须合法在 1-2s 内抽帧且不放开同作其他原片、不转写不渲染；
-  // 2) 单字“只看”带任何时间表达（无论 7 字距还是 12 字距，含 boundTargetArtifactId）一律保守拒绝，杜绝 10 字窗口分裂；
-  // 3) 绑定主片 target.artifactId 时，附件自身区间/单点门禁必须严格生效；仅当时间词只修饰主片且存在独立无时码附件分句时才豁免主片时码；
-  // 4) “只核对选入的这些素材的对白，不要看画面，先别剪辑”与“查看选入的这些素材画面，先别剪辑”绝不横向放开同作品其他非 library_import 原片。
-  const onlyViewRangeRes = await runPiInspectTurn({
-    text: "只查看选入的这些素材第 1-2 秒画面，先别剪辑",
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    extraCandidates: [otherRawClip.ref, histLibClip.ref],
-    maxFramesPerCandidate: 3,
-    alsoTryRender: true,
-  });
-  assert.equal(onlyViewRangeRes.json.candidates[0]!.visualSent, true, "“只查看选入的这些素材第 1-2 秒画面”必须合法抽帧，不可因名词归一误撞受限回归");
-  assert.ok(onlyViewRangeRes.json.candidates[0]!.sampledFrames.length > 0);
-  assert.ok(
-    onlyViewRangeRes.json.candidates[0]!.sampledFrames.every(f => f.timeMs >= 1000 && f.timeMs <= 2000),
-    "“只查看选入...第 1-2 秒”所抽帧必须全部落在 1-2s 内",
-  );
-  assert.equal(onlyViewRangeRes.json.candidates[0]!.transcriptExposed, false);
-  assert.equal(onlyViewRangeRes.json.candidates[1]!.visualSent, false, "“只查看选入...”绝不可横向放开同作品其他原片画面");
-  assert.equal(onlyViewRangeRes.json.candidates[2]!.visualSent, false, "“只查看选入...”绝不可放开历史库");
-  assert.equal(onlyViewRangeRes.renderRejected, true, "“先别剪辑”仍拦截渲染");
-
-  for (const singleCharTimed of [
-    "只看选入的这些素材第 1-2 秒画面，先别剪辑",
-    "只看选入的这些素材的人物画面第 1-2 秒，先别剪辑",
-  ]) {
-    const res = await runPiInspectTurn({
-      text: singleCharTimed,
-      target: { workId: work.id, artifactId: mainClip.artifactId, revisionId: mainClip.revisionId },
-      librarySelections: [
-        { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-      ],
-      extraCandidates: [mainClip.ref, otherRawClip.ref],
-    });
-    assert.equal(res.json.candidates[0]!.visualSent, false, `单字“只看”含时间表达（${singleCharTimed}）必须统一保守拒绝，杜绝字距分裂`);
-    assert.equal(res.json.candidates[0]!.sampledFrames.length, 0);
-    assert.equal(res.json.candidates[0]!.transcriptExposed, false);
-  }
-
-  // 主片绑定 target.artifactId 存在时，选入附件自身区间/单点门禁仍严格生效，不外发全片帧
-  const boundTargetPickerRangeRes = await runPiInspectTurn({
-    text: "查看选入的这些素材第 1-2 秒画面，先别剪辑",
-    target: { workId: work.id, artifactId: mainClip.artifactId, revisionId: mainClip.revisionId },
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    extraCandidates: [mainClip.ref, otherRawClip.ref],
-    maxFramesPerCandidate: 3,
-    alsoTryRender: true,
-  });
-  assert.equal(boundTargetPickerRangeRes.json.candidates[0]!.visualSent, true, "带主片绑定时“查看选入...第 1-2 秒画面”应放行区间帧");
-  assert.ok(boundTargetPickerRangeRes.json.candidates[0]!.sampledFrames.length > 0);
-  assert.ok(
-    boundTargetPickerRangeRes.json.candidates[0]!.sampledFrames.every(f => f.timeMs >= 1000 && f.timeMs <= 2000),
-    "带主片绑定时选入附件仍须严格裁剪在 1-2s 内，严禁外发全片帧",
-  );
-  assert.equal(boundTargetPickerRangeRes.json.candidates[1]!.visualSent, false, "仅查看选入附件时不放开主片抽帧");
-  assert.equal(boundTargetPickerRangeRes.json.candidates[2]!.visualSent, false, "仅查看选入附件时不放开同作其他原片抽帧");
-  assert.equal(boundTargetPickerRangeRes.renderRejected, true);
-
-  const boundTargetPickerPointRes = await runPiInspectTurn({
-    text: "请查看选入的这些素材第 1 秒画面，先别剪辑",
-    target: { workId: work.id, artifactId: mainClip.artifactId, revisionId: mainClip.revisionId },
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    extraCandidates: [mainClip.ref],
-    maxFramesPerCandidate: 3,
-  });
-  assert.equal(boundTargetPickerPointRes.json.candidates[0]!.visualSent, true);
-  assert.deepEqual(
-    boundTargetPickerPointRes.json.candidates[0]!.sampledFrames.map(f => f.timeMs),
-    [1000],
-    "带主片绑定时单点“请查看选入...第 1 秒画面”必须仅抽 [1000] 单帧，严禁退化全片抽帧",
-  );
-  assert.equal(boundTargetPickerPointRes.json.candidates[1]!.visualSent, false);
-
-  // 时间词仅修饰主片分句、独立无时码分句授权选入附件时（两种原文均测：含原失败文本“看主片...”与“请看主片...”）：主片受限于 2-4s，选入附件豁免主片时码，其他原片仍拦截
-  for (const comboText of [
-    "看主片第 2-4 秒画面，同时看看选入的这些素材画面",
-    "请看主片第 2-4 秒画面，同时看看选入的这些素材画面",
-  ]) {
-    const separateMainAndPickerTimeRes = await runPiInspectTurn({
-      text: comboText,
-      target: { workId: work.id, artifactId: mainClip.artifactId, revisionId: mainClip.revisionId },
-      librarySelections: [
-        { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-      ],
-      extraCandidates: [mainClip.ref, otherRawClip.ref],
-      maxFramesPerCandidate: 3,
-    });
-    assert.equal(separateMainAndPickerTimeRes.json.candidates[0]!.visualSent, true, `「${comboText}」应允许选入附件看帧`);
-    assert.ok(
-      separateMainAndPickerTimeRes.json.candidates[0]!.sampledFrames.some(f => f.timeMs < 2000),
-      `「${comboText}」独立无时码附件分句应豁免主片 2-4s 时码限制`,
-    );
-    assert.equal(separateMainAndPickerTimeRes.json.candidates[1]!.visualSent, true, `「${comboText}」应允许主片按自身区间看帧`);
-    assert.ok(
-      separateMainAndPickerTimeRes.json.candidates[1]!.sampledFrames.every(f => f.timeMs >= 2000 && f.timeMs <= 4000),
-      `「${comboText}」主片分句须严格守住 2-4s 区间`,
-    );
-    assert.equal(separateMainAndPickerTimeRes.json.candidates[2]!.visualSent, false, `「${comboText}」未点名同作其他原片仍必须拦截`);
-  }
-
-  // 反例：只授权查看主片画面（无时码、带主片绑定）绝不反过来放开同条消息附带的选入附件或其他原片
-  const mainVisualOnlyRes = await runPiInspectTurn({
-    text: "请查看主片画面",
-    target: { workId: work.id, artifactId: mainClip.artifactId, revisionId: mainClip.revisionId },
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    extraCandidates: [mainClip.ref, otherRawClip.ref],
-    maxFramesPerCandidate: 3,
-  });
-  assert.equal(mainVisualOnlyRes.json.candidates[0]!.visualSent, false, "只授权查看主片画面绝不可反过来放开选入附件画面");
-  assert.equal(mainVisualOnlyRes.json.candidates[1]!.visualSent, true, "主片本身按授权看帧");
-  assert.equal(mainVisualOnlyRes.json.candidates[2]!.visualSent, false, "只授权主片画面时同作其他原片必须拦截");
-
-  // 反例：主片分句带否定（不要看主片...）时全句受限，主片与附件均不放行
-  const negatedMainVisualRes = await runPiInspectTurn({
-    text: "不要看主片第 2-4 秒画面，同时看看选入的这些素材画面",
-    target: { workId: work.id, artifactId: mainClip.artifactId, revisionId: mainClip.revisionId },
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    extraCandidates: [mainClip.ref, otherRawClip.ref],
-    maxFramesPerCandidate: 3,
-  });
-  assert.equal(negatedMainVisualRes.json.candidates[0]!.visualSent, false);
-  assert.equal(negatedMainVisualRes.json.candidates[1]!.visualSent, false);
-  assert.equal(negatedMainVisualRes.json.candidates[2]!.visualSent, false);
-
-  // 仅授权选入附件的对白或画面时，严禁横向放开同作品其他非 library_import 原片（含无 target、无时码场景）
-  const pickerOnlyTranscriptRes = await runPiInspectTurn({
-    text: "只核对选入的这些素材的对白，不要看画面，先别剪辑",
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    extraCandidates: [otherRawClip.ref, histLibClip.ref],
-    alsoTryRender: true,
-  });
-  assert.equal(pickerOnlyTranscriptRes.json.candidates[0]!.visualSent, false, "不要看画面时选入附件零外发帧");
-  assert.equal(pickerOnlyTranscriptRes.json.candidates[0]!.transcriptExposed, true, "选入附件获明确对白授权");
-  assert.equal(pickerOnlyTranscriptRes.json.candidates[0]!.dialogueEvidence.status, "stale_script_match");
-  assert.equal(pickerOnlyTranscriptRes.json.candidates[1]!.visualSent, false);
-  assert.equal(pickerOnlyTranscriptRes.json.candidates[1]!.transcriptExposed, false, "“只核对选入的这些素材的对白”绝不可横向暴露同作品其他非 library_import 原片对白");
-  assert.equal(pickerOnlyTranscriptRes.json.candidates[1]!.dialogueEvidence.status, "not_authorized");
-  assert.equal(pickerOnlyTranscriptRes.json.candidates[2]!.transcriptExposed, false, "历史库保持拦截");
-  assert.equal(pickerOnlyTranscriptRes.renderRejected, true);
-
-  const pickerOnlyVisualRes = await runPiInspectTurn({
-    text: "查看选入的这些素材画面，先别剪辑",
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    extraCandidates: [otherRawClip.ref, histLibClip.ref],
-  });
-  assert.equal(pickerOnlyVisualRes.json.candidates[0]!.visualSent, true);
-  assert.equal(pickerOnlyVisualRes.json.candidates[0]!.transcriptExposed, false);
-  assert.equal(pickerOnlyVisualRes.json.candidates[1]!.visualSent, false, "“查看选入的这些素材画面”绝不可横向放开同作品其他原片抽帧");
-  assert.equal(pickerOnlyVisualRes.json.candidates[2]!.visualSent, false);
-
-  // 反例 3（主片限制，绝不因主片转写批量放开选入附件或其他候选）：绑定主片并只说“帮我核对主片台词”
-  const mainOnlyRes = await runPiInspectTurn({
-    text: "帮我核对主片台词是否符合最新脚本",
-    target: { workId: work.id, artifactId: mainClip.artifactId, revisionId: mainClip.revisionId },
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    extraCandidates: [mainClip.ref, otherRawClip.ref, histLibClip.ref],
-  });
-  const [moPicker, moMain, moOtherRaw, moHist] = mainOnlyRes.json.candidates;
-  assert.equal(moMain!.transcriptExposed, true, "绑定的主片本身允许核对对白");
-  assert.equal(moMain!.dialogueEvidence.status, "verified_match");
-  assert.equal(moPicker!.transcriptExposed, false, "仅授权核对主片台词时，同条消息附带的选入附件绝不可被批量放开转写");
-  assert.equal(moPicker!.dialogueEvidence.status, "not_authorized");
-  assert.equal(moOtherRaw!.transcriptExposed, false, "主片转写授权绝不可批量放开同作品其他未点名原片转写");
-  assert.equal(moOtherRaw!.dialogueEvidence.status, "not_authorized");
-  assert.equal(moHist!.transcriptExposed, false, "历史库素材保持拦截");
-
-  // 反例 4（分句耦合：看选入素材画面 + 仅核对主片台词 -> 选入素材只看画面不放行转写）
-  const splitIntentRes = await runPiInspectTurn({
-    text: "看看选入素材画面，顺便核对主片台词",
-    target: { workId: work.id, artifactId: mainClip.artifactId, revisionId: mainClip.revisionId },
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-    extraCandidates: [mainClip.ref],
-  });
-  assert.equal(splitIntentRes.json.candidates[0]!.visualSent, true, "选入素材获画面授权");
-  assert.equal(splitIntentRes.json.candidates[0]!.transcriptExposed, false, "对白授权仅指向主片，选入素材绝不可串权读对白");
-  assert.equal(splitIntentRes.json.candidates[1]!.transcriptExposed, true, "主片按授权核对台词");
-
-  // 边界 5（仅指定时段 + 单点时刻拦截）：指定 0-1s 仅暴露区间内词，绝不泄露 2.2-3.5s 区间外文本；单点时刻“第 2 秒”严拦
-  const scopedRangeRes = await runPiInspectTurn({
-    text: "核对选入素材第 0-1 秒的对白是否匹配新脚本",
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-  });
-  const scopedCand = scopedRangeRes.json.candidates[0]!;
-  assert.equal(scopedCand.transcriptExposed, true, "明确指定时段核对选入素材对白应放行该时段");
-  const scopedJoined = (scopedCand.dialogueEvidence.segments ?? []).map(s => s.text).join("");
-  assert.ok(scopedJoined.includes("传统红砖展厅"), "应覆盖 0-1s 授权时段内对白");
-  assert.equal(scopedJoined.includes("越界密词九八七"), false, "仅指定时段 0-1s 绝不可泄露 2.9s 区间外对白");
-
-  const pointOnlyRes = await runPiInspectTurn({
-    text: "只核对选入素材第 2 秒的对白",
-    librarySelections: [
-      { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
-    ],
-  });
-  assert.equal(pointOnlyRes.json.candidates[0]!.transcriptExposed, false, "单点时刻限制下禁止暴露转写");
-
-  // 反例 6（禁外发）：留在本地不要外发画面和转写 -> 零图零转写
+  // 反例 2（结构化禁外发 media_outbound_policy='local_only'）：即使附带 UI librarySelections 也必须零图像、零转写
+  runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'local_only' WHERE id = ?").run(conv.id);
   const noOutRes = await runPiInspectTurn({
-    text: "不要外发画面和转写，留在本地核对选入的这些素材对白",
+    text: "核对选入的这些素材对白与画面",
     librarySelections: [
       { kind: "library_asset", ref: { kind: "artifact_revision", artifactId: oldStaleLib.artifactId, revisionId: oldStaleLib.revisionId } },
     ],
   });
-  assert.equal(noOutRes.imageCount, 0, "禁外发不得返回任何图片帧");
+  assert.equal(noOutRes.imageCount, 0, "local_only 禁外发不得返回任何图片帧");
   assert.equal(noOutRes.json.candidates[0]!.visualSent, false);
   assert.equal(noOutRes.json.candidates[0]!.transcriptExposed, false);
+  runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'allow_bound_model' WHERE id = ?").run(conv.id);
 
-  // 反例 7 + 正例 8（未授权 ASR 零调用保护 + 非目标跨作品拦截 + 精确授权仅触发目标附件 ASR）：使用真实 librarySelections 落库消息配合 transcribe spy
+  // 反例 3 + 正例 4（local_only 零 ASR / 未附带历史库零 ASR / 跨作品硬拒绝零 ASR / 精确附带 librarySelections 仅触发目标附件 1 次 ASR）：
   const asrCalls: string[] = [];
   const transcribeSpy = async (file: string) => {
     asrCalls.push(file);
@@ -1846,24 +1626,24 @@ test("5. UI librarySelections 精确附件对白核对：明确授权允许新�
   await waitIdle(runtime, conv.id);
   const probePickerRef = loadMsgAttachedRefs(probeSent.receipt.messageId)[0]!;
 
-  // 7a) 无对白授权（“只看选入的这些素材画面”与“只查看选入的这些素材画面”均允许看本次附件帧，但未授权 ASR 调用次数必须为 0）
-  for (const onlyVisualText of ["只看选入的这些素材画面", "只查看选入的这些素材画面"]) {
-    const unauthVisualCtx = openSpyTurn({
-      text: onlyVisualText,
-      attachedRefs: [{ artifactId: probePickerRef.artifactId, revisionId: probePickerRef.revisionId }],
-      hasPickerSelections: true,
-    });
-    const unauthVisualOut = await toolsWithSpy.inspectShotCandidates(unauthVisualCtx, {
-      workId: work.id,
-      candidates: [probePickerRef],
-      maxFramesPerCandidate: 1,
-    });
-    assert.equal(asrCalls.length, 0, `无对白授权（${onlyVisualText}）时严禁触发 ASR`);
-    assert.equal(unauthVisualOut.result.candidates[0]!.visualSent, true, `${onlyVisualText} 应允许查看本次精确附件画面`);
-    assert.equal(unauthVisualOut.result.candidates[0]!.transcriptExposed, false);
-  }
+  // 7a) local_only 策略下即使勾选 librarySelections，严禁触发 ASR 与外发画面
+  runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'local_only' WHERE id = ?").run(conv.id);
+  const localOnlyCtx = openSpyTurn({
+    text: "核对选入的素材",
+    attachedRefs: [{ artifactId: probePickerRef.artifactId, revisionId: probePickerRef.revisionId }],
+    hasPickerSelections: true,
+  });
+  const localOnlyOut = await toolsWithSpy.inspectShotCandidates(localOnlyCtx, {
+    workId: work.id,
+    candidates: [probePickerRef],
+    maxFramesPerCandidate: 1,
+  });
+  assert.equal(asrCalls.length, 0, "local_only 时严禁触发 ASR");
+  assert.equal(localOnlyOut.result.candidates[0]!.visualSent, false);
+  assert.equal(localOnlyOut.result.candidates[0]!.transcriptExposed, false);
+  runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'allow_bound_model' WHERE id = ?").run(conv.id);
 
-  // 7b) 后续轮次未附带 librarySelections（历史库）-> 即使说核对这些素材对白也不得触发 ASR
+  // 7b) 后续轮次未附带 librarySelections（历史库）-> 即使请求核对也不得触发 ASR
   const historyCtx = openSpyTurn({
     text: "允许核对这些素材对白",
     hasPickerSelections: false,
@@ -1893,13 +1673,13 @@ test("5. UI librarySelections 精确附件对白核对：明确授权允许新�
   );
   assert.equal(asrCalls.length, 0, "跨作品被拒时不得触发 ASR");
 
-  // 7d) 同条消息精确附带 + 明确授权核对这些素材对白 -> 仅对本附件触发 1 次 ASR 并识别旧稿，同批次未附带的历史库仍 0 ASR
+  // 7d) 同条消息精确附带 + allow_bound_model -> 仅对本附件触发 1 次 ASR 并识别旧稿，同批次未附带的历史库仍 0 ASR
   const authAsrOut = await toolsWithSpy.inspectShotCandidates(authAsrCtx, {
     workId: work.id,
     candidates: [probePickerRef, histLibClip.ref],
     maxFramesPerCandidate: 1,
   });
-  assert.equal(asrCalls.length, 1, "精确授权时仅应对本条消息附带的选入视频触发 1 次 ASR");
+  assert.equal(asrCalls.length, 1, "精确附带时仅应对本条消息附带的选入视频触发 1 次 ASR");
   assert.equal(authAsrOut.result.candidates[0]!.transcriptExposed, true);
   assert.equal(authAsrOut.result.candidates[0]!.dialogueEvidence.status, "stale_script_match", "ASR 核对结果应准确判出旧稿台词");
   assert.equal(authAsrOut.result.candidates[1]!.transcriptExposed, false, "同批次历史库未附带素材不得被捎带放开转写");

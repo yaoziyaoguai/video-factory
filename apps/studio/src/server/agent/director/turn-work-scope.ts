@@ -1,250 +1,37 @@
 import type { RequestContext } from "../../../shared/agent/ports.js";
 import { getMessageRow, type MessageRow, type RequestRow } from "../conversation-store.js";
 import { stmt, type AgentDatabase } from "../db.js";
+import {
+  resolveEffectiveInstructionFacts,
+  type EffectiveInstructionFacts,
+  type InstructionFactScopeTarget,
+  type ScopedInstructionFactRow,
+} from "../instruction-facts.js";
 import type { ContinuationRow } from "./continuation.js";
+import {
+  hasCorruptOrConflictingWorkBinding,
+  inspectMessageWorkBindings,
+  inspectStoredWorkBindingJson,
+  inspectTargetObjectWorkBinding,
+  mergeWorkBindingChecks,
+  verifyArtifactTargetWorkId,
+  type WorkBindingCheck,
+} from "./work-binding.js";
 
-// 选镜与字幕共用的无循环权威回合用户消息与作品边界检查模块：
-// - 统一核验 target / feedback / review_context / review_confirmation、产物归属、旧 run 归属与 segment.runId；
-// - 统一按真实请求历史收集已消费用户消息与未消费后续消息，排队未消费插话（state='queued'）绝不能授权；
-// - 任何元数据损坏、跨作品冲突、停手请求或非本请求来源均 fail-closed；授权续剪仍按 director_continuations 原源消息。
+export {
+  hasCorruptOrConflictingWorkBinding,
+  inspectMessageWorkBindings,
+  inspectStoredWorkBindingJson,
+  inspectTargetObjectWorkBinding,
+  mergeWorkBindingChecks,
+  verifyArtifactTargetWorkId,
+  type WorkBindingCheck,
+};
 
-export type WorkBindingCheck =
-  | { status: "none" }
-  | { status: "bound"; workId: string }
-  | { status: "corrupt_or_conflict" };
-
-function verifyRunTargetWorkId(
-  db: AgentDatabase,
-  scope: { ownerId: string; conversationId: string },
-  runId: string,
-): WorkBindingCheck {
-  const runRow = stmt(db, `
-    SELECT work_id
-    FROM production_runs
-    WHERE id = ? AND owner_id = ? AND conversation_id = ?
-    LIMIT 1
-  `).get(runId, scope.ownerId, scope.conversationId) as { work_id: string | null } | undefined;
-  if (!runRow) return { status: "corrupt_or_conflict" };
-  return runRow.work_id ? { status: "bound", workId: runRow.work_id } : { status: "none" };
-}
-
-export function verifyArtifactTargetWorkId(
-  db: AgentDatabase,
-  scope: { ownerId: string; conversationId: string },
-  artifactId: string,
-  revisionId: string | null,
-): WorkBindingCheck {
-  const art = stmt(db, `
-    SELECT id, work_id, head_revision_id
-    FROM artifacts
-    WHERE id = ? AND owner_id = ? AND conversation_id = ?
-    LIMIT 1
-  `).get(artifactId, scope.ownerId, scope.conversationId) as {
-    id: string;
-    work_id: string | null;
-    head_revision_id: string | null;
-  } | undefined;
-  if (!art) return { status: "corrupt_or_conflict" };
-
-  let runId: string | null = null;
-  if (revisionId !== null) {
-    const rev = stmt(db, `
-      SELECT id, run_id
-      FROM artifact_revisions
-      WHERE id = ? AND artifact_id = ?
-      LIMIT 1
-    `).get(revisionId, art.id) as { id: string; run_id: string | null } | undefined;
-    if (!rev) return { status: "corrupt_or_conflict" };
-    runId = rev.run_id;
-  } else if (art.head_revision_id) {
-    const rev = stmt(db, `
-      SELECT run_id
-      FROM artifact_revisions
-      WHERE id = ? AND artifact_id = ?
-      LIMIT 1
-    `).get(art.head_revision_id, art.id) as { run_id: string | null } | undefined;
-    runId = rev?.run_id ?? null;
-  }
-
-  if (art.work_id) return { status: "bound", workId: art.work_id };
-  if (runId) {
-    return verifyRunTargetWorkId(db, scope, runId);
-  }
-  return { status: "none" };
-}
-
-function inspectContentSourceWorkBinding(
-  db: AgentDatabase,
-  scope: { ownerId: string; conversationId: string },
-  rawSource: unknown,
-): WorkBindingCheck {
-  if (rawSource === null || rawSource === undefined) return { status: "none" };
-  if (typeof rawSource !== "object" || Array.isArray(rawSource)) return { status: "corrupt_or_conflict" };
-  const source = rawSource as { kind?: unknown; artifactId?: unknown; revisionId?: unknown };
-  if (source.kind !== undefined && source.kind !== "artifact_revision") return { status: "none" };
-  if (source.kind === undefined && source.artifactId === undefined && source.revisionId === undefined) return { status: "none" };
-  if (typeof source.artifactId !== "string" || !source.artifactId) return { status: "corrupt_or_conflict" };
-  if (source.revisionId !== undefined && source.revisionId !== null && typeof source.revisionId !== "string") {
-    return { status: "corrupt_or_conflict" };
-  }
-  const revId = typeof source.revisionId === "string" && source.revisionId.length > 0 ? source.revisionId : null;
-  return verifyArtifactTargetWorkId(db, scope, source.artifactId, revId);
-}
-
-export function inspectTargetObjectWorkBinding(
-  db: AgentDatabase,
-  scope: { ownerId: string; conversationId: string },
-  obj: unknown,
-  options?: { requireWorkId?: boolean },
-): WorkBindingCheck {
-  if (obj === null || obj === undefined) {
-    return options?.requireWorkId ? { status: "corrupt_or_conflict" } : { status: "none" };
-  }
-  if (typeof obj !== "object" || Array.isArray(obj)) return { status: "corrupt_or_conflict" };
-  const record = obj as {
-    workId?: unknown;
-    artifactId?: unknown;
-    revisionId?: unknown;
-    segment?: unknown;
-    contentSource?: unknown;
-    source?: unknown;
-  };
-
-  if (record.workId !== undefined && record.workId !== null && typeof record.workId !== "string") {
-    return { status: "corrupt_or_conflict" };
-  }
-  if (record.artifactId !== undefined && record.artifactId !== null && typeof record.artifactId !== "string") {
-    return { status: "corrupt_or_conflict" };
-  }
-  if (record.revisionId !== undefined && record.revisionId !== null && typeof record.revisionId !== "string") {
-    return { status: "corrupt_or_conflict" };
-  }
-
-  const explicitWorkId = typeof record.workId === "string" && record.workId.length > 0 ? record.workId : null;
-  if (options?.requireWorkId && !explicitWorkId) return { status: "corrupt_or_conflict" };
-
-  const artifactId = typeof record.artifactId === "string" && record.artifactId.length > 0 ? record.artifactId : null;
-  const revisionId = typeof record.revisionId === "string" && record.revisionId.length > 0 ? record.revisionId : null;
-  if (revisionId && !artifactId) return { status: "corrupt_or_conflict" };
-
-  const resolvedWorkIds: string[] = [];
-  if (explicitWorkId) resolvedWorkIds.push(explicitWorkId);
-
-  if (artifactId) {
-    const artCheck = verifyArtifactTargetWorkId(db, scope, artifactId, revisionId);
-    if (artCheck.status === "corrupt_or_conflict") return artCheck;
-    if (artCheck.status === "bound") resolvedWorkIds.push(artCheck.workId);
-  }
-
-  if (record.segment !== undefined && record.segment !== null) {
-    if (typeof record.segment !== "object" || Array.isArray(record.segment)) {
-      return { status: "corrupt_or_conflict" };
-    }
-    const segRunId = (record.segment as { runId?: unknown }).runId;
-    if (segRunId !== undefined && segRunId !== null && typeof segRunId !== "string") {
-      return { status: "corrupt_or_conflict" };
-    }
-    if (typeof segRunId === "string" && segRunId.length > 0) {
-      const segCheck = verifyRunTargetWorkId(db, scope, segRunId);
-      if (segCheck.status === "corrupt_or_conflict") return segCheck;
-      if (segCheck.status === "bound") resolvedWorkIds.push(segCheck.workId);
-    }
-  }
-
-  for (const rawSource of [record.contentSource, record.source]) {
-    const srcCheck = inspectContentSourceWorkBinding(db, scope, rawSource);
-    if (srcCheck.status === "corrupt_or_conflict") return srcCheck;
-    if (srcCheck.status === "bound") resolvedWorkIds.push(srcCheck.workId);
-  }
-
-  if (resolvedWorkIds.length === 0) return { status: "none" };
-  const first = resolvedWorkIds[0]!;
-  if (resolvedWorkIds.some((id) => id !== first)) return { status: "corrupt_or_conflict" };
-  return { status: "bound", workId: first };
-}
-
-export function inspectStoredWorkBindingJson(
-  db: AgentDatabase,
-  scope: { ownerId: string; conversationId: string },
-  rawJson: string | null | undefined,
-  options?: { requireWorkId?: boolean },
-): WorkBindingCheck {
-  if (rawJson === null || rawJson === undefined || rawJson === "") return { status: "none" };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    return { status: "corrupt_or_conflict" };
-  }
-  return inspectTargetObjectWorkBinding(db, scope, parsed, options);
-}
-
-function inspectReviewConfirmationWorkBindingJson(
-  db: AgentDatabase,
-  scope: { ownerId: string; conversationId: string },
-  rawJson: string | null | undefined,
-): WorkBindingCheck {
-  if (rawJson === null || rawJson === undefined || rawJson === "") return { status: "none" };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch {
-    return { status: "corrupt_or_conflict" };
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { status: "corrupt_or_conflict" };
-  }
-  const kind = (parsed as { kind?: unknown }).kind;
-  if (kind === "standalone_artifact") {
-    const rec = parsed as { artifactId?: unknown; revisionId?: unknown };
-    if (typeof rec.artifactId !== "string" || !rec.artifactId || typeof rec.revisionId !== "string" || !rec.revisionId) {
-      return { status: "corrupt_or_conflict" };
-    }
-    return inspectTargetObjectWorkBinding(db, scope, parsed);
-  }
-  return inspectTargetObjectWorkBinding(db, scope, parsed, { requireWorkId: true });
-}
-
-export function inspectMessageWorkBindings(
-  db: AgentDatabase,
-  scope: { ownerId: string; conversationId: string },
-  msg:
-    | Pick<
-        MessageRow,
-        "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json"
-      >
-    | undefined,
-): WorkBindingCheck[] {
-  if (!msg) return [];
-  return [
-    inspectStoredWorkBindingJson(db, scope, msg.target_json),
-    inspectStoredWorkBindingJson(db, scope, msg.feedback_json),
-    inspectStoredWorkBindingJson(db, scope, msg.review_context_json, { requireWorkId: true }),
-    inspectReviewConfirmationWorkBindingJson(db, scope, msg.review_confirmation_json),
-  ];
-}
-
-export function mergeWorkBindingChecks(checks: readonly WorkBindingCheck[]): WorkBindingCheck {
-  let boundWorkId: string | null = null;
-  for (const check of checks) {
-    if (check.status === "corrupt_or_conflict") return check;
-    if (check.status === "bound") {
-      if (boundWorkId !== null && boundWorkId !== check.workId) {
-        return { status: "corrupt_or_conflict" };
-      }
-      boundWorkId = check.workId;
-    }
-  }
-  return boundWorkId !== null ? { status: "bound", workId: boundWorkId } : { status: "none" };
-}
-
-export function hasCorruptOrConflictingWorkBinding(
-  workId: string,
-  checks: readonly WorkBindingCheck[],
-): boolean {
-  const merged = mergeWorkBindingChecks(checks);
-  return merged.status === "corrupt_or_conflict" || (merged.status === "bound" && merged.workId !== workId);
-}
+// 纯结构化权威回合用户消息与作品/修订边界核验模块（零自然语言文本版本号追踪与正则）：
+// - 仅依据结构化字段（work-binding 的 target_json / feedback_json / review_context_json / review_confirmation_json / request_id / created_seq）归集；
+// - 严格区分已消费用户消息（state <> 'queued'）与未消费排队消息（state = 'queued'）；
+// - 任何元数据损坏、跨作品/跨修订冲突、停手请求或非法来源均 fail-closed。
 
 export type AuthoritativeTurnRequestSummary = Pick<
   RequestRow,
@@ -256,7 +43,6 @@ export interface AuthoritativeTurnMessagesOptions {
   actionSourceMessageId?: string;
   target?: RequestContext["target"];
   activeContinuation?: ContinuationRow | null;
-  /** 无显式 requestId 时是否回退查找当前会话最新运行中的请求。 */
   fallbackToRunningRequest?: boolean;
 }
 
@@ -276,6 +62,80 @@ const FAIL_CLOSED_RESULT: AuthoritativeTurnMessagesResult = {
   newerUnconsumed: [],
 };
 
+function collectConsumedTurnMessages(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  req: Pick<RequestRow, "id" | "owner_id" | "conversation_id" | "message_id" | "target_json">,
+  actionSourceMessageId: string | undefined,
+  options: { allowMissingInitialRow: boolean },
+): {
+  ok: boolean;
+  missingInitialRow: boolean;
+  scopedActionMsg: MessageRow | undefined;
+  initInScope: MessageRow | undefined;
+  consumedMsgs: MessageRow[];
+  seenMsgIds: Set<string>;
+} {
+  const actionMsg = actionSourceMessageId ? getMessageRow(db, scope.ownerId, actionSourceMessageId) : undefined;
+  let scopedActionMsg: MessageRow | undefined;
+  if (actionSourceMessageId) {
+    if (actionMsg) {
+      if (
+        actionMsg.conversation_id !== scope.conversationId
+        || actionMsg.role !== "user"
+        || actionMsg.request_id !== req.id
+        || actionMsg.state === "queued"
+      ) {
+        return { ok: false, missingInitialRow: false, scopedActionMsg: undefined, initInScope: undefined, consumedMsgs: [], seenMsgIds: new Set() };
+      }
+      scopedActionMsg = actionMsg;
+    } else if (!options.allowMissingInitialRow || actionSourceMessageId !== req.message_id) {
+      return { ok: false, missingInitialRow: false, scopedActionMsg: undefined, initInScope: undefined, consumedMsgs: [], seenMsgIds: new Set() };
+    }
+  }
+
+  const initMsg = getMessageRow(db, scope.ownerId, req.message_id);
+  const missingInitialRow = initMsg === undefined;
+  const initInScope =
+    initMsg && initMsg.conversation_id === scope.conversationId && initMsg.role === "user" && initMsg.request_id === req.id
+      ? initMsg
+      : undefined;
+  const scopedInitMsg = initInScope && initInScope.state !== "queued" ? initInScope : undefined;
+
+  const consumedMsgs: MessageRow[] = [];
+  const seenMsgIds = new Set<string>();
+  if (scopedInitMsg) {
+    seenMsgIds.add(scopedInitMsg.id);
+    consumedMsgs.push(scopedInitMsg);
+  }
+  if (scopedActionMsg && scopedActionMsg.id !== req.message_id) {
+    const steerRows = stmt(db, `
+      SELECT * FROM messages
+      WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
+        AND id <> ? AND created_seq <= ? AND state <> 'queued'
+      ORDER BY created_seq ASC, rowid ASC
+    `).all(req.id, scope.ownerId, scope.conversationId, req.message_id, scopedActionMsg.created_seq) as MessageRow[];
+    for (const row of steerRows) {
+      if (seenMsgIds.has(row.id)) continue;
+      seenMsgIds.add(row.id);
+      consumedMsgs.push(row);
+    }
+  } else if (!actionSourceMessageId) {
+    const extraRows = stmt(db, `
+      SELECT * FROM messages
+      WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user' AND state <> 'queued'
+      ORDER BY created_seq ASC, rowid ASC
+    `).all(req.id, scope.ownerId, scope.conversationId) as MessageRow[];
+    for (const row of extraRows) {
+      if (seenMsgIds.has(row.id)) continue;
+      seenMsgIds.add(row.id);
+      consumedMsgs.push(row);
+    }
+  }
+
+  return { ok: true, missingInitialRow, scopedActionMsg, initInScope, consumedMsgs, seenMsgIds };
+}
+
 function collectConsumedTurnMessagesAndBindings(
   db: AgentDatabase,
   scope: { ownerId: string; conversationId: string },
@@ -289,86 +149,21 @@ function collectConsumedTurnMessagesAndBindings(
   consumedMsgs: MessageRow[];
   seenMsgIds: Set<string>;
 } {
-  const actionMsg = actionSourceMessageId
-    ? getMessageRow(db, scope.ownerId, actionSourceMessageId)
-    : undefined;
-  let scopedActionMsg: MessageRow | undefined;
-  if (actionSourceMessageId) {
-    if (actionMsg) {
-      if (
-        actionMsg.conversation_id !== scope.conversationId
-        || actionMsg.role !== "user"
-        || actionMsg.request_id !== req.id
-        || actionMsg.state === "queued"
-      ) {
-        return { ok: false, missingInitialRow: false, bindingChecks: [], consumedMsgs: [], seenMsgIds: new Set() };
-      }
-      scopedActionMsg = actionMsg;
-    } else if (!options.allowMissingInitialRow || actionSourceMessageId !== req.message_id) {
-      return { ok: false, missingInitialRow: false, bindingChecks: [], consumedMsgs: [], seenMsgIds: new Set() };
-    }
+  const base = collectConsumedTurnMessages(db, scope, req, actionSourceMessageId, options);
+  if (!base.ok) {
+    return { ok: false, missingInitialRow: false, bindingChecks: [], consumedMsgs: [], seenMsgIds: new Set() };
   }
-
-  const initMsg = getMessageRow(db, scope.ownerId, req.message_id);
-  const missingInitialRow = initMsg === undefined;
-  const initInScope =
-    initMsg
-    && initMsg.conversation_id === scope.conversationId
-    && initMsg.role === "user"
-    && initMsg.request_id === req.id
-      ? initMsg
-      : undefined;
-  const scopedInitMsg = initInScope && initInScope.state !== "queued" ? initInScope : undefined;
-
-  const bindingChecks: WorkBindingCheck[] = [
-    inspectStoredWorkBindingJson(db, scope, req.target_json),
-    ...inspectMessageWorkBindings(db, scope, scopedActionMsg),
-    ...inspectMessageWorkBindings(db, scope, initInScope),
-  ];
-
-  const consumedMsgs: MessageRow[] = [];
-  const seenMsgIds = new Set<string>();
-  if (scopedInitMsg) {
-    seenMsgIds.add(scopedInitMsg.id);
-    consumedMsgs.push(scopedInitMsg);
-  }
-  if (scopedActionMsg && scopedActionMsg.id !== req.message_id) {
-    const steerRows = stmt(db, `
-      SELECT *
-      FROM messages
-      WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
-        AND id <> ? AND created_seq <= ? AND state <> 'queued'
-      ORDER BY created_seq ASC, rowid ASC
-    `).all(
-      req.id,
-      scope.ownerId,
-      scope.conversationId,
-      req.message_id,
-      scopedActionMsg.created_seq,
-    ) as MessageRow[];
-    for (const row of steerRows) {
-      if (seenMsgIds.has(row.id)) continue;
-      seenMsgIds.add(row.id);
-      consumedMsgs.push(row);
-      bindingChecks.push(...inspectMessageWorkBindings(db, scope, row));
-    }
-  } else if (!actionSourceMessageId) {
-    const extraRows = stmt(db, `
-      SELECT *
-      FROM messages
-      WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
-        AND state <> 'queued'
-      ORDER BY created_seq ASC, rowid ASC
-    `).all(req.id, scope.ownerId, scope.conversationId) as MessageRow[];
-    for (const row of extraRows) {
-      if (seenMsgIds.has(row.id)) continue;
-      seenMsgIds.add(row.id);
-      consumedMsgs.push(row);
-      bindingChecks.push(...inspectMessageWorkBindings(db, scope, row));
-    }
-  }
-
-  return { ok: true, missingInitialRow, bindingChecks, consumedMsgs, seenMsgIds };
+  const bindingChecks: WorkBindingCheck[] = [inspectStoredWorkBindingJson(db, scope, req.target_json)];
+  const checkedIds = new Set<string>();
+  const inspectOnce = (row: MessageRow | undefined) => {
+    if (!row || checkedIds.has(row.id)) return;
+    checkedIds.add(row.id);
+    bindingChecks.push(...inspectMessageWorkBindings(db, scope, row));
+  };
+  inspectOnce(base.scopedActionMsg);
+  inspectOnce(base.initInScope);
+  for (const row of base.consumedMsgs) inspectOnce(row);
+  return { ok: true, missingInitialRow: base.missingInitialRow, bindingChecks, consumedMsgs: base.consumedMsgs, seenMsgIds: base.seenMsgIds };
 }
 
 function queryNewerUnconsumedTurnMessages(
@@ -380,27 +175,21 @@ function queryNewerUnconsumedTurnMessages(
 ): MessageRow[] {
   const lastConsumedSeq = consumedMsgs.reduce((max, row) => Math.max(max, row.created_seq), 0);
   return (stmt(db, `
-    SELECT *
-    FROM messages
+    SELECT * FROM messages
     WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
       AND (created_seq > ? OR state = 'queued')
     ORDER BY created_seq ASC, rowid ASC
   `).all(requestId, scope.ownerId, scope.conversationId, lastConsumedSeq) as MessageRow[])
-    .filter((row) => !seenMsgIds.has(row.id));
+    .filter(row => !seenMsgIds.has(row.id));
 }
 
 export interface RequestTurnUserMessagesResult {
   ok: boolean;
-  /** 仅当 requests.message_id 在 messages 表中缺失行时为 true（兼容合法旧请求）；若该行存在但为 queued/非 user/异请求则绝不为 true。 */
   missingInitialRow: boolean;
   consumed: MessageRow[];
   newerUnconsumed: MessageRow[];
 }
 
-/**
- * 统一收集单个请求的已消费用户消息（严格排除 state='queued'）与未消费/排队后续消息，
- * 供普通渲染与续剪切点回溯共用，避免各处重复拼 SQL 漂移。
- */
 export function collectRequestTurnUserMessages(
   db: AgentDatabase,
   scope: { ownerId: string; conversationId: string },
@@ -411,18 +200,12 @@ export function collectRequestTurnUserMessages(
   if (req.owner_id !== scope.ownerId || req.conversation_id !== scope.conversationId) {
     return { ok: false, missingInitialRow: false, consumed: [], newerUnconsumed: [] };
   }
-  const collected = collectConsumedTurnMessagesAndBindings(
-    db,
-    scope,
-    req,
-    actionSourceMessageId,
-    { allowMissingInitialRow: options.allowMissingInitialRow ?? false },
-  );
+  const collected = collectConsumedTurnMessages(db, scope, req, actionSourceMessageId, {
+    allowMissingInitialRow: options.allowMissingInitialRow ?? false,
+  });
   if (!collected.ok) {
-    // 来源消息不合法（如指向 queued 或跨请求）时零已消费授权，仍返回本请求用户消息作只收窄集合。
     const allUserRows = stmt(db, `
-      SELECT *
-      FROM messages
+      SELECT * FROM messages
       WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
       ORDER BY created_seq ASC, rowid ASC
     `).all(req.id, scope.ownerId, scope.conversationId) as MessageRow[];
@@ -432,155 +215,246 @@ export function collectRequestTurnUserMessages(
     ok: true,
     missingInitialRow: collected.missingInitialRow,
     consumed: collected.consumedMsgs,
-    newerUnconsumed: queryNewerUnconsumedTurnMessages(
-      db,
-      scope,
-      req.id,
-      collected.consumedMsgs,
-      collected.seenMsgIds,
-    ),
+    newerUnconsumed: queryNewerUnconsumedTurnMessages(db, scope, req.id, collected.consumedMsgs, collected.seenMsgIds),
   };
 }
 
-export type ContinuationCutConstraintTextsResult =
-  | { status: "ok"; texts: string[] }
+export interface TurnMessageScopeBinding {
+  workId: string | null;
+  revisionId: string | null;
+  hasExplicitArtifactRef: boolean;
+  corruptOrConflict: boolean;
+}
+
+function inspectRawJsonArtifactAndRevisionRef(
+  rawJson: string | null | undefined,
+): { revisionId: string | null; hasArtifactRef: boolean } {
+  if (!rawJson) return { revisionId: null, hasArtifactRef: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return { revisionId: null, hasArtifactRef: false };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { revisionId: null, hasArtifactRef: false };
+  }
+  const rec = parsed as { artifactId?: unknown; revisionId?: unknown; contentSource?: unknown; source?: unknown };
+  let revisionId: string | null = typeof rec.revisionId === "string" && rec.revisionId.length > 0 ? rec.revisionId : null;
+  let hasArtifactRef = typeof rec.artifactId === "string" && rec.artifactId.length > 0;
+  for (const nested of [rec.contentSource, rec.source]) {
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      const n = nested as { artifactId?: unknown; revisionId?: unknown };
+      if (!revisionId && typeof n.revisionId === "string" && n.revisionId.length > 0) revisionId = n.revisionId;
+      if (typeof n.artifactId === "string" && n.artifactId.length > 0) hasArtifactRef = true;
+    }
+  }
+  return { revisionId, hasArtifactRef };
+}
+
+export function extractMessageWorkAndRevisionBinding(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  msg: Pick<MessageRow, "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json"> | undefined,
+  fallbackTargetJson?: string | null,
+): TurnMessageScopeBinding {
+  const checks: WorkBindingCheck[] = [];
+  if (msg) checks.push(...inspectMessageWorkBindings(db, scope, msg));
+  if (fallbackTargetJson && !msg?.target_json) {
+    checks.push(inspectStoredWorkBindingJson(db, scope, fallbackTargetJson));
+  }
+  const merged = mergeWorkBindingChecks(checks);
+  const revIds = new Set<string>();
+  let hasExplicitArtifactRef = false;
+  for (const raw of [msg?.target_json ?? fallbackTargetJson, msg?.feedback_json, msg?.review_context_json, msg?.review_confirmation_json]) {
+    const info = inspectRawJsonArtifactAndRevisionRef(raw);
+    if (info.revisionId) revIds.add(info.revisionId);
+    if (info.hasArtifactRef) hasExplicitArtifactRef = true;
+  }
+  if (merged.status === "corrupt_or_conflict" || revIds.size > 1) {
+    return { workId: null, revisionId: null, hasExplicitArtifactRef, corruptOrConflict: true };
+  }
+  return {
+    workId: merged.status === "bound" ? merged.workId : null,
+    revisionId: revIds.size === 1 ? [...revIds][0]! : null,
+    hasExplicitArtifactRef,
+    corruptOrConflict: false,
+  };
+}
+
+interface BoundConsumedEntry {
+  id: string;
+  createdSeq: number;
+  text: string;
+  instruction_facts_json: string | null;
+  reviewConfirmationAction: "approve" | "approve_and_continue" | "finalize_video" | null;
+  binding: TurnMessageScopeBinding;
+}
+
+function reviewConfirmationActionOf(
+  raw: string | null | undefined,
+): "approve" | "approve_and_continue" | "finalize_video" | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { action?: unknown };
+    if (parsed?.action === "approve" || parsed?.action === "approve_and_continue" || parsed?.action === "finalize_video") {
+      return parsed.action;
+    }
+  } catch {
+    // 损坏 JSON 交由 work-binding fail-closed
+  }
+  return null;
+}
+
+function toBoundConsumedEntry(row: MessageRow, binding: TurnMessageScopeBinding): BoundConsumedEntry {
+  return {
+    id: row.id,
+    createdSeq: row.created_seq,
+    text: row.text,
+    instruction_facts_json: row.instruction_facts_json,
+    reviewConfirmationAction: reviewConfirmationActionOf(row.review_confirmation_json),
+    binding,
+  };
+}
+
+function trackSameWorkRevisions(
+  consumedEntries: readonly BoundConsumedEntry[],
+  targetWork: string | null,
+  reqBinding: TurnMessageScopeBinding | null,
+  turnWorkId: string | null,
+  preserveEntryId?: string,
+): {
+  currentWorkRevId: string | null;
+  tracked: Array<{ entry: BoundConsumedEntry; effectiveRevisionId: string | null }>;
+} {
+  let currentWorkRevId: string | null =
+    reqBinding && !reqBinding.corruptOrConflict && reqBinding.revisionId !== null
+    && (targetWork === null || reqBinding.workId === null || reqBinding.workId === targetWork)
+      ? reqBinding.revisionId
+      : null;
+
+  const tracked: Array<{ entry: BoundConsumedEntry; effectiveRevisionId: string | null }> = [];
+  for (const entry of consumedEntries) {
+    const b = entry.binding;
+    if (b.corruptOrConflict) continue;
+    if (targetWork !== null && b.workId !== null && b.workId !== targetWork) {
+      tracked.push({ entry, effectiveRevisionId: b.revisionId });
+      continue;
+    }
+    if (entry.id !== preserveEntryId && turnWorkId !== null && b.workId === null && (b.revisionId !== null || b.hasExplicitArtifactRef)) {
+      continue;
+    }
+    if (b.revisionId !== null) currentWorkRevId = b.revisionId;
+    tracked.push({ entry, effectiveRevisionId: b.revisionId ?? currentWorkRevId });
+  }
+  return { currentWorkRevId, tracked };
+}
+
+type ContinuationTurnRowsResult =
+  | { status: "ok"; sourceEntry: BoundConsumedEntry; entries: BoundConsumedEntry[]; reqBinding: TurnMessageScopeBinding | null }
   | { status: "invalid_source" }
   | { status: "corrupt" };
 
-/**
- * 仅用于续剪与交付前 QC 继承同轮前序切点/禁自动调窗限制：
- * - 严格基于真实源请求（source_request_id）与源委托消息序号截止点，收集同用户/同会话/同请求、非 queued、role='user'、非异作的已消费文本；
- * - 返回文本仅喂给 aggregateExplicitCutConstraints，绝不用于扩大付费、外发、换音、口型、隐私或委托授权。
- */
-export function resolveContinuationCutConstraintTexts(
+function collectContinuationTurnRows(
   db: AgentDatabase,
   cont: Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id" | "source_message_id">
     & Partial<Pick<ContinuationRow, "source_request_id" | "source_message_seq">>,
-): ContinuationCutConstraintTextsResult {
+): ContinuationTurnRowsResult {
   const scope = { ownerId: cont.owner_id, conversationId: cont.conversation_id };
   const source = getMessageRow(db, cont.owner_id, cont.source_message_id);
-  if (
-    !source
-    || source.owner_id !== cont.owner_id
-    || source.conversation_id !== cont.conversation_id
-    || source.role !== "user"
-    || source.state === "queued"
-  ) {
+  if (!source || source.owner_id !== cont.owner_id || source.conversation_id !== cont.conversation_id || source.role !== "user" || source.state === "queued") {
     return { status: "invalid_source" };
   }
-  const sourceBinding = mergeWorkBindingChecks(inspectMessageWorkBindings(db, scope, source));
-  if (sourceBinding.status === "corrupt_or_conflict") return { status: "corrupt" };
-  if (sourceBinding.status === "bound" && sourceBinding.workId !== cont.work_id) {
+  const sourceBinding = extractMessageWorkAndRevisionBinding(db, scope, source, null);
+  if (sourceBinding.corruptOrConflict || (sourceBinding.workId !== null && sourceBinding.workId !== cont.work_id)) {
     return { status: "corrupt" };
   }
 
-  // 区分合法旧单（未提供 source_request_id 且源消息无 request_id，或 source.request_id 为 NULL 但可沿 requests.id 严格反查回本条源消息）与真实矛盾。
-  const explicitRequestId = typeof cont.source_request_id === "string" && cont.source_request_id.length > 0
-    ? cont.source_request_id
-    : null;
+  const explicitRequestId = typeof cont.source_request_id === "string" && cont.source_request_id.length > 0 ? cont.source_request_id : null;
   const legacyNullSourceRequest = explicitRequestId !== null && source.request_id === null;
   if (explicitRequestId !== null && source.request_id !== null && source.request_id !== explicitRequestId) {
     return { status: "corrupt" };
   }
   const effectiveRequestId = explicitRequestId ?? source.request_id ?? null;
   if (!effectiveRequestId) {
-    return { status: "ok", texts: [source.text] };
+    const sourceEntry = toBoundConsumedEntry(source, sourceBinding);
+    return { status: "ok", sourceEntry, entries: [sourceEntry], reqBinding: null };
   }
   const sourceReq = stmt(db, `
     SELECT id, owner_id, conversation_id, message_id, text, target_json, state, stop_requested, delivery_closed
-    FROM requests
-    WHERE id = ?
-    LIMIT 1
+    FROM requests WHERE id = ? LIMIT 1
   `).get(effectiveRequestId) as AuthoritativeTurnRequestSummary | undefined;
   if (!sourceReq) {
-    return legacyNullSourceRequest ? { status: "corrupt" } : { status: "ok", texts: [source.text] };
+    if (legacyNullSourceRequest) return { status: "corrupt" };
+    const sourceEntry = toBoundConsumedEntry(source, sourceBinding);
+    return { status: "ok", sourceEntry, entries: [sourceEntry], reqBinding: null };
   }
   if (sourceReq.owner_id !== scope.ownerId || sourceReq.conversation_id !== scope.conversationId) {
     return { status: "corrupt" };
   }
-  const reqTargetBinding = inspectStoredWorkBindingJson(db, scope, sourceReq.target_json);
-  if (reqTargetBinding.status === "corrupt_or_conflict") return { status: "corrupt" };
-  if (reqTargetBinding.status === "bound" && reqTargetBinding.workId !== cont.work_id) {
+  const reqBinding = sourceReq.target_json ? extractMessageWorkAndRevisionBinding(db, scope, undefined, sourceReq.target_json) : null;
+  if (reqBinding?.corruptOrConflict || (reqBinding?.workId !== null && reqBinding?.workId !== undefined && reqBinding.workId !== cont.work_id)) {
     return { status: "corrupt" };
   }
+  const resolvedSourceBinding = source.id === sourceReq.message_id && sourceReq.target_json && !source.target_json
+    ? extractMessageWorkAndRevisionBinding(db, scope, source, sourceReq.target_json)
+    : sourceBinding;
+  if (resolvedSourceBinding.corruptOrConflict || (resolvedSourceBinding.workId !== null && resolvedSourceBinding.workId !== cont.work_id)) {
+    return { status: "corrupt" };
+  }
+  const sourceEntry = toBoundConsumedEntry(source, resolvedSourceBinding);
   if (legacyNullSourceRequest) {
-    if (sourceReq.message_id !== source.id) {
-      return { status: "corrupt" };
-    }
-    return { status: "ok", texts: [source.text] };
+    return sourceReq.message_id === source.id ? { status: "ok", sourceEntry, entries: [sourceEntry], reqBinding } : { status: "corrupt" };
   }
 
   const collected = collectRequestTurnUserMessages(db, scope, sourceReq, source.id, { allowMissingInitialRow: true });
   if (!collected.ok) return { status: "corrupt" };
+  const cutoffSeq = typeof cont.source_message_seq === "number" && Number.isFinite(cont.source_message_seq)
+    ? Math.min(source.created_seq, cont.source_message_seq)
+    : source.created_seq;
 
-  const cutoffSeq =
-    typeof cont.source_message_seq === "number" && Number.isFinite(cont.source_message_seq)
-      ? Math.min(source.created_seq, cont.source_message_seq)
-      : source.created_seq;
-
-  const texts: string[] = [];
+  const entries: BoundConsumedEntry[] = [];
   if (collected.missingInitialRow && source.id !== sourceReq.message_id && sourceReq.text.trim().length > 0) {
-    texts.push(sourceReq.text);
+    entries.push({
+      id: sourceReq.message_id, createdSeq: 0, text: sourceReq.text, instruction_facts_json: null, reviewConfirmationAction: null,
+      binding: reqBinding ?? { workId: null, revisionId: null, hasExplicitArtifactRef: false, corruptOrConflict: false },
+    });
   }
   let sawSource = false;
   for (const row of collected.consumed) {
     if (row.id === source.id) {
       sawSource = true;
-      texts.push(row.text);
+      entries.push(sourceEntry);
       continue;
     }
     if (row.created_seq > cutoffSeq) continue;
-    const binding = mergeWorkBindingChecks(inspectMessageWorkBindings(db, scope, row));
-    if (binding.status === "corrupt_or_conflict") return { status: "corrupt" };
-    if (binding.status === "bound" && binding.workId !== cont.work_id) continue;
-    texts.push(row.text);
+    const binding = extractMessageWorkAndRevisionBinding(db, scope, row, row.id === sourceReq.message_id ? sourceReq.target_json : null);
+    if (binding.corruptOrConflict) return { status: "corrupt" };
+    if (binding.workId !== null && binding.workId !== cont.work_id) continue;
+    entries.push(toBoundConsumedEntry(row, binding));
   }
-  if (!sawSource) texts.push(source.text);
-  return { status: "ok", texts };
+  if (!sawSource) entries.push(sourceEntry);
+  return { status: "ok", sourceEntry, entries, reqBinding };
 }
 
-/**
- * 汇总本回合（context.target、activatedWorkId、请求 target、首条与全部已消费 steer 的 target/feedback/review）的唯一权威绑定作品：
- * - 任一记录损坏、指向缺失产物/运行、或跨消息/跨字段指向不同作品，均返回 corrupt_or_conflict（fail-closed）；
- * - 首条/请求绑甲而后续已消费无 target steer 时仍保留甲绑定，绝不漏放为无绑定。
- */
 export function resolveAuthoritativeTurnBoundWork(
   db: AgentDatabase,
   scope: { ownerId: string; conversationId: string },
-  options: {
-    requestId?: string;
-    actionSourceMessageId?: string;
-    target?: RequestContext["target"];
-    activatedWorkId?: string | null;
-  } = {},
+  options: { requestId?: string; actionSourceMessageId?: string; target?: RequestContext["target"]; activatedWorkId?: string | null } = {},
 ): WorkBindingCheck {
-  const checks: WorkBindingCheck[] = [
-    inspectTargetObjectWorkBinding(db, scope, options.target),
-  ];
+  const checks: WorkBindingCheck[] = [inspectTargetObjectWorkBinding(db, scope, options.target)];
   if (options.activatedWorkId !== undefined && options.activatedWorkId !== null) {
     if (typeof options.activatedWorkId !== "string") return { status: "corrupt_or_conflict" };
-    if (options.activatedWorkId.length > 0) {
-      checks.push({ status: "bound", workId: options.activatedWorkId });
-    }
+    if (options.activatedWorkId.length > 0) checks.push({ status: "bound", workId: options.activatedWorkId });
   }
-
   const req = options.requestId
     ? (stmt(db, `
         SELECT id, owner_id, conversation_id, message_id, text, target_json, state, stop_requested, delivery_closed
-        FROM requests
-        WHERE id = ? AND owner_id = ? AND conversation_id = ?
-        LIMIT 1
+        FROM requests WHERE id = ? AND owner_id = ? AND conversation_id = ? LIMIT 1
       `).get(options.requestId, scope.ownerId, scope.conversationId) as AuthoritativeTurnRequestSummary | undefined)
     : undefined;
-
   if (req) {
-    const collected = collectConsumedTurnMessagesAndBindings(
-      db,
-      scope,
-      req,
-      options.actionSourceMessageId,
-      { allowMissingInitialRow: true },
-    );
+    const collected = collectConsumedTurnMessagesAndBindings(db, scope, req, options.actionSourceMessageId, { allowMissingInitialRow: true });
     if (!collected.ok) return { status: "corrupt_or_conflict" };
     checks.push(...collected.bindingChecks);
   } else if (options.actionSourceMessageId) {
@@ -592,16 +466,9 @@ export function resolveAuthoritativeTurnBoundWork(
       checks.push(...inspectMessageWorkBindings(db, scope, msg));
     }
   }
-
   return mergeWorkBindingChecks(checks);
 }
 
-/**
- * 核实同作品本回合（含授权续剪源消息）的真实已消费用户消息历史：
- * - 授权续剪仅读取同作品 continuation.source_message_id 对应已消费 user 行；
- * - 排队未消费插话（state='queued'）与超出 actionSourceMessageId 的更新消息绝不混入已消费列表；
- * - 逐条核对 target/feedback/review_context/review_confirmation 与产物/旧 run 归属，冲突或损坏均 fail-closed。
- */
 export function resolveAuthoritativeTurnUserMessages(
   db: AgentDatabase,
   scope: { ownerId: string; conversationId: string },
@@ -612,21 +479,11 @@ export function resolveAuthoritativeTurnUserMessages(
     cont: Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id" | "source_message_id">,
     request: AuthoritativeTurnRequestSummary | null,
   ): AuthoritativeTurnMessagesResult => {
-    if (
-      cont.owner_id !== scope.ownerId
-      || cont.conversation_id !== scope.conversationId
-      || cont.work_id !== workId
-    ) {
+    if (cont.owner_id !== scope.ownerId || cont.conversation_id !== scope.conversationId || cont.work_id !== workId) {
       return { ok: false, isContinuation: true, request, messages: [], newerUnconsumed: [] };
     }
     const source = getMessageRow(db, cont.owner_id, cont.source_message_id);
-    if (
-      !source
-      || source.owner_id !== scope.ownerId
-      || source.conversation_id !== scope.conversationId
-      || source.role !== "user"
-      || source.state === "queued"
-    ) {
+    if (!source || source.owner_id !== scope.ownerId || source.conversation_id !== scope.conversationId || source.role !== "user" || source.state === "queued") {
       return { ok: false, isContinuation: true, request, messages: [], newerUnconsumed: [] };
     }
     if (hasCorruptOrConflictingWorkBinding(workId, inspectMessageWorkBindings(db, scope, source))) {
@@ -635,74 +492,248 @@ export function resolveAuthoritativeTurnUserMessages(
     return { ok: true, isContinuation: true, request, messages: [source], newerUnconsumed: [] };
   };
 
-  if (options.activeContinuation) {
-    return resolveContinuationSource(options.activeContinuation, null);
-  }
-
-  const contextCheck = inspectTargetObjectWorkBinding(db, scope, options.target);
-  if (hasCorruptOrConflictingWorkBinding(workId, [contextCheck])) {
+  if (options.activeContinuation) return resolveContinuationSource(options.activeContinuation, null);
+  if (hasCorruptOrConflictingWorkBinding(workId, [inspectTargetObjectWorkBinding(db, scope, options.target)])) {
     return FAIL_CLOSED_RESULT;
   }
 
   const req = options.requestId
     ? (stmt(db, `
         SELECT id, owner_id, conversation_id, message_id, text, target_json, state, stop_requested, delivery_closed
-        FROM requests
-        WHERE id = ? AND owner_id = ? AND conversation_id = ?
-        LIMIT 1
+        FROM requests WHERE id = ? AND owner_id = ? AND conversation_id = ? LIMIT 1
       `).get(options.requestId, scope.ownerId, scope.conversationId) as AuthoritativeTurnRequestSummary | undefined)
     : options.fallbackToRunningRequest
       ? (stmt(db, `
           SELECT id, owner_id, conversation_id, message_id, text, target_json, state, stop_requested, delivery_closed
-          FROM requests
-          WHERE owner_id = ? AND conversation_id = ? AND state = 'running'
-          ORDER BY queue_seq DESC
-          LIMIT 1
+          FROM requests WHERE owner_id = ? AND conversation_id = ? AND state = 'running'
+          ORDER BY queue_seq DESC LIMIT 1
         `).get(scope.ownerId, scope.conversationId) as AuthoritativeTurnRequestSummary | undefined)
       : undefined;
-
-  if (!req) {
-    return { ok: true, isContinuation: false, request: null, messages: [], newerUnconsumed: [] };
-  }
+  if (!req) return { ok: true, isContinuation: false, request: null, messages: [], newerUnconsumed: [] };
 
   const contRow = stmt(db, `
     SELECT owner_id, conversation_id, work_id, source_message_id
-    FROM director_continuations
-    WHERE continuation_request_id = ? AND owner_id = ? AND conversation_id = ?
-    LIMIT 1
-  `).get(req.id, scope.ownerId, scope.conversationId) as {
-    owner_id: string;
-    conversation_id: string;
-    work_id: string;
-    source_message_id: string;
-  } | undefined;
-  if (contRow) {
-    return resolveContinuationSource(contRow, req);
-  }
+    FROM director_continuations WHERE continuation_request_id = ? AND owner_id = ? AND conversation_id = ? LIMIT 1
+  `).get(req.id, scope.ownerId, scope.conversationId) as { owner_id: string; conversation_id: string; work_id: string; source_message_id: string } | undefined;
+  if (contRow) return resolveContinuationSource(contRow, req);
+  if (req.stop_requested !== 0) return { ok: false, isContinuation: false, request: req, messages: [], newerUnconsumed: [] };
 
-  if (req.stop_requested !== 0) {
-    return { ok: false, isContinuation: false, request: req, messages: [], newerUnconsumed: [] };
-  }
-
-  const collected = collectConsumedTurnMessagesAndBindings(
-    db,
-    scope,
-    req,
-    options.actionSourceMessageId,
-    { allowMissingInitialRow: false },
-  );
+  const collected = collectConsumedTurnMessagesAndBindings(db, scope, req, options.actionSourceMessageId, { allowMissingInitialRow: false });
   if (!collected.ok || hasCorruptOrConflictingWorkBinding(workId, collected.bindingChecks)) {
     return { ok: false, isContinuation: false, request: req, messages: [], newerUnconsumed: [] };
   }
-
-  const { consumedMsgs, seenMsgIds } = collected;
-  const newerUnconsumed = queryNewerUnconsumedTurnMessages(db, scope, req.id, consumedMsgs, seenMsgIds);
-
   return {
     ok: true,
     isContinuation: false,
     request: req,
-    messages: consumedMsgs,
-    newerUnconsumed,
+    messages: collected.consumedMsgs,
+    newerUnconsumed: queryNewerUnconsumedTurnMessages(db, scope, req.id, collected.consumedMsgs, collected.seenMsgIds),
   };
+}
+
+export interface ResolveTurnEffectiveInstructionFactsOptions {
+  requestId?: string;
+  actionSourceMessageId?: string;
+  activeContinuation?: (
+    Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id" | "source_message_id">
+    & Partial<Pick<ContinuationRow, "source_request_id" | "source_message_seq">>
+  ) | null;
+  targetScope?: InstructionFactScopeTarget;
+  includeNewerUnconsumed?: boolean;
+  allowMissingInitialRow?: boolean;
+  requestFallback?: Pick<RequestRow, "id" | "owner_id" | "conversation_id" | "message_id" | "text" | "target_json">;
+}
+
+export interface TurnEffectiveInstructionFactsResult {
+  ok: boolean;
+  isContinuation: boolean;
+  scopeCorrupt: boolean;
+  facts: EffectiveInstructionFacts;
+  consumedTexts: string[];
+  newerUnconsumedTexts: string[];
+}
+
+function lookupRevisionWorkId(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  revisionId: string,
+): { found: boolean; workId: string | null } {
+  const row = stmt(db, `
+    SELECT a.work_id FROM artifact_revisions ar
+    JOIN artifacts a ON a.id = ar.artifact_id
+    WHERE ar.id = ? AND a.owner_id = ? AND a.conversation_id = ? LIMIT 1
+  `).get(revisionId, scope.ownerId, scope.conversationId) as { work_id: string | null } | undefined;
+  return row ? { found: true, workId: row.work_id } : { found: false, workId: null };
+}
+
+function resolveFieldMergedTargetScope(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  explicit: InstructionFactScopeTarget | undefined,
+  authoritative: { workId: string | null; revisionId: string | null; revisionWorkId: string | null },
+): { ok: true; targetScope: InstructionFactScopeTarget | undefined } | { ok: false } {
+  const explicitWorkId = explicit?.workId ?? null;
+  const explicitRevisionId = explicit?.revisionId ?? null;
+  const explicitRevisionNumber = explicit?.revisionNumber ?? null;
+  if (explicitWorkId !== null && authoritative.workId !== null && explicitWorkId !== authoritative.workId) return { ok: false };
+  let resolvedWorkId = explicitWorkId ?? authoritative.workId;
+
+  if (explicitRevisionId !== null) {
+    const revLookup = lookupRevisionWorkId(db, scope, explicitRevisionId);
+    if (revLookup.found && revLookup.workId !== null) {
+      if (resolvedWorkId !== null && revLookup.workId !== resolvedWorkId) return { ok: false };
+      if (resolvedWorkId === null) resolvedWorkId = revLookup.workId;
+    }
+  }
+  const sameWorkAuthRev =
+    authoritative.revisionId !== null
+    && (resolvedWorkId === null || authoritative.revisionWorkId === null || resolvedWorkId === authoritative.revisionWorkId)
+      ? authoritative.revisionId
+      : null;
+  if (explicitRevisionId !== null && sameWorkAuthRev !== null && explicitRevisionId !== sameWorkAuthRev) return { ok: false };
+  const resolvedRevisionId = explicitRevisionId ?? sameWorkAuthRev;
+
+  if (resolvedWorkId === null && resolvedRevisionId === null && explicitRevisionNumber === null) {
+    return { ok: true, targetScope: undefined };
+  }
+  return {
+    ok: true,
+    targetScope: {
+      ...(resolvedWorkId !== null ? { workId: resolvedWorkId } : {}),
+      ...(resolvedRevisionId !== null ? { revisionId: resolvedRevisionId } : {}),
+      ...(explicitRevisionNumber !== null ? { revisionNumber: explicitRevisionNumber } : {}),
+    },
+  };
+}
+
+function scopeCorruptFacts(base: EffectiveInstructionFacts): EffectiveInstructionFacts {
+  return {
+    ...base,
+    factsCorrupt: true,
+    delegatedFullFilm: false,
+    requiresSubtitles: false,
+    outboundRestricted: true,
+    transcriptOutboundRestricted: true,
+    watchOnly: true,
+    forbidPaid: true,
+    forbidNewGeneration: true,
+    explicitFlowEdit: false,
+    allowPureSpeechProposal: false,
+    audioDecision: { ...base.audioDecision, explicitFullReplace: false, factsCorrupt: true },
+    subtitleDecision: { ...base.subtitleDecision, requiresSubtitles: false, factsCorrupt: true },
+  };
+}
+
+/** 纯结构化权威作品/修订作用域归集入口：仅凭 DB 绑定与消息顺序归集，零自然语言文本版本号追踪。 */
+export function resolveTurnEffectiveInstructionFacts(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  options: ResolveTurnEffectiveInstructionFactsOptions = {},
+): TurnEffectiveInstructionFactsResult {
+  if (options.activeContinuation) {
+    const cont = options.activeContinuation;
+    if (cont.owner_id !== scope.ownerId || cont.conversation_id !== scope.conversationId) {
+      return { ok: false, isContinuation: true, scopeCorrupt: false, facts: resolveEffectiveInstructionFacts([], [], options.targetScope), consumedTexts: [], newerUnconsumedTexts: [] };
+    }
+    const collectedCont = collectContinuationTurnRows(db, cont);
+    if (collectedCont.status === "corrupt") {
+      return { ok: false, isContinuation: true, scopeCorrupt: true, facts: scopeCorruptFacts(resolveEffectiveInstructionFacts([], [], options.targetScope)), consumedTexts: [], newerUnconsumedTexts: [] };
+    }
+    if (collectedCont.status !== "ok") {
+      return { ok: false, isContinuation: true, scopeCorrupt: false, facts: resolveEffectiveInstructionFacts([], [], options.targetScope), consumedTexts: [], newerUnconsumedTexts: [] };
+    }
+    const { currentWorkRevId, tracked } = trackSameWorkRevisions(collectedCont.entries, cont.work_id, collectedCont.reqBinding, cont.work_id, collectedCont.sourceEntry.id);
+    const mergedContScope = resolveFieldMergedTargetScope(db, scope, options.targetScope, { workId: cont.work_id, revisionId: currentWorkRevId, revisionWorkId: cont.work_id });
+    if (!mergedContScope.ok) {
+      return { ok: false, isContinuation: true, scopeCorrupt: true, facts: scopeCorruptFacts(resolveEffectiveInstructionFacts([], [], options.targetScope)), consumedTexts: [], newerUnconsumedTexts: [] };
+    }
+    const scopedConsumed: ScopedInstructionFactRow[] = tracked.map(({ entry, effectiveRevisionId }) => ({
+      id: entry.id,
+      createdSeq: entry.createdSeq,
+      text: entry.text,
+      instruction_facts_json: entry.instruction_facts_json,
+      workId: entry.binding.workId,
+      revisionId: effectiveRevisionId,
+      reviewConfirmationAction: entry.reviewConfirmationAction,
+      ...(entry.id !== collectedCont.sourceEntry.id ? { priorProtectiveOnly: true } : {}),
+    }));
+    const facts = resolveEffectiveInstructionFacts(scopedConsumed, [], mergedContScope.targetScope);
+    return { ok: true, isContinuation: true, scopeCorrupt: false, facts, consumedTexts: facts.inScopeConsumedTexts, newerUnconsumedTexts: [] };
+  }
+
+  const req = options.requestFallback
+    ? (options.requestFallback.owner_id === scope.ownerId && options.requestFallback.conversation_id === scope.conversationId ? options.requestFallback : undefined)
+    : options.requestId
+      ? (stmt(db, `
+          SELECT id, owner_id, conversation_id, message_id, text, target_json, state, stop_requested, delivery_closed
+          FROM requests WHERE id = ? AND owner_id = ? AND conversation_id = ? LIMIT 1
+        `).get(options.requestId, scope.ownerId, scope.conversationId) as AuthoritativeTurnRequestSummary | undefined)
+      : undefined;
+  if (!req) {
+    return { ok: false, isContinuation: false, scopeCorrupt: false, facts: resolveEffectiveInstructionFacts([], [], options.targetScope), consumedTexts: [], newerUnconsumedTexts: [] };
+  }
+
+  const collected = collectRequestTurnUserMessages(db, scope, req, options.actionSourceMessageId, { allowMissingInitialRow: options.allowMissingInitialRow ?? true });
+  const reqBinding = req.target_json ? extractMessageWorkAndRevisionBinding(db, scope, undefined, req.target_json) : null;
+  let bindingCorrupt = Boolean(reqBinding?.corruptOrConflict);
+
+  const consumedEntries: BoundConsumedEntry[] = [];
+  if (collected.ok) {
+    if (collected.missingInitialRow) {
+      consumedEntries.push({
+        id: req.message_id, createdSeq: 0, text: req.text, instruction_facts_json: null, reviewConfirmationAction: null,
+        binding: reqBinding ?? { workId: null, revisionId: null, hasExplicitArtifactRef: false, corruptOrConflict: false },
+      });
+    }
+    for (const row of collected.consumed) {
+      const binding = extractMessageWorkAndRevisionBinding(db, scope, row, row.id === req.message_id ? req.target_json : null);
+      if (binding.corruptOrConflict) bindingCorrupt = true;
+      consumedEntries.push(toBoundConsumedEntry(row, binding));
+    }
+  }
+
+  const newerEntries = (options.includeNewerUnconsumed === false ? [] : collected.newerUnconsumed).map(row => {
+    const binding = extractMessageWorkAndRevisionBinding(db, scope, row, null);
+    if (binding.corruptOrConflict) bindingCorrupt = true;
+    return { row, binding };
+  });
+
+  const reqWorkId = reqBinding && !reqBinding.corruptOrConflict ? reqBinding.workId : null;
+  const actionEntry = options.actionSourceMessageId ? consumedEntries.find(e => e.id === options.actionSourceMessageId) : consumedEntries.at(-1);
+  const actionWorkId = actionEntry && !actionEntry.binding.corruptOrConflict ? actionEntry.binding.workId : null;
+  if (reqWorkId !== null && actionWorkId !== null && reqWorkId !== actionWorkId) bindingCorrupt = true;
+
+  const distinctWorks = new Set<string>();
+  for (const e of consumedEntries) if (!e.binding.corruptOrConflict && e.binding.workId !== null) distinctWorks.add(e.binding.workId);
+  let turnWorkId: string | null = actionWorkId ?? reqWorkId;
+  if (turnWorkId === null) {
+    if (distinctWorks.size === 1) turnWorkId = [...distinctWorks][0]!;
+    else if (distinctWorks.size > 1) bindingCorrupt = true;
+  }
+
+  const targetWorkForTracking = (options.targetScope?.workId ?? null) ?? turnWorkId;
+  const { currentWorkRevId, tracked: trackedConsumed } = trackSameWorkRevisions(consumedEntries, targetWorkForTracking, reqBinding, turnWorkId);
+  const mergedScope = resolveFieldMergedTargetScope(db, scope, options.targetScope, { workId: turnWorkId, revisionId: currentWorkRevId, revisionWorkId: targetWorkForTracking });
+  const effectiveTargetScope = mergedScope.ok ? mergedScope.targetScope : options.targetScope;
+
+  const scopedNewer: ScopedInstructionFactRow[] = [];
+  for (const { row, binding } of newerEntries) {
+    if (turnWorkId !== null && !binding.corruptOrConflict && binding.workId === null && (binding.revisionId !== null || binding.hasExplicitArtifactRef)) continue;
+    scopedNewer.push({
+      id: row.id, createdSeq: row.created_seq, text: row.text, instruction_facts_json: row.instruction_facts_json,
+      workId: binding.workId, revisionId: binding.revisionId, reviewConfirmationAction: reviewConfirmationActionOf(row.review_confirmation_json),
+    });
+  }
+
+  if (!collected.ok || !mergedScope.ok || bindingCorrupt) {
+    const narrowed = resolveEffectiveInstructionFacts([], scopedNewer, effectiveTargetScope);
+    return { ok: false, isContinuation: false, scopeCorrupt: true, facts: scopeCorruptFacts(narrowed), consumedTexts: [], newerUnconsumedTexts: narrowed.inScopeNewerUnconsumedTexts };
+  }
+
+  const scopedConsumed: ScopedInstructionFactRow[] = trackedConsumed.map(({ entry, effectiveRevisionId }) => ({
+    id: entry.id, createdSeq: entry.createdSeq, text: entry.text, instruction_facts_json: entry.instruction_facts_json,
+    workId: entry.binding.workId, revisionId: effectiveRevisionId, reviewConfirmationAction: entry.reviewConfirmationAction,
+  }));
+  const facts = resolveEffectiveInstructionFacts(scopedConsumed, scopedNewer, effectiveTargetScope);
+  return { ok: true, isContinuation: false, scopeCorrupt: false, facts, consumedTexts: facts.inScopeConsumedTexts, newerUnconsumedTexts: facts.inScopeNewerUnconsumedTexts };
 }

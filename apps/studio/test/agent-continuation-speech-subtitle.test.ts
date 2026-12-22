@@ -10,6 +10,7 @@ import { nextSeq } from "../src/server/agent/conversation-store.js";
 import { parseCreationState, requireWork } from "../src/server/agent/creative-work.js";
 import {
   CONTINUATION_ACTIVE_TOOLS,
+  QC_CONTINUATION_ACTIVE_TOOLS,
   armProposalContinuation,
   bindContinuationToRun,
   enqueueContinuationOnRunTerminal,
@@ -21,16 +22,10 @@ import {
   startContinuationTurn,
   type ContinuationDelegationPayload,
 } from "../src/server/agent/director/continuation.js";
-import {
-  detectFullFilmDelegation,
-  hasExplicitRecentUploadBackReference,
-  hasExplicitSubtitleDelegation,
-} from "../src/server/agent/director/delegation-intent.js";
-import { buildInstructionFacts, type InstructionFacts } from "../src/server/agent/instruction-facts.js";
+import { buildInstructionFacts } from "../src/server/agent/instruction-facts.js";
 import { assembleOfflineAgent, OFFLINE_QUOTE_CATALOG } from "../src/server/agent/offline.js";
 import { BusinessTools } from "../src/server/agent/pi-tools.js";
 import { registerSubtitle } from "../src/server/agent/subtitle-service.js";
-import { digestOf } from "../src/server/agent/util.js";
 import type { MessageInput, ProductionSpec, RevisionRef } from "../src/shared/agent/generated/contracts.js";
 import type { RequestContext } from "../src/shared/agent/ports.js";
 import { seedConfirmedWork } from "./helpers/creative-work-fixture.js";
@@ -112,7 +107,20 @@ async function seedUploadArtifact(
     {
       title,
       kind: "video",
-      content: { format: "media", blobId: blob.id, mimeType: "video/mp4", durationMs: 4000 },
+      content: {
+        format: "media",
+        blobId: blob.id,
+        mimeType: "video/mp4",
+        durationMs: 4000,
+        upload: {
+          fileName,
+          sizeBytes: 32,
+          rights: "owned_or_licensed",
+          width: 640,
+          height: 360,
+          hasAudio: true,
+        },
+      },
     },
     null,
     "user_upload",
@@ -130,6 +138,8 @@ function insertUserMsg(
     requestState?: "queued" | "running" | "completed" | "failed" | "stopped";
     uploads?: Array<{ artifactId: string; revisionId: string; blobId: string }>;
     targetWorkId?: string | null;
+    /** 仅用于显式构造特定/无效目标绑定负例；正向用例传 targetWorkId 自动绑定同作品真实存在的修订。 */
+    target?: { artifactId: string; revisionId: string; workId: string } | null;
     instructionFactsJson?: string | null | undefined;
   },
 ): { messageId: string; requestId: string } {
@@ -153,7 +163,24 @@ function insertUserMsg(
     proposalIds: [],
     runIds: [],
   });
-  const targetJson = params.targetWorkId ? JSON.stringify({ artifactId: "art-target", revisionId: "rev-target", workId: params.targetWorkId }) : null;
+  let targetJson: string | null = null;
+  if (params.target !== undefined) {
+    targetJson = params.target ? JSON.stringify(params.target) : null;
+  } else if (params.targetWorkId) {
+    const realTarget = assembly.database.prepare(`
+      SELECT a.id AS artifactId, r.id AS revisionId
+      FROM artifact_revisions r
+      JOIN artifacts a ON a.id = r.artifact_id
+      WHERE a.owner_id = ? AND a.conversation_id = ? AND a.work_id = ?
+      ORDER BY r.rowid DESC LIMIT 1
+    `).get(ownerId, params.conversationId, params.targetWorkId) as { artifactId: string; revisionId: string } | undefined;
+    assert.ok(realTarget, `同作品 ${params.targetWorkId} 缺少真实存在的修订，无法构造合法 target 绑定`);
+    targetJson = JSON.stringify({
+      artifactId: realTarget.artifactId,
+      revisionId: realTarget.revisionId,
+      workId: params.targetWorkId,
+    });
+  }
   const instructionFactsJson = params.instructionFactsJson !== undefined
     ? params.instructionFactsJson
     : JSON.stringify(buildInstructionFacts(params.text));
@@ -187,6 +214,7 @@ function makeSpeechSpec(
   workId: string,
   scriptRef: { artifactId: string; revisionId: string; digest: string },
   requestSource: { requestId: string; messageId: string } = { requestId: "req-spec", messageId: "msg-spec" },
+  afterRun: "auto_edit_draft" | "deliver_raw_only" | null = "auto_edit_draft",
 ): ProductionSpec {
   const speechModel = OFFLINE_QUOTE_CATALOG["speech:faux-speech"]!.binding!;
   return {
@@ -196,6 +224,7 @@ function makeSpeechSpec(
     title: "木工坊导览统一配音",
     purpose: "draft",
     scope: "按完整委托生成普通话女声配音",
+    ...(afterRun !== null ? { afterRun } : {}),
     inputSources: [{ kind: "artifact_revision", ...scriptRef }],
     reviewInputs: [],
     outputTarget: null,
@@ -215,12 +244,16 @@ function makeSpeechSpec(
   };
 }
 
-function makeToolSpeechSpec(workId: string) {
+function makeToolSpeechSpec(
+  workId: string,
+  afterRun: "auto_edit_draft" | "deliver_raw_only" | undefined = "auto_edit_draft",
+) {
   return {
     workId,
     title: "木工坊导览统一配音",
     purpose: "draft" as const,
     scope: "按完整委托生成普通话女声配音",
+    ...(afterRun !== undefined ? { afterRun } : {}),
     inputSources: [],
     reviewInputs: [],
     outputTarget: null,
@@ -238,54 +271,54 @@ function makeToolSpeechSpec(workId: string) {
   };
 }
 
-test("detectFullFilmDelegation 放行跨供应商延续祈使与同步字幕授权，严拦单独回忆、转述、只配音与暂缓", () => {
-  const crossProviderContinue =
-    "这次用 gemini-4-carbon 继续制作刚才上传的海港木工坊导览。沿用第一条里的完整讲解稿、参考造型和交付要求，把这批已备好的素材剪成约90秒1080p完整成片。允许用这批素材必要的缩略图和对白片段给当前模型核对选镜。能复用的检查直接复用，可以先做统一普通话女声配音、同步字幕，然后接着剪完。";
-  const verdict = detectFullFilmDelegation(crossProviderContinue);
-  assert.equal(verdict.delegated, true, `unexpected rejection: ${verdict.reason}`);
-  assert.equal(verdict.targetDurationSeconds, 90);
-  assert.equal(hasExplicitRecentUploadBackReference(crossProviderContinue), true);
-  assert.equal(hasExplicitSubtitleDelegation(crossProviderContinue), true);
+test("结构化 afterRun 门禁：仅 auto_edit_draft 挂载续剪，deliver_raw_only / 缺省 / stop_requested / 跨作品均拒绝挂载", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "frame-cont-afterrun-"));
+  const assembly = await assembleOfflineAgent({ dataDir: root, uiOrigin: "http://localhost:5173", media: {} });
+  t.after(async () => {
+    await assembly.close();
+    await rm(root, { recursive: true, force: true });
+  });
 
-  const continueNoSub = "这次继续制作刚才上传的烘焙工坊短片，按上一条稿件把这批素材剪成60秒完整成片。";
-  assert.equal(detectFullFilmDelegation(continueNoSub).delegated, true);
-  assert.equal(detectFullFilmDelegation(continueNoSub).targetDurationSeconds, 60);
-  assert.equal(hasExplicitRecentUploadBackReference(continueNoSub), true);
-  assert.equal(hasExplicitSubtitleDelegation(continueNoSub), false);
+  const convId = assembly.service.createConversation(ownerId, { commandId: "conv-ar", title: "afterRun结构化门禁" }).conversation.id;
+  const work1 = seedConfirmedWork(assembly.database, "2026-12-17T08:00:00.000Z", { ownerId, conversationId: convId }, "作品1").workId;
+  const work2 = seedConfirmedWork(assembly.database, "2026-12-17T08:00:01.000Z", { ownerId, conversationId: convId }, "作品2").workId;
+  const scriptId = "art-ar-script";
+  assembly.database.prepare(
+    "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,0,?,?,?)",
+  ).run(scriptId, convId, ownerId, "讲解稿", "script", work1, nextSeq(assembly.database, "artifacts", convId), "2026-12-17T08:00:00.000Z", "2026-12-17T08:00:00.000Z");
+  const scriptRev = insertRevision(
+    assembly.database, "2026-12-17T08:00:00.000Z", getArtifactRow(assembly.database, ownerId, scriptId)!,
+    null, { title: "讲解稿", kind: "script", content: { format: "markdown", text: "海港木工坊。" } }, null, "delivered",
+  );
+  const turn = insertUserMsg(assembly, { conversationId: convId, text: "帮我做这条木工坊成片", targetWorkId: work1 });
 
-  const stepToFinish = "用前面传上来的素材做一条45秒完整成片，先做配音、加同步字幕再接着剪完。";
-  assert.equal(detectFullFilmDelegation(stepToFinish).delegated, true);
-  assert.equal(hasExplicitRecentUploadBackReference(stepToFinish), true);
-  assert.equal(hasExplicitSubtitleDelegation(stepToFinish), true);
+  const tryArm = (propId: string, afterRun: "auto_edit_draft" | "deliver_raw_only" | null, workId = work1, reqId = turn.requestId) => {
+    const spec = makeSpeechSpec(workId, { artifactId: scriptId, revisionId: scriptRev.id, digest: scriptRev.digest }, { requestId: reqId, messageId: turn.messageId }, afterRun);
+    assembly.database.prepare(
+      "INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,'ready','预计 2 元','2099-01-01T00:00:00.000Z',1,?, '2026-12-17T08:01:00.000Z','2026-12-17T08:01:00.000Z')",
+    ).run(propId, convId, ownerId, `dig-${propId}`, JSON.stringify(spec), nextSeq(assembly.database, "proposals", convId));
+    return armProposalContinuation(assembly.database, "2026-12-17T08:01:00.000Z", {
+      ownerId,
+      conversationId: convId,
+      requestId: reqId,
+      actionSourceMessageId: turn.messageId,
+      proposalId: propId,
+      proposalState: "ready",
+      priceDisclosure: "预计 2 元",
+      spec,
+    });
+  };
 
-  // 严格拒绝：单独回忆、转述、仅原片、只做配音、等确认、含否定
-  for (const text of [
-    "上次全权委托你做成完整成片",
-    "刚才全权委托你把上传素材剪成完整成片",
-    "上次你把刚才上传的片子剪成完整成片了",
-    "同事刚才说把这批素材剪成90秒完整成片",
-    "文档里写着把这批素材剪成完整成片",
-    "只做统一普通话女声配音，不要剪辑",
-    "先只做统一普通话女声配音和同步字幕",
-    "只要刚才上传素材生成的两条原片",
-    "先做统一普通话女声配音、同步字幕，等我确认后再接着剪完",
-    "把这批素材剪成90秒视频",
-  ]) {
-    const neg = detectFullFilmDelegation(text);
-    assert.equal(neg.delegated, false, `must reject: ${text}`);
-  }
+  assert.equal(tryArm("prp-ar-raw", "deliver_raw_only").armed, false, "deliver_raw_only 不得挂载自动续剪");
+  assert.equal(tryArm("prp-ar-omit", null).armed, false, "缺省 afterRun 不得挂载自动续剪");
+  assert.equal(tryArm("prp-ar-cross", "auto_edit_draft", work2).armed, false, "源消息显式指向 work1 时不得为 work2 挂载续剪");
 
-  // 字幕授权边界：否定字幕、仅保留既有字幕、未提及字幕、正文内嵌脚本均不得启用同步字幕自动生成
-  for (const text of [
-    "把这批素材剪成90秒完整成片，不要字幕",
-    "把第2镜换掉，保留原配音和字幕",
-    "配音和字幕别动，只修第10秒画面",
-    "全权委托你用Flow做一条20秒完整成片",
-    "把这批素材做成完整成片。\n讲解稿\n屏幕下方会出现同步字幕。",
-  ]) {
-    assert.equal(hasExplicitSubtitleDelegation(text), false, `must not authorize subtitles: ${text}`);
-  }
-  assert.equal(hasExplicitRecentUploadBackReference("全权委托你用Flow做一条20秒完整成片"), false);
+  const armed = tryArm("prp-ar-ok", "auto_edit_draft");
+  assert.equal(armed.armed, true, "afterRun=auto_edit_draft 必须挂载续剪");
+
+  // 源请求已 stop_requested 时不得挂载
+  assembly.database.prepare("UPDATE requests SET stop_requested = 1 WHERE id = ?").run(turn.requestId);
+  assert.equal(tryArm("prp-ar-stopped", "auto_edit_draft").armed, false, "源请求已停手不得挂载续剪");
 });
 
 test("跨供应商续做冻结最近同作品上传批次（跳过纯设置消息），绝不越界跨越无关指令或异作品、不恢复旧额外许可", async t => {
@@ -458,14 +491,25 @@ test("端到端配音成功→原生同源自动生成未认可同步字幕草�
     await rm(root, { recursive: true, force: true });
   });
 
-  // 验证 Pi 接续白名单未扩大（仍保持最小 6 工具）
+  // 验证普通续剪与交付 QC 工具白名单严格分列（纯配音移交仍保持零文本模型调用）
   assert.deepEqual([...CONTINUATION_ACTIVE_TOOLS], [
     "read_run",
     "read_proposal",
     "read_work",
     "read_artifact",
+    "inspect_shot_candidates",
+    "update_work_memory",
+    "create_subtitles",
     "edit_video",
     "render_project",
+  ]);
+  assert.deepEqual([...QC_CONTINUATION_ACTIVE_TOOLS], [
+    "read_run",
+    "read_proposal",
+    "read_work",
+    "read_artifact",
+    "review_media",
+    "edit_video",
   ]);
 
   const convId = assembly.service.createConversation(ownerId, { commandId: "conv-e2e", title: "木工坊导览" }).conversation.id;
@@ -786,10 +830,13 @@ test("接续 createSubtitles 门禁：同源配音至多一次幂等，错源/�
   assert.deepEqual(replayedSub, firstSub);
   assert.equal((await asr.readCalls()).length, 1);
 
-  // 2) 未含字幕授权的完整委托（明确不要字幕）→ 拒绝
+  // 2) 显式标记 requiresSubtitles: false（如历史无字幕委托）→ 拒绝
   const noSub = await makeRunningSpeechContinuation({
-    delegationText: "把这批已备好的素材剪成约60秒完整成片，不要字幕，直接交完整成片。",
+    delegationText: "把这批已备好的素材剪成约60秒完整成片，直接交完整成片。",
   });
+  const noSubCont = getContinuationForRun(assembly.database, noSub.runId)!;
+  assembly.database.prepare("UPDATE director_continuations SET delegation_json = ? WHERE id = ?")
+    .run(JSON.stringify({ ...(JSON.parse(noSubCont.delegation_json) as Record<string, unknown>), requiresSubtitles: false }), noSubCont.id);
   await assert.rejects(
     noSub.tools.createSubtitles(noSub.ctx, { workId: noSub.workId, source: noSub.speechRef, stylePreset: "clean_bottom" }),
     { code: "AUTHORIZATION_REQUIRED" },
@@ -815,75 +862,87 @@ test("接续 createSubtitles 门禁：同源配音至多一次幂等，错源/�
     { code: "AUTHORIZATION_REQUIRED" },
   );
 
-  // 5) 用户取消后 → 立刻拒绝
+  // 5) 用户提交结构化新上传变更后 → 立刻拒绝
   const cancelled = await makeRunningSpeechContinuation({
     delegationText: "把这批已备好的素材剪成约60秒完整成片，先做配音、同步字幕，然后接着剪完。",
   });
-  insertUserMsg(assembly, { conversationId: cancelled.convId, text: "取消自动接续" });
+  const extraUp = await seedUploadArtifact(assembly, root, cancelled.convId, "后续新素材", "later-cancel.mp4", cancelled.workId);
+  insertUserMsg(assembly, { conversationId: cancelled.convId, text: "改用这条新上传素材", uploads: [extraUp], targetWorkId: cancelled.workId });
   await assert.rejects(
     cancelled.tools.createSubtitles(cancelled.ctx, { workId: cancelled.workId, source: cancelled.speechRef, stylePreset: "clean_bottom" }),
     { code: "AUTHORIZATION_REQUIRED" },
   );
 
-  // 6) 冻结事实门禁：历史缺省 requiresSubtitles 不新增授权、冻结真/假优先于今天正则、源消息篡改与后到坏事实一律拒绝
-  const makeFacts = (text: string, overrides: Partial<InstructionFacts>) => JSON.stringify({
-    ...buildInstructionFacts(text),
-    ...overrides,
-    parserVersion: 1,
-    textDigest: digestOf(text),
-  } satisfies InstructionFacts);
-
-  // 6a) 新非字幕委托显式写入 requiresSubtitles: false
-  const noSubPayload = JSON.parse(getContinuationForRun(assembly.database, noSub.runId)!.delegation_json) as ContinuationDelegationPayload;
-  assert.strictEqual(noSubPayload.requiresSubtitles, false);
-
-  // 6b) 历史冻结 delegated+requiresSubtitles=true（正文不命中今天正则）-> 放行；删除 delegation.requiresSubtitles（历史缺省）-> 拒绝
-  const nonRegexText = "按旧版冻结委托推进本片制作。";
-  assert.equal(detectFullFilmDelegation(nonRegexText).delegated, false);
-  assert.equal(hasExplicitSubtitleDelegation(nonRegexText), false);
-  const frozenSubOk = await makeRunningSpeechContinuation({
-    delegationText: nonRegexText,
-    sourceFactsJson: makeFacts(nonRegexText, { delegated: true, requiresSubtitles: true }),
-  });
-  const frozenCont = getContinuationForRun(assembly.database, frozenSubOk.runId)!;
-  assert.equal(resolveContinuationSpeechSubtitleTarget(assembly.database, frozenCont)?.kind, "needs_create");
-  const legacyPayload = JSON.parse(frozenCont.delegation_json) as Record<string, unknown>;
+  // 6) 历史缺省 requiresSubtitles 不新增授权
+  const regexSubText = "把这批已备好的素材剪成约60秒完整成片，先做普通话女声配音、同步字幕，然后接着剪完。";
+  const legacySub = await makeRunningSpeechContinuation({ delegationText: regexSubText });
+  const legacyCont = getContinuationForRun(assembly.database, legacySub.runId)!;
+  assert.equal(resolveContinuationSpeechSubtitleTarget(assembly.database, legacyCont)?.kind, "needs_create");
+  const legacyPayload = JSON.parse(legacyCont.delegation_json) as Record<string, unknown>;
   delete legacyPayload.requiresSubtitles;
   assembly.database.prepare("UPDATE director_continuations SET delegation_json = ? WHERE id = ?")
-    .run(JSON.stringify(legacyPayload), frozenCont.id);
-  assert.equal(resolveContinuationSpeechSubtitleTarget(assembly.database, getContinuationForRun(assembly.database, frozenSubOk.runId)!), null);
+    .run(JSON.stringify(legacyPayload), legacyCont.id);
+  assert.equal(resolveContinuationSpeechSubtitleTarget(assembly.database, getContinuationForRun(assembly.database, legacySub.runId)!), null);
   await assert.rejects(
-    frozenSubOk.tools.createSubtitles(frozenSubOk.ctx, { workId: frozenSubOk.workId, source: frozenSubOk.speechRef, stylePreset: "clean_bottom" }),
+    legacySub.tools.createSubtitles(legacySub.ctx, { workId: legacySub.workId, source: legacySub.speechRef, stylePreset: "clean_bottom" }),
     { code: "AUTHORIZATION_REQUIRED" },
   );
 
-  // 6c) delegation.requiresSubtitles=true 但来源冻结 requiresSubtitles=false（即便正文命中今天正则）-> 拒绝
-  const regexSubText = "把这批已备好的素材剪成约60秒完整成片，先做普通话女声配音、同步字幕，然后接着剪完。";
-  const frozenSubNo = await makeRunningSpeechContinuation({
-    delegationText: regexSubText,
-    sourceFactsJson: makeFacts(regexSubText, { delegated: true, requiresSubtitles: false }),
-  });
-  const contNo = getContinuationForRun(assembly.database, frozenSubNo.runId)!;
-  assembly.database.prepare("UPDATE director_continuations SET delegation_json = ? WHERE id = ?")
-    .run(JSON.stringify({ ...(JSON.parse(contNo.delegation_json) as Record<string, unknown>), requiresSubtitles: true }), contNo.id);
-  assert.equal(resolveContinuationSpeechSubtitleTarget(assembly.database, getContinuationForRun(assembly.database, frozenSubNo.runId)!), null);
+  // 6e) 原无效目标绑定（指向不存在的 art-target/rev-target）：挂载阶段与续剪执行阶段均须严格拒绝，不予续剪
+  {
+    const convInv = assembly.service.createConversation(ownerId, { commandId: "c-invalid-target", title: "无效目标绑定" }).conversation.id;
+    const workInv = seedConfirmedWork(assembly.database, "2026-12-17T08:00:00.000Z", { ownerId, conversationId: convInv }).workId;
+    const scInv = "art-sc-inv";
+    assembly.database.prepare(
+      "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,0,?,?,?)",
+    ).run(scInv, convInv, ownerId, "稿件", "script", workInv, nextSeq(assembly.database, "artifacts", convInv), "2026-12-17T08:00:00.000Z", "2026-12-17T08:00:00.000Z");
+    const scRevInv = insertRevision(
+      assembly.database,
+      "2026-12-17T08:00:00.000Z",
+      getArtifactRow(assembly.database, ownerId, scInv)!,
+      null,
+      { title: "稿件", kind: "script", content: { format: "markdown", text: "无效绑定测试文案" } },
+      null,
+      "delivered",
+    );
+    const invTurn = insertUserMsg(assembly, {
+      conversationId: convInv,
+      text: regexSubText,
+      target: { artifactId: "art-target", revisionId: "rev-target", workId: workInv },
+    });
+    const invSpec = makeSpeechSpec(workInv, { artifactId: scInv, revisionId: scRevInv.id, digest: scRevInv.digest });
+    const invProp = "prp-inv-target";
+    assembly.database.prepare(
+      "INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,'ready','预计 2 元','2099-01-01T00:00:00.000Z',1,1,'2026-12-17T08:01:00.000Z','2026-12-17T08:01:00.000Z')",
+    ).run(invProp, convInv, ownerId, "dig-inv", JSON.stringify(invSpec));
+    const armedInv = armProposalContinuation(assembly.database, "2026-12-17T08:01:00.000Z", {
+      ownerId,
+      conversationId: convInv,
+      requestId: invTurn.requestId,
+      actionSourceMessageId: invTurn.messageId,
+      proposalId: invProp,
+      proposalState: "ready",
+      priceDisclosure: "预计 2 元",
+      spec: invSpec,
+    });
+    assert.equal(armedInv.armed, false, "源消息绑定不存在的 art-target/rev-target 时绝不可挂载续剪");
+    assert.equal(getContinuationForProposal(assembly.database, invProp), undefined);
 
-  // 6d) 源消息原文篡改（破坏 textDigest）与后到用户消息坏事实 -> 均立即拒绝
-  const tampered = await makeRunningSpeechContinuation({ delegationText: regexSubText });
-  assembly.database.prepare("UPDATE messages SET text = ? WHERE id = ?").run(`${regexSubText} `, tampered.sourceMessageId);
-  assert.equal(resolveContinuationSpeechSubtitleTarget(assembly.database, getContinuationForRun(assembly.database, tampered.runId)!), null);
-  await assert.rejects(
-    tampered.tools.createSubtitles(tampered.ctx, { workId: tampered.workId, source: tampered.speechRef, stylePreset: "clean_bottom" }),
-    { code: "AUTHORIZATION_REQUIRED" },
-  );
-
-  const badLater = await makeRunningSpeechContinuation({ delegationText: regexSubText });
-  insertUserMsg(assembly, { conversationId: badLater.convId, text: "先停手", instructionFactsJson: "{corrupt" });
-  assert.equal(resolveContinuationSpeechSubtitleTarget(assembly.database, getContinuationForRun(assembly.database, badLater.runId)!), null);
-  await assert.rejects(
-    badLater.tools.createSubtitles(badLater.ctx, { workId: badLater.workId, source: badLater.speechRef, stylePreset: "clean_bottom" }),
-    { code: "AUTHORIZATION_REQUIRED" },
-  );
+    const invalidExec = await makeRunningSpeechContinuation({ delegationText: regexSubText });
+    assembly.database.prepare("UPDATE messages SET target_json = ? WHERE id = ?").run(
+      JSON.stringify({ artifactId: "art-target", revisionId: "rev-target", workId: invalidExec.workId }),
+      invalidExec.sourceMessageId,
+    );
+    assert.equal(
+      resolveContinuationSpeechSubtitleTarget(assembly.database, getContinuationForRun(assembly.database, invalidExec.runId)!),
+      null,
+      "已运行接续的源消息指向不存在修订时必须严格拒绝续剪",
+    );
+    await assert.rejects(
+      invalidExec.tools.createSubtitles(invalidExec.ctx, { workId: invalidExec.workId, source: invalidExec.speechRef, stylePreset: "clean_bottom" }),
+      { code: "AUTHORIZATION_REQUIRED" },
+    );
+  }
 
   assert.equal((await asr.readCalls()).length, 1, "全部安全拒绝分支均不得触发任何 ASR 执行");
 });
@@ -913,8 +972,8 @@ test("只做配音与用户中途取消均不触发自动接续和本地识音",
     null,
     "delivered",
   );
-  const voTurn = insertUserMsg(assembly, { conversationId: conv1, text: "先只做统一普通话女声配音和同步字幕，不要剪辑。", targetWorkId: work1 });
-  const voSpec = makeSpeechSpec(work1, { artifactId: sc1, revisionId: scRev1.id, digest: scRev1.digest });
+  const voTurn = insertUserMsg(assembly, { conversationId: conv1, text: "先只做统一普通话女声配音，不要剪辑。", targetWorkId: work1 });
+  const voSpec = makeSpeechSpec(work1, { artifactId: sc1, revisionId: scRev1.id, digest: scRev1.digest }, { requestId: voTurn.requestId, messageId: voTurn.messageId }, "deliver_raw_only");
   const voProp = "prp-vo-only";
   assembly.database.prepare(
     "INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,'ready','预计 2 元','2099-01-01T00:00:00.000Z',1,1,'2026-12-17T08:01:00.000Z','2026-12-17T08:01:00.000Z')",
@@ -931,7 +990,7 @@ test("只做配音与用户中途取消均不触发自动接续和本地识音",
   });
   assert.equal(voArmed.armed, false);
 
-  // 场景 2：先完整委托，配音确认后、完成前用户取消自动接续 → 完成时不入队接续、不跑 ASR
+  // 场景 2：先完整委托，提案就绪后用户发新上传变更（结构化变更）→ 立即取消接续、不跑 ASR
   const conv2 = assembly.service.createConversation(ownerId, { commandId: "conv-vo-2", title: "取消接续" }).conversation.id;
   const work2 = seedConfirmedWork(assembly.database, "2026-12-17T08:00:00.000Z", { ownerId, conversationId: conv2 }).workId;
   const sc2 = "art-sc-vo2";
@@ -947,10 +1006,11 @@ test("只做配音与用户中途取消均不触发自动接续和本地识音",
     null,
     "delivered",
   );
+  const cancelUpload = await seedUploadArtifact(assembly, root, conv2, "替换新视频", "cancel-replace.mp4", work2);
   assembly.faux!.setResponses([
-    () => fauxAssistantMessage([fauxToolCall("prepare_production", { spec: makeToolSpeechSpec(work2) } as unknown as Record<string, never>)]),
+    () => fauxAssistantMessage([fauxToolCall("prepare_production", { spec: makeToolSpeechSpec(work2, "auto_edit_draft") } as unknown as Record<string, never>)]),
     () => fauxAssistantMessage("配音提案已准备好。"),
-    () => fauxAssistantMessage("好的，已取消自动接续。"),
+    () => fauxAssistantMessage("好的，已按新上传素材停止旧接续。"),
   ]);
   await assembly.service.sendMessage(ownerId, conv2, {
     commandId: "cmd-cancel-del",
@@ -964,107 +1024,18 @@ test("只做配音与用户中途取消均不触发自动接续和本地识音",
   await waitIdle(assembly.database, conv2);
   const prop2 = assembly.database.prepare("SELECT id, revision FROM proposals WHERE conversation_id = ?").get(conv2) as { id: string; revision: number };
   assert.equal(getContinuationForProposal(assembly.database, prop2.id)?.state, "armed_on_proposal");
-  // 确认前/后用户发取消消息
+  // 用户发起结构化新上传变更消息
   await assembly.service.sendMessage(ownerId, conv2, {
     commandId: "cmd-cancel-msg",
-    text: "取消自动接续",
+    text: "先用这条新素材重新规划，取消旧自动接续",
     mode: "new",
     target: null,
     skillId: null,
     proposalRef: null,
     steerRequestId: null,
+    uploads: [{ artifactId: cancelUpload.artifactId, revisionId: cancelUpload.revisionId }],
   });
   await waitIdle(assembly.database, conv2);
   assert.equal(getContinuationForProposal(assembly.database, prop2.id)?.state, "cancelled");
   assert.equal((await asr.readCalls()).length, 0);
-});
-
-test("冻结事实控制回指最近上传与跳过纯进度：区分冻结值与今天正则，坏事实保守不越过", async t => {
-  const root = await mkdtemp(path.join(tmpdir(), "frame-speech-frozen-upload-"));
-  const assembly = await assembleOfflineAgent({ dataDir: root, uiOrigin: "http://localhost:5173", media: {} });
-  t.after(async () => {
-    await assembly.close();
-    await rm(root, { recursive: true, force: true });
-  });
-
-  const makeFacts = (text: string, overrides: Partial<InstructionFacts>) => JSON.stringify({
-    ...buildInstructionFacts(text),
-    ...overrides,
-    parserVersion: 1,
-    textDigest: digestOf(text),
-  } satisfies InstructionFacts);
-
-  const checkUploadPull = async (opts: {
-    priorText?: string;
-    priorFacts?: string | null;
-    sourceText: string;
-    sourceFacts: string | null;
-  }) => {
-    const convId = assembly.service.createConversation(ownerId, { commandId: `c-${randomUUID().slice(0, 6)}`, title: "冻结回指" }).conversation.id;
-    const workId = seedConfirmedWork(assembly.database, "2026-12-17T08:00:00.000Z", { ownerId, conversationId: convId }).workId;
-    const uploaded = await seedUploadArtifact(assembly, root, convId, "早期上传", `${randomUUID().slice(0, 6)}.mp4`, workId);
-    insertUserMsg(assembly, { conversationId: convId, text: "上传原始素材", uploads: [uploaded], targetWorkId: workId });
-    if (opts.priorText !== undefined) {
-      insertUserMsg(assembly, { conversationId: convId, text: opts.priorText, instructionFactsJson: opts.priorFacts });
-    }
-    const turn = insertUserMsg(assembly, { conversationId: convId, text: opts.sourceText, targetWorkId: workId, instructionFactsJson: opts.sourceFacts });
-    const scriptId = `art-sc-${randomUUID().slice(0, 6)}`;
-    assembly.database.prepare(
-      "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,0,?,?,?)",
-    ).run(scriptId, convId, ownerId, "稿件", "script", workId, nextSeq(assembly.database, "artifacts", convId), "2026-12-17T08:00:00.000Z", "2026-12-17T08:00:00.000Z");
-    const scriptRev = insertRevision(
-      assembly.database, "2026-12-17T08:00:00.000Z", getArtifactRow(assembly.database, ownerId, scriptId)!,
-      null, { title: "稿件", kind: "script", content: { format: "markdown", text: "测试文案" } }, null, "delivered",
-    );
-    const spec = makeSpeechSpec(workId, { artifactId: scriptId, revisionId: scriptRev.id, digest: scriptRev.digest });
-    const propId = `prp-${randomUUID().slice(0, 6)}`;
-    assembly.database.prepare(
-      "INSERT INTO proposals(id,conversation_id,owner_id,digest,spec_json,state,price_disclosure,expires_at,revision,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,'ready','预计 2 元','2099-01-01T00:00:00.000Z',1,1,'2026-12-17T08:01:00.000Z','2026-12-17T08:01:00.000Z')",
-    ).run(propId, convId, ownerId, `dig-${propId}`, JSON.stringify(spec));
-    const armed = armProposalContinuation(assembly.database, "2026-12-17T08:01:00.000Z", {
-      ownerId, conversationId: convId, requestId: turn.requestId, actionSourceMessageId: turn.messageId,
-      proposalId: propId, proposalState: "ready", priceDisclosure: "预计 2 元", spec,
-    });
-    const payload = armed.armed
-      ? JSON.parse(getContinuationForProposal(assembly.database, propId)!.delegation_json) as ContinuationDelegationPayload
-      : null;
-    return { armed: armed.armed, payload, pulled: Boolean(payload?.allowedRevisionIds.includes(uploaded.revisionId)) };
-  };
-
-  // 正向：非今天回指/纯进度正文，按冻结 recentUploadBackReference=true 与 pureStatusInquiry=true 生效
-  const plainText = "按旧版冻结委托推进制作。";
-  assert.equal(hasExplicitRecentUploadBackReference(plainText), false);
-  const pulled = await checkUploadPull({
-    priorText: "旧版纯进度占位句",
-    priorFacts: makeFacts("旧版纯进度占位句", { pureStatusInquiry: true }),
-    sourceText: plainText,
-    sourceFacts: makeFacts(plainText, { delegated: true, targetDurationSeconds: 45, requiresSubtitles: false, recentUploadBackReference: true }),
-  });
-  assert.equal(pulled.armed, true);
-  assert.strictEqual(pulled.payload?.requiresSubtitles, false);
-  assert.equal(pulled.pulled, true);
-
-  // 反向：今天命中回指正则但冻结 recentUploadBackReference=false -> 不抓取
-  const regexBackRef = "这次继续制作刚才上传的木工坊导览，把这批素材剪成60秒完整成片，不要字幕。";
-  assert.equal(hasExplicitRecentUploadBackReference(regexBackRef), true);
-  assert.equal((await checkUploadPull({
-    sourceText: regexBackRef,
-    sourceFacts: makeFacts(regexBackRef, { delegated: true, requiresSubtitles: false, recentUploadBackReference: false }),
-  })).pulled, false);
-
-  // 中间消息为“还要多久啊”但冻结 false / NULL / 损坏JSON / 未知版本 / 摘要不符 -> 均保守不跳过
-  for (const priorFacts of [
-    makeFacts("还要多久啊", { pureStatusInquiry: false }),
-    null,
-    "{broken",
-    JSON.stringify({ ...buildInstructionFacts("还要多久啊"), parserVersion: 99 }),
-    JSON.stringify({ ...buildInstructionFacts("别的正文"), parserVersion: 1 }),
-  ]) {
-    assert.equal((await checkUploadPull({
-      priorText: "还要多久啊",
-      priorFacts,
-      sourceText: regexBackRef,
-      sourceFacts: makeFacts(regexBackRef, { delegated: true, requiresSubtitles: false, recentUploadBackReference: true }),
-    })).pulled, false);
-  }
 });

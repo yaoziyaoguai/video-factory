@@ -629,7 +629,32 @@ const VALID_AUTO_EDIT_REASONS: ReadonlySet<string> = new Set<ProposalAutoEditRea
  */
 export function getProposalAutoEdit(proposal: ProposalWithAutoEdit | null | undefined): ProposalAutoEditState | null {
   const raw = proposal?.autoEdit;
-  return typeof raw === "string" && VALID_AUTO_EDIT_STATES.has(raw) ? raw as ProposalAutoEditState : null;
+  if (typeof raw === "string" && VALID_AUTO_EDIT_STATES.has(raw)) return raw as ProposalAutoEditState;
+  // 阶段 3B：后端尚未附带 autoEdit 投影时，同步尊重结构化 spec.afterRun === "auto_edit_draft" 声明。
+  if (proposal && "afterRun" in proposal.spec && proposal.spec.afterRun === "auto_edit_draft") {
+    return proposal.state === "accepted" || proposal.acceptedRunId !== null ? "waiting" : "planned";
+  }
+  return null;
+}
+
+export interface ProposalAfterRunBadge {
+  mode: "auto_edit_draft" | "deliver_raw_only";
+  label: string;
+}
+
+export function describeProposalAfterRunBadge(
+  proposal: ProposalWithAutoEdit | null | undefined,
+): ProposalAfterRunBadge | null {
+  if (!proposal) return null;
+  const specAfterRun = "afterRun" in proposal.spec ? proposal.spec.afterRun : undefined;
+  const autoEdit = getProposalAutoEdit(proposal);
+  if (specAfterRun === "auto_edit_draft" || autoEdit === "planned" || autoEdit === "waiting" || autoEdit === "processing") {
+    return { mode: "auto_edit_draft", label: "完成后自动本地成片草稿" };
+  }
+  if (specAfterRun === "deliver_raw_only") {
+    return { mode: "deliver_raw_only", label: "完成后仅交付原片" };
+  }
+  return null;
 }
 
 export function getProposalAutoEditReason(proposal: ProposalWithAutoEdit | null | undefined): ProposalAutoEditReason | null {

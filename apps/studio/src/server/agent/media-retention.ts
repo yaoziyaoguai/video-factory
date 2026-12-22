@@ -4,6 +4,7 @@ import { parseCreationState } from "./creative-work.js";
 import { retainedVideoMaterials } from "./library-materials.js";
 import { checkCommandReceipt, storeCommandReceipt } from "./conversation-store.js";
 import { AgentError } from "./errors.js";
+import { parseAttemptAdditionalOutputs } from "./flow-browser-media.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import type { AgentClock } from "./util.js";
 import type { ArtifactRevision, CleanupStorage, RevisionRef, StorageCleanupReceipt, StorageUsage } from "../../shared/agent/generated/contracts.js";
@@ -105,6 +106,15 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
   const revisionOwner = db.prepare("SELECT a.id FROM artifact_revisions r JOIN artifacts a ON a.id=r.artifact_id WHERE r.id=? AND a.owner_id=?");
   const outputs = db.prepare(`SELECT output_blob_id AS id FROM production_operations WHERE run_id=? AND output_blob_id IS NOT NULL
     UNION SELECT o.blob_id FROM production_attempt_outputs o JOIN production_attempts a ON a.id=o.attempt_id WHERE a.run_id=? AND o.blob_id IS NOT NULL`);
+  const activeAttemptDetails = db.prepare(
+    `SELECT o.detail FROM production_attempt_outputs o JOIN production_attempts a ON a.id=o.attempt_id
+      WHERE a.run_id=? AND o.detail IS NOT NULL`,
+  );
+  const liveOwnerMediaBlob = db.prepare(
+    `SELECT id FROM production_blobs
+      WHERE id = ? AND owner_id = ? AND digest = ? AND purged_at IS NULL
+        AND (mime_type LIKE 'video/%' OR mime_type LIKE 'image/%' OR mime_type LIKE 'audio/%')`,
+  );
   for (const run of active) {
     for (const row of frozenRefs.all(run.spec_json) as { key: string; atom: string }[]) {
       if (row.key === "blobId") drafts.add(row.atom);
@@ -114,12 +124,29 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
       }
     }
     for (const output of outputs.all(run.id, run.id) as { id: string }[]) drafts.add(output.id);
+    for (const row of activeAttemptDetails.all(run.id) as { detail: string }[]) {
+      for (const extra of parseAttemptAdditionalOutputs(row.detail)) {
+        const live = liveOwnerMediaBlob.get(extra.blobId, ownerId, extra.digest) as { id: string } | undefined;
+        if (live) drafts.add(live.id);
+      }
+    }
   }
-  // 已生成的原始外部媒体（Flow/Colab/其他视频、音频、图片）所有成功结果永久受保护，不因超过保留期被误清；
-  // 仅保护生成输出本体（含旧记录、未选候选、部分失败运行与 attempt_outputs 落地结果），不拉入上游非原片草稿，也不保护本地 render 临时产物。
+  // L1 核心创作资产永久受保护（免于超期草稿自动清理；仅已被新版取代的超龄纯本地 FFmpeg 过渡草稿 L2 可释放）：
+  // 1) 全部外部生成原片（含旧记录、未选候选、同批 additionalOutputs、部分失败运行已成功单镜与 attempt_outputs 落地结果）；
+  // 2) 用户主动上传原片（user_upload，含首帧与预览图）；
+  // 3) 截帧参考图（capture_video_frame）；
+  // 4) 免费 Edge 配音成稿（dub_free）；
+  // 5) 代码动画工程文件与代码动画渲染产物（code_project）。
   const opKindExpr = `COALESCE(
     json_extract(o.spec_json, '$.kind'),
     (SELECT json_extract(op.value, '$.kind')
+      FROM production_snapshots s, json_each(s.spec_json, '$.operations') op
+      WHERE s.id = r.snapshot_id AND json_extract(op.value, '$.operationId') = o.id
+      LIMIT 1)
+  )`;
+  const opAssemblyExpr = `COALESCE(
+    json_extract(o.spec_json, '$.parameters.assembly'),
+    (SELECT json_extract(op.value, '$.parameters.assembly')
       FROM production_snapshots s, json_each(s.spec_json, '$.operations') op
       WHERE s.id = r.snapshot_id AND json_extract(op.value, '$.operationId') = o.id
       LIMIT 1)
@@ -132,7 +159,7 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
      WHERE r.owner_id = ?
        AND o.output_blob_id IS NOT NULL
        AND o.state = 'succeeded'
-       AND ${opKindExpr} IN ('video', 'image', 'speech', 'music')
+       AND (${opKindExpr} IN ('video', 'image', 'speech', 'music') OR (${opKindExpr} = 'render' AND ${opAssemblyExpr} = 'code_project'))
        AND (b.mime_type LIKE 'video/%' OR b.mime_type LIKE 'image/%' OR b.mime_type LIKE 'audio/%')
     UNION
     SELECT ao.blob_id AS id
@@ -146,7 +173,7 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
        AND (ao.digest IS NULL OR ao.digest = b.digest)
        AND (ao.exit_kind IS NULL OR ao.exit_kind = 'completed')
        AND a.state NOT IN ('failed', 'cancelled')
-       AND ${opKindExpr} IN ('video', 'image', 'speech', 'music')
+       AND (${opKindExpr} IN ('video', 'image', 'speech', 'music') OR (${opKindExpr} = 'render' AND ${opAssemblyExpr} = 'code_project'))
        AND (b.mime_type LIKE 'video/%' OR b.mime_type LIKE 'image/%' OR b.mime_type LIKE 'audio/%')
     UNION
     SELECT b.id AS id
@@ -163,7 +190,7 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
      WHERE r.owner_id = ?
        AND json_extract(l.observation_json, '$.state') = 'succeeded'
        AND a.state NOT IN ('failed', 'cancelled')
-       AND ${opKindExpr} IN ('video', 'image', 'speech', 'music')
+       AND (${opKindExpr} IN ('video', 'image', 'speech', 'music') OR (${opKindExpr} = 'render' AND ${opAssemblyExpr} = 'code_project'))
        AND (b.mime_type LIKE 'video/%' OR b.mime_type LIKE 'image/%' OR b.mime_type LIKE 'audio/%')
     UNION
     SELECT b.id AS id
@@ -192,6 +219,69 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
   `;
   for (const row of db.prepare(externalMediaSql).all(ownerId, ownerId, ownerId, ownerId) as { id: string }[]) {
     drafts.add(row.id);
+  }
+
+  // 同批多输出候选（production_attempt_outputs.detail.additionalOutputs）永久受保护，不随超龄草稿回收。
+  const additionalOutputDetailRows = db.prepare(`
+    SELECT ao.detail
+      FROM production_attempt_outputs ao
+      JOIN production_attempts a ON a.id = ao.attempt_id
+      JOIN production_operations o ON o.run_id = a.run_id AND o.id = a.operation_id
+      JOIN production_runs r ON r.id = a.run_id
+     WHERE r.owner_id = ?
+       AND ao.detail IS NOT NULL
+       AND (ao.exit_kind IS NULL OR ao.exit_kind = 'completed')
+       AND a.state NOT IN ('failed', 'cancelled')
+       AND (${opKindExpr} IN ('video', 'image', 'speech', 'music') OR (${opKindExpr} = 'render' AND ${opAssemblyExpr} = 'code_project'))
+  `).all(ownerId) as { detail: string }[];
+  for (const row of additionalOutputDetailRows) {
+    for (const extra of parseAttemptAdditionalOutputs(row.detail)) {
+      const live = liveOwnerMediaBlob.get(extra.blobId, ownerId, extra.digest) as { id: string } | undefined;
+      if (live) drafts.add(live.id);
+    }
+  }
+
+  // L1 修订本体保护：用户主动上传（user_upload）、截帧参考图（capture_video_frame）、免费 Edge 配音成稿（dub_free）、
+  // 代码动画工程（format='project'）及代码动画渲染产物（creation_binding_json.projectRevision 非空）。
+  // 仅固定 L1 资产自身关联文件，不级联拉入超龄被取代的纯本地 FFmpeg 合成草稿 L2。
+  const l1RevisionRows = db.prepare(`
+    SELECT r.content_json, r.origin_kind, r.creation_binding_json, a.kind AS artifact_kind
+      FROM artifact_revisions r
+      JOIN artifacts a ON a.id = r.artifact_id
+     WHERE a.owner_id = ?
+       AND (
+         r.origin_kind = 'user_upload'
+         OR (json_extract(r.content_json, '$.format') = 'media' AND json_extract(r.content_json, '$.upload') IS NOT NULL)
+         OR (json_extract(r.content_json, '$.format') = 'media' AND a.kind = 'image' AND r.origin_kind = 'tool_auxiliary')
+         OR (json_extract(r.content_json, '$.format') = 'media' AND r.content_json LIKE '%"assetId":"frame-%')
+         OR (json_extract(r.content_json, '$.format') = 'media' AND json_extract(r.content_json, '$.dub') IS NOT NULL)
+         OR json_extract(r.content_json, '$.format') = 'project'
+         OR (
+           json_extract(r.content_json, '$.format') = 'media'
+           AND r.creation_binding_json IS NOT NULL
+           AND json_extract(r.creation_binding_json, '$.projectRevision') IS NOT NULL
+         )
+       )
+  `).all(ownerId) as Array<{
+    content_json: string;
+    origin_kind: string;
+    creation_binding_json: string | null;
+    artifact_kind: string;
+  }>;
+  for (const row of l1RevisionRows) {
+    let content: ArtifactRevision["content"];
+    try {
+      content = JSON.parse(row.content_json) as ArtifactRevision["content"];
+    } catch {
+      continue;
+    }
+    if (content.format === "media") {
+      drafts.add(content.blobId);
+      if (content.upload?.firstFrame) drafts.add(content.upload.firstFrame.blobId);
+      if (content.upload?.previewBlobId) drafts.add(content.upload.previewBlobId);
+    } else if (content.format === "project") {
+      for (const file of content.files) drafts.add(file.blobId);
+    }
   }
   return { finals, drafts };
 }

@@ -1106,7 +1106,6 @@ test("createSubtitle 端到端：前序上传两音频(配音+主题乐)后空�
   });
 
   const turnText = `请用之前上传的配音和主题曲制作全片并生成同步字幕。\n\n配音稿：\n${UPLOAD_SYNTHETIC_SCRIPT}`;
-  assert.equal(buildInstructionFacts(turnText).requiresSubtitles, true, "测试夹具必须与真实委托一致（requiresSubtitles=true）");
   const turn = fx.seedTurnRequest({
     text: turnText,
     uploads: [],
@@ -1360,10 +1359,6 @@ test("createSubtitle 上传配音新稿校准隔离：无字幕请求/旧新冲�
     text: "请给这条上传配音生成同步字幕。\n\n配音稿：\n欢迎了解青岚智造的云汐净水系统。",
     uploads: [],
   });
-  assert.equal(
-    readInstructionFacts(fx.db.prepare("SELECT text, instruction_facts_json FROM messages WHERE id=?").get(tWeak.messageId) as { text: string; instruction_facts_json: string | null })?.requiresSubtitles,
-    true,
-  );
   const rWeak = await createSubtitle(
     fx.db, fx.blobs, fx.clock, fx.owner, fx.workId,
     fx.makeInput("cmd-neg-weak", vWeak),

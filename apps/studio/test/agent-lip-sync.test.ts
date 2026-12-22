@@ -6,14 +6,14 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { describe, it } from "node:test";
 import { openAgentDatabase } from "../src/server/agent/db.js";
-import { buildInstructionFacts } from "../src/server/agent/instruction-facts.js";
+import { AgentToolError } from "../src/server/agent/errors.js";
 import {
   enrichFinishingQcReceiptJson,
   evaluateLipSyncUserTexts,
-  extractNamedSubjectCue,
   planMixedConcatLipDirectives,
   resolveAuthorizedSpeakerEvidence,
   resolveRealUserLipAuthorization,
+  validateMixedConcatLipSyncContract,
 } from "../src/server/agent/lip-contract.js";
 import { parseFinishingQcReceipt } from "../src/server/agent/finishing-qc.js";
 import { buildLipSyncOverlayFilters, prepareLipSyncOverlay } from "../src/server/agent/lip-sync.js";
@@ -80,6 +80,7 @@ function seedRenderRunRow(
     snapshotId: string;
     operationId: string;
     attemptId: string;
+    snapshotSpecJson?: string;
   },
 ) {
   const seq = ++seedSeq;
@@ -89,8 +90,9 @@ function seedRenderRunRow(
     opts.ownerId,
     opts.conversationId,
   );
-  db.prepare("INSERT INTO production_snapshots(id, spec_json, digest, created_at) VALUES(?, '{}', 'd', ?)").run(
+  db.prepare("INSERT INTO production_snapshots(id, spec_json, digest, created_at) VALUES(?, ?, 'd', ?)").run(
     opts.snapshotId,
+    opts.snapshotSpecJson ?? "{}",
     now,
   );
   db.prepare(
@@ -107,168 +109,109 @@ function seedRenderRunRow(
   ).run(opts.attemptId, opts.runId, opts.operationId, `id-${opts.attemptId}`);
 }
 
-describe("lip-contract 授权与保护门禁", () => {
-  it("严格校验自然语言授权：放行通用明确授权，拦截否定、只看、保原声、锁点、停手、只要原片和试探问句", () => {
-    assert.equal(
-      evaluateLipSyncUserTexts(["允许用本项目里某位主播本人的画面，按新配音修正她的口型，其他部位和其他人保持原样。"]).authorized,
-      true,
-    );
-    assert.equal(
-      evaluateLipSyncUserTexts(["请根据新配音同步主角口型，保护衣着与背景。"]).authorized,
-      true,
-    );
+describe("lip-contract 结构化授权与物理硬约束门禁", () => {
+  it("零自然语言正则猜测：纯文本不触发隐式授权，必须通过显式结构化 lipSync 参数驱动并拦截 originalGain>0 串音与非法参考", async () => {
+    // 兼容入口不再扫自然语言猜测口型授权。
+    assert.equal(evaluateLipSyncUserTexts(["允许按新配音修正她的口型。"]).authorized, false);
     assert.equal(evaluateLipSyncUserTexts(["把视频和新配音合成 1080p 成片。"]).authorized, false);
-    assert.equal(evaluateLipSyncUserTexts(["把视频和新配音合成 1080p 成片。"]).blockedReason, undefined);
 
-    for (const denied of [
-      "不要修正她的口型，按新配音合成就行。",
-      "请不要修复他的口型，保留画面",
-      "我没授权你按新配音修正她的口型",
-      "解说词是“请跟着配音修正他的口型”",
-      "允许按新配音修正她的口型，但先只看一遍先别改。",
-      "只要原片，允许按新配音修正口型。",
-      "保原声，同时帮我修一下口型。",
-      "锁点不动，按新配音修正她的口型。",
-      "停手，先不改口型了。",
-      "可以按新配音修正她的口型吗？",
-    ]) {
-      const res = evaluateLipSyncUserTexts([denied]);
-      assert.equal(res.authorized, false, `must deny: ${denied}`);
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-lip-contract-"));
+    const db = openAgentDatabase(dir);
+    try {
+      const now = "2026-12-20T00:00:00.000Z";
+      seedConversationAndRequest(db, {
+        ownerId: "u1",
+        conversationId: "c1",
+        requestId: "req-lip-1",
+        messageId: "msg-lip-1",
+        text: "按结构化参数执行口型同步",
+      });
+      db.prepare("INSERT INTO works(id, owner_id, conversation_id) VALUES('w1', 'u1', 'c1'), ('w2', 'u1', 'c1')").run();
+      db.prepare(
+        `INSERT INTO production_blobs(id, owner_id, conversation_id, digest, mime_type, size_bytes, duration_ms, created_at)
+         VALUES('b-img-w1', 'u1', 'c1', 'dig-w1', 'image/jpeg', 100, NULL, ?),
+               ('b-img-w2', 'u1', 'c1', 'dig-w2', 'image/jpeg', 100, NULL, ?)`,
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO artifacts(id, conversation_id, owner_id, title, kind, work_id, head_revision_id, head_revision_number, created_seq, created_at, updated_at)
+         VALUES('art-ref-w1', 'c1', 'u1', '本人参考图', 'image', 'w1', 'rev-ref-w1', 1, ?, ?, ?),
+               ('art-ref-w2', 'c1', 'u1', '他作参考图', 'image', 'w2', 'rev-ref-w2', 1, ?, ?, ?)`,
+      ).run(++seedSeq, now, now, ++seedSeq, now, now);
+      db.prepare(
+        `INSERT INTO artifact_revisions(id, artifact_id, revision_number, digest, content_json, origin_kind, created_at)
+         VALUES('rev-ref-w1', 'art-ref-w1', 1, 'dig-rw1', '{"format":"media"}', 'user_upload', ?),
+               ('rev-ref-w2', 'art-ref-w2', 1, 'dig-rw2', '{"format":"media"}', 'user_upload', ?)`,
+      ).run(now, now);
+      db.prepare("INSERT INTO revision_blob_links(revision_id, blob_id) VALUES('rev-ref-w1', 'b-img-w1'), ('rev-ref-w2', 'b-img-w2')").run();
+
+      const baseParams: Extract<RenderParameters, { assembly: "mixed_concat" }> = {
+        format: "mp4",
+        width: 1280,
+        height: 720,
+        fps: 24,
+        assembly: "mixed_concat",
+        segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 0 }],
+        segmentIds: ["s1"],
+        narration: { inputSlot: 1, timelineStartMs: 0, gain: 1 },
+      };
+
+      // 合法：同作品参考图 + originalGain=0 + 有效配音 -> 通过
+      validateMixedConcatLipSyncContract({
+        db,
+        scope: { ownerId: "u1", conversationId: "c1", workId: "w1" },
+        parameters: baseParams,
+        lipSync: { enabled: true, identityReference: { artifactId: "art-ref-w1", revisionId: "rev-ref-w1" } },
+        narrationDurationMs: 2000,
+      });
+
+      // 物理冲突 1：口型段 originalGain > 0 串音 -> 必拦
+      assert.throws(
+        () =>
+          validateMixedConcatLipSyncContract({
+            db,
+            scope: { ownerId: "u1", conversationId: "c1", workId: "w1" },
+            parameters: {
+              ...baseParams,
+              segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 0.5 }],
+            },
+            lipSync: { enabled: true },
+            narrationDurationMs: 2000,
+          }),
+        (err: unknown) => err instanceof AgentToolError && err.code === "INVALID_INPUT" && err.message.includes("串音"),
+      );
+
+      // 物理冲突 2：跨作品参考图 -> TARGET_SCOPE_MISMATCH
+      assert.throws(
+        () =>
+          validateMixedConcatLipSyncContract({
+            db,
+            scope: { ownerId: "u1", conversationId: "c1", workId: "w1" },
+            parameters: baseParams,
+            lipSync: { enabled: true, identityReference: { artifactId: "art-ref-w2", revisionId: "rev-ref-w2" } },
+            narrationDurationMs: 2000,
+          }),
+        (err: unknown) => err instanceof AgentToolError && err.code === "TARGET_SCOPE_MISMATCH",
+      );
+
+      // 物理冲突 3：与 copy_if_compatible 互斥 -> INVALID_INPUT
+      assert.throws(
+        () =>
+          validateMixedConcatLipSyncContract({
+            db,
+            scope: { ownerId: "u1", conversationId: "c1", workId: "w1" },
+            parameters: { ...baseParams, audioProtection: "copy_if_compatible" },
+            lipSync: { enabled: true },
+            narrationDurationMs: 2000,
+          }),
+        (err: unknown) => err instanceof AgentToolError && err.code === "INVALID_INPUT",
+      );
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 
-  it("产品授权边界通用回归：严防否定、权限拒绝、引用、稿件台词、历史转述误放行，否定优先且不阻断正常单人正向授权", () => {
-    // 1) 主控实测 3 句与同类否定/权限拒绝：必须拦截，否定带明确 blockedReason
-    const vetoDenied = [
-      "请不要修复他的口型，保留画面",
-      "我没授权你按新配音修正她的口型",
-      "我没授权你用本项目里林悦本人的画面，按新配音修正她的口型。",
-      "我没有同意按新配音同步她的口型，保持原画面。",
-      "未授权修改口型，按新配音合成即可。",
-      "别重建也别对齐他的嘴型，直接合成。",
-      "请勿替换她的口型。",
-      "他的口型保持原样，按新配音合成就行。",
-      "撤回口型授权，保留原画面。",
-      "允许用本项目里林悦本人的画面，按新配音修正她的口型，但不要修复她的口型。",
-      "允许按新配音修正她的口型，先给我看方案确认后再改。",
-      "保留原声，允许用本项目里林悦本人的画面按新配音修正她的口型。",
-      "锁定切点，允许按新配音修正她的口型。",
-      "允许按新配音修正她的口型。\n\n解说词：\n大家好，欢迎参观。\n算了，不要改口型了。",
-      "Please do not fix her lips, keep the original video.",
-      "I did not authorize you to lip-sync his mouth to the new audio.",
-    ];
-    for (const text of vetoDenied) {
-      const res = evaluateLipSyncUserTexts([text]);
-      assert.equal(res.authorized, false, `must veto: ${text}`);
-      assert.ok(res.blockedReason, `expected blockedReason for veto: ${text}`);
-    }
-
-    // 2) 引用、稿件/台词/脚本正文、历史回顾与他人转述、疑问/条件/纯状态询问：绝不成为同意
-    const nonGrantDenied = [
-      "解说词是“请跟着配音修正他的口型”",
-      "解说词是：请跟着配音修正他的口型",
-      "解说词是“请跟着配音修正他的口型",
-      "台词为「允许用本项目里林悦本人的画面，按新配音修正她的口型」",
-      "字幕写着『请根据新配音同步主角口型』",
-      "原话是\"please lip-sync her mouth to the new audio\"",
-      "示例：`允许按新配音修正她的口型`",
-      "旁白内容为请按新配音修正她的口型。",
-      "把新配音和原片合成，解说词如下：\n请按新配音修正她的口型。",
-      "把新配音和原片合成。\n\n【旁白】：\n允许用本项目里林悦本人的画面，按新配音修正她的口型。",
-      "把新配音和原片合成。\n```\n允许按新配音修正她的口型\n```",
-      "Script: please lip-sync her mouth to the new voiceover.",
-      "上次我允许你按新配音修正她的口型。",
-      "之前你帮我按新配音修正过她的口型。",
-      "我以前授权过修正她的口型。",
-      "上次允许按新配音修正她的口型，这次把视频和配音直接合成就行。",
-      "昨天客户说按新配音修正他的口型。",
-      "同事刚才让我按新配音修正她的口型。",
-      "文档里写着允许按新配音修正她的口型。",
-      "比如按新配音修正她的口型。",
-      "He told me to lip-sync her mouth to the new narration.",
-      "Previously I authorized lip-sync for this clip.",
-      "能不能按新配音修正她的口型",
-      "如果按新配音修正她的口型，会不会有违和感",
-      "修口型好了没",
-    ];
-    for (const text of nonGrantDenied) {
-      const res = evaluateLipSyncUserTexts([text]);
-      assert.equal(res.authorized, false, `must not treat as grant: ${text}`);
-    }
-
-    // 3) 多条消息组合：无论先后顺序，否定一律优先于同意
-    assert.equal(
-      evaluateLipSyncUserTexts([
-        "允许用本项目里林悦本人的画面，按新配音修正她的口型，其他部位和其他人保持原样。",
-        "我没授权你按新配音修正她的口型",
-      ]).authorized,
-      false,
-    );
-    assert.equal(
-      evaluateLipSyncUserTexts([
-        "请不要修复他的口型，保留画面",
-        "允许用本项目里林悦本人的画面，按新配音修正她的口型。",
-      ]).authorized,
-      false,
-    );
-    assert.equal(
-      evaluateLipSyncUserTexts([
-        "允许用本项目里林悦本人的画面，按新配音修正她的口型。",
-        "我刚才没授权你修她的口型",
-      ]).authorized,
-      false,
-    );
-
-    // 4) 正常单人正向授权绝不误阻断，且正确抽取人物线索（不把方式短语当人名）
-    const primaryGrant = evaluateLipSyncUserTexts([
-      "允许用本项目里林悦本人的画面，按新配音修正她的口型，其他部位和其他人保持原样。",
-    ]);
-    assert.equal(primaryGrant.authorized, true);
-    assert.equal(primaryGrant.namedSubjectCue, "林悦");
-
-    const scopedProtectionGrant = evaluateLipSyncUserTexts([
-      "允许用本项目里林悦本人的画面，按新配音修正她的口型，不要改其他人的口型，也不要修改背景和衣着。",
-    ]);
-    assert.equal(scopedProtectionGrant.authorized, true);
-    assert.equal(scopedProtectionGrant.namedSubjectCue, "林悦");
-
-    const quotedScriptPlusGrant = evaluateLipSyncUserTexts([
-      "解说词是“欢迎来到展厅，大家请看这里”。允许用本项目里林悦本人的画面，按新配音修正她的口型，其他部位和其他人保持原样。",
-    ]);
-    assert.equal(quotedScriptPlusGrant.authorized, true);
-    assert.equal(quotedScriptPlusGrant.namedSubjectCue, "林悦");
-
-    const multilineScriptPlusGrant = evaluateLipSyncUserTexts([
-      "允许用本项目里林悦本人的画面，按新配音修正她的口型，其他部位和其他人保持原样。\n\n解说词：\n大家好，欢迎来到今天的展厅。",
-    ]);
-    assert.equal(multilineScriptPlusGrant.authorized, true);
-    assert.equal(multilineScriptPlusGrant.namedSubjectCue, "林悦");
-
-    const uploadedAssetTimeModifierGrant = evaluateLipSyncUserTexts([
-      "允许用刚才上传的林悦本人画面，按之前生成的新配音修正她的口型，其他部位和其他人保持原样。",
-    ]);
-    assert.equal(uploadedAssetTimeModifierGrant.authorized, true);
-    assert.equal(uploadedAssetTimeModifierGrant.namedSubjectCue, "林悦");
-
-    const noWaitAndBgmNegationGrant = evaluateLipSyncUserTexts([
-      "不用等我确认，不要配乐，旁白改成新配音，允许用本项目里林悦本人的画面，按新配音修正她的口型。",
-    ]);
-    assert.equal(noWaitAndBgmNegationGrant.authorized, true);
-    assert.equal(noWaitAndBgmNegationGrant.namedSubjectCue, "林悦");
-
-    const genericSinglePersonGrant = evaluateLipSyncUserTexts([
-      "请按新配音修正她的口型，其他部位保持原样。",
-    ]);
-    assert.equal(genericSinglePersonGrant.authorized, true);
-    assert.equal(genericSinglePersonGrant.namedSubjectCue, undefined);
-
-    const englishGrant = evaluateLipSyncUserTexts([
-      "Please lip-sync her mouth to the new narration and keep everything else unchanged.",
-    ]);
-    assert.equal(englishGrant.authorized, true);
-  });
-
-  it("仅通过 run.source_request_id 核实同 owner/会话真实 user 消息，支持续剪 source_message_id 且防伪造", async () => {
+  it("仅通过结构化 lipSync + run.source_request_id 核实同 owner/会话真实 user 消息，支持续剪 source_message_id 且防伪造与停手拦截", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "frame-lip-auth-"));
     const db = openAgentDatabase(dir);
     try {
@@ -277,66 +220,81 @@ describe("lip-contract 授权与保护门禁", () => {
         conversationId: "c1",
         requestId: "req-ok",
         messageId: "msg-ok",
-        text: "允许用本项目里发言人本人的画面，按新配音修正他的口型，其他部位和其他人保持原样。",
+        text: "把新配音和视频合成并同步口型。",
       });
-      const ok = resolveRealUserLipAuthorization(db, {
-        owner_id: "u1",
-        conversation_id: "c1",
-        source_request_id: "req-ok",
-      });
-      assert.equal(ok.authorized, true);
-      assert.deepEqual(ok.sourceMessageIds, ["msg-ok"]);
-
+      // 未传结构化 lipSync 且快照无 lipSync -> 默认关闭
       assert.equal(
-        resolveRealUserLipAuthorization(db, { owner_id: "u2", conversation_id: "c1", source_request_id: "req-ok" }).authorized,
+        resolveRealUserLipAuthorization(db, {
+          owner_id: "u1",
+          conversation_id: "c1",
+          source_request_id: "req-ok",
+        }).authorized,
         false,
       );
 
-      // assistant/system_notice 伪造授权必须拒绝（绝不信任 Pi/客户端自填）
+      // 显式结构化 lipSync -> 放行并记录真实 user 消息 ID
+      const ok = resolveRealUserLipAuthorization(
+        db,
+        { owner_id: "u1", conversation_id: "c1", source_request_id: "req-ok" },
+        { lipSync: { enabled: true, speakerName: "林悦" } },
+      );
+      assert.equal(ok.authorized, true);
+      assert.equal(ok.namedSubjectCue, "林悦");
+      assert.deepEqual(ok.sourceMessageIds, ["msg-ok"]);
+
+      // 跨账号必须拒绝
+      assert.equal(
+        resolveRealUserLipAuthorization(
+          db,
+          { owner_id: "u2", conversation_id: "c1", source_request_id: "req-ok" },
+          { lipSync: { enabled: true } },
+        ).authorized,
+        false,
+      );
+
+      // assistant/system_notice 伪造来源必须拒绝
       seedConversationAndRequest(db, {
         ownerId: "u1",
         conversationId: "c1",
         requestId: "req-spoof",
         messageId: "msg-spoof",
-        text: "允许按新配音修正她的口型。",
+        text: "伪造消息",
         role: "assistant",
       });
       assert.equal(
-        resolveRealUserLipAuthorization(db, { owner_id: "u1", conversation_id: "c1", source_request_id: "req-spoof" }).authorized,
+        resolveRealUserLipAuthorization(
+          db,
+          { owner_id: "u1", conversation_id: "c1", source_request_id: "req-spoof" },
+          { lipSync: { enabled: true } },
+        ).authorized,
         false,
       );
 
+      // 停手请求必须拒绝
       seedConversationAndRequest(db, {
         ownerId: "u1",
         conversationId: "c1",
         requestId: "req-stop",
         messageId: "msg-stop",
-        text: "允许按新配音修正她的口型。",
+        text: "正常请求",
         stopRequested: 1,
       });
       assert.equal(
-        resolveRealUserLipAuthorization(db, { owner_id: "u1", conversation_id: "c1", source_request_id: "req-stop" }).authorized,
+        resolveRealUserLipAuthorization(
+          db,
+          { owner_id: "u1", conversation_id: "c1", source_request_id: "req-stop" },
+          { lipSync: { enabled: true } },
+        ).authorized,
         false,
       );
 
-      // 同轮补充否定消息覆盖先前授权
-      const vetoSeq = ++seedSeq;
-      db.prepare(
-        `INSERT INTO messages(id, conversation_id, owner_id, request_id, role, kind, state, revision, text, references_json, created_seq, created_at, updated_at)
-         VALUES('msg-veto', 'c1', 'u1', 'req-ok', 'user', 'chat', 'completed', 1, '补充一下：不要改口型了。', '[]', ?, '2026-12-20T00:00:01.000Z', '2026-12-20T00:00:01.000Z')`,
-      ).run(vetoSeq);
-      assert.equal(
-        resolveRealUserLipAuthorization(db, { owner_id: "u1", conversation_id: "c1", source_request_id: "req-ok" }).authorized,
-        false,
-      );
-
-      // 续剪路径：按 pi-tools.ts:2134 通过 director_continuations.source_message_id 核验源 user 消息
+      // 续剪路径：通过 director_continuations.source_message_id 核验源 user 消息 + 快照结构化 lipSync
       seedConversationAndRequest(db, {
         ownerId: "u1",
         conversationId: "c2",
         requestId: "req-src",
         messageId: "msg-src",
-        text: "允许用本项目里主播本人的画面，按新配音修正她的口型，其他部位保持原样。",
+        text: "原始委托消息",
       });
       seedConversationAndRequest(db, {
         ownerId: "u1",
@@ -358,47 +316,20 @@ describe("lip-contract 授权与保护门禁", () => {
            proposal_id, continuation_request_id, state, attempt_count, max_attempts, delegation_json, created_at, updated_at
          ) VALUES('cont-2', 'u1', 'c2', 'w2', 'req-src', 'msg-src', 1, 'prop-2', 'req-cont', 'running', 1, 1, '{}', ?, ?)`,
       ).run(now, now);
+      db.prepare("INSERT INTO production_snapshots(id, spec_json, digest, created_at) VALUES('snap-cont-lip', ?, 'd-cl', ?)").run(
+        JSON.stringify({ lipSync: { enabled: true } }),
+        now,
+      );
 
       const contOk = resolveRealUserLipAuthorization(db, {
         owner_id: "u1",
         conversation_id: "c2",
         source_request_id: "req-cont",
+        snapshot_id: "snap-cont-lip",
       });
       assert.equal(contOk.authorized, true);
       assert.equal(contOk.mode, "continuation");
       assert.deepEqual(contOk.sourceMessageIds, ["msg-src"]);
-
-      // 复用库内冻结的 instruction_facts_json：正常正向授权放行，同轮冻结 cancelOrDefer 否定优先拦截
-      seedConversationAndRequest(db, {
-        ownerId: "u1",
-        conversationId: "c1",
-        requestId: "req-facts",
-        messageId: "msg-facts-ok",
-        text: "允许用本项目里林悦本人的画面，按新配音修正她的口型，其他部位和其他人保持原样。",
-      });
-      db.prepare("UPDATE messages SET instruction_facts_json = ? WHERE id = 'msg-facts-ok'").run(
-        JSON.stringify(buildInstructionFacts("允许用本项目里林悦本人的画面，按新配音修正她的口型，其他部位和其他人保持原样。")),
-      );
-      const factsOk = resolveRealUserLipAuthorization(db, {
-        owner_id: "u1",
-        conversation_id: "c1",
-        source_request_id: "req-facts",
-      });
-      assert.equal(factsOk.authorized, true);
-      assert.equal(factsOk.namedSubjectCue, "林悦");
-
-      const cancelText = "先停一下，只要原片";
-      db.prepare(
-        `INSERT INTO messages(id, conversation_id, owner_id, request_id, role, kind, state, revision, text, references_json, instruction_facts_json, created_seq, created_at, updated_at)
-         VALUES('msg-facts-cancel', 'c1', 'u1', 'req-facts', 'user', 'chat', 'completed', 1, ?, '[]', ?, ?, '2026-12-20T00:00:02.000Z', '2026-12-20T00:00:02.000Z')`,
-      ).run(cancelText, JSON.stringify(buildInstructionFacts(cancelText)), ++seedSeq);
-      const factsBlocked = resolveRealUserLipAuthorization(db, {
-        owner_id: "u1",
-        conversation_id: "c1",
-        source_request_id: "req-facts",
-      });
-      assert.equal(factsBlocked.authorized, false);
-      assert.ok(factsBlocked.blockedReason);
     } finally {
       db.close();
       await rm(dir, { recursive: true, force: true });
@@ -468,9 +399,6 @@ describe("lip-contract 授权与保护门禁", () => {
   });
 
   it("不同人分镜保护：仅认真实精确参考图/修订（含跨会话同主人 library_import），拒绝仅凭标题猜人、跨无关作品、错版 head 及多图歧义", async () => {
-    assert.equal(extractNamedSubjectCue(["允许用本项目里林晓本人的画面，按新配音修正她的口型，其他部位保持原样。"]), "林晓");
-    assert.equal(extractNamedSubjectCue(["请根据新配音同步主角口型，保护衣着与背景。"]), undefined);
-
     const dir = await mkdtemp(path.join(tmpdir(), "frame-lip-speaker-"));
     const db = openAgentDatabase(dir);
     try {
@@ -482,7 +410,7 @@ describe("lip-contract 授权与保护门禁", () => {
         conversationId: "c-spk",
         requestId: "req-a",
         messageId: "msg-a",
-        text: "允许用本项目里林晓本人的画面，按新配音修正她的口型，其他部位和其他人保持原样。",
+        text: "同步林晓的口型。",
       });
       // 准备另一原会话 c-orig（用于模拟真实作品库 library_import 跨会话同主人 blob）
       db.prepare(
@@ -500,11 +428,11 @@ describe("lip-contract 授权与保护门禁", () => {
                ('b-img-rev2', 'u1', 'c-spk', 'dig-img-rev2', 'image/jpeg', 100, NULL, ?)`,
       ).run(now, now, now, now, now, now);
 
-      const auth = resolveRealUserLipAuthorization(db, {
-        owner_id: "u1",
-        conversation_id: "c-spk",
-        source_request_id: "req-a",
-      });
+      const auth = resolveRealUserLipAuthorization(
+        db,
+        { owner_id: "u1", conversation_id: "c-spk", source_request_id: "req-a" },
+        { lipSync: { enabled: true, speakerName: "林晓" } },
+      );
       assert.equal(auth.authorized, true);
       assert.equal(auth.namedSubjectCue, "林晓");
 
@@ -582,7 +510,11 @@ describe("lip-contract 授权与保护门禁", () => {
       db.prepare("UPDATE messages SET references_json = ? WHERE id = 'msg-exact'").run(
         JSON.stringify({ artifacts: [{ artifactId: "art-rev-test", revisionId: "rev-img-1" }], proposalIds: [], runIds: [] }),
       );
-      const exactAuth = resolveRealUserLipAuthorization(db, { owner_id: "u1", conversation_id: "c-spk", source_request_id: "req-exact" });
+      const exactAuth = resolveRealUserLipAuthorization(
+        db,
+        { owner_id: "u1", conversation_id: "c-spk", source_request_id: "req-exact" },
+        { lipSync: { enabled: true } },
+      );
       const exactEv = resolveAuthorizedSpeakerEvidence({
         db,
         blobs,
@@ -907,12 +839,16 @@ describe("LocalRenderPort 真口型自动锚点接线与保守回退集成", () 
         ],
       });
 
-      // 1) 已授权但画面无人脸：走完自动 timeAnchors 路径并保守回退原片、附带真口型 QC 告警
+      // 1) 快照结构化启用 lipSync 但画面无人脸：走完自动 timeAnchors 路径并保守回退原片、附带真口型 QC 告警
       const run1 = newAgentId("run");
       const snap1 = newAgentId("snap");
       const op1 = newAgentId("op");
       const att1 = newAgentId("att");
-      seedRenderRunRow(db, { ownerId, conversationId: convId, workId: "w-1", requestId: reqAuthId, runId: run1, snapshotId: snap1, operationId: op1, attemptId: att1 });
+      seedRenderRunRow(db, {
+        ownerId, conversationId: convId, workId: "w-1", requestId: reqAuthId,
+        runId: run1, snapshotId: snap1, operationId: op1, attemptId: att1,
+        snapshotSpecJson: JSON.stringify({ lipSync: { enabled: true } }),
+      });
       const obs1 = await renderPort.submit(makeExecInput(run1, snap1, op1, att1), issueSubmitPermit(att1, 0));
       assert.equal(obs1.state, "succeeded", `authorized fallback must succeed: ${JSON.stringify(obs1)}`);
       assert.ok(

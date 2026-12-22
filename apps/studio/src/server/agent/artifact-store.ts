@@ -1550,7 +1550,8 @@ export function normalizeOperationInputs(
   catalog: QuoteCatalog,
   probes?: Map<string, RenderFileProbe>,
   localWriteBlobs?: ProductionBlobs,
-  workId?:string|null,
+  workId?: string | null,
+  options?: { allowUnapprovedHeadDraft?: boolean },
 ): {
   validation: CatalogValidationContext;
   renderParameters: Map<string, RenderParameters>;
@@ -2055,7 +2056,9 @@ export function normalizeOperationInputs(
       }
       const slots=new Map<number,string>();
       facts.forEach((f,i)=>{if(f.kind==="blob")slots.set(i,f.blobId);else if(f.kind==="artifact_revision" && f.content.format==="media") slots.set(i,f.content.blobId);});
-      const projected = renderedCues(db, scope, workId, op.parameters, slots);
+      const allowUnapprovedHeadDraft =
+        options?.allowUnapprovedHeadDraft ?? (Boolean(localWriteBlobs) && operationRequests.every(item => item.kind === "render"));
+      const projected = renderedCues(db, scope, workId, op.parameters, slots, { allowUnapprovedHeadDraft });
       if (config.windows) {
         const subFps = frozenParameters && "fps" in frozenParameters ? frozenParameters.fps : undefined;
         validateSubtitleWindows(config.windows, timedTargetMs, subFps);
@@ -2089,7 +2092,7 @@ export function applyPrepareProposal(
   const inputSources = intent.inputSources.map(source => resolveContentSource(db, scope, source));
   const reviewInputs = intent.reviewInputs.map(input =>
     verifyReviewInput(db, scope, input, intent.workId === null ? undefined : { workId: intent.workId }));
-  const { validation, renderParameters, musicSources, durationBounds, durationVerified, hasUnusedRevisions } = normalizeOperationInputs(db, scope, inputSources, intent.operations, catalog, probes, undefined,intent.workId);
+  const { validation, renderParameters, musicSources, durationBounds, durationVerified, hasUnusedRevisions } = normalizeOperationInputs(db, scope, inputSources, intent.operations, catalog, probes, undefined, intent.workId, { allowUnapprovedHeadDraft: false });
   if (hasUnusedRevisions) throw new AgentError("INVALID_INPUT", "输入来源中存在未被使用的修订。");
   const operations = new Map(intent.operations.map(op => [op.operationId, op]));
   const final = operations.get(intent.finalOutput.operationId);
@@ -2422,6 +2425,7 @@ export function resolveSpec(
     purpose: intent.purpose,
     outputTarget: intent.outputTarget ?? null,
     scope: intent.scope,
+    ...(intent.afterRun !== undefined ? { afterRun: intent.afterRun } : {}),
     type: "paid_production",
     requestSource,
     ...poolSnapshot,
@@ -2577,7 +2581,7 @@ export function applyRebindProposal(
   });
 
   const { validation, renderParameters, musicSources, durationBounds, durationVerified, hasUnusedRevisions } =
-    normalizeOperationInputs(db, scope, previous.inputSources, requestedOperations, catalog, probes, undefined, previous.workId);
+    normalizeOperationInputs(db, scope, previous.inputSources, requestedOperations, catalog, probes, undefined, previous.workId, { allowUnapprovedHeadDraft: false });
   if (hasUnusedRevisions) throw new AgentError("INVALID_INPUT", "输入来源中存在未被使用的修订。");
 
   const provisionalIntent: ProductionIntent = {
@@ -2591,6 +2595,7 @@ export function applyRebindProposal(
     outputTarget: previous.outputTarget ?? null,
     purpose: previous.purpose,
     scope: previous.scope,
+    ...(previous.afterRun !== undefined ? { afterRun: previous.afterRun } : {}),
   };
 
   const resolved = resolveSpec(

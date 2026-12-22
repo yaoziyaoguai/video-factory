@@ -18,10 +18,12 @@ import {
   finishContinuationTurn,
   getContinuationForProposal,
   getContinuationForRun,
+  handleRequestStopForContinuations,
   reconcileDirectorContinuations,
   recordContinuationQcFramesInspected,
   type ContinuationDelegationPayload,
 } from "../src/server/agent/director/continuation.js";
+import { buildInstructionFacts, resolveEffectiveInstructionFacts } from "../src/server/agent/instruction-facts.js";
 import {
   FlowMediaPort,
   flowQuoteInputDigest,
@@ -410,6 +412,7 @@ test("端到端真实链路：损坏初剪自动唤醒 Pi 有权抽帧、拒绝�
           title: "三镜原片批次",
           purpose: "draft",
           scope: "三镜原片",
+          afterRun: "auto_edit_draft",
           inputSources: [],
           reviewInputs: [],
           outputTarget: finalVideoTarget(),
@@ -475,7 +478,18 @@ test("端到端真实链路：损坏初剪自动唤醒 Pi 有权抽帧、拒绝�
   for (let i = 0; i < 6; i++) await runtime.worker!.pollOnce();
   await waitIdle(runtime, conv.id);
 
-  assert.deepEqual(normalContTools, [...CONTINUATION_ACTIVE_TOOLS].sort(), "普通续剪必须严格保持原 6 工具");
+  assert.deepEqual(normalContTools, [...CONTINUATION_ACTIVE_TOOLS].sort(), "普通续剪必须严格匹配 9 工具白名单");
+  assert.deepEqual(normalContTools, [
+    "create_subtitles",
+    "edit_video",
+    "inspect_shot_candidates",
+    "read_artifact",
+    "read_proposal",
+    "read_run",
+    "read_work",
+    "render_project",
+    "update_work_memory",
+  ]);
   const contAfterCut = getContinuationForRun(runtime.database, triggerRun.id)!;
   v1RunId = contAfterCut.delivery_run_id!;
   assert.ok(v1RunId, "初版成片本地渲染运行必须已登记");
@@ -536,7 +550,15 @@ test("端到端真实链路：损坏初剪自动唤醒 Pi 有权抽帧、拒绝�
   await runtime.worker!.pollOnce();
   await waitIdle(runtime, conv.id);
 
-  assert.deepEqual(qcTurnTools, [...QC_CONTINUATION_ACTIVE_TOOLS].sort(), "交付前 QC 回合仅增开本机 review_media");
+  assert.deepEqual(qcTurnTools, [...QC_CONTINUATION_ACTIVE_TOOLS].sort(), "交付前 QC 回合独立收窄为 6 工具，不继承普通续剪写/渲染工具");
+  assert.deepEqual(qcTurnTools, [
+    "edit_video",
+    "read_artifact",
+    "read_proposal",
+    "read_run",
+    "read_work",
+    "review_media",
+  ]);
   assert.equal(v1FrameBlockCount, 2, "获授权交付前 QC 必须返回真实抽取的 2 张 JPEG 帧");
   assert.equal(rejectedErrors.length, 2, "越权读无关素材与重复付费生成必须双双硬拦截");
   assert.equal(mock.creates.length, 3, "全程不得触发任何额外付费生成");
@@ -594,8 +616,11 @@ test("inspectAuthorizedQcArtifactAndRecord 严格守卫普通续剪、禁外发�
   const runtime = await openQcRuntime(dir, mock.client, clock);
   t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
 
-  const setupQcCase = async (userText: string, workTitle: string) => {
+  const setupQcCase = async (userText: string, workTitle: string, opts: { localOnly?: boolean } = {}) => {
     const caseConv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: workTitle }).conversation;
+    if (opts.localOnly) {
+      runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'local_only' WHERE id = ?").run(caseConv.id);
+    }
     let wId = "";
     runtime.host.faux!.setResponses([
       () => fauxAssistantMessage([fauxToolCall("start_work", { title: workTitle })]),
@@ -604,6 +629,7 @@ test("inspectAuthorizedQcArtifactAndRecord 严格守卫普通续剪、禁外发�
         return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
           spec: {
             workId: wId, title: `${workTitle}提案`, purpose: "draft", scope: "坏镜",
+            afterRun: "auto_edit_draft",
             inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
             maxSpend: { currency: "CNY", amountMinor: 0 },
             operations: [{
@@ -685,8 +711,8 @@ test("inspectAuthorizedQcArtifactAndRecord 严格守卫普通续剪、禁外发�
     };
   };
 
-  // (A) 禁止外发画面（仅本地）：返回 framesSent=false、无 image 块且不登记 inspectedTimesMs；非当前确切成片视频被拒绝
-  const localOnly = await setupQcCase("全权委托用 Flow 做完整成片，出好后自动剪，但不要外发画面仅本地处理", "禁外发测试");
+  // (A) 禁止外发画面（结构化 media_outbound_policy='local_only'）：返回 framesSent=false、无 image 块且不登记 inspectedTimesMs；非当前确切成片视频被拒绝
+  const localOnly = await setupQcCase("全权委托用 Flow 做完整成片，出好后自动剪，但不要外发画面仅本地处理", "禁外发测试", { localOnly: true });
   const noOutRes = await inspectAuthorizedQcArtifactAndRecord({
     db: runtime.database, blobs: runtime.production!.blobs, clock,
     requestId: localOnly.qcReqId, artifactId: localOnly.cutArtifactId, revisionId: localOnly.cutRevisionId,
@@ -710,61 +736,26 @@ test("inspectAuthorizedQcArtifactAndRecord 严格守卫普通续剪、禁外发�
     "交付回看阶段禁止对非当前待复校成片视频抽帧",
   );
 
-  // (B) 离散 allowedTimesMs（检查第 2 秒画面）：省略 frameTimesMs 拒全片抽帧、越界时刻拒、准确 2000ms 成功并登记
-  const pointCase = await setupQcCase("全权委托用 Flow 做完整成片，出好后自动剪成片，交付前检查第 2 秒的画面", "单点时码测试");
-  await assert.rejects(
-    () => inspectAuthorizedQcArtifactAndRecord({
-      db: runtime.database, blobs: runtime.production!.blobs, clock,
-      requestId: pointCase.qcReqId, artifactId: pointCase.cutArtifactId, revisionId: pointCase.cutRevisionId,
-    }),
-    /离散画面时刻/,
-    "仅授权离散时间点时省略 frameTimesMs 必须拒绝（禁止退回全片抽帧）",
-  );
-  await assert.rejects(
-    () => inspectAuthorizedQcArtifactAndRecord({
-      db: runtime.database, blobs: runtime.production!.blobs, clock,
-      requestId: pointCase.qcReqId, artifactId: pointCase.cutArtifactId, revisionId: pointCase.cutRevisionId,
-      frameTimesMs: [3500],
-    }),
-    /超出原委托明确允许/,
-    "超出离散允许时刻必须拒绝",
-  );
+  // (B) allow_bound_model 默认授权下：合法抽帧成功返回图片并精准登记 inspectedTimesMs，非当前成片仍严格拒绝
+  const allowCase = await setupQcCase("全权委托用 Flow 做完整成片，出好后自动剪成片，交付前检查画面", "结构化授权抽帧测试");
   const okPoint = await inspectAuthorizedQcArtifactAndRecord({
     db: runtime.database, blobs: runtime.production!.blobs, clock,
-    requestId: pointCase.qcReqId, artifactId: pointCase.cutArtifactId, revisionId: pointCase.cutRevisionId,
+    requestId: allowCase.qcReqId, artifactId: allowCase.cutArtifactId, revisionId: allowCase.cutRevisionId,
     frameTimesMs: [2000],
   });
   assert.ok(okPoint?.framesSent);
   assert.equal(okPoint?.privateEditMedia, true);
   assert.deepEqual(okPoint?.inspectedTimesMs, [2000]);
-
-  // (C) allowedRangesMs（检查 1 秒到 3 秒的画面）：越界拒绝、区间内放行
-  const rangeCase = await setupQcCase("全权委托用 Flow 做完整成片，出好后自动剪成片，交付前检查 1 秒到 3 秒的画面", "区间时码测试");
+  const afterAllowQc = (JSON.parse(getContinuationForRun(runtime.database, allowCase.cont.run_id!)!.delegation_json) as ContinuationDelegationPayload).deliveryQc!;
+  assert.deepEqual(afterAllowQc.inspectedFrameTimesByRun?.[allowCase.cutRunId], [2000]);
   await assert.rejects(
     () => inspectAuthorizedQcArtifactAndRecord({
       db: runtime.database, blobs: runtime.production!.blobs, clock,
-      requestId: rangeCase.qcReqId, artifactId: rangeCase.cutArtifactId, revisionId: rangeCase.cutRevisionId,
-      frameTimesMs: [3800],
-    }),
-    /超出原委托明确允许/,
-  );
-  const okRange = await inspectAuthorizedQcArtifactAndRecord({
-    db: runtime.database, blobs: runtime.production!.blobs, clock,
-    requestId: rangeCase.qcReqId, artifactId: rangeCase.cutArtifactId, revisionId: rangeCase.cutRevisionId,
-    frameTimesMs: [1800],
-  });
-  assert.ok(okRange?.framesSent);
-  assert.deepEqual(okRange?.inspectedTimesMs, [1800]);
-
-  // (D) ambiguousTime（模糊或反转时间范围如“第 3 秒到第 1 秒”）：严格 fail-closed 拦截
-  const ambigCase = await setupQcCase("全权委托用 Flow 做完整成片，出好后自动剪成片，交付前检查第 3 秒到第 1 秒的画面", "模糊时间测试");
-  await assert.rejects(
-    () => inspectAuthorizedQcArtifactAndRecord({
-      db: runtime.database, blobs: runtime.production!.blobs, clock,
-      requestId: ambigCase.qcReqId, artifactId: ambigCase.cutArtifactId, revisionId: ambigCase.cutRevisionId,
+      requestId: allowCase.qcReqId, artifactId: allowCase.rawOut.artifactId, revisionId: allowCase.rawOut.revisionId,
       frameTimesMs: [1000],
     }),
-    /模糊|歧义/,
+    /确切成片修订/,
+    "allow_bound_model 下交付回看阶段同样严禁对非当前待复校成片视频抽帧",
   );
 });
 
@@ -780,11 +771,21 @@ test("同因无进展立即停止并保留可用版本、真实持续进展不�
 
   const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "锁点与同因停止" }).conversation;
 
-  // (A) 校验原声保护、手工锁点、已认可字幕与重复补丁硬拦截
+  // (A) 校验结构化原声保护、手工锁点、已认可字幕与重复补丁硬拦截
+  const baseEffectiveFacts = resolveEffectiveInstructionFacts([
+    { text: "structural", instruction_facts_json: JSON.stringify(buildInstructionFacts("structural")), workId: "w-1" },
+  ]);
   const constraints = resolveDeliveryQcConstraints(
     runtime.database,
     { ownerId, conversationId: conv.id, workId: "w-1" },
     "请保留原声，第 1 镜不要动，锁定 00:05-00:08，只修复其他坏段",
+    {
+      effectiveFacts: { ...baseEffectiveFacts, preserveOriginalAudio: true },
+      explicitLocks: {
+        lockedShotIndices: [1],
+        lockedRangesMs: [{ startMs: 5000, endMs: 8000, reason: "test_locked_range" }],
+      },
+    },
   );
   assert.equal(constraints.preserveOriginalAudio, true);
   assert.deepEqual(constraints.lockedShotIndices, [1]);
@@ -848,6 +849,7 @@ test("同因无进展立即停止并保留可用版本、真实持续进展不�
       return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
         spec: {
           workId, title: "多轮提案", purpose: "draft", scope: "原片",
+          afterRun: "auto_edit_draft",
           inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
           maxSpend: { currency: "CNY", amountMinor: 0 },
           operations: [{
@@ -873,6 +875,7 @@ test("同因无进展立即停止并保留可用版本、真实持续进展不�
       return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
         spec: {
           workId: w, title: "只生成原片提案", purpose: "draft", scope: "只生成原片",
+          afterRun: "deliver_raw_only",
           inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
           maxSpend: { currency: "CNY", amountMinor: 0 },
           operations: [{
@@ -905,7 +908,9 @@ test("同因无进展立即停止并保留可用版本、真实持续进展不�
   await runtime.worker!.pollOnce();
   await runtime.worker!.pollOnce();
   await waitIdle(runtime, conv.id);
+  runtime.host.faux!.setResponses([() => fauxAssistantMessage("初版复核完毕。")]);
   await runtime.worker!.pollOnce();
+  await waitIdle(runtime, conv.id);
 
   const cont = getContinuationForRun(runtime.database, run.id)!;
   const dRunId = cont.delivery_run_id!;
@@ -980,11 +985,11 @@ test("同因无进展立即停止并保留可用版本、真实持续进展不�
   assert.equal(stoppedQc.stopReason, "same_cause_no_progress");
   assert.ok(stoppedQc.lastUsableVersion, "同因停止时必须保留此前可用版本");
 
-  // (C) 用户发停手消息后，后续任何复校尝试立即取消且不唤醒
+  // (C) 用户结构化停手（stop_requested）后，后续任何复校尝试立即取消且不唤醒
   injectDefectReport("black_frame", 500, 1500);
-  runtime.host.faux!.setResponses([() => fauxAssistantMessage("好的停手。")]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("停手，先别自动改了"));
-  await waitIdle(runtime, conv.id);
+  const stopContRow = getContinuationForRun(runtime.database, run.id)!;
+  runtime.database.prepare("UPDATE requests SET stop_requested = 1 WHERE id = ?").run(stopContRow.source_request_id);
+  handleRequestStopForContinuations(runtime.database, clock(), stopContRow.source_request_id);
   const afterStop = enqueueDeliveryQcOnRunTerminal(runtime.database, clock(), dRun, outRef);
   assert.equal(afterStop.enqueued, null, "用户停手后绝不可再唤醒交付前 QC");
 });
@@ -1009,6 +1014,7 @@ test("unknown 状态绝不触发重发或复校、重启恢复幂等不重复、
       return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
         spec: {
           workId, title: "重启提案", purpose: "draft", scope: "坏镜",
+          afterRun: "auto_edit_draft",
           inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
           maxSpend: { currency: "CNY", amountMinor: 0 },
           operations: [{
@@ -1120,6 +1126,7 @@ test("unknown 状态绝不触发重发或复校、重启恢复幂等不重复、
       return fauxAssistantMessage([fauxToolCall("edit_video", {
         action: "direct",
         workId: localWorkId,
+        autoQc: true,
         clips: [{ source: { artifactId: localArtId, revisionId: localRevId }, startMs: 0, endMs: 4000 }],
       })]);
     },
@@ -1173,11 +1180,12 @@ test("复核回归：subject_identity_review 不误触发同因停止、10镜取
 
   const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "复核回归" }).conversation;
 
-  // (1) 自然措辞“交付前自己回看，有问题就局部修好再给我”+ 明确看画面授权必须触发视觉复查
+  // (1) 结构化开启显式视觉复查 + 默认 allow_bound_model 必须触发视觉复查
   const naturalAuth = resolveDeliveryQcConstraints(
     runtime.database,
     { ownerId, conversationId: conv.id, workId: "w-natural" },
     "全权委托你剪成完整成片，交付前自己回看，有问题就局部修好再给我，允许你看画面检查",
+    { explicitVisualReviewRequested: true },
   );
   assert.equal(naturalAuth.visualFramesAllowed, true);
   assert.equal(naturalAuth.explicitVisualReviewRequested, true);
@@ -1225,12 +1233,11 @@ test("复核回归：subject_identity_review 不误触发同因停止、10镜取
   assert.ok(tenReport.suggestedInspectTimesMs.some(t => t >= 4000 && t <= 6000), "抽帧分布必须含中段");
   assert.ok(tenReport.suggestedInspectTimesMs.some(t => t >= 9000), "10 镜抽帧分布必须覆盖尾镜（不得只取前 6 镜）");
 
-  // 受限区间优先：当用户仅授权 6 秒到 9 秒看画面时，建议抽帧全部落入 [6000, 9000]
-  const rangedAuth = resolveDeliveryQcConstraints(
-    runtime.database,
-    { ownerId, conversationId: conv.id, workId: "w-ranged" },
-    "交付前自己回看，只看 6 秒到 9 秒的画面检查",
-  );
+  // 受限区间优先：当存在结构化区间约束 [6000, 9000] 时，建议抽帧全部落入 [6000, 9000]
+  const rangedAuth: DeliveryQcConstraints = {
+    ...naturalAuth,
+    allowedFrameRangesMs: [{ startMs: 6000, endMs: 9000 }],
+  };
   const rangedReport = await inspectDecodedFinalCut({
     filePath: cleanFile,
     runId: "run-10shots-ranged",
@@ -1255,6 +1262,7 @@ test("复核回归：subject_identity_review 不误触发同因停止、10镜取
       return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
         spec: {
           workId, title: "错人提案", purpose: "draft", scope: "两镜原片",
+          afterRun: "auto_edit_draft",
           inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
           maxSpend: { currency: "CNY", amountMinor: 0 },
           operations: [{
@@ -1277,6 +1285,7 @@ test("复核回归：subject_identity_review 不误触发同因停止、10镜取
   const prop = runtime.service.listProposals(ownerId, conv.id, undefined, 10).items[0]!;
   const run = runtime.service.acceptProposal(ownerId, prop.id, { commandId: cmd(), proposalDigest: prop.digest }).run;
 
+  let shot1Out: { artifactId: string; revisionId: string } | null = null;
   let shot2Out: { artifactId: string; revisionId: string } | null = null;
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("read_run", { runId: run.id })]),
@@ -1284,12 +1293,16 @@ test("复核回归：subject_identity_review 不误触发同因停止、10镜取
       const rj = JSON.parse((ctx.messages.filter(m => m.role === "toolResult").at(-1)!.content[0] as { text: string }).text) as {
         outputRevisions: { artifactId: string; revisionId: string }[];
       };
-      const out1 = rj.outputRevisions[0]!;
+      shot1Out = rj.outputRevisions[0]!;
       shot2Out = rj.outputRevisions[1]!;
-      return fauxAssistantMessage([fauxToolCall("edit_video", {
-        action: "direct", workId, clips: [{ source: out1, startMs: 0, endMs: 4000 }],
-      })]);
+      return fauxAssistantMessage([
+        fauxToolCall("read_artifact", { artifactId: shot1Out.artifactId, revisionId: shot1Out.revisionId }),
+        fauxToolCall("read_artifact", { artifactId: shot2Out.artifactId, revisionId: shot2Out.revisionId }),
+      ]);
     },
+    () => fauxAssistantMessage([fauxToolCall("edit_video", {
+      action: "direct", workId, autoQc: true, clips: [{ source: shot1Out!, startMs: 0, endMs: 4000 }],
+    })]),
     () => fauxAssistantMessage("初版成片已提交。"),
   ]);
   for (let i = 0; i < 4; i++) await runtime.worker!.pollOnce();
@@ -1773,8 +1786,11 @@ test("W3 联合帧核验与有界补采回归：多镜身份/稀疏尾镜/<40ms�
     outPath,
   ])));
 
-  const seedLocalDirectThreeShot = async (title: string, userPrompt: string) => {
+  const seedLocalDirectThreeShot = async (title: string, userPrompt: string, opts: { localOnly?: boolean } = {}) => {
     const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title }).conversation;
+    if (opts.localOnly) {
+      runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'local_only' WHERE id = ?").run(conv.id);
+    }
     const refs: Array<{ artifactId: string; revisionId: string }> = [];
     for (let i = 0; i < clipPaths.length; i++) {
       const blob = await runtime.production!.blobs.persistFromFileAsync(ownerId, conv.id, clipPaths[i]!, "video/mp4", 3500);
@@ -1794,7 +1810,7 @@ test("W3 联合帧核验与有界补采回归：多镜身份/稀疏尾镜/<40ms�
 
     let workId = "";
     let editErr = "";
-    const needsVisualPreflight = !userPrompt.includes("不要外发");
+    const needsVisualPreflight = !opts.localOnly;
     runtime.host.faux!.setResponses([
       () => fauxAssistantMessage([fauxToolCall("start_work", { title })]),
       ...(needsVisualPreflight
@@ -1808,6 +1824,7 @@ test("W3 联合帧核验与有界补采回归：多镜身份/稀疏尾镜/<40ms�
         return fauxAssistantMessage([fauxToolCall("edit_video", {
           action: "direct",
           workId,
+          autoQc: true,
           clips: refs.map(source => ({ source, startMs: 0, endMs: 3500 })),
         })]);
       },
@@ -1954,6 +1971,7 @@ test("W3 联合帧核验与有界补采回归：多镜身份/稀疏尾镜/<40ms�
   const noAuthCase = await seedLocalDirectThreeShot(
     "W3禁外发不空唤醒",
     "全权委托剪成完整成片，仅本地处理不要外发画面",
+    { localOnly: true },
   );
   let noAuthWoken = false;
   runtime.host.faux!.setResponses([

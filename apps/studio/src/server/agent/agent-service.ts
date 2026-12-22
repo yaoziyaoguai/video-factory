@@ -952,6 +952,7 @@ export class AgentService {
         id: requestId, conversationId, ownerId, commandId: input.commandId, text: input.text,
         target: null, skillId: queues ? input.skillId : null, modelId: binding?.modelId ?? null,
         queueSeq: nextQueueSeq(this.options.db, conversationId), messageId,
+        ...(input.mediaOutboundPolicy !== undefined ? { mediaOutboundPolicy: input.mediaOutboundPolicy } : {}),
       });
       if (binding) {
         stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(canonicalJson(binding), requestId);
@@ -1085,6 +1086,7 @@ export class AgentService {
         target: input.target, skillId: input.skillId, modelId: binding?.modelId ?? null,
         queueSeq: nextQueueSeq(this.options.db, conversationId),
         messageId,
+        ...(input.mediaOutboundPolicy !== undefined ? { mediaOutboundPolicy: input.mediaOutboundPolicy } : {}),
       });
       if (binding) {
         stmt(this.options.db, "UPDATE requests SET model_binding_json=? WHERE id=?").run(canonicalJson(binding), requestId);
@@ -1278,8 +1280,10 @@ export class AgentService {
           role: "user", kind: "chat", state: "running", text: input.text, target: input.target,
           createdSeq: nextSeq(this.options.db, "messages", conversationId), references: emptyReferences(),
           reviewContext: input.reviewContext ?? null,
+          ...(input.mediaOutboundPolicy !== undefined ? { mediaOutboundPolicy: input.mediaOutboundPolicy } : {}),
         });
-        const result = { ...requestReceipt(request, false), messageId };
+        const refreshed = getRequestRow(this.options.db, ownerId, requestId) ?? request;
+        const result = { ...requestReceipt(refreshed, false), messageId };
         storeCommandReceipt(this.options.db, now, key, input, result);
         return result;
       }).immediate();
@@ -1609,7 +1613,7 @@ export class AgentService {
     if(revision.content.format!=="media" || !revision.content.subtitles || !row.run_id) throw new AgentError("NOT_FOUND","这一版没有字幕轨。");
     const edit=frozenEdit(db,this.mediaService().blobs,ownerId,row.run_id,revisionId);
     if(!edit) throw new AgentError("NOT_FOUND","无法读取字幕所用的剪辑版本。");
-    return subtitleText(renderedCues(db,edit.scope,edit.run.work_id,edit.parameters,edit.slots).cues,format);
+    return subtitleText(renderedCues(db,edit.scope,edit.run.work_id,edit.parameters,edit.slots,{allowUnapprovedHeadDraft:true}).cues,format);
   }
 
   get edits() {
@@ -1639,7 +1643,13 @@ export class AgentService {
       insertMessage(db,now,{id:messageId,conversationId,ownerId,requestId,role:"system_notice",kind:"notice",state:"completed",text:"已提交本地时间线微调。",target:null,createdSeq:nextSeq(db,"messages",conversationId),references:emptyReferences()});
       insertQueuedRequest(db,now,{id:requestId,conversationId,ownerId,commandId:input.commandId,text:"",target:null,skillId:null,modelId:null,queueSeq:nextQueueSeq(db,conversationId),messageId});
       stmt(db, "UPDATE requests SET state='completed',delivery_closed=1 WHERE id=?").run(requestId);
-      const result=production.admitLocalRender(ownerId,conversationId,{requestId,messageId},intent,probes,runId);
+      const baseSubtitleRevId = edit.parameters.assembly === "mixed_concat"
+        ? edit.parameters.subtitles?.track.revisionId ?? null
+        : null;
+      const attachesNewSubtitleTrack = Boolean(
+        input.subtitles && input.subtitles.track.revisionId !== baseSubtitleRevId,
+      );
+      const result=production.admitLocalRender(ownerId,conversationId,{requestId,messageId},intent,probes,runId,{ allowUnapprovedHeadDraft: !attachesNewSubtitleTrack });
       storeCommandReceipt(db,now,key,input,result);
       touchConversation(db,now,conversationId);
       return result;

@@ -469,7 +469,7 @@
     "/conversations/{conversationId}": {
       "get": {
         "operationId": "readConversation",
-        "description": "读取这条会话的当前标题、版本与更新时间。",
+        "description": "读取这条会话的当前标题、版本、更新时间与媒体出站隐私策略（可选，默认 allow_bound_model）。",
         "responses": {
           "200": {
             "description": "成功",
@@ -639,7 +639,7 @@
     "/conversations/{conversationId}/messages": {
       "post": {
         "operationId": "sendMessage",
-        "description": "先持久化再派发。reviewConfirmation 对准确单项/组版本记真实认可；按钮 approve_and_continue 只排一次普通请求，finalize_video 只定稿。明确继续按钮经 reviewContext.intent=continue 携带 itemId 与 source 绑定当前已认可来源，过期返回 409 STALE_REVISION，同组异版在途返回 409 RUN_BUSY 且不保存指向旧请求的回执；supersedesCommandId 在同一事务内防止旧命令迟到或双受理。librarySelections 保留准确来源并建立使用引用，不自动建 work/制作，确认命令不同时携带选材。现有绑定提案确认仍可原子受理付费 run。steer 只在目标请求仍在运行且 Pi 接受干预时记录消息和回执。失去运行窗口返回 409 REQUEST_NOT_RUNNING，可改为新消息发送。作品库来源视频不在本人空间时返回 404 NOT_FOUND。",
+        "description": "先持久化再派发。支持可选 mediaOutboundPolicy（allow_bound_model | local_only，缺省继承会话当前值；运行中 steer 仅允许从 allow_bound_model 单向收紧为 local_only，严禁放宽已处于 local_only 的在途请求）。reviewConfirmation 对准确单项/组版本记真实认可；按钮 approve_and_continue 只排一次普通请求，finalize_video 只定稿。明确继续按钮经 reviewContext.intent=continue 携带 itemId 与 source 绑定当前已认可来源，过期返回 409 STALE_REVISION，同组异版在途返回 409 RUN_BUSY 且不保存指向旧请求的回执；supersedesCommandId 在同一事务内防止旧命令迟到或双受理。librarySelections 保留准确来源并建立使用引用，不自动建 work/制作，确认命令不同时携带选材。现有绑定提案确认仍可原子受理付费 run。steer 只在目标请求仍在运行且 Pi 接受干预时记录消息和回执。失去运行窗口返回 409 REQUEST_NOT_RUNNING，可改为新消息发送。作品库来源视频不在本人空间时返回 404 NOT_FOUND。",
         "responses": {
           "202": {
             "description": "Accepted or replayed result",
@@ -1793,6 +1793,17 @@
             }
           },
           {
+            "name": "filename",
+            "in": "query",
+            "required": false,
+            "description": "可选的期望下载文件名（仅配合 download=1 生效，服务端严格脱敏并锁定真实媒体扩展名，防路径穿越与头注入）。",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            }
+          },
+          {
             "name": "If-None-Match",
             "in": "header",
             "schema": {
@@ -2813,6 +2824,16 @@
             "required": false,
             "schema": {
               "$ref": "./contracts.schema.json#/$defs/LibraryAssetSourceCategory"
+            }
+          },
+          {
+            "name": "includeLocalDrafts",
+            "in": "query",
+            "required": false,
+            "description": "是否展开纯本地 FFmpeg 剪辑/局改过渡草稿（L2）；默认 false 仅展示 L1 核心源素材，传 true 时同时返回本地剪辑草稿。",
+            "schema": {
+              "type": "boolean",
+              "default": false
             }
           },
           {

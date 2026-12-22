@@ -4,7 +4,7 @@ import { insertEvent, type EventHub } from "./event-log.js";
 import { buildInstructionFacts, type InstructionFacts } from "./instruction-facts.js";
 import { canonicalJson, digestOf, newAgentId } from "./util.js";
 import { validatorFor } from "./validate.js";
-import type { ContentSourceInput, Conversation, Message, MessageReferences, RequestExecution, RequestProgress, RequestReceipt, ReviewConfirmation, ReviewContext, Target } from "../../shared/agent/generated/contracts.js";
+import type { ContentSourceInput, Conversation, MediaOutboundPolicy, Message, MessageReferences, RequestExecution, RequestProgress, RequestReceipt, ReviewConfirmation, ReviewContext, Target } from "../../shared/agent/generated/contracts.js";
 import {
   handleRequestStopForContinuations,
   handleUserMessageForContinuations,
@@ -14,6 +14,24 @@ import {
 
 // 会话、请求队列与消息的持久操作。全部为短事务内可调用的同步函数；
 // 策略（确认短句、目标绑定、限额）在 AgentService，不在这里。
+
+export const DEFAULT_MEDIA_OUTBOUND_POLICY: MediaOutboundPolicy = "allow_bound_model";
+
+export function isMediaOutboundPolicy(value: unknown): value is MediaOutboundPolicy {
+  return value === "allow_bound_model" || value === "local_only";
+}
+
+function hasMediaOutboundPolicyColumn(db: AgentDatabase, table: "conversations" | "requests"): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return cols.some(col => col.name === "media_outbound_policy");
+}
+
+function requireValidMediaOutboundPolicy(policy: unknown): MediaOutboundPolicy {
+  if (!isMediaOutboundPolicy(policy)) {
+    throw new AgentError("INVALID_INPUT", "无效的媒体出站隐私策略。");
+  }
+  return policy;
+}
 
 export interface ConversationRow {
   id: string;
@@ -25,6 +43,7 @@ export interface ConversationRow {
   pi_session_id: string;
   pi_checkpoint_json: string | null;
   pi_needs_recovery: number;
+  media_outbound_policy?: MediaOutboundPolicy;
   archived_at?: string | null;
   created_at: string;
   updated_at: string;
@@ -40,6 +59,7 @@ export interface RequestRow {
   skill_id: string | null;
   model_id: string | null;
   model_binding_json: string | null;
+  media_outbound_policy?: MediaOutboundPolicy;
   mode: "new";
   queue_seq: number;
   state: "queued" | "running" | "completed" | "stopped" | "failed";
@@ -76,7 +96,13 @@ export interface MessageRow {
 }
 
 export function rowToConversation(row: ConversationRow): Conversation {
-  return { id: row.id, title: row.title, revision: row.revision, updatedAt: row.updated_at };
+  return {
+    id: row.id,
+    title: row.title,
+    revision: row.revision,
+    updatedAt: row.updated_at,
+    ...(isMediaOutboundPolicy(row.media_outbound_policy) ? { mediaOutboundPolicy: row.media_outbound_policy } : {}),
+  };
 }
 
 export type BoundContinueReviewContext = ReviewContext & {
@@ -294,14 +320,92 @@ export function insertQueuedRequest(
     id: string; conversationId: string; ownerId: string; commandId: string; text: string;
     target: Target | null; skillId: string | null; modelId: string | null; queueSeq: number;
     messageId: string;
+    mediaOutboundPolicy?: MediaOutboundPolicy;
   },
 ): void {
+  const hasPolicyColumns = hasMediaOutboundPolicyColumn(db, "requests") && hasMediaOutboundPolicyColumn(db, "conversations");
+  if (!hasPolicyColumns) {
+    if (input.mediaOutboundPolicy !== undefined) {
+      throw new AgentError("INVALID_INPUT", "当前数据库架构尚未迁移至支持 media_outbound_policy。");
+    }
+    stmt(db,
+      `INSERT INTO requests(id, conversation_id, owner_id, command_id, text, target_json, skill_id, model_id, mode,
+        queue_seq, state, execution_epoch, stop_requested, delivery_closed, message_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, 'queued', NULL, 0, 0, ?, ?, ?)`,
+    ).run(input.id, input.conversationId, input.ownerId, input.commandId, input.text,
+      input.target ? JSON.stringify(input.target) : null, input.skillId, input.modelId, input.queueSeq, input.messageId, now, now);
+    return;
+  }
+
+  let effectivePolicy: MediaOutboundPolicy;
+  if (input.mediaOutboundPolicy !== undefined) {
+    effectivePolicy = requireValidMediaOutboundPolicy(input.mediaOutboundPolicy);
+    stmt(db, "UPDATE conversations SET media_outbound_policy = ?, updated_at = ? WHERE id = ? AND owner_id = ?")
+      .run(effectivePolicy, now, input.conversationId, input.ownerId);
+  } else {
+    const convRow = stmt(
+      db,
+      "SELECT media_outbound_policy FROM conversations WHERE id = ? AND owner_id = ?",
+    ).get(input.conversationId, input.ownerId) as { media_outbound_policy?: unknown } | undefined;
+    effectivePolicy = isMediaOutboundPolicy(convRow?.media_outbound_policy)
+      ? convRow.media_outbound_policy
+      : DEFAULT_MEDIA_OUTBOUND_POLICY;
+  }
+
   stmt(db,
-    `INSERT INTO requests(id, conversation_id, owner_id, command_id, text, target_json, skill_id, model_id, mode,
+    `INSERT INTO requests(id, conversation_id, owner_id, command_id, text, target_json, skill_id, model_id, media_outbound_policy, mode,
       queue_seq, state, execution_epoch, stop_requested, delivery_closed, message_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, 'queued', NULL, 0, 0, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, 'queued', NULL, 0, 0, ?, ?, ?)`,
   ).run(input.id, input.conversationId, input.ownerId, input.commandId, input.text,
-    input.target ? JSON.stringify(input.target) : null, input.skillId, input.modelId, input.queueSeq, input.messageId, now, now);
+    input.target ? JSON.stringify(input.target) : null, input.skillId, input.modelId, effectivePolicy,
+    input.queueSeq, input.messageId, now, now);
+}
+
+/**
+ * 在途 steer 媒体出站策略单向收紧：
+ * - 允许将在途 request 从 allow_bound_model 单向收紧为 local_only，并同步更新会话默认值；
+ * - 严禁将在途已处于 local_only 的请求放宽为 allow_bound_model（保持冻结限制并拒单）。
+ */
+export function applySteerMediaOutboundPolicy(
+  db: AgentDatabase,
+  now: string,
+  input: {
+    ownerId: string;
+    conversationId: string;
+    requestId: string;
+    mediaOutboundPolicy: MediaOutboundPolicy;
+  },
+): MediaOutboundPolicy {
+  const requested = requireValidMediaOutboundPolicy(input.mediaOutboundPolicy);
+  const req = stmt(
+    db,
+    "SELECT id, state, media_outbound_policy FROM requests WHERE id = ? AND owner_id = ? AND conversation_id = ?",
+  ).get(input.requestId, input.ownerId, input.conversationId) as
+    | { id: string; state: RequestRow["state"]; media_outbound_policy?: unknown }
+    | undefined;
+  if (!req) throw new AgentError("NOT_FOUND", "没有找到要干预的请求。");
+  if (req.state !== "running" && req.state !== "queued") {
+    throw new AgentError("REQUEST_NOT_RUNNING", "请求已结束，不能修改该请求的媒体出站策略。");
+  }
+  const current = isMediaOutboundPolicy(req.media_outbound_policy)
+    ? req.media_outbound_policy
+    : DEFAULT_MEDIA_OUTBOUND_POLICY;
+
+  if (requested === "local_only") {
+    if (current !== "local_only") {
+      stmt(db, "UPDATE requests SET media_outbound_policy = 'local_only', updated_at = ? WHERE id = ? AND owner_id = ? AND conversation_id = ?")
+        .run(now, input.requestId, input.ownerId, input.conversationId);
+    }
+    stmt(db, "UPDATE conversations SET media_outbound_policy = 'local_only', updated_at = ? WHERE id = ? AND owner_id = ?")
+      .run(now, input.conversationId, input.ownerId);
+    return "local_only";
+  }
+
+  // requested === "allow_bound_model"：已处于 local_only 的在途请求绝不允许放宽。
+  if (current === "local_only") {
+    throw new AgentError("INVALID_INPUT", "当前运行中的请求已处于仅本地模式，不能在途放宽为允许外发；请等本轮结束后发送新消息。");
+  }
+  return current;
 }
 
 // 领取下一个排队请求并建立 executionEpoch；同一会话同一时刻至多一个 running。
@@ -433,22 +537,43 @@ export function insertMessage(
     uploads?: Message["uploads"];
     reviewContext?: Message["reviewContext"];
     reviewConfirmation?: ReviewConfirmation;
+    mediaOutboundPolicy?: MediaOutboundPolicy;
   },
 ): void {
-  // 用户消息入库同事务内一次性冻结授权事实，assistant/system_notice 恒为 NULL；
-  // 同一份对象直接交给续剪处理，避免重复解析，且绝不通过 rowToMessage 暴露给外部快照或事件。
-  const instructionFacts: InstructionFacts | null = input.role === "user" ? buildInstructionFacts(input.text) : null;
+  const targetJson = input.target ? JSON.stringify(input.target) : null;
+  const feedbackJson = input.feedback ? JSON.stringify(input.feedback) : null;
+  const reviewContextJson = input.reviewContext ? JSON.stringify(input.reviewContext) : null;
+  const reviewConfirmationJson = input.reviewConfirmation ? JSON.stringify(input.reviewConfirmation) : null;
+  // 若为挂载到既有请求上的用户消息（如运行中 steer）且携带 mediaOutboundPolicy，先执行单向收紧校验（禁放宽）。
+  if (input.role === "user" && input.requestId && input.mediaOutboundPolicy !== undefined) {
+    const existingReq = stmt(
+      db,
+      "SELECT 1 FROM requests WHERE id = ? AND owner_id = ? AND conversation_id = ?",
+    ).get(input.requestId, input.ownerId, input.conversationId);
+    if (existingReq) {
+      applySteerMediaOutboundPolicy(db, now, {
+        ownerId: input.ownerId,
+        conversationId: input.conversationId,
+        requestId: input.requestId,
+        mediaOutboundPolicy: input.mediaOutboundPolicy,
+      });
+    }
+  }
+  // 写入极简 v1 兼容静态壳（零自然语言正则猜测、零额外 SQL），保旧库回退读取永不损坏。
+  const instructionFacts: InstructionFacts | null = input.role === "user"
+    ? buildInstructionFacts(input.text)
+    : null;
   const instructionFactsJson = instructionFacts ? JSON.stringify(instructionFacts) : null;
   stmt(db,
     `INSERT INTO messages(id, conversation_id, owner_id, request_id, role, kind, state, revision, text, target_json,
       references_json, feedback_json, library_selections_json, review_context_json, review_confirmation_json, uploads_json, instruction_facts_json, created_seq, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(input.id, input.conversationId, input.ownerId, input.requestId, input.role, input.kind, input.state,
-    input.text, input.target ? JSON.stringify(input.target) : null, JSON.stringify(input.references),
-    input.feedback ? JSON.stringify(input.feedback) : null,
+    input.text, targetJson, JSON.stringify(input.references),
+    feedbackJson,
     input.librarySelections ? JSON.stringify(input.librarySelections) : null,
-    input.reviewContext ? JSON.stringify(input.reviewContext) : null,
-    input.reviewConfirmation ? JSON.stringify(input.reviewConfirmation) : null,
+    reviewContextJson,
+    reviewConfirmationJson,
     input.uploads ? JSON.stringify(input.uploads) : null,
     instructionFactsJson,
     input.createdSeq, now, now);
@@ -523,6 +648,7 @@ export function requestReceipt(row: RequestRow, replayed: boolean, runId: string
     state: row.state,
     replayed,
     runId,
+    ...(isMediaOutboundPolicy(row.media_outbound_policy) ? { mediaOutboundPolicy: row.media_outbound_policy } : {}),
   };
 }
 

@@ -1,4 +1,4 @@
-import type { ArtifactDraft, ArtifactHead, ContentSource, Conversation, FeedbackInput, LibrarySelection, MaterialBatchIndexItem, Message, Proposal, RevisionRef, Run, UploadAttachment, Work } from "../../shared/agent/generated/contracts.js";
+import type { ArtifactDraft, ArtifactHead, ContentSource, Conversation, FeedbackInput, LibrarySelection, MaterialBatchIndexItem, MediaOutboundPolicy, Message, Proposal, RevisionRef, Run, UploadAttachment, Work } from "../../shared/agent/generated/contracts.js";
 import { agentStorageKey, draftUploads, readLegacyAttachments, type PendingUploadIntent } from "./draft-uploads.js";
 import { draftSendScope, nextLegacyDraftSendId, wasDraftAccepted, welcomeConversation } from "./draft-send.js";
 export { agentStorageKey, type PendingUploadIntent } from "./draft-uploads.js";
@@ -43,6 +43,8 @@ export interface DraftState {
   proposalDigest?: string | null;
   /** G4-2：随下一条 new 请求携带的作品库选材；steer 不携带。 */
   librarySelections?: LibraryPick[];
+  /** 阶段 3B：输入栏轻量隐私开关；缺省即 allow_bound_model，local_only 表示仅本地处理。 */
+  mediaOutboundPolicy?: MediaOutboundPolicy;
   uploads?: UploadAttachment[];
   pendingUploads?: PendingUploadIntent[];
 }
@@ -255,6 +257,8 @@ export function sanitizeDraftState(
     ...(typeof parsed.proposalId === "string" && typeof parsed.proposalDigest === "string"
       ? { proposalId: parsed.proposalId, proposalDigest: parsed.proposalDigest } : {}),
     ...(picks.length ? { librarySelections: picks } : {}),
+    ...(parsed.mediaOutboundPolicy === "local_only" || parsed.mediaOutboundPolicy === "allow_bound_model"
+      ? { mediaOutboundPolicy: parsed.mediaOutboundPolicy } : {}),
   };
 }
 

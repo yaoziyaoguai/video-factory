@@ -26,14 +26,26 @@ import {
   type ExplicitCutConstraints,
 } from "../cut-point-constraints.js";
 import { timeAnchorsSourceSpanMs } from "../finishing-transforms.js";
-import { operationsFor } from "../production-store.js";
-import { grayFrameMad } from "../director/cut-boundaries.js";
+import { operationsFor, snapshotFor, type OperationRow, type RunRow } from "../production-store.js";
 import {
-  assessMediaReadIntent,
-  isTranscriptInspectionAuthorized,
-  isWatchOnlyInstruction,
-  type TimeRangeMs,
-} from "../director/review-intent.js";
+  findFinalOutputOperationSpec,
+  resolveCanonicalRenderOperation,
+  type SnapshotOperation,
+} from "../run-output-locator.js";
+import { grayFrameMad } from "../director/cut-boundaries.js";
+import { resolveActiveDecisionByScope } from "../director/shot-evidence-scope.js";
+import type { DirectorShotDecisionMemory } from "../director/work-memory.js";
+import {
+  resolveTurnEffectiveInstructionFacts,
+  type ResolveTurnEffectiveInstructionFactsOptions,
+} from "../director/turn-work-scope.js";
+import { resolveRequestMediaOutboundPolicy } from "../media-outbound-gateway.js";
+import {
+  buildInstructionFacts,
+  resolveEffectiveInstructionFacts,
+  type EffectiveInstructionFacts,
+  type InstructionFactScopeTarget,
+} from "../instruction-facts.js";
 import {
   evaluateLipSyncUserTexts,
   sanitizePersistedMouthRoi,
@@ -156,6 +168,11 @@ export interface DeliveryQcUnverifiedCheck {
   reason: string;
 }
 
+export interface TimeRangeMs {
+  startMs: number;
+  endMs: number;
+}
+
 export interface DeliveryQcLockedRange {
   startMs: number;
   endMs: number;
@@ -166,6 +183,14 @@ export interface DeliveryQcLockedSourceCut {
   shotIndex: number | null;
   sourceStartMs: number;
   sourceEndMs: number;
+  /** 可选源素材内容摘要（来自 director_work_memory.shotDecisions.digest），存在时精确绑定同源素材与源窗。 */
+  sourceBlobDigest?: string;
+  reason: string;
+}
+
+export interface DeliveryQcLockedSourceDigest {
+  digest: string;
+  shotLabel?: string;
   reason: string;
 }
 
@@ -174,7 +199,18 @@ export interface DeliveryQcLockConstraints {
   lockedShotIndices: readonly number[];
   lockedRangesMs: readonly DeliveryQcLockedRange[];
   lockedSourceCuts?: readonly DeliveryQcLockedSourceCut[];
+  /** 来自结构化锁源（显式锁点或 director_work_memory.shotDecisions[lockCut=true]）的整源素材锁。 */
+  lockedSourceDigests?: readonly DeliveryQcLockedSourceDigest[];
   lockedSegmentIds: readonly string[];
+}
+
+export interface StructuredDeliveryQcLockInput {
+  lockAllSegments?: boolean;
+  lockedShotIndices?: readonly number[];
+  lockedSegmentIds?: readonly string[];
+  lockedRangesMs?: readonly DeliveryQcLockedRange[];
+  lockedSourceCuts?: readonly DeliveryQcLockedSourceCut[];
+  lockedSourceDigests?: readonly DeliveryQcLockedSourceDigest[];
 }
 
 export interface DeliveryQcConstraints {
@@ -193,10 +229,15 @@ export interface DeliveryQcConstraints {
   watchOnly: boolean;
   confirmFirst: boolean;
   preserveOriginalAudio: boolean;
+  /** 消费自统一指令事实的禁字幕约束（含同轮前序收紧）。 */
+  forbidsSubtitles?: boolean;
+  /** 消费自统一指令事实的坏行/冲突熔断标记（为 true 时禁止外发、禁止局改且绝不标已验证）。 */
+  factsCorrupt?: boolean;
   lockAllSegments?: boolean;
   lockedShotIndices: number[];
   lockedRangesMs: DeliveryQcLockedRange[];
   lockedSourceCuts?: DeliveryQcLockedSourceCut[];
+  lockedSourceDigests?: DeliveryQcLockedSourceDigest[];
   lockedSegmentIds: string[];
   reason: string;
 }
@@ -241,6 +282,8 @@ export interface DeliveryQcReport {
 export interface DeliveryQcTimelineSegment {
   shotIndex: number;
   segmentId: string;
+  /** 历史无自定义 segmentIds 时的兼容标识（如旧版 seg-N）；仅在未显式指定 segmentIds 时填充。 */
+  legacySegmentIds?: readonly string[];
   kind: "video" | "image";
   timelineStartMs: number;
   timelineEndMs: number;
@@ -308,71 +351,166 @@ const AUDIO_BUCKET_SAMPLES = Math.round((AUDIO_SAMPLE_RATE * AUDIO_BUCKET_MS) / 
 // 立体声 s16le（2 声道 × 2 字节 = 4 字节/采样点），避免 -ac 1 混音衰减 0.707 掩盖真实 0dBFS 削波峰值。
 const AUDIO_BUCKET_BYTES = AUDIO_BUCKET_SAMPLES * 4;
 
-const HARD_FORBID_LOCAL_CHECK_RE =
-  /(?:禁止(?:读|看|检查|审片|诊断)|(?:不要|别|请勿|勿)(?:动|检查|审片|诊断)[^。！？!?\n，,；;]{0,8}(?:这个|这条|该)?(?:视频|素材|成片|原片))/u;
-const PRESERVE_ORIGINAL_AUDIO_RE =
-  /(?:保(?:留)?原声|保原音|原声保留|(?:不要|别|切勿|不能|禁止)(?:消|静音|去掉|删掉|替换|盖掉)原声|原声(?:不要|别)(?:动|静音|去掉))/u;
-const EXPLICIT_VISUAL_QC_RE =
-  /(?:错人|换人|脸不对|人物一致|主体一致|看(?:一下|看)?画面|核(?:对|查)画面|检查(?:成片)?画面|抽帧(?:核|看|查)|视觉(?:核|查|自检)|复查画面|交付前.{0,20}(?:自己)?(?:回看|复看|自检|复查|复校|核对|质检).{0,20}(?:画面|错人|人脸|人物|口型|帧))/u;
-const PRE_DELIVERY_REVIEW_RE =
-  /(?:交付前.{0,16}(?:自己)?(?:回看|复看|自检|复查|复校|核查|核对|检查)|(?:自己)?回看.{0,16}(?:修好|修复|局改|复校|再给我|再交付))/u;
-const CONFIRM_FIRST_RE =
-  /(?:先看方案|先(?:给我|让我)看|确认后再(?:出片|渲染|剪)|先别(?:渲染|出片|改)|暂不出片)/u;
 const GARBLED_SUBTITLE_RE =
   /(?:\?\?\?|undefined|NaN|\[TODO\]|\[PLACEHOLDER\]|占位字幕|测试字幕占位)/iu;
 
-/** 从源用户指令与同作品 edit_jobs 锁定记录中提取交付前 QC 权限、原声保护与手工锁点。 */
-export function resolveDeliveryQcConstraints(
+function resolveCanonicalSourceBlobDigest(
+  db: AgentDatabase,
+  decision: Pick<DirectorShotDecisionMemory, "digest" | "blobId" | "artifactId" | "revisionId">,
+): string | null {
+  if (typeof decision.blobId === "string" && decision.blobId.trim()) {
+    const hasBlobs = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'production_blobs'").get(),
+    );
+    if (hasBlobs) {
+      const row = stmt(db, "SELECT digest FROM production_blobs WHERE id = ?").get(decision.blobId.trim()) as { digest: string } | undefined;
+      if (row?.digest) return row.digest;
+    }
+  }
+  if (typeof decision.artifactId === "string" && decision.artifactId.trim() && typeof decision.revisionId === "string" && decision.revisionId.trim()) {
+    const hasRevs = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'artifact_revisions'").get(),
+    );
+    if (hasRevs) {
+      const rev = stmt(db, "SELECT content_json FROM artifact_revisions WHERE artifact_id = ? AND id = ?")
+        .get(decision.artifactId.trim(), decision.revisionId.trim()) as { content_json: string } | undefined;
+      if (rev) {
+        try {
+          const parsed = JSON.parse(rev.content_json) as { format?: unknown; blobId?: unknown };
+          if (parsed.format === "media" && typeof parsed.blobId === "string" && parsed.blobId) {
+            const blob = stmt(db, "SELECT digest FROM production_blobs WHERE id = ?").get(parsed.blobId) as { digest: string } | undefined;
+            if (blob?.digest) return blob.digest;
+          }
+        } catch {
+          // 修订内容解析失败时回退到 decision.digest 本身，绝不吞掉已落库锁点。
+        }
+      }
+    }
+  }
+  return typeof decision.digest === "string" && decision.digest.trim() ? decision.digest.trim() : null;
+}
+
+/**
+ * 直接从纯结构化锁源构建 DeliveryQcLockConstraints（零聊天文本正则）：
+ * 1) 显式传入锁点（lockAllSegments / lockedShotIndices / lockedSegmentIds / lockedRangesMs / lockedSourceCuts / lockedSourceDigests）；
+ * 2) director_work_memory 中 shotDecisions 标记 lockCut: true 的当前有效已落库镜头/源窗；
+ * 3) edit_jobs / edit_decisions 中的工作台 UI 手工锁定段与 mustKeep 区间。
+ * 持久表存在但 JSON 损坏时严格 fail-closed 抛错，绝不吞错放宽锁点保护。
+ */
+export function buildStructuredDeliveryQcLockConstraints(
   db: AgentDatabase,
   scope: { ownerId: string; conversationId: string; workId: string },
-  sourceMessageText: string,
-  options?: { cutConstraintTexts?: readonly string[] },
-): DeliveryQcConstraints {
-  const text = sourceMessageText.normalize("NFKC");
-  const videoGate = assessMediaReadIntent(text, "video");
-  const subtitleGate = assessMediaReadIntent(text, "subtitles");
-  const transcriptAuth = isTranscriptInspectionAuthorized(text);
-  const outboundRestricted = videoGate.restricted || videoGate.globalOutboundRestricted;
-  const forbidsLocalCheck = HARD_FORBID_LOCAL_CHECK_RE.test(text);
-  const explicitVisualReviewRequested = EXPLICIT_VISUAL_QC_RE.test(text)
-    || (PRE_DELIVERY_REVIEW_RE.test(text) && videoGate.requested);
-  // 视觉抽帧外发仅在未禁外发、未禁检查、非模糊时间且用户明确授权查看画面/错人/视觉核查时开放，绝不擅自扩大外发授权。
-  const ambiguousVisualTime = videoGate.ambiguousTime;
-  const allowedFrameTimesMs = [...videoGate.allowedTimesMs];
-  const allowedFrameRangesMs = videoGate.allowedRangesMs.map(r => ({ startMs: r.startMs, endMs: r.endMs }));
-  const visualFramesAllowed = !outboundRestricted
-    && !forbidsLocalCheck
-    && !ambiguousVisualTime
-    && (videoGate.requested || explicitVisualReviewRequested);
-  const transcriptAllowed = !subtitleGate.restricted
-    && !videoGate.globalOutboundRestricted
-    && !forbidsLocalCheck
-    && transcriptAuth.allowed;
-  const preserveOriginalAudio = PRESERVE_ORIGINAL_AUDIO_RE.test(text);
-  const watchOnly = isWatchOnlyInstruction(text);
-  const confirmFirst = CONFIRM_FIRST_RE.test(text);
-  // 直接复用 lip-contract.evaluateLipSyncUserTexts 作为唯一口型授权口径，严禁复制词表或另造判定。
-  const lipDecision = evaluateLipSyncUserTexts([sourceMessageText]);
-  const explicitLipSyncRequested = !forbidsLocalCheck && lipDecision.authorized;
-  const lipSyncBlockedReason = lipDecision.blockedReason;
+  explicitLocks?: StructuredDeliveryQcLockInput,
+): DeliveryQcLockConstraints {
+  let lockAllSegments = Boolean(explicitLocks?.lockAllSegments);
+  const lockedShotSet = new Set<number>();
+  const lockedSegmentIdSet = new Set<string>();
+  const lockedRangesMs: DeliveryQcLockedRange[] = [];
+  const lockedSourceCuts: DeliveryQcLockedSourceCut[] = [];
+  const lockedSourceDigests: DeliveryQcLockedSourceDigest[] = [];
 
-  // 复用统一的口播/引文剥离与分轴剪辑约束：仅切点/锁点输入允许聚合已核实的同轮前序文本，
-  // 外发、转写、原声与口型授权仍严格只按 sourceMessageText 判定；段号明确/源轴裁切绝不混入成片轴 lockedRangesMs。
-  const cutTexts = options?.cutConstraintTexts?.length ? options.cutConstraintTexts : [sourceMessageText];
-  const cutConstraints = aggregateExplicitCutConstraints(cutTexts);
-  const baseLocks = explicitCutConstraintsToLockConstraints(cutConstraints);
-  const lockedShotSet = new Set<number>(baseLocks.lockedShotIndices);
-  const lockedRangesMs: DeliveryQcLockedRange[] = [...baseLocks.lockedRangesMs];
-  const lockedSourceCuts: DeliveryQcLockedSourceCut[] = [...(baseLocks.lockedSourceCuts ?? [])];
+  for (const idx of explicitLocks?.lockedShotIndices ?? []) {
+    if (Number.isInteger(idx) && idx >= 1) lockedShotSet.add(idx);
+  }
+  for (const id of explicitLocks?.lockedSegmentIds ?? []) {
+    if (typeof id === "string" && id.trim()) lockedSegmentIdSet.add(id.trim());
+  }
+  for (const r of explicitLocks?.lockedRangesMs ?? []) {
+    if (Number.isFinite(r.startMs) && Number.isFinite(r.endMs) && r.startMs >= 0 && r.endMs > r.startMs) {
+      lockedRangesMs.push({ startMs: r.startMs, endMs: r.endMs, reason: r.reason });
+    }
+  }
+  for (const cut of explicitLocks?.lockedSourceCuts ?? []) {
+    if (Number.isFinite(cut.sourceStartMs) && Number.isFinite(cut.sourceEndMs) && cut.sourceStartMs >= 0 && cut.sourceEndMs > cut.sourceStartMs) {
+      lockedSourceCuts.push({
+        shotIndex: cut.shotIndex,
+        sourceStartMs: cut.sourceStartMs,
+        sourceEndMs: cut.sourceEndMs,
+        ...(cut.sourceBlobDigest ? { sourceBlobDigest: cut.sourceBlobDigest } : {}),
+        reason: cut.reason,
+      });
+    }
+  }
+  for (const item of explicitLocks?.lockedSourceDigests ?? []) {
+    if (typeof item.digest === "string" && item.digest.trim()) {
+      lockedSourceDigests.push({
+        digest: item.digest.trim(),
+        ...(item.shotLabel ? { shotLabel: item.shotLabel } : {}),
+        reason: item.reason,
+      });
+    }
+  }
 
-  // 继承同作品最近 edit_jobs / edit_decisions 中的手工锁定段（locked / requiredRange）与 mustKeep 必留约束；
+  // 读取同作品 director_work_memory.shotDecisions 中有效裁决且标记 lockCut: true 的持久镜头/源窗锁。
+  const hasWorkMemoryTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'director_work_memory'").get(),
+  );
+  if (hasWorkMemoryTable) {
+    const memRow = stmt(db, `
+      SELECT memory_json FROM director_work_memory
+      WHERE work_id = ? AND owner_id = ? AND conversation_id = ?
+    `).get(scope.workId, scope.ownerId, scope.conversationId) as { memory_json: string } | undefined;
+    if (memRow) {
+      let parsedMem: unknown;
+      try {
+        parsedMem = JSON.parse(memRow.memory_json);
+      } catch {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "作品创作记忆（director_work_memory）JSON 损坏，无法核实持久锁点边界，已拒绝放宽锁定保护。");
+      }
+      if (!parsedMem || typeof parsedMem !== "object" || Array.isArray(parsedMem)) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "作品创作记忆（director_work_memory）格式无效，无法核实持久锁点边界，已拒绝放宽锁定保护。");
+      }
+      const rawDecisions = (parsedMem as { shotDecisions?: unknown }).shotDecisions;
+      if (rawDecisions !== undefined && !Array.isArray(rawDecisions)) {
+        throw new AgentToolError("TARGET_SCOPE_MISMATCH", "作品创作记忆（director_work_memory.shotDecisions）格式无效，无法核实持久锁点边界，已拒绝放宽锁定保护。");
+      }
+      if (Array.isArray(rawDecisions) && rawDecisions.length > 0) {
+        const validDecisions = rawDecisions.filter(
+          (item): item is DirectorShotDecisionMemory =>
+            Boolean(item && typeof item === "object" && !Array.isArray(item) && typeof (item as { digest?: unknown }).digest === "string"),
+        );
+        const { activeByScope } = resolveActiveDecisionByScope(validDecisions);
+        for (const entry of activeByScope.values()) {
+          const decision = entry.decision;
+          if (decision.verdict !== "selected" || decision.lockCut !== true) continue;
+          const label = typeof decision.shotLabel === "string" && decision.shotLabel.trim()
+            ? decision.shotLabel.trim()
+            : "已锁镜头";
+          const reason = `作品记忆持久锁（${label}）`;
+          const canonicalDigest = resolveCanonicalSourceBlobDigest(db, decision);
+          const hasWindow =
+            typeof decision.startMs === "number"
+            && typeof decision.endMs === "number"
+            && Number.isFinite(decision.startMs)
+            && Number.isFinite(decision.endMs)
+            && decision.startMs >= 0
+            && decision.endMs > decision.startMs;
+          if (hasWindow) {
+            lockedSourceCuts.push({
+              shotIndex: null,
+              sourceStartMs: decision.startMs!,
+              sourceEndMs: decision.endMs!,
+              ...(canonicalDigest ? { sourceBlobDigest: canonicalDigest } : {}),
+              reason,
+            });
+          } else if (canonicalDigest) {
+            lockedSourceDigests.push({
+              digest: canonicalDigest,
+              shotLabel: label,
+              reason,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 继承同作品最近 edit_jobs / edit_decisions 中的工作台手工锁定段（locked / requiredRange）与 mustKeep 必留约束；
   // 仅在历史旧库尚未建表时跳过；表存在而存储 JSON 损坏时严格 fail-closed 抛错，绝不吞错放宽锁点保护。
-  const lockedSegmentIds: string[] = [];
   const hasEditJobsTable = Boolean(
     db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edit_jobs'").get(),
   );
   if (hasEditJobsTable) {
-    // 仅纳入仍有效/已完成的剪辑锁点记录；历史 failed/cancelled 失败记录不构成有效锁点。
     const jobRow = stmt(db, `
       SELECT id, job_json, constraints_json FROM edit_jobs
       WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
@@ -442,7 +580,7 @@ export function resolveDeliveryQcConstraints(
           if (!item) continue;
           const dur = Math.max(0, item.endMs - item.startMs);
           if (item.locked || item.requiredRange) {
-            lockedSegmentIds.push(item.id);
+            lockedSegmentIdSet.add(item.id);
             lockedRangesMs.push({
               startMs: cursorMs,
               endMs: cursorMs + dur,
@@ -452,8 +590,11 @@ export function resolveDeliveryQcConstraints(
           cursorMs += dur;
         }
       }
-      // 同步纳入 edit_jobs.constraints_json（mustKeep 区间）
-      for (const rawRange of parsedConstraints as Array<{ startMs?: unknown; endMs?: unknown }>) {
+      // 同步纳入 edit_jobs.constraints_json（mustKeep 区间：同时绑定时间轴区间与具名 slot 对应源片区间）
+      const jobSources = Array.isArray((parsedJob as { sources?: unknown }).sources)
+        ? ((parsedJob as { sources: Array<{ blobId?: unknown; digest?: unknown; ref?: { artifactId?: unknown; revisionId?: unknown } }> }).sources)
+        : [];
+      for (const rawRange of parsedConstraints as Array<{ slot?: unknown; startMs?: unknown; endMs?: unknown }>) {
         if (
           rawRange
           && typeof rawRange === "object"
@@ -466,18 +607,158 @@ export function resolveDeliveryQcConstraints(
             endMs: rawRange.endMs,
             reason: "工作台必留区间约束",
           });
+          if (typeof rawRange.slot === "number" && Number.isInteger(rawRange.slot) && rawRange.slot >= 0) {
+            const src = jobSources[rawRange.slot];
+            let sourceDigest = typeof src?.digest === "string" && src.digest.trim() ? src.digest.trim() : undefined;
+            if (!sourceDigest && typeof src?.blobId === "string" && src.blobId.trim()) {
+              const bRow = stmt(db, "SELECT digest FROM production_blobs WHERE id = ?").get(src.blobId.trim()) as { digest: string } | undefined;
+              sourceDigest = bRow?.digest;
+            }
+            if (sourceDigest) {
+              lockedSourceCuts.push({
+                shotIndex: null,
+                sourceStartMs: rawRange.startMs,
+                sourceEndMs: rawRange.endMs,
+                sourceBlobDigest: sourceDigest,
+                reason: "工作台必留源区间约束",
+              });
+            }
+          }
         }
       }
     }
   }
 
+  return {
+    ...(lockAllSegments ? { lockAllSegments: true } : {}),
+    lockedShotIndices: [...lockedShotSet].sort((a, b) => a - b),
+    lockedRangesMs,
+    ...(lockedSourceCuts.length > 0 ? { lockedSourceCuts } : {}),
+    ...(lockedSourceDigests.length > 0 ? { lockedSourceDigests } : {}),
+    lockedSegmentIds: [...lockedSegmentIdSet],
+  };
+}
+
+/** 从统一冻结指令事实、源用户动态权限与同作品结构化锁源（显式锁点 + director_work_memory + edit_jobs）提取交付前 QC 权限、原声保护与物理锁点。 */
+export function resolveDeliveryQcConstraints(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string; workId: string },
+  sourceMessageText: string,
+  options?: {
+    cutConstraintTexts?: readonly string[];
+    effectiveFacts?: EffectiveInstructionFacts;
+    activeContinuation?: ResolveTurnEffectiveInstructionFactsOptions["activeContinuation"];
+    requestId?: string;
+    actionSourceMessageId?: string;
+    targetScope?: InstructionFactScopeTarget;
+    explicitLocks?: StructuredDeliveryQcLockInput;
+    forbidsLocalCheck?: boolean;
+    explicitVisualReviewRequested?: boolean;
+  },
+): DeliveryQcConstraints {
+  let effectiveFacts = options?.effectiveFacts;
+  let usedTurnFactsCutConstraints = Boolean(options?.effectiveFacts);
+  if (!effectiveFacts && (options?.activeContinuation || options?.requestId)) {
+    const turnRes = resolveTurnEffectiveInstructionFacts(
+      db,
+      { ownerId: scope.ownerId, conversationId: scope.conversationId },
+      {
+        ...(options.activeContinuation !== undefined ? { activeContinuation: options.activeContinuation } : {}),
+        ...(options.requestId !== undefined ? { requestId: options.requestId } : {}),
+        ...(options.actionSourceMessageId !== undefined ? { actionSourceMessageId: options.actionSourceMessageId } : {}),
+        targetScope: options.targetScope ?? { workId: scope.workId },
+      },
+    );
+    if (turnRes.scopeCorrupt) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "同轮源请求或作品归属记录冲突或损坏，无法核实交付质检切点边界。");
+    }
+    effectiveFacts = turnRes.facts;
+    usedTurnFactsCutConstraints = true;
+  }
+  if (!effectiveFacts) {
+    // 无 DB 冻结上下文（纯文本调用）时仍走同一套 instruction-facts 解析口径，彻底消除下游平行正则。
+    const built = buildInstructionFacts(sourceMessageText);
+    effectiveFacts = resolveEffectiveInstructionFacts([
+      { text: sourceMessageText, instruction_facts_json: JSON.stringify(built), workId: scope.workId },
+    ]);
+  }
+
+  const convRow = stmt(db, "SELECT 1 FROM conversations WHERE id = ? AND owner_id = ?")
+    .get(scope.conversationId, scope.ownerId);
+  const convPolicy = convRow
+    ? resolveRequestMediaOutboundPolicy(db, {
+        ownerId: scope.ownerId,
+        conversationId: scope.conversationId,
+      })
+    : "allow_bound_model";
+  const reqPolicy = convRow && options?.requestId
+    ? (() => {
+        const reqRow = stmt(db, "SELECT 1 FROM requests WHERE id = ? AND owner_id = ? AND conversation_id = ?")
+          .get(options.requestId, scope.ownerId, scope.conversationId);
+        return reqRow
+          ? resolveRequestMediaOutboundPolicy(db, {
+              ownerId: scope.ownerId,
+              conversationId: scope.conversationId,
+              requestId: options.requestId,
+            })
+          : "allow_bound_model";
+      })()
+    : "allow_bound_model";
+  const policyLocalOnly = convPolicy === "local_only" || reqPolicy === "local_only";
+  const factsCorrupt = effectiveFacts.factsCorrupt;
+  const factsOutboundRestricted = effectiveFacts.outboundRestricted;
+  const factsTranscriptOutboundRestricted = effectiveFacts.transcriptOutboundRestricted;
+  const outboundRestricted = policyLocalOnly || factsCorrupt || factsOutboundRestricted;
+  // 彻底移除旧聊天文本词表耦合：直接消费结构化媒体出站策略与统一有效事实。
+  const forbidsLocalCheck = factsCorrupt || Boolean(options?.forbidsLocalCheck);
+  const ambiguousVisualTime = false;
+  const allowedFrameTimesMs: number[] = [];
+  const allowedFrameRangesMs: TimeRangeMs[] = [];
+  const visualFramesAllowed = !outboundRestricted && !forbidsLocalCheck;
+  const explicitVisualReviewRequested = visualFramesAllowed && Boolean(options?.explicitVisualReviewRequested);
+  const transcriptAllowed = !policyLocalOnly
+    && !factsCorrupt
+    && !factsTranscriptOutboundRestricted
+    && !forbidsLocalCheck;
+  const preserveOriginalAudio = effectiveFacts.preserveOriginalAudio;
+  const forbidsSubtitles = effectiveFacts.subtitleDecision.forbidsSubtitles;
+  const watchOnly = effectiveFacts.watchOnly;
+  const confirmFirst = factsCorrupt
+    || effectiveFacts.renderWaitKind !== "none"
+    || effectiveFacts.explicitStopOrCancel
+    || effectiveFacts.rawClipsOnly;
+  // 直接复用 lip-contract.evaluateLipSyncUserTexts 作为唯一口型授权口径，严禁复制词表或另造判定。
+  const lipDecision = evaluateLipSyncUserTexts([sourceMessageText]);
+  const explicitLipSyncRequested = !factsCorrupt && !forbidsLocalCheck && lipDecision.authorized;
+  const lipSyncBlockedReason = lipDecision.blockedReason;
+
+  // 合并统一事实切点约束与结构化持久锁源（显式锁点 + director_work_memory[lockCut=true] + edit_jobs）。
+  const cutConstraints = usedTurnFactsCutConstraints
+    ? effectiveFacts.cutConstraints
+    : options?.cutConstraintTexts?.length
+      ? aggregateExplicitCutConstraints(options.cutConstraintTexts)
+      : effectiveFacts.cutConstraints;
+  const baseLocks = explicitCutConstraintsToLockConstraints(cutConstraints);
+  const structuredLocks = buildStructuredDeliveryQcLockConstraints(db, scope, options?.explicitLocks);
+  const lockAllSegments = Boolean(baseLocks.lockAllSegments || structuredLocks.lockAllSegments);
+  const lockedShotSet = new Set<number>([...baseLocks.lockedShotIndices, ...structuredLocks.lockedShotIndices]);
+  const lockedRangesMs: DeliveryQcLockedRange[] = [...baseLocks.lockedRangesMs, ...structuredLocks.lockedRangesMs];
+  const lockedSourceCuts: DeliveryQcLockedSourceCut[] = [
+    ...(baseLocks.lockedSourceCuts ?? []),
+    ...(structuredLocks.lockedSourceCuts ?? []),
+  ];
+  const lockedSourceDigests: DeliveryQcLockedSourceDigest[] = [...(structuredLocks.lockedSourceDigests ?? [])];
+  const lockedSegmentIds = [...new Set([...baseLocks.lockedSegmentIds, ...structuredLocks.lockedSegmentIds])];
+
   const reason = outboundRestricted
     ? "用户已限制仅本地处理或禁止外发画面，交付前仅执行本机解码核验。"
-    : ambiguousVisualTime
-      ? "原委托中的画面查看时间表述模糊，按安全策略禁止自动外发视频帧，仅执行本机解码核验。"
-      : visualFramesAllowed
-        ? "原委托已明确允许查看/核查画面，交付前可在允许清单与允许时码范围内抽取疑点帧供模型复核。"
-        : "原委托未显式授权向模型外发画面帧，交付前仅执行本机解码核验，并如实披露未核视觉项。";
+    : forbidsLocalCheck
+      ? "用户已明确禁止检查该视频，交付前不执行本地自动检查，也不外发任何画面或转写。"
+      : ambiguousVisualTime
+        ? "原委托中的画面查看时间表述模糊，按安全策略禁止自动外发视频帧，仅执行本机解码核验。"
+        : visualFramesAllowed
+          ? "原委托已明确允许查看/核查画面，交付前可在允许清单与允许时码范围内抽取疑点帧供模型复核。"
+          : "原委托未显式授权向模型外发画面帧，交付前仅执行本机解码核验，并如实披露未核视觉项。";
 
   return {
     visualFramesAllowed,
@@ -493,10 +774,13 @@ export function resolveDeliveryQcConstraints(
     watchOnly,
     confirmFirst,
     preserveOriginalAudio,
-    ...(baseLocks.lockAllSegments ? { lockAllSegments: true } : {}),
+    forbidsSubtitles,
+    factsCorrupt,
+    ...(lockAllSegments ? { lockAllSegments: true } : {}),
     lockedShotIndices: [...lockedShotSet].sort((a, b) => a - b),
     lockedRangesMs,
     ...(lockedSourceCuts.length > 0 ? { lockedSourceCuts } : {}),
+    ...(lockedSourceDigests.length > 0 ? { lockedSourceDigests } : {}),
     lockedSegmentIds,
     reason,
   };
@@ -1119,6 +1403,10 @@ function locateSegment(
     ?? segments.find(seg => overlaps(seg.timelineStartMs, seg.timelineEndMs, startMs, endMs));
 }
 
+function segmentMatchesId(segment: DeliveryQcTimelineSegment, id: string): boolean {
+  return segment.segmentId === id || Boolean(segment.legacySegmentIds?.includes(id));
+}
+
 function isLockedByUserConstraint(
   constraints: DeliveryQcLockConstraints,
   startMs: number,
@@ -1131,18 +1419,27 @@ function isLockedByUserConstraint(
   if (segment && constraints.lockedShotIndices.includes(segment.shotIndex)) {
     return `第 ${segment.shotIndex} 镜已被用户锁定，不得自动改动。`;
   }
-  if (segment && constraints.lockedSegmentIds.includes(segment.segmentId)) {
+  if (segment && constraints.lockedSegmentIds.some(id => segmentMatchesId(segment, id))) {
     return `片段 ${segment.segmentId} 为用户手工锁定片段，不得自动改动。`;
+  }
+  if (segment && segment.sourceBlobDigest && constraints.lockedSourceDigests?.length) {
+    const hitDigest = constraints.lockedSourceDigests.find(item => item.digest === segment.sourceBlobDigest);
+    if (hitDigest) {
+      return `第 ${segment.shotIndex} 镜（${hitDigest.shotLabel ?? segment.segmentId}）命中${hitDigest.reason}，不得自动改动。`;
+    }
   }
   if (segment && segment.kind === "video" && constraints.lockedSourceCuts?.length) {
     const segSourceEnd = segment.sourceEndMs ?? (segment.sourceStartMs + segment.durationMs);
-    const hitSource = constraints.lockedSourceCuts.find(cut =>
-      (cut.shotIndex === null || cut.shotIndex === segment.shotIndex)
-      && segment.sourceStartMs === cut.sourceStartMs
-      && segSourceEnd === cut.sourceEndMs,
-    );
+    const hitSource = constraints.lockedSourceCuts.find(cut => {
+      if (cut.shotIndex !== null && cut.shotIndex !== segment.shotIndex) return false;
+      if (cut.sourceBlobDigest) {
+        if (segment.sourceBlobDigest && segment.sourceBlobDigest !== cut.sourceBlobDigest) return false;
+        return overlaps(segment.sourceStartMs, segSourceEnd, cut.sourceStartMs, cut.sourceEndMs);
+      }
+      return segment.sourceStartMs === cut.sourceStartMs && segSourceEnd === cut.sourceEndMs;
+    });
     if (hitSource) {
-      return `第 ${segment.shotIndex} 镜源入出点（${(hitSource.sourceStartMs / 1000).toFixed(2)}–${(hitSource.sourceEndMs / 1000).toFixed(2)}s）已被用户锁定，不得自动改动。`;
+      return `第 ${segment.shotIndex} 镜源入出点（${(hitSource.sourceStartMs / 1000).toFixed(2)}–${(hitSource.sourceEndMs / 1000).toFixed(2)}s）已被用户锁定（${hitSource.reason}），不得自动改动。`;
     }
   }
   const hitRange = constraints.lockedRangesMs.find(r => overlaps(r.startMs, r.endMs, startMs, endMs));
@@ -2592,10 +2889,14 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
   };
 }
 
-/** 从 render OperationSpec（mixed_concat / timed_narrated_concat 等）提取结构化镜头时间线供解码 QC 定位段号与锁点。 */
+/** 从 render OperationSpec / LocalRenderOperation（mixed_concat / timed_narrated_concat 等）提取结构化镜头时间线供解码 QC 定位段号与锁点。 */
 export function extractTimelineSegmentsFromRenderOp(
   db: AgentDatabase,
-  op: OperationSpec,
+  op: SnapshotOperation,
+  options?: {
+    allOperations?: readonly SnapshotOperation[];
+    operationRows?: readonly OperationRow[];
+  },
 ): {
   segments: DeliveryQcTimelineSegment[];
   subtitles?: {
@@ -2617,63 +2918,102 @@ export function extractTimelineSegmentsFromRenderOp(
   };
   speechWords?: DeliveryQcSpeechWord[];
   expectedTexts: DeliveryQcExpectedTextSource[];
+  ambiguityReason?: string;
 } {
   if (op.kind !== "render") return { segments: [], expectedTexts: [] };
 
+  const operationStatesById = options?.operationRows
+    ? new Map(options.operationRows.map(r => [r.id, r.state] as const))
+    : undefined;
+  const operationRowsById = options?.operationRows
+    ? new Map(options.operationRows.map(r => [r.id, r] as const))
+    : undefined;
+
+  const canonical = resolveCanonicalRenderOperation({
+    targetOp: op,
+    ...(options?.allOperations ? { allOperations: options.allOperations } : {}),
+    ...(operationStatesById ? { operationStatesById } : {}),
+    mode: "trace_source",
+  });
+  if (canonical.kind === "ambiguous" || canonical.kind === "not_flattenable") {
+    return { segments: [], expectedTexts: [], ambiguityReason: canonical.reason };
+  }
+
+  const effectiveInputs = canonical.kind === "resolved" ? canonical.inputs : op.inputs;
   const slotDigest = new Map<number, string>();
   const slotHasAudio = new Map<number, boolean>();
   const slotDurationMs = new Map<number, number>();
   const slotDubBoundaries = new Map<number, Array<{ text?: string; offsetMs: number; durationMs: number }>>();
   const expectedTexts: DeliveryQcExpectedTextSource[] = [];
 
-  for (const [slot, inp] of op.inputs.entries()) {
+  const readMediaRevisionSlot = (slot: number, artifactId: string, revisionId: string) => {
+    const row = stmt(db, "SELECT content_json FROM artifact_revisions WHERE artifact_id = ? AND id = ?")
+      .get(artifactId, revisionId) as { content_json: string } | undefined;
+    if (!row) return;
+    const content = JSON.parse(row.content_json) as {
+      format?: string;
+      blobId?: string;
+      hasAudio?: boolean;
+      durationMs?: number | null;
+      dub?: {
+        text?: string;
+        boundaries?: Array<{ text?: string; offsetMs?: number; durationMs?: number }>;
+      };
+    };
+    if (content.format === "media" && content.blobId) {
+      const blob = stmt(db, "SELECT digest FROM production_blobs WHERE id = ?").get(content.blobId) as { digest: string } | undefined;
+      if (blob) slotDigest.set(slot, blob.digest);
+      if (typeof content.hasAudio === "boolean") slotHasAudio.set(slot, content.hasAudio);
+      if (typeof content.durationMs === "number" && Number.isFinite(content.durationMs) && content.durationMs > 0) {
+        slotDurationMs.set(slot, content.durationMs);
+      }
+      if (content.dub?.text && content.dub.text.trim()) {
+        expectedTexts.push({ kind: "dub_text", text: content.dub.text });
+      }
+      if (Array.isArray(content.dub?.boundaries)) {
+        const validBoundaries = content.dub.boundaries
+          .filter(b =>
+            b
+            && typeof b.offsetMs === "number"
+            && Number.isFinite(b.offsetMs)
+            && typeof b.durationMs === "number"
+            && Number.isFinite(b.durationMs)
+            && b.durationMs > 0,
+          )
+          .map(b => ({
+            offsetMs: b.offsetMs!,
+            durationMs: b.durationMs!,
+            ...(typeof b.text === "string" ? { text: b.text } : {}),
+          }));
+        if (validBoundaries.length > 0) slotDubBoundaries.set(slot, validBoundaries);
+      }
+    }
+  };
+
+  for (const [slot, inp] of effectiveInputs.entries()) {
     if (inp.kind === "blob") {
-      const row = stmt(db, "SELECT digest, mime_type FROM production_blobs WHERE id = ?").get(inp.blobId) as {
+      const row = stmt(db, "SELECT digest, duration_ms FROM production_blobs WHERE id = ?").get(inp.blobId) as {
         digest: string;
-        mime_type: string;
+        duration_ms: number | null;
       } | undefined;
-      if (row) slotDigest.set(slot, row.digest);
-    } else if (inp.kind === "artifact_revision") {
-      const row = stmt(db, "SELECT content_json FROM artifact_revisions WHERE artifact_id = ? AND id = ?")
-        .get(inp.artifactId, inp.revisionId) as { content_json: string } | undefined;
       if (row) {
-        const content = JSON.parse(row.content_json) as {
-          format?: string;
-          blobId?: string;
-          hasAudio?: boolean;
-          durationMs?: number | null;
-          dub?: {
-            text?: string;
-            boundaries?: Array<{ text?: string; offsetMs?: number; durationMs?: number }>;
-          };
-        };
-        if (content.format === "media" && content.blobId) {
-          const blob = stmt(db, "SELECT digest FROM production_blobs WHERE id = ?").get(content.blobId) as { digest: string } | undefined;
-          if (blob) slotDigest.set(slot, blob.digest);
-          if (typeof content.hasAudio === "boolean") slotHasAudio.set(slot, content.hasAudio);
-          if (typeof content.durationMs === "number" && Number.isFinite(content.durationMs) && content.durationMs > 0) {
-            slotDurationMs.set(slot, content.durationMs);
-          }
-          if (content.dub?.text && content.dub.text.trim()) {
-            expectedTexts.push({ kind: "dub_text", text: content.dub.text });
-          }
-          if (Array.isArray(content.dub?.boundaries)) {
-            const validBoundaries = content.dub.boundaries
-              .filter(b =>
-                b
-                && typeof b.offsetMs === "number"
-                && Number.isFinite(b.offsetMs)
-                && typeof b.durationMs === "number"
-                && Number.isFinite(b.durationMs)
-                && b.durationMs > 0,
-              )
-              .map(b => ({
-                offsetMs: b.offsetMs!,
-                durationMs: b.durationMs!,
-                ...(typeof b.text === "string" ? { text: b.text } : {}),
-              }));
-            if (validBoundaries.length > 0) slotDubBoundaries.set(slot, validBoundaries);
-          }
+        slotDigest.set(slot, row.digest);
+        if (typeof row.duration_ms === "number" && row.duration_ms > 0) slotDurationMs.set(slot, row.duration_ms);
+      }
+    } else if (inp.kind === "artifact_revision") {
+      readMediaRevisionSlot(slot, inp.artifactId, inp.revisionId);
+    } else if (inp.kind === "operation_output" && operationRowsById) {
+      const prodRow = operationRowsById.get(inp.producerOperationId);
+      if (prodRow?.output_revision_id) {
+        const revMeta = stmt(db, "SELECT artifact_id, id FROM artifact_revisions WHERE id = ?")
+          .get(prodRow.output_revision_id) as { artifact_id: string; id: string } | undefined;
+        if (revMeta) readMediaRevisionSlot(slot, revMeta.artifact_id, revMeta.id);
+      } else if (prodRow?.output_blob_id) {
+        const blob = stmt(db, "SELECT digest, duration_ms FROM production_blobs WHERE id = ?")
+          .get(prodRow.output_blob_id) as { digest: string; duration_ms: number | null } | undefined;
+        if (blob) {
+          slotDigest.set(slot, blob.digest);
+          if (typeof blob.duration_ms === "number" && blob.duration_ms > 0) slotDurationMs.set(slot, blob.duration_ms);
         }
       }
     }
@@ -2739,8 +3079,8 @@ export function extractTimelineSegmentsFromRenderOp(
     }));
   };
 
-  if (op.parameters.assembly === "mixed_concat") {
-    const params = op.parameters;
+  if (canonical.kind === "resolved") {
+    const params = canonical.parameters;
     const segments: DeliveryQcTimelineSegment[] = [];
     let cursorMs = 0;
     for (let i = 0; i < params.segments.length; i++) {
@@ -2751,9 +3091,11 @@ export function extractTimelineSegmentsFromRenderOp(
       const effectiveSourceSpanMs = seg.kind === "video" && seg.timeAnchors?.length
         ? timeAnchorsSourceSpanMs(seg.timeAnchors, seg.durationMs)
         : seg.durationMs;
+      const legacyIds = canonical.legacySegmentIdsByIndex[i];
       segments.push({
         shotIndex: segments.length + 1,
-        segmentId: params.segmentIds?.[i] ?? `seg-${i + 1}`,
+        segmentId: params.segmentIds[i]!,
+        ...(legacyIds && legacyIds.length > 0 ? { legacySegmentIds: legacyIds } : {}),
         kind: seg.kind,
         timelineStartMs: cursorMs,
         timelineEndMs: cursorMs + seg.durationMs,
@@ -2797,44 +3139,6 @@ export function extractTimelineSegmentsFromRenderOp(
     };
   }
 
-  if (op.parameters.assembly === "timed_narrated_concat") {
-    const params = op.parameters;
-    const segments: DeliveryQcTimelineSegment[] = [];
-    let cursorMs = 0;
-    for (let i = 0; i < params.segments.length; i++) {
-      const seg = params.segments[i]!;
-      if (seg.durationMs <= 0) continue;
-      segments.push({
-        shotIndex: segments.length + 1,
-        segmentId: `seg-${i + 1}`,
-        kind: seg.kind,
-        timelineStartMs: cursorMs,
-        timelineEndMs: cursorMs + seg.durationMs,
-        durationMs: seg.durationMs,
-        inputSlot: seg.inputSlot,
-        sourceStartMs: seg.kind === "video" ? seg.startMs : 0,
-        ...(slotDigest.get(seg.inputSlot) ? { sourceBlobDigest: slotDigest.get(seg.inputSlot)! } : {}),
-        originalGain: 0,
-      });
-      cursorMs += seg.durationMs;
-    }
-    const subtitles = readSubtitles(params.subtitles);
-    const narrationDur = slotDurationMs.get(params.narrationInputSlot);
-    const dubWords = toShiftedWords(params.narrationInputSlot, 0);
-    const speechWords = dubWords.length > 0 ? dubWords : (subtitles?.words ?? []);
-    return {
-      segments,
-      ...(subtitles ? { subtitles } : {}),
-      narration: {
-        timelineStartMs: 0,
-        gain: 1,
-        ...(narrationDur !== undefined ? { durationMs: narrationDur } : {}),
-      },
-      ...(speechWords.length > 0 ? { speechWords } : {}),
-      expectedTexts,
-    };
-  }
-
   const firstDubSlot = [...slotDubBoundaries.keys()][0];
   const fallbackWords = firstDubSlot !== undefined ? toShiftedWords(firstDubSlot, 0) : [];
   return {
@@ -2844,20 +3148,21 @@ export function extractTimelineSegmentsFromRenderOp(
   };
 }
 
-/** 按精确 (runId, revisionId) 提取基版渲染操作的真实时间轴；复用 operationsFor，不吞坏 JSON，也不在多 render 缺版本时猜测基版。 */
+/** 按精确 (runId, revisionId) 或冻结 finalOutput 提取基版渲染操作的真实时间轴；复用 operationsFor 与包装源镜追溯，不吞坏 JSON、不猜测多 render 基版。 */
 export function extractTimelineForRunRevision(
   db: AgentDatabase,
   runId: string,
   revisionId?: string | null,
   scope?: { ownerId: string; conversationId: string },
 ): ReturnType<typeof extractTimelineSegmentsFromRenderOp> {
+  const run = stmt(db, "SELECT * FROM production_runs WHERE id = ?").get(runId) as RunRow | undefined;
   if (scope) {
-    const owned = stmt(db, "SELECT 1 FROM production_runs WHERE id = ? AND owner_id = ? AND conversation_id = ?")
-      .get(runId, scope.ownerId, scope.conversationId);
-    if (!owned) return { segments: [], expectedTexts: [] };
+    if (!run || run.owner_id !== scope.ownerId || run.conversation_id !== scope.conversationId) {
+      return { segments: [], expectedTexts: [] };
+    }
   }
   const ops = operationsFor(db, runId);
-  const parseOpSpec = (raw: string): OperationSpec => {
+  const parseOpSpec = (raw: string): SnapshotOperation => {
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -2867,23 +3172,40 @@ export function extractTimelineForRunRevision(
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new AgentToolError("TARGET_SCOPE_MISMATCH", "运行操作快照（production_operations.spec_json）格式无效，无法核实基版时间轴边界，已拒绝放宽锁定保护。");
     }
-    return parsed as OperationSpec;
+    return parsed as SnapshotOperation;
   };
+
+  const parsedOps = ops.map(op => ({ row: op, spec: parseOpSpec(op.spec_json) }));
+  const allOperations = parsedOps.map(item => item.spec);
+
   if (revisionId) {
-    const matched = ops.find(o => o.output_revision_id === revisionId);
-    if (!matched) return { segments: [], expectedTexts: [] };
-    const spec = parseOpSpec(matched.spec_json);
-    if (spec.kind !== "render") return { segments: [], expectedTexts: [] };
-    return extractTimelineSegmentsFromRenderOp(db, spec);
+    const matched = parsedOps.filter(item => item.row.output_revision_id === revisionId);
+    if (matched.length !== 1) return { segments: [], expectedTexts: [] };
+    const target = matched[0]!;
+    if (target.row.state !== "succeeded" || target.spec.kind !== "render") {
+      return { segments: [], expectedTexts: [] };
+    }
+    return extractTimelineSegmentsFromRenderOp(db, target.spec, { allOperations, operationRows: ops });
   }
-  const renderSpecs: OperationSpec[] = [];
-  for (const op of ops) {
-    const spec = parseOpSpec(op.spec_json);
-    if (spec.kind === "render") renderSpecs.push(spec);
+
+  // 缺 revisionId 时，优先按冻结 snapshot.finalOutput 精准定位唯一成功 render 操作；
+  // 仅当旧单无 snapshot 行且全 run 仅有唯一 render 时兼容，绝不对多 render 猜测基版。
+  if (run) {
+    const hasSnapshot = stmt(db, "SELECT 1 FROM production_snapshots WHERE id = ?").get(run.snapshot_id);
+    if (hasSnapshot) {
+      const snap = snapshotFor(db, run);
+      const finalSpec = findFinalOutputOperationSpec(snap.spec);
+      if (!finalSpec || finalSpec.kind !== "render") return { segments: [], expectedTexts: [] };
+      const matched = parsedOps.filter(item => item.row.id === finalSpec.operationId);
+      if (matched.length !== 1 || matched[0]!.row.state !== "succeeded") {
+        return { segments: [], expectedTexts: [] };
+      }
+      return extractTimelineSegmentsFromRenderOp(db, matched[0]!.spec, { allOperations, operationRows: ops });
+    }
   }
-  // 缺 revisionId 时仅对唯一无歧义 render 旧单放行；多 render 时拒绝猜测基版。
-  if (renderSpecs.length !== 1) return { segments: [], expectedTexts: [] };
-  return extractTimelineSegmentsFromRenderOp(db, renderSpecs[0]!);
+  const renderOps = parsedOps.filter(item => item.spec.kind === "render");
+  if (renderOps.length !== 1) return { segments: [], expectedTexts: [] };
+  return extractTimelineSegmentsFromRenderOp(db, renderOps[0]!.spec, { allOperations, operationRows: ops });
 }
 
 export interface ValidateEditMutationLocksParams {
@@ -2922,7 +3244,8 @@ export function validateEditMutationLocks(params: ValidateEditMutationLocksParam
     Boolean(constraints.lockAllSegments)
     || constraints.lockedShotIndices.length > 0
     || constraints.lockedSegmentIds.length > 0
-    || (constraints.lockedSourceCuts?.length ?? 0) > 0;
+    || (constraints.lockedSourceCuts?.length ?? 0) > 0
+    || (constraints.lockedSourceDigests?.length ?? 0) > 0;
   const hasRangeLevelLock = constraints.lockedRangesMs.length > 0;
   if (!hasSegmentLevelLock && !hasRangeLevelLock) {
     return { ok: true };
@@ -3014,7 +3337,7 @@ export function validateEditMutationLocks(params: ValidateEditMutationLocksParam
       if (timelineSegments.length === 0 || hasInvalidTimeline || missingLockedShot) {
         return `当前时间轴缺失或不完整，无法核实片段「${segId}」是否命中用户锁点，已拒绝改动。`;
       }
-      const matched = timelineSegments.filter(s => s.segmentId === segId);
+      const matched = timelineSegments.filter(s => segmentMatchesId(s, segId));
       if (matched.length !== 1) {
         return `当前时间轴无法唯一确定片段「${segId}」位置，无法核实是否命中用户锁点，已拒绝改动。`;
       }
@@ -3239,6 +3562,9 @@ export function validateQcPatchRequest(params: {
   subtitlesApprovedOrManual?: boolean;
 }): { ok: true; patchFingerprint: string } | { ok: false; code: "AUTHORIZATION_REQUIRED" | "TARGET_SCOPE_MISMATCH" | "INVALID_INPUT"; message: string } {
   const { patchInput, currentRunId, currentRevisionId, constraints, timelineSegments, attemptedPatchFingerprints } = params;
+  if (constraints.factsCorrupt) {
+    return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "指令事实或约束记录校验失败，交付前 QC 禁止自动执行局部修改。" };
+  }
   if (constraints.watchOnly || constraints.confirmFirst) {
     return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "用户要求只看/先确认方案，交付前 QC 禁止自动执行局部修改。" };
   }
@@ -3283,12 +3609,25 @@ export function validateQcPatchRequest(params: {
     }
   }
 
+  // 禁字幕保护：用户明确要求不要字幕（含同轮前序收紧）时，交付前 QC 局改禁止新增或绑回字幕轨。
+  if (constraints.forbidsSubtitles && patchInput.subtitles !== undefined && patchInput.subtitles !== null) {
+    return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "用户明确要求不要字幕，交付前 QC 局改禁止新增或绑定字幕轨。" };
+  }
+
   // 已认可/手改字幕保护
   if (params.subtitlesApprovedOrManual && patchInput.subtitles !== undefined) {
     return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "当前字幕轨已经用户认可或手改，交付前 QC 禁止自动覆盖字幕配置。" };
   }
 
   // 手工锁点校验：复用统一目标校验，覆盖 shotIndex / segmentId / startMs+endMs / 跨段 / restoreRunId 与缺失时间轴 fail-closed。
+  if (typeof patchInput.originalGain === "number" && patchInput.originalGain <= 0) {
+    const lockedAudioSeg = timelineSegments.find(seg =>
+      Boolean(isLockedByUserConstraint(constraints, seg.timelineStartMs, seg.timelineEndMs, seg)),
+    );
+    if (lockedAudioSeg) {
+      return { ok: false, code: "AUTHORIZATION_REQUIRED", message: "交付前 QC 局改将全局原声增益设为 0 会静音已锁定片段原声，已拦截。" };
+    }
+  }
   const lockVerdict = validateEditMutationLocks({
     editInput: patchInput,
     action: "patch",
@@ -3797,7 +4136,8 @@ export function planDeliveryQcInspectTimes(params: {
 }): DeliveryQcInspectPlan {
   const { report, constraints, priorPatchedDefectRanges, alreadyInspectedTimesMs, maxFrames } = params;
   if (
-    constraints.outboundRestricted
+    constraints.factsCorrupt
+    || constraints.outboundRestricted
     || !constraints.visualFramesAllowed
     || constraints.ambiguousVisualTime
     || constraints.forbidsLocalCheck
@@ -3844,7 +4184,8 @@ export function evaluateDeliveryQcFrameVerification(params: {
     return { verified: false, reason: "missing_frame_receipt", detail: "当前修订版本缺少真实抽帧回执。" };
   }
   if (
-    constraints.outboundRestricted
+    constraints.factsCorrupt
+    || constraints.outboundRestricted
     || !constraints.visualFramesAllowed
     || constraints.ambiguousVisualTime
     || constraints.forbidsLocalCheck

@@ -1,32 +1,23 @@
 import { stmt, type AgentDatabase } from "./db.js";
-import { getMessageRow, type MessageRow, type RequestRow } from "./conversation-store.js";
-import { getArtifactRow, projectProposal, productionAudioFacts, type AudioInputs, type ProposalRow } from "./artifact-store.js";
+import type { RequestRow } from "./conversation-store.js";
+import { projectProposal, productionAudioFacts, type AudioInputs, type ProposalRow } from "./artifact-store.js";
 import { parseStoredQuery } from "./material-store.js";
-import type { MaterialBatchIndexItem, ProductionSpec, Target } from "../../shared/agent/generated/contracts.js";
+import type { MaterialBatchIndexItem, ProductionSpec } from "../../shared/agent/generated/contracts.js";
 
 import { contextIndexColumns, contextProductionIndex, type ContextIndexRow } from "./production-index.js";
 import { enabledStockServices } from "./stock-providers.js";
 import { readDirectorContextForTurn, type DirectorWorkView } from "./director/work-memory.js";
 import { batchReadProposalAutoEditDetails } from "./director/continuation.js";
-import {
-  isContinuationCancelOrDefer,
-  isExplicitStopOrCancel,
-  isRawClipsOnlyIntent,
-  MAX_SINGLE_RENDER_DURATION_SECONDS,
-} from "./director/delegation-intent.js";
-import { assessGenerationProhibitions, isWatchOnlyInstruction } from "./director/review-intent.js";
-import {
-  hasExtendedInstructionFacts,
-  readInstructionFacts,
-  type GenerationExclusionTrack,
-  type InstructionFactsV1Extended,
+import { MAX_SINGLE_RENDER_DURATION_SECONDS } from "./media-outbound-gateway.js";
+import { resolveTurnEffectiveInstructionFacts } from "./director/turn-work-scope.js";
+import type {
+  GenerationExclusionTrack,
+  InstructionFactScopeTarget,
+  NewerTightenReason,
+  TurnRenderWaitDecision,
 } from "./instruction-facts.js";
-import {
-  classifyRenderWaitIntent,
-  evaluateTurnRenderWait,
-  type TurnRenderWaitDecision,
-  type TurnWaitMessage,
-} from "./render-wait-intent.js";
+
+export type { NewerTightenReason };
 
 export const confirmationWorkQuery = `SELECT work_id FROM (
   SELECT work_id FROM work_review_confirmations WHERE subject_scope='work_item' AND source_kind='user_message' AND source_id=@sourceId
@@ -35,11 +26,6 @@ export const confirmationWorkQuery = `SELECT work_id FROM (
 
 type ContextMessage = { references_json: string; target_json: string | null; feedback_json: string | null;
   library_selections_json: string | null; review_context_json: string | null; review_confirmation_json: string | null };
-
-type TurnAuthMessageRow = Pick<
-  MessageRow,
-  "id" | "text" | "created_seq" | "instruction_facts_json" | "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json"
->;
 
 export type TurnStopPoint =
   | "none"
@@ -53,24 +39,6 @@ export type TurnStopPoint =
   | "speech_proposal_only"
   | "wait_subtitle_confirmation"
   | "wait_general_confirmation";
-
-export type NewerTightenReason =
-  | "corrupt_facts"
-  | "stop_or_cancel"
-  | "watch_only"
-  | "raw_clips_only"
-  | "wait_general"
-  | "wait_subtitle"
-  | null;
-
-const NEWER_TIGHTEN_PRIORITY: Record<Exclude<NewerTightenReason, null>, number> = {
-  wait_subtitle: 1,
-  wait_general: 2,
-  raw_clips_only: 3,
-  watch_only: 4,
-  stop_or_cancel: 5,
-  corrupt_facts: 6,
-};
 
 /** 写入 [frame-current-state].turnAuthorization 的简短可行动停点与边界摘要（严禁外泄原文、摘要或解析版本）。 */
 export interface TurnAuthorizationGuidance {
@@ -112,339 +80,54 @@ const TRACK_LABELS: Record<GenerationExclusionTrack, string> = {
   music: "配乐",
 };
 
-function parseStoredObjectSafe<T>(raw: string | null | undefined): T | null {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as T) : null;
-  } catch {
-    return null;
-  }
-}
-
-function explicitWorkIdOfTurnMessage(
-  db: AgentDatabase,
-  message: Pick<MessageRow, "target_json" | "feedback_json" | "review_context_json" | "review_confirmation_json"> | undefined,
-  fallbackTargetJson: string | null,
-  scope: { ownerId: string; conversationId: string },
-): string | null {
-  const target = parseStoredObjectSafe<Target>(message?.target_json) ?? parseStoredObjectSafe<Target>(fallbackTargetJson);
-  if (target?.workId) return target.workId;
-  if (target?.artifactId) {
-    const art = getArtifactRow(db, scope.ownerId, target.artifactId);
-    if (art && art.conversation_id === scope.conversationId && art.work_id) return art.work_id;
-  }
-  return parseStoredObjectSafe<{ workId?: string | null }>(message?.feedback_json)?.workId
-    ?? parseStoredObjectSafe<{ workId?: string | null }>(message?.review_context_json)?.workId
-    ?? parseStoredObjectSafe<{ workId?: string | null }>(message?.review_confirmation_json)?.workId
-    ?? null;
-}
-
-function reviewConfirmationActionOf(
-  reviewConfirmationJson: string | null | undefined,
-): "approve" | "approve_and_continue" | "finalize_video" | null {
-  const parsed = parseStoredObjectSafe<{ action?: unknown }>(reviewConfirmationJson);
-  if (parsed?.action === "approve" || parsed?.action === "approve_and_continue" || parsed?.action === "finalize_video") {
-    return parsed.action;
-  }
-  return null;
-}
-
-type EvaluatedMessageFacts =
-  | { kind: "extended"; facts: InstructionFactsV1Extended }
-  | { kind: "corrupt" }
-  | {
-      kind: "conservative_legacy";
-      delegated: boolean;
-      requiresSubtitles: boolean;
-      requestedDurationSeconds: number | null;
-      cancelOrDefer: boolean;
-      watchOnly: boolean;
-      renderWaitKind: "none" | "subtitle_only" | "general";
-      forbidPaid: boolean;
-      forbidNewGeneration: boolean;
-      excludedGenerationTracks: GenerationExclusionTrack[];
-      rawClipsOnly: boolean;
-      explicitStopOrCancel: boolean;
-    };
-
 /**
- * 读取单条消息授权事实：
- * - 有效 extVersion=1：直接返回已校验冻结结构，零回填；
- * - 非空但损坏/篡改/未知版本：返回 corrupt 保守拒绝；
- * - 合法旧 v1（无 extVersion）或 SQL NULL：照读旧 v1 既有字段并施加保护性限制，绝不重解历史原文放权。
- */
-function evaluateStoredMessageFacts(text: string, rawJson: string | null): EvaluatedMessageFacts {
-  const hasNonEmptyRaw = typeof rawJson === "string" && rawJson.trim().length > 0;
-  const parsed = readInstructionFacts({ text, instruction_facts_json: rawJson });
-  if (parsed && hasExtendedInstructionFacts(parsed)) {
-    return { kind: "extended", facts: parsed };
-  }
-  if (hasNonEmptyRaw && !parsed) {
-    return { kind: "corrupt" };
-  }
-  const prohibitions = assessGenerationProhibitions(text);
-  const wait = classifyRenderWaitIntent(text);
-  const rawOnly = isRawClipsOnlyIntent(text);
-  const stopOrCancel = isExplicitStopOrCancel(text);
-  return {
-    kind: "conservative_legacy",
-    delegated: parsed ? parsed.delegated : false,
-    requiresSubtitles: parsed ? parsed.requiresSubtitles : false,
-    requestedDurationSeconds: parsed ? parsed.targetDurationSeconds : null,
-    cancelOrDefer: parsed ? parsed.cancelOrDefer : isContinuationCancelOrDefer(text),
-    watchOnly: isWatchOnlyInstruction(text),
-    renderWaitKind: wait.kind,
-    forbidPaid: prohibitions.forbidPaid,
-    forbidNewGeneration: prohibitions.forbidNewGeneration,
-    excludedGenerationTracks: prohibitions.excludedTracks,
-    rawClipsOnly: parsed ? (!parsed.delegated && rawOnly) : rawOnly,
-    explicitStopOrCancel: parsed ? (parsed.cancelOrDefer && stopOrCancel) : stopOrCancel,
-  };
-}
-
-/**
- * 统一收集并按序聚合本回合已消费用户消息（初始消息 + 已消费 steer）与新到未消费消息（只可收紧），
- * 复用 evaluateTurnRenderWait，供工具门控与 Pi [frame-current-state] 共用唯一事实与停点。
+ * 直接消费 resolveTurnEffectiveInstructionFacts 的唯一 SQL 归集与有效指令事实，
+ * 仅做停点与指引投影，供工具门控与 Pi [frame-current-state] 共用零漂移边界。
  */
 export function collectTurnAuthorizationState(
   db: AgentDatabase,
   request: Pick<RequestRow, "id" | "owner_id" | "conversation_id" | "message_id" | "text" | "target_json" | "delivery_closed">,
   actionSourceMessageId: string | null | undefined,
-  options?: { includeNewerUnconsumed?: boolean },
+  options?: { includeNewerUnconsumed?: boolean; targetScope?: InstructionFactScopeTarget },
 ): TurnAuthorizationState {
-  const scope = { ownerId: request.owner_id, conversationId: request.conversation_id };
-  const initialRow = getMessageRow(db, request.owner_id, request.message_id);
-  const initialScoped = initialRow?.conversation_id === request.conversation_id ? initialRow : undefined;
+  const resolved = resolveTurnEffectiveInstructionFacts(
+    db,
+    { ownerId: request.owner_id, conversationId: request.conversation_id },
+    {
+      requestId: request.id,
+      ...(actionSourceMessageId ? { actionSourceMessageId } : {}),
+      ...(options?.targetScope ? { targetScope: options.targetScope } : {}),
+      ...(options?.includeNewerUnconsumed !== undefined ? { includeNewerUnconsumed: options.includeNewerUnconsumed } : {}),
+      allowMissingInitialRow: true,
+      requestFallback: request,
+    },
+  );
+  const f = resolved.facts;
+  const {
+    factsCorrupt,
+    explicitStopOrCancel,
+    rawClipsOnly,
+    watchOnly,
+    renderWaitDecision,
+    newerTightenReason,
+    forbidPaid,
+    forbidNewGeneration,
+    excludedGenerationTracks: excludedList,
+    explicitFlowEdit,
+    allowPureSpeechProposal,
+    delegatedFullFilm,
+    requiresSubtitles,
+    requestedDurationSeconds,
+    plainReviewApprovalPause: plainApprovePause,
+  } = f;
 
-  type CollectedItem = {
-    id: string;
-    text: string;
-    createdSeq: number;
-    rawFactsJson: string | null;
-    action: "approve" | "approve_and_continue" | "finalize_video" | null;
-    explicitWorkId: string | null;
-  };
-
-  const toItem = (row: TurnAuthMessageRow | undefined, fallback?: { id: string; text: string; targetJson: string | null }): CollectedItem => ({
-    id: row?.id ?? fallback!.id,
-    text: row?.text ?? fallback!.text,
-    createdSeq: row ? row.created_seq : Number.MAX_SAFE_INTEGER,
-    rawFactsJson: row ? row.instruction_facts_json : null,
-    action: reviewConfirmationActionOf(row?.review_confirmation_json),
-    explicitWorkId: explicitWorkIdOfTurnMessage(db, row, fallback?.targetJson ?? null, scope),
-  });
-
-  const consumed: CollectedItem[] = [
-    toItem(initialScoped, { id: request.message_id, text: request.text, targetJson: request.target_json }),
-  ];
-
-  if (actionSourceMessageId && actionSourceMessageId !== request.message_id) {
-    const source = getMessageRow(db, request.owner_id, actionSourceMessageId);
-    if (
-      source
-      && source.conversation_id === request.conversation_id
-      && source.request_id === request.id
-      && source.role === "user"
-    ) {
-      const priorSteers = stmt(db, `
-        SELECT id, text, created_seq, instruction_facts_json, target_json, feedback_json, review_context_json, review_confirmation_json
-        FROM messages
-        WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
-          AND id <> ? AND id <> ? AND created_seq <= ?
-        ORDER BY created_seq ASC, rowid ASC
-      `).all(
-        request.id,
-        request.owner_id,
-        request.conversation_id,
-        request.message_id,
-        source.id,
-        source.created_seq,
-      ) as TurnAuthMessageRow[];
-      for (const row of priorSteers) consumed.push(toItem(row));
-      consumed.push(toItem(source));
-    }
-  }
-
-  const newerUnconsumed: CollectedItem[] = [];
-  if (options?.includeNewerUnconsumed !== false) {
-    const lastConsumedSeq = consumed.reduce(
-      (max, item) => (item.createdSeq < Number.MAX_SAFE_INTEGER ? Math.max(max, item.createdSeq) : max),
-      0,
-    );
-    if (lastConsumedSeq > 0) {
-      const newerRows = stmt(db, `
-        SELECT id, text, created_seq, instruction_facts_json, target_json, feedback_json, review_context_json, review_confirmation_json
-        FROM messages
-        WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user' AND created_seq > ?
-        ORDER BY created_seq ASC, rowid ASC
-      `).all(request.id, request.owner_id, request.conversation_id, lastConsumedSeq) as TurnAuthMessageRow[];
-      for (const row of newerRows) newerUnconsumed.push(toItem(row));
-    }
-  }
-
-  let factsCorrupt = false;
-  let explicitStopOrCancel = false;
-  let delegatedFullFilm = false;
-  let requiresSubtitles = false;
-  let requestedDurationSeconds: number | null = null;
-  let watchOnly = false;
-  let forbidPaid = false;
-  let forbidNewGeneration = false;
-  const excludedTracks = new Set<GenerationExclusionTrack>();
-  let explicitFlowEdit = false;
-  let rawClipsOnly = false;
-  let speechBlocked = false;
-  let speechAllowed = false;
-
-  const waitInputs: TurnWaitMessage[] = [];
-  for (const item of consumed) {
-    const ev = evaluateStoredMessageFacts(item.text, item.rawFactsJson);
-    if (ev.kind === "corrupt") {
-      factsCorrupt = true;
-      // 损坏行绝不用于放权，但仍保守识别明确停手文本，确保同轮坏事实下真实停手仍必停。
-      if (isExplicitStopOrCancel(item.text)) {
-        explicitStopOrCancel = true;
-        delegatedFullFilm = false;
-        explicitFlowEdit = false;
-        speechBlocked = true;
-      }
-      continue;
-    }
-    const f = ev.kind === "extended" ? ev.facts : ev;
-    if (f.explicitStopOrCancel) {
-      explicitStopOrCancel = true;
-      delegatedFullFilm = false;
-      explicitFlowEdit = false;
-      speechBlocked = true;
-    }
-    if (f.delegated && !f.cancelOrDefer && !explicitStopOrCancel) delegatedFullFilm = true;
-    else if (f.cancelOrDefer || f.rawClipsOnly || f.watchOnly || f.explicitStopOrCancel) delegatedFullFilm = false;
-    if (f.requiresSubtitles) requiresSubtitles = true;
-    if (f.requestedDurationSeconds !== null) requestedDurationSeconds = f.requestedDurationSeconds;
-    if (f.watchOnly) watchOnly = true;
-    if (f.forbidPaid) forbidPaid = true;
-    if (f.forbidNewGeneration) forbidNewGeneration = true;
-    for (const t of f.excludedGenerationTracks) excludedTracks.add(t);
-    if (ev.kind === "extended" && ev.facts.explicitFlowEdit && !ev.facts.watchOnly && !explicitStopOrCancel) {
-      explicitFlowEdit = true;
-    }
-    if (f.cancelOrDefer || f.watchOnly || f.rawClipsOnly || f.explicitStopOrCancel) explicitFlowEdit = false;
-    if (f.rawClipsOnly) rawClipsOnly = true;
-    else if (!explicitStopOrCancel && (f.delegated || (ev.kind === "extended" && ev.facts.explicitFlowEdit))) {
-      rawClipsOnly = false;
-    }
-
-    if (ev.kind === "extended") {
-      if (ev.facts.speechDeferralProposal === "block") speechBlocked = true;
-      else if (ev.facts.speechDeferralProposal === "allow") speechAllowed = true;
-    } else {
-      speechBlocked = true;
-    }
-
-    waitInputs.push({
-      id: item.id,
-      text: item.text,
-      createdSeq: item.createdSeq,
-      plainReviewApprovalOnly: item.action === "approve",
-      renderWait: {
-        kind: f.renderWaitKind,
-        delegatesRenderAfterSubtitle: ev.kind === "extended" ? ev.facts.delegatesRenderAfterSubtitle : false,
-      },
-      explicitResumeRenderAfterSubtitle: ev.kind === "extended" ? ev.facts.explicitResumeRenderAfterSubtitle : false,
-    });
-  }
-
-  // 直接复用 evaluateTurnRenderWait 评估已消费消息等待状态，绝不伪造消息 ID 或序号。
-  const renderWaitDecision = evaluateTurnRenderWait(waitInputs);
-
-  // 新到未消费消息按时序复核，仅允许收紧、绝不解锁或放权；严格按收紧优先级升级，确保绝对停手/损坏始终胜出，
-  // 同时保留“仅要原片仍可准备原片提案”“仅缓渲染仍可单做配音提案”的授权差异。
-  let newerTightenReason: NewerTightenReason = null;
-  const escalateTighten = (candidate: Exclude<NewerTightenReason, null>) => {
-    if (newerTightenReason === null || NEWER_TIGHTEN_PRIORITY[candidate] > NEWER_TIGHTEN_PRIORITY[newerTightenReason]) {
-      newerTightenReason = candidate;
-    }
-  };
-
-  for (const item of newerUnconsumed) {
-    const ev = evaluateStoredMessageFacts(item.text, item.rawFactsJson);
-    if (ev.kind === "corrupt") {
-      factsCorrupt = true;
-      if (isExplicitStopOrCancel(item.text)) {
-        explicitStopOrCancel = true;
-        delegatedFullFilm = false;
-        explicitFlowEdit = false;
-        speechBlocked = true;
-      }
-      escalateTighten("corrupt_facts");
-      continue;
-    }
-    const f = ev.kind === "extended" ? ev.facts : ev;
-    const speechSignal = ev.kind === "extended" ? ev.facts.speechDeferralProposal : "block";
-    const isPureRenderDeferral = f.renderWaitKind === "general" && speechSignal !== "block";
-
-    // 直接使用冻结的 explicitStopOrCancel 判定绝对停手，绝不借 speechSignal 反推，
-    // 避免“只要原片，等我确认后再剪”等纯原片暂缓剪辑被误杀为绝对停手。
-    if (f.explicitStopOrCancel) {
-      explicitStopOrCancel = true;
-      delegatedFullFilm = false;
-      explicitFlowEdit = false;
-      speechBlocked = true;
-      escalateTighten("stop_or_cancel");
-    }
-    if (f.rawClipsOnly) {
-      rawClipsOnly = true;
-      delegatedFullFilm = false;
-      explicitFlowEdit = false;
-      escalateTighten("raw_clips_only");
-    }
-    if (f.watchOnly) {
-      watchOnly = true;
-      delegatedFullFilm = false;
-      explicitFlowEdit = false;
-      if (isPureRenderDeferral) {
-        escalateTighten("wait_general");
-      } else {
-        speechBlocked = true;
-        escalateTighten("watch_only");
-      }
-    }
-    if (f.renderWaitKind === "general") {
-      delegatedFullFilm = false;
-      escalateTighten("wait_general");
-    } else if (f.renderWaitKind === "subtitle_only") {
-      delegatedFullFilm = false;
-      escalateTighten("wait_subtitle");
-    }
-    if (f.forbidPaid) forbidPaid = true;
-    if (f.forbidNewGeneration) forbidNewGeneration = true;
-    for (const t of f.excludedGenerationTracks) excludedTracks.add(t);
-    if (speechSignal === "block") speechBlocked = true;
-  }
-
-  if (factsCorrupt) {
-    delegatedFullFilm = false;
-    watchOnly = true;
-    forbidPaid = true;
-    forbidNewGeneration = true;
-    explicitFlowEdit = false;
-    speechBlocked = true;
-  } else if (explicitStopOrCancel) {
-    delegatedFullFilm = false;
-    explicitFlowEdit = false;
-    speechBlocked = true;
-  }
-
-  const excludedList = [...excludedTracks];
-  const allowPureSpeechProposal = !factsCorrupt && !explicitStopOrCancel && !speechBlocked && speechAllowed;
   const deliveryClosed = request.delivery_closed === 1;
-  const plainApprovePause = consumed.at(-1)?.action === "approve" && !delegatedFullFilm;
   const durationLimitNote = requestedDurationSeconds !== null && requestedDurationSeconds > MAX_SINGLE_RENDER_DURATION_SECONDS
     ? ` 目标总长 ${requestedDurationSeconds} 秒超出单次本地渲染 ${MAX_SINGLE_RENDER_DURATION_SECONDS} 秒硬上限，严禁虚称单次渲染可超过 ${MAX_SINGLE_RENDER_DURATION_SECONDS} 秒（须如实说明硬边界并分段产出或待用户确认缩短至 ≤${MAX_SINGLE_RENDER_DURATION_SECONDS} 秒）。`
     : "";
 
-  const canDoPureSpeechOnly = watchOnly && allowPureSpeechProposal && !forbidNewGeneration && !excludedTracks.has("speech");
+  const canDoPureSpeechOnly =
+    watchOnly && allowPureSpeechProposal && !forbidNewGeneration && !excludedList.includes("speech");
   let stopPoint: TurnStopPoint = "none";
   let reason: string | null = null;
   if (deliveryClosed) {
@@ -505,9 +188,9 @@ export function collectTurnAuthorizationState(
   }
 
   return {
-    consumedTexts: consumed.map(item => item.text),
-    newerUnconsumedTexts: newerUnconsumed.map(item => item.text),
-    consumedExplicitWorkIds: consumed.map(item => item.explicitWorkId),
+    consumedTexts: resolved.consumedTexts,
+    newerUnconsumedTexts: resolved.newerUnconsumedTexts,
+    consumedExplicitWorkIds: f.inScopeConsumedExplicitWorkIds,
     factsCorrupt,
     explicitStopOrCancel,
     rawClipsOnly,

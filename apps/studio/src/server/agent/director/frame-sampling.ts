@@ -10,7 +10,7 @@ import {
   type DecodedScanFrame,
   type ReusableBoundaryScan,
 } from "./cut-boundaries.js";
-import type { TimeRangeMs } from "./review-intent.js";
+import type { TimeRangeMs } from "./shot-evidence-scope.js";
 
 // 基于本机真实帧差与精确 PTS 对授权区间进行镜头边界检测与代表帧选点（上限 8 帧）：
 // - 短区间复用精确硬切边界（严格限授权区间内，不越界外扩），优先覆盖不同镜头并避开切换边闪帧；

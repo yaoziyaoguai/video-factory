@@ -72,7 +72,8 @@ import type { ProductionBlobs } from "./production-blobs.js";
 import type { CreativeRunner } from "./creative-runner.js";
 import { assertCreativeFileFits, codeProjectInputPath } from "./creative-runner.js";
 import { consumeSubmitPermit } from "./submit-permit.js";
-import { attemptOutput, recordAttemptOutput, runRow } from "./production-store.js";
+import { attemptOutput, operationsFor, recordAttemptOutput, runRow, snapshotFor } from "./production-store.js";
+import { resolveCanonicalRenderOperation } from "./run-output-locator.js";
 import {
   InvalidAudioOutput, InvalidImageFile, InvalidVideoFile, probeAudioOutputFile,
   probeImageFile, probeVideoFile, type ImageFileFacts, type VideoFileFacts,
@@ -700,6 +701,7 @@ export class LocalRenderPort implements MediaExecutionPort {
       run.work_id,
       parameters,
       slots,
+      { allowUnapprovedHeadDraft: true },
     );
     const targetMs = parameters.segments.reduce((sum, segment) => sum + segment.durationMs, 0);
     const windows = parameters.subtitles.windows;
@@ -712,6 +714,53 @@ export class LocalRenderPort implements MediaExecutionPort {
       cues,
       ...(windows ? { windows } : {}),
     };
+  }
+
+  /**
+   * 仅当当前操作未指定自有字幕、经共用定位函数严格证明为唯一全长同速等长包装且上游明确携带 soft 软字幕，
+   * 同时实际输入容器存在零偏移物理字幕流时，返回该输入文件路径用于无损透传字幕流；
+   * 变速、裁切、偏移、多段、用户删字幕、下游指定新字幕轨或无物理字幕流时均返回 null，绝不默加。
+   */
+  private resolvePassthroughSoftSubtitlePath(
+    input: ExecutionInput,
+    run: ReturnType<typeof runRow>,
+    parameters: CutParameters,
+    files: ReadonlyMap<number, { path: string; isImage?: boolean; facts?: VideoFileFacts }>,
+  ): string | null {
+    if (parameters.subtitles || parameters.segments.length !== 1) return null;
+    const snap = snapshotFor(this.db, run);
+    const opRows = operationsFor(this.db, run.id);
+    const canonical = resolveCanonicalRenderOperation({
+      targetOp: input.operation,
+      allOperations: snap.spec.operations,
+      operationStatesById: new Map(opRows.map(row => [row.id, row.state] as const)),
+      mode: "trace_source",
+    });
+    if (
+      canonical.kind !== "resolved"
+      || canonical.unwrappedFromOperationIds.length === 0
+      || canonical.parameters.subtitles?.mode !== "soft"
+    ) {
+      return null;
+    }
+    const wrapFile = files.get(parameters.segments[0]!.inputSlot);
+    if (
+      !wrapFile
+      || wrapFile.isImage
+      || !wrapFile.facts
+      || (wrapFile.facts.subtitleStreamCount ?? 0) < 1
+      || (wrapFile.facts.videoOffsetMs ?? 0) !== 0
+    ) {
+      return null;
+    }
+    return wrapFile.path;
+  }
+
+  private attachPassthroughSoftSubtitle(args: string[], inputCount: number, sourcePath: string): void {
+    const filterIdx = args.indexOf("-filter_complex");
+    const insertInputAt = filterIdx >= 0 ? filterIdx : args.indexOf("-map");
+    args.splice(insertInputAt, 0, "-i", sourcePath);
+    args.splice(args.indexOf("-c:v"), 0, "-map", `${inputCount}:s:0`, "-c:s", "copy");
   }
 
   private async writeCaptions(
@@ -832,9 +881,17 @@ export class LocalRenderPort implements MediaExecutionPort {
     await mkdir(attemptDir, { recursive: true, mode: 0o700 });
     if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
     let captions: ReturnType<LocalRenderPort["resolveCaptions"]> = null;
+    let passthroughSoftSubtitlePath: string | null = null;
     try {
       captions = this.resolveCaptions(input, run, parameters);
-      await this.writeCaptions(captions, parameters, args, inputArgs.length, attemptDir, targetMs);
+      if (captions) {
+        await this.writeCaptions(captions, parameters, args, inputArgs.length, attemptDir, targetMs);
+      } else {
+        passthroughSoftSubtitlePath = this.resolvePassthroughSoftSubtitlePath(input, run, parameters, files);
+        if (passthroughSoftSubtitlePath) {
+          this.attachPassthroughSoftSubtitle(args, inputArgs.length, passthroughSoftSubtitlePath);
+        }
+      }
     } catch (error) {
       // 启动 ffmpeg 前的字幕封装失败必须落明确 failed 收据以释放本地唯一并发槽位，不可上抛变成无收据 unknown 死锁。
       return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
@@ -861,6 +918,9 @@ export class LocalRenderPort implements MediaExecutionPort {
     });
     if (!qc.ok || !qc.facts) {
       return this.terminal(input.attemptId, "failed", `剪辑输出终剪检查未通过：${qc.blockingIssues.map(issue => issue.message).join(" ")}`);
+    }
+    if (passthroughSoftSubtitlePath && (qc.facts.subtitleStreamCount ?? 0) < 1) {
+      return this.terminal(input.attemptId, "failed", "全长等长包装透传上游软字幕后未检测到输出字幕流。");
     }
     const outputFacts = qc.facts;
     await rename(temporary, finalFile);
@@ -1594,6 +1654,9 @@ export class LocalRenderPort implements MediaExecutionPort {
 
     let stageCleanup: (() => Promise<void>) | undefined;
     let outcome: { kind: "completed" } | { kind: "failed" | "terminated"; detail?: string };
+    const passthroughSoftSubtitlePath = captions
+      ? null
+      : this.resolvePassthroughSoftSubtitlePath(input, run, parameters, files);
     try {
       let inputArgs: string[][];
       let musicInputIndex: number | null;
@@ -1888,6 +1951,8 @@ export class LocalRenderPort implements MediaExecutionPort {
           } catch (error) {
             return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
           }
+        } else if (passthroughSoftSubtitlePath) {
+          this.attachPassthroughSoftSubtitle(args, inputArgs.length, passthroughSoftSubtitlePath);
         }
       } else {
         // 提高 mixed_concat 成片画质并优先保证 1080p 移动/全平台兼容性：H.264 High@L4.1（60fps 升 L4.2）+ veryfast CRF 18 + yuv420p + faststart；
@@ -1897,7 +1962,11 @@ export class LocalRenderPort implements MediaExecutionPort {
           "-r:v", String(parameters.fps), "-fps_mode:v", "cfr", "-c:v", "libx264", "-threads", renderThreads, "-preset", "veryfast", "-crf", "18", "-profile:v", "high", "-level:v", h264Level, "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", ...audioEncodeArgs,
           "-movflags", "+faststart", "-f", "mp4", temporary];
         try {
-          await this.writeCaptions(captions, parameters, args, inputArgs.length, attemptDir, targetMs);
+          if (captions) {
+            await this.writeCaptions(captions, parameters, args, inputArgs.length, attemptDir, targetMs);
+          } else if (passthroughSoftSubtitlePath) {
+            this.attachPassthroughSoftSubtitle(args, inputArgs.length, passthroughSoftSubtitlePath);
+          }
         } catch (error) {
           // 启动 ffmpeg 前的字幕封装失败必须落明确 failed 收据以释放本地唯一并发槽位，不可上抛变成无收据 unknown 死锁。
           return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
@@ -1934,6 +2003,9 @@ export class LocalRenderPort implements MediaExecutionPort {
     });
     if (!qc.ok || !qc.facts) {
       return this.terminal(input.attemptId, "failed", `混音输出终剪检查未通过：${qc.blockingIssues.map(issue => issue.message).join(" ")}`);
+    }
+    if (passthroughSoftSubtitlePath && (qc.facts.subtitleStreamCount ?? 0) < 1) {
+      return this.terminal(input.attemptId, "failed", "全长等长包装透传上游软字幕后未检测到输出字幕流。");
     }
     if (hasAudibleMusic && parameters.music) {
       const musicQc = await inspectMixedMusicOutput(

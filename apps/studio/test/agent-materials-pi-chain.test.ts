@@ -703,17 +703,19 @@ test("T3-15 Pi 链+真实 FFmpeg：正式交付后免费受理 ordered_concat A/
       maxSpend: { currency: "CNY", amountMinor: 0 },
     };
   };
-  let prepared!: { runId: string; state: string };
   runtime.host.faux!.setResponses([
     fauxAssistantMessage([fauxToolCall("render_project", renderProjectArgs(renderSpec([
       { artifactId: clipAArtifact.id, revisionId: clipAArtifact.revisionId, digest: clipARevision.digest },
       { artifactId: clipBArtifact.id, revisionId: clipBArtifact.revisionId, digest: clipBRevision.digest },
       { artifactId: clipAArtifact.id, revisionId: clipAArtifact.revisionId, digest: clipARevision.digest },
     ])))]),
-    context => { prepared = localRenderSummary(context); return fauxAssistantMessage("成片已受理。"); },
+    context => { localRenderSummary(context); return fauxAssistantMessage("成片已受理。"); },
   ]);
   await runtime.service.sendMessage("local-owner", conversationId, input("按 A/B/A 准备成片"));
   await waitFor(() => count(runtime.database, "requests", `conversation_id='${conversationId}' AND state IN ('queued','running')`) === 0);
+  const runsSnapshot = runtime.service.snapshot("local-owner", conversationId).runs.items;
+  assert.equal(runsSnapshot.length, 1);
+  const prepared = { runId: runsSnapshot[0]!.id, state: runsSnapshot[0]!.state };
   assert.equal(prepared.state, "queued");
 
   // 唯一免费 run → 真实 FFmpeg 渲染；不新增提案、授权或费用。

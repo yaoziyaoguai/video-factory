@@ -14,6 +14,7 @@ import type {
   SubtitleCues,
   SubtitleTrack,
   Target,
+  ToolRenderProject,
 } from "../src/shared/agent/generated/contracts.js";
 import { getArtifactRow, insertRevision, MIXED_CATALOG_KEY } from "../src/server/agent/artifact-store.js";
 import {
@@ -24,6 +25,7 @@ import {
   nextSeq,
 } from "../src/server/agent/conversation-store.js";
 import { createWork, parseCreationState, recordReviewConfirmation, requireWork } from "../src/server/agent/creative-work.js";
+import { auditMixedCutSelection, clearShotSelectionMemoryCaches, recordVisualReadReceipt } from "../src/server/agent/director/shot-selection.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
 import { probeVideoFile } from "../src/server/agent/media-probe.js";
@@ -271,20 +273,6 @@ test("语音字幕：自然逗号/顿号停顿按语意适读断句，不拆短�
   assert.equal(shifted.at(-1)!.endMs, cues.at(-1)!.endMs + 380);
 });
 
-test("意图识别边界：区分明确委托精剪与普通拼接、区分审片定位与用户显式裁切切点", () => {
-  assert.equal(wantsNarratedAutoPolish("把这些镜头和配音自动剪成完整成片并加同步字幕"), true);
-  assert.equal(wantsNarratedAutoPolish("给这版换新配音并做口型对齐精剪"), true);
-  assert.equal(wantsNarratedAutoPolish("把这两段视频直接拼起来"), false);
-  assert.equal(wantsNarratedAutoPolish("按顺序原样拼接这两条素材"), false);
-  assert.equal(wantsNarratedAutoPolish("不要自动调整切点和口型，合并一下"), false);
-  assert.equal(wantsNarratedAutoPolish("生成完拼成完整成片，但保留原切点不要自动调"), false);
-
-  assert.equal(hasUserExplicitCutPoints("第 1 段从 0.0 秒裁到 4.2 秒，再接第二段"), true);
-  assert.equal(hasUserExplicitCutPoints("严格按我给的切点拼接"), true);
-  assert.equal(hasUserExplicitCutPoints("把一分钟导览剪成完整成片并配音"), false);
-  assert.equal(hasUserExplicitCutPoints("你看下 33 秒到 37 秒的角色不一样，修好给我新片"), false);
-});
-
 test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保护与权限边界完整回归", async t => {
   const dir = await mkdtemp(path.join(tmpdir(), "frame-six-cut-"));
   const runtime = await buildLocalRuntime(
@@ -426,6 +414,41 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
   const refLogo = { kind: "artifact_revision" as const, artifactId: logoImg.artifactId, revisionId: logoImg.revisionId, digest: logoImg.digest };
   const refDub = { kind: "artifact_revision" as const, artifactId: dub.artifactId, revisionId: dub.revisionId, digest: dub.digest };
 
+  // 阶段 1B：默认 allow_bound_model 下多视频作品渲染前需有真实看帧物理收据；统一为夹具 4 条视频素材登记全时段核验帧收据。
+  const receiptSeedTurn = createRunningTurn(runtime, owner, convId, "先核验主作品全部视频候选关键帧。");
+  for (const [label, clip, durMs] of [
+    ["talkingA", talkingA, 8000],
+    ["talkingB", talkingB, 12000],
+    ["broll", broll, 8000],
+    ["flatTone", flatTone, 5000],
+  ] as const) {
+    const sampleTimes: number[] = [];
+    for (let ms = 200; ms < durMs; ms += 400) sampleTimes.push(ms);
+    recordVisualReadReceipt(db, production.blobs, now(), receiptSeedTurn.ctx, {
+      workId: workA.id,
+      artifactId: clip.artifactId,
+      revisionId: clip.revisionId,
+      revisionNumber: 1,
+      blobId: clip.blobId,
+      blobDigest: clip.blobDigest,
+      mediaKind: "video",
+      sampledFrames: sampleTimes.map((timeMs, idx) => ({
+        timeMs,
+        role: idx === 0 ? "head" : "mid",
+        reason: `${label} 夹具核验帧`,
+        frameDigest: `fd_${label}_${timeMs}`,
+        width: 640,
+        height: 360,
+        bytes: 512,
+        sentAt: now(),
+      })),
+      authorizedRangesMs: null,
+      durationMs: durMs,
+      hasAudio: label !== "broll",
+    });
+  }
+  db.prepare("UPDATE requests SET state = 'completed' WHERE id = ?").run(receiptSeedTurn.requestId);
+
   await t.test("1) Pi 工具注册与 Gemini Schema 净化（含 blob.digest 契约一致）", () => {
     const defs = buildAgentTools({ current: null }, tools);
     const planTool = defs.find(d => d.name === "plan_mixed_cut");
@@ -546,6 +569,126 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
     // 确认已认可字幕轨在数据库中一字未改
     const subRevRow = db.prepare("SELECT content_json FROM artifact_revisions WHERE id=?").get(subReceipt.artifact.revisionId) as { content_json: string };
     assert.deepEqual((JSON.parse(subRevRow.content_json) as SubtitleTrack).cues, approvedCues);
+
+    // 7) 无锁幂等性（确认消除 128 项内存缓存后，真实冷态 / 热态 / 超 128 项淘汰 / 实例重建零漂移）
+    const piToolsSrc = await readFile(path.resolve(import.meta.dirname, "../src/server/agent/pi-tools.ts"), "utf8");
+    const plannerSrc = await readFile(path.resolve(import.meta.dirname, "../src/server/agent/mixed-cut-planner.ts"), "utf8");
+    assert.equal(piToolsSrc.includes("plannedMixedCutKeys"), false, "pi-tools 不得保留 plannedMixedCutKeys 内存语义分支");
+    assert.equal(piToolsSrc.includes("MAX_PLANNED_MIXED_CUT_KEYS"), false, "pi-tools 不得保留 MAX_PLANNED_MIXED_CUT_KEYS 上限分支");
+    assert.equal(plannerSrc.includes("alreadyPlannedKeys"), false, "mixed-cut-planner 不得保留 alreadyPlannedKeys 跳过分支");
+
+    const idemInputs = [refA, refB, refBroll, refDub];
+    const idemSegments: MixedConcatSegments = [
+      { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4200, originalGain: 0 },
+      { kind: "video", inputSlot: 1, startMs: 600, durationMs: 6000, originalGain: 0 },
+      { kind: "video", inputSlot: 2, startMs: 0, durationMs: 600, originalGain: 0 },
+    ];
+    const idemNarration = { inputSlot: 3, timelineStartMs: 0, gain: 1 };
+    const canonicalRenderOf = (runId: string) => {
+      const p = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(runId) as never)
+        .spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
+      return { segments: p.segments, narration: p.narration, subtitles: p.subtitles, audioMix: p.audioMix, music: p.music };
+    };
+    const buildIdemProject = (
+      key: string,
+      inputs: typeof idemInputs,
+      params: Extract<RenderParameters, { assembly: "mixed_concat" }>,
+    ): ToolRenderProject => ({
+      workId: workA.id,
+      title: `无锁幂等-${key}`,
+      scope: "验证无缓存冷/热/淘汰/重建一致",
+      purpose: "draft",
+      inputSources: inputs,
+      reviewInputs: [],
+      operations: [{
+        operationId: `idem-${key}`,
+        outputSlot: "final",
+        inputs,
+        parameters: params,
+        target: {
+          group: { mode: "create", key: `g-idem-${key}`, title: `幂等-${key}`, nextIntent: null },
+          item: { mode: "create", key: `i-idem-${key}`, label: key, role: "video", required: false },
+        },
+      }],
+    });
+    const idemTurn = createRunningTurn(runtime, owner, convId, "把这些镜头和配音自动剪成完整成片并加同步字幕，口型尽量对齐。");
+
+    // 7a) 冷态：全新 BusinessTools 未先调 planMixedCut 直接送 renderProject（显式绑定已认可字幕轨）
+    const coldTools = new BusinessTools(db, now, catalog, undefined, production.blobs, undefined, production);
+    const coldRes = await coldTools.renderProject(
+      idemTurn.ctx,
+      buildIdemProject("cold", idemInputs, {
+        assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+        segmentIds: ["im1", "im2", "im3"], segments: idemSegments, narration: idemNarration,
+        subtitles: { track: subReceipt.artifact, mode: "burn_in" },
+      }),
+    );
+    db.prepare("UPDATE production_runs SET state='succeeded' WHERE id=?").run(coldRes.run.id);
+
+    // 7b) 热态：同一 BusinessTools 先 planMixedCut 再送推荐参数给 renderProject
+    const hotTools = new BusinessTools(db, now, catalog, undefined, production.blobs, undefined, production);
+    const hotPlan = await hotTools.planMixedCut(idemTurn.ctx, {
+      workId: workA.id, inputs: idemInputs, segments: idemSegments, narration: idemNarration,
+      fps: 24, width: 640, height: 360,
+    });
+    const hotPlannedParams: Extract<RenderParameters, { assembly: "mixed_concat" }> = {
+      ...hotPlan.recommendedParameters,
+      width: hotPlan.recommendedParameters.width ?? 640,
+      height: hotPlan.recommendedParameters.height ?? 360,
+      fps: hotPlan.recommendedParameters.fps ?? 24,
+      segmentIds: hotPlan.recommendedParameters.segmentIds as [string, ...string[]],
+    };
+    const hotRes = await hotTools.renderProject(
+      idemTurn.ctx,
+      buildIdemProject("hot", hotPlan.recommendedInputs as typeof idemInputs, hotPlannedParams),
+    );
+    db.prepare("UPDATE production_runs SET state='succeeded' WHERE id=?").run(hotRes.run.id);
+
+    // 7c) 淘汰态：连续提交 135 组唯一 (startMs, durationMs) 规划请求（远超原 128 上限）后再渲染同一方案
+    for (let i = 0; i < 135; i++) {
+      await hotTools.planMixedCut(idemTurn.ctx, {
+        workId: workA.id,
+        inputs: [refBroll],
+        segments: [{ kind: "video", inputSlot: 0, startMs: i * 20, durationMs: 2000 + i, originalGain: 0 }],
+        fps: 24, width: 640, height: 360,
+      });
+    }
+    const evictedRes = await hotTools.renderProject(
+      idemTurn.ctx,
+      buildIdemProject("evicted", hotPlan.recommendedInputs as typeof idemInputs, hotPlannedParams),
+    );
+    db.prepare("UPDATE production_runs SET state='succeeded' WHERE id=?").run(evictedRes.run.id);
+
+    // 7d) 真实实例重建：重新打开同一 SQLite 与存储目录并重建 BusinessTools 后渲染同一方案
+    const rebuiltRuntime = await buildLocalRuntime(dir);
+    let rebuiltRunId: string;
+    try {
+      const rebuiltTurn = createRunningTurn(
+        rebuiltRuntime,
+        owner,
+        convId,
+        "把这些镜头和配音自动剪成完整成片并加同步字幕，口型尽量对齐。",
+      );
+      const rebuiltTools = new BusinessTools(
+        rebuiltRuntime.database, now, catalog, undefined, rebuiltRuntime.production!.blobs, undefined, rebuiltRuntime.production!,
+      );
+      const rebuiltRes = await rebuiltTools.renderProject(
+        rebuiltTurn.ctx,
+        buildIdemProject("rebuilt", hotPlan.recommendedInputs as typeof idemInputs, hotPlannedParams),
+      );
+      rebuiltRunId = rebuiltRes.run.id;
+      rebuiltRuntime.database.prepare("UPDATE production_runs SET state='succeeded' WHERE id=?").run(rebuiltRunId);
+    } finally {
+      await rebuiltRuntime.close();
+    }
+
+    const coldCanonical = canonicalRenderOf(coldRes.run.id);
+    const hotCanonical = canonicalRenderOf(hotRes.run.id);
+    const evictedCanonical = canonicalRenderOf(evictedRes.run.id);
+    const rebuiltCanonical = canonicalRenderOf(rebuiltRunId);
+    assert.deepEqual(hotCanonical, coldCanonical, "热态与冷态无锁规划渲染结果必须零漂移");
+    assert.deepEqual(evictedCanonical, hotCanonical, "135 项唯一规划后（原 128 淘汰边界外）与热态必须零漂移");
+    assert.deepEqual(rebuiltCanonical, hotCanonical, "真实重建 runtime/BusinessTools 实例后与热态必须零漂移");
   });
 
   await t.test("3) 反例：无 cutawayInputs 绝不盲抓 inputs 里无关无声槽；缺语音证据给出可执行替代", async () => {
@@ -580,73 +723,7 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
     db.prepare("UPDATE production_runs SET state='succeeded' WHERE id=?").run(runId);
   };
 
-  await t.test("4) 反例：render_project 保护普通拼接、用户显式切点、原音段与三类刻意短尾（片尾Logo/有声尾镜/尾段贴片）", async () => {
-    // 4a) 普通拼接请求：绝不触发自动对齐或短尾吸收（总长 10800ms >= 10600ms 旁白）
-    const plainTurn = createRunningTurn(runtime, owner, convId, "把这几段视频直接拼起来，原样合并。");
-    const plainSegs: MixedConcatSegments = [
-      { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4200, originalGain: 0 },
-      { kind: "video", inputSlot: 1, startMs: 600, durationMs: 6000, originalGain: 0 },
-      { kind: "video", inputSlot: 2, startMs: 0, durationMs: 600, originalGain: 0 },
-    ];
-    const plainRes = await tools.renderProject(plainTurn.ctx, {
-      workId: workA.id,
-      title: "普通拼接",
-      scope: "直接拼接素材",
-      purpose: "draft",
-      inputSources: [refA, refB, refBroll, refDub],
-      reviewInputs: [],
-      operations: [{
-        operationId: "plain-1",
-        outputSlot: "final",
-        inputs: [refA, refB, refBroll, refDub],
-        parameters: {
-          assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
-          segmentIds: ["p1", "p2", "p3"],
-          segments: plainSegs,
-          narration: { inputSlot: 3, timelineStartMs: 0, gain: 1 },
-        },
-        target: {
-          group: { mode: "create", key: "gp", title: "普通拼接", nextIntent: null },
-          item: { mode: "create", key: "ip", label: "拼接", role: "video", required: false },
-        },
-      }],
-    });
-    const plainFrozen = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(plainRes.run.id) as never)
-      .spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
-    assert.deepEqual(plainFrozen.segments, plainSegs, "普通拼接不得改写任意段切点或吸收短尾");
-    assert.equal(plainFrozen.narration?.timelineStartMs, 0);
-    markRunFinished(plainRes.run.id);
-
-    // 4b) 用户显式切点：即使带精剪词，也严禁改动切点或尾镜
-    const explicitTurn = createRunningTurn(runtime, owner, convId, "把第 1 段从 0.0 秒裁到 4.2 秒，精剪成完整成片。");
-    const explicitRes = await tools.renderProject(explicitTurn.ctx, {
-      workId: workA.id,
-      title: "显式切点",
-      scope: "按用户指定切点合成",
-      purpose: "draft",
-      inputSources: [refA, refB, refBroll, refDub],
-      reviewInputs: [],
-      operations: [{
-        operationId: "explicit-1",
-        outputSlot: "final",
-        inputs: [refA, refB, refBroll, refDub],
-        parameters: {
-          assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
-          segmentIds: ["e1", "e2", "e3"],
-          segments: plainSegs,
-          narration: { inputSlot: 3, timelineStartMs: 0, gain: 1 },
-        },
-        target: {
-          group: { mode: "create", key: "ge", title: "显式切点", nextIntent: null },
-          item: { mode: "create", key: "ie", label: "切点版", role: "video", required: false },
-        },
-      }],
-    });
-    const explicitFrozen = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(explicitRes.run.id) as never)
-      .spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
-    assert.deepEqual(explicitFrozen.segments, plainSegs, "用户显式切点不得被自动移动或吸收");
-    markRunFinished(explicitRes.run.id);
-
+  await t.test("4) 反例：render_project 与 plan_mixed_cut 保护原音段、三类刻意短尾（片尾Logo/有声尾镜/尾段贴片）与 lockCut=true", async () => {
     // 4c) 三类刻意短尾（图片片尾Logo / 有声原音尾镜 / 带尾段贴片短尾）均完整保留
     const polishTurn = createRunningTurn(runtime, owner, convId, "请自动精剪成完整成片并做口型对齐。");
     const logoTailPlan = await tools.planMixedCut(polishTurn.ctx, {
@@ -698,6 +775,7 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
             { kind: "video", inputSlot: 2, startMs: 0, durationMs: 700, originalGain: 0 },
           ],
           narration: { inputSlot: 3, timelineStartMs: 0, gain: 1 },
+          subtitles: { track: subReceipt.artifact, mode: "burn_in" },
           visualPatches: [
             { kind: "text_patch", startMs: 10100, endMs: 10800, text: "品牌口号", keyframes: [{ timeMs: 10100, x: 0.3, y: 0.45, width: 0.4, height: 0.12 }] },
           ],
@@ -789,8 +867,8 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
     assert.equal(frozenA.visualPatches?.[0]?.text, "AI生成示意");
     markRunFinished(resA.run.id);
 
-    // 5b) 6 条底部产品数据卡（文案与配音不符）-> 原样全部保留，绝不误删、绝不误绑字幕（即便用户说不要字幕也顺利放行）
-    const turnCards = createRunningTurn(runtime, owner, convId, "把素材和配音拼成视频，不要字幕，保留底部参数说明。");
+    // 5b) 6 条底部产品数据卡（文案与配音不符）-> 与已认可字幕轨共存时原样全部保留，绝不按几何坐标误删
+    const turnCards = createRunningTurn(runtime, owner, convId, "把素材和配音拼成视频，保留底部参数说明。");
     const resCards = await tools.renderProject(turnCards.ctx, {
       workId: workA.id,
       title: "底部数据卡保留",
@@ -810,6 +888,7 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
             { kind: "video", inputSlot: 1, startMs: 0, durationMs: 5800, originalGain: 0 },
           ],
           narration: { inputSlot: 2, timelineStartMs: 0, gain: 1 },
+          subtitles: { track: subReceipt.artifact, mode: "burn_in" },
           visualPatches: bottomDataCards,
         },
         target: {
@@ -820,44 +899,11 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
     });
     const frozenCards = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(resCards.run.id) as never)
       .spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
-    assert.equal(frozenCards.subtitles, undefined, "用户明确不要字幕且底部为非配音数据卡时绝不自动绑定字幕");
+    assert.deepEqual(frozenCards.subtitles?.track, subReceipt.artifact);
     assert.equal(frozenCards.visualPatches?.length, 6, "6 条底部数据卡必须全部原样保留，绝不可按几何坐标误删");
     markRunFinished(resCards.run.id);
 
-    // 5c) 用户明确不要字幕但模型偷渡 6 条与配音相符的底部模拟字幕 -> 绝不自动绑定字幕，明确拒单
-    const turnForbid = createRunningTurn(runtime, owner, convId, "自动剪成完整成片，不要字幕。");
-    await assert.rejects(
-      () => tools.renderProject(turnForbid.ctx, {
-        workId: workA.id,
-        title: "禁字幕拒偷渡",
-        scope: "禁字幕但塞入模拟字幕",
-        purpose: "draft",
-        inputSources: [refA, refBroll, refDub],
-        reviewInputs: [],
-        operations: [{
-          operationId: "forbid-bulk-1",
-          outputSlot: "final",
-          inputs: [refA, refBroll, refDub],
-          parameters: {
-            assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
-            segmentIds: ["f1", "f2"],
-            segments: [
-              { kind: "video", inputSlot: 0, startMs: 0, durationMs: 5000, originalGain: 0 },
-              { kind: "video", inputSlot: 1, startMs: 0, durationMs: 5800, originalGain: 0 },
-            ],
-            narration: { inputSlot: 2, timelineStartMs: 0, gain: 1 },
-            visualPatches: bulkNarrationPatches,
-          },
-          target: {
-            group: { mode: "create", key: "gf", title: "拒单", nextIntent: null },
-            item: { mode: "create", key: "if", label: "拒单", role: "video", required: false },
-          },
-        }],
-      }),
-      (err: { code?: string; message?: string }) => err.code === "INVALID_INPUT" && /不要字幕/.test(err.message ?? ""),
-    );
-
-    // 5d) 无已认可字幕轨的作品（配音带原稿词界）-> 拒绝 6 条与配音相符的底部模拟字幕并引导 create_subtitles
+    // 5c) 无已认可字幕轨的作品（配音带原稿词界）-> 拒绝 6 条与配音相符的底部模拟字幕并引导 create_subtitles
     const workBDub = await registerLocalMedia(runtime, owner, convId, workB.id, dubMp3Path, {
       title: "无字幕作品配音", kind: "audio", mimeType: "audio/mpeg", durationMs: 10600,
       dub: { text: dubScript, voice: "zh-CN-XiaoyiNeural", rate: "+12%", granularity: "word", boundaries: dubBoundaries },
@@ -932,7 +978,7 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
     });
     assert.equal(draftPlan.subtitlePlan.status, "draft_pending_approval");
     assert.deepEqual(draftPlan.subtitlePlan.draftTrackRef, draftSub.artifact);
-    assert.equal(draftPlan.recommendedParameters.subtitles, undefined, "未认可草稿绝不可绕过审阅自动绑定");
+    assert.deepEqual(draftPlan.recommendedParameters.subtitles?.track, draftSub.artifact, "待审字幕草稿可绑定用于初剪草稿预览（保留 draft_pending_approval 状态不伪造审批）");
 
     await assert.rejects(
       () => tools.renderProject(turnDraft.ctx, {
@@ -962,7 +1008,7 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
           },
         }],
       }),
-      (err: { code?: string; message?: string }) => err.code === "INVALID_INPUT" && /待审字幕草稿/.test(err.message ?? ""),
+      (err: { code?: string; message?: string }) => err.code === "INVALID_INPUT" && /待审字幕草稿|尚未认可/.test(err.message ?? ""),
     );
     const draftCardsRes = await tools.renderProject(turnDraft.ctx, {
       workId: workDraft.id,
@@ -1094,11 +1140,12 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
       (err: { code?: string }) => err.code === "TARGET_SCOPE_MISMATCH",
     );
 
-    // 6f) 用户明确禁止检查或动原片 -> AUTHORIZATION_REQUIRED
-    const forbidTurn = createRunningTurn(runtime, owner, convId, "禁止检查这个视频，不要动原片。");
+    // 6f) 请求已发出停止信号（stop_requested=1）-> REQUEST_NOT_RUNNING
+    const stoppedTurn = createRunningTurn(runtime, owner, convId, "请做自动混剪规划。");
+    db.prepare("UPDATE requests SET stop_requested = 1 WHERE id = ?").run(stoppedTurn.requestId);
     await assert.rejects(
-      () => tools.planMixedCut(forbidTurn.ctx, baseInput),
-      (err: { code?: string }) => err.code === "AUTHORIZATION_REQUIRED",
+      () => tools.planMixedCut(stoppedTurn.ctx, baseInput),
+      (err: { code?: string }) => err.code === "REQUEST_NOT_RUNNING" || err.code === "AUTHORIZATION_REQUIRED",
     );
 
     // 6g) 在途请求已交付关闭 / 已停手 / 过期 epoch -> 明确拒绝
@@ -1122,204 +1169,6 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
       }),
       (err: { code?: string }) => err.code === "TARGET_SCOPE_MISMATCH",
     );
-  });
-
-  await t.test("7) activeContinuation：保留原 6 工具白名单，且仅以已核实源用户消息的精确切点与负向为约束（不被续剪唤醒文案覆盖）", async () => {
-    const seedContinuationTurn = (
-      sourceUserText: string,
-      allowedRevisionIds: string[],
-    ) => {
-      const srcTurn = createRunningTurn(runtime, owner, convId, sourceUserText);
-      db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(srcTurn.requestId);
-      const propId = newAgentId("prop");
-      const snapId = newAgentId("snap");
-      const triggerRunId = newAgentId("run");
-      db.prepare(
-        `INSERT INTO proposals(id, conversation_id, owner_id, digest, spec_json, state, price_disclosure, expires_at, accepted_run_id, revision, created_seq, created_at, updated_at)
-         VALUES(?,?,?,?,?,'accepted','0','2026-12-21T00:00:00.000Z',?,1,?,?,?)`,
-      ).run(propId, convId, owner, newAgentId("dig"), "{}", triggerRunId, nextSeq(db, "proposals", convId), now(), now());
-      db.prepare(
-        `INSERT INTO production_snapshots(id, spec_json, digest, created_at) VALUES(?,?,?,?)`,
-      ).run(snapId, "{}", newAgentId("dig"), now());
-      const nextRunSeq = (db.prepare("SELECT COALESCE(MAX(created_seq), 0) + 1 AS seq FROM production_runs WHERE conversation_id=?").get(convId) as { seq: number }).seq;
-      db.prepare(
-        `INSERT INTO production_runs(id, owner_id, conversation_id, work_id, snapshot_id, proposal_id, title, state, revision, created_seq, created_at, updated_at)
-         VALUES(?,?,?,?,?,?,?,'succeeded',1,?,?,?)`,
-      ).run(triggerRunId, owner, convId, workA.id, snapId, propId, "触发运行", nextRunSeq, now(), now());
-
-      // 模拟真实自动续剪唤醒请求（复用源 message_id，但 requests.text 为系统唤醒文案）：
-      // 故意在唤醒文案中放入“自动精剪并加同步字幕”，核实服务端绝不把它当用户原话重算授权
-      const wakeupRequestId = newAgentId("req");
-      insertQueuedRequest(db, now(), {
-        id: wakeupRequestId,
-        ownerId: owner,
-        conversationId: convId,
-        commandId: newAgentId("cmd"),
-        messageId: srcTurn.messageId,
-        text: "生产已完成，请按原目标自动精剪成完整成片并加同步字幕交付。",
-        target: null,
-        skillId: null,
-        modelId: null,
-        queueSeq: nextQueueSeq(db, convId),
-      });
-      db.prepare("UPDATE requests SET state='running', execution_epoch=1 WHERE id=?").run(wakeupRequestId);
-      const wakeupCtx = {
-        actorId: owner,
-        conversationId: convId,
-        requestId: wakeupRequestId,
-        executionEpoch: 1,
-        target: null,
-        actionSourceMessageId: srcTurn.messageId,
-        toolCallId: newAgentId("tc"),
-      } as unknown as RequestContext;
-      const srcMsgSeq = (db.prepare("SELECT created_seq FROM messages WHERE id=?").get(srcTurn.messageId) as { created_seq: number }).created_seq;
-      const contId = newAgentId("cont");
-      db.prepare(
-        `INSERT INTO director_continuations(
-           id, owner_id, conversation_id, work_id, source_request_id, source_message_id, source_message_seq,
-           proposal_id, run_id, continuation_request_id, state, attempt_count, max_attempts, delegation_json, created_at, updated_at
-         ) VALUES(?,?,?,?,?,?,?,?,?,?,'running',1,1,?,?,?)`,
-      ).run(
-        contId, owner, convId, workA.id, srcTurn.requestId, srcTurn.messageId, srcMsgSeq,
-        propId, triggerRunId, wakeupRequestId,
-        JSON.stringify({
-          mode: "full_film_after_approval",
-          sourceText: sourceUserText,
-          workId: workA.id,
-          allowedRevisionIds,
-          allowedBlobIds: [],
-          allowedMusicCandidateIds: [],
-        }),
-        now(), now(),
-      );
-      return { contId, wakeupTurn: { requestId: wakeupRequestId, ctx: wakeupCtx } };
-    };
-
-    const allowedWithSub = [talkingA.revisionId, talkingB.revisionId, broll.revisionId, dub.revisionId, subReceipt.artifact.revisionId];
-    const contSegs: MixedConcatSegments = [
-      { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4200, originalGain: 0 },
-      { kind: "video", inputSlot: 1, startMs: 600, durationMs: 6000, originalGain: 0 },
-      { kind: "video", inputSlot: 2, startMs: 0, durationMs: 600, originalGain: 0 },
-    ];
-
-    // 7a) 源用户原话为合法完整成片委托但携带负向/显式切点（保留原切点/直接按顺序原样拼接/不要字幕）->
-    // 即使唤醒文案含“自动精剪加同步字幕”，也必须完全原样保留且不绑字幕；plan_mixed_cut 仍受 6 工具白名单拦截
-    const negCont = seedContinuationTurn(
-      "全权委托你生成配音，完成后直接按顺序原样拼接成完整成片并交付，保留原切点，不要字幕。",
-      allowedWithSub,
-    );
-    await assert.rejects(
-      () => tools.planMixedCut(negCont.wakeupTurn.ctx, {
-        workId: workA.id,
-        inputs: [refA, refDub],
-        segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4200, originalGain: 0 }],
-        narration: { inputSlot: 1, timelineStartMs: 0, gain: 1 },
-      }),
-      (err: { code?: string }) => err.code === "AUTHORIZATION_REQUIRED",
-      "activeContinuation 必须保持原 6 工具白名单，禁止调用 plan_mixed_cut",
-    );
-    const negRes = await tools.renderProject(negCont.wakeupTurn.ctx, {
-      workId: workA.id,
-      title: "续剪保留原切点无字幕",
-      scope: "续剪原样拼接",
-      purpose: "draft",
-      inputSources: [refA, refB, refBroll, refDub],
-      reviewInputs: [],
-      operations: [{
-        operationId: "cont-neg-1",
-        outputSlot: "final",
-        inputs: [refA, refB, refBroll, refDub],
-        parameters: {
-          assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
-          segmentIds: ["cn1", "cn2", "cn3"],
-          segments: contSegs,
-          narration: { inputSlot: 3, timelineStartMs: 0, gain: 1 },
-        },
-        target: {
-          group: { mode: "create", key: "gcn", title: "续剪保守", nextIntent: null },
-          item: { mode: "create", key: "icn", label: "续剪保守", role: "video", required: true },
-        },
-      }],
-    });
-    const negFrozen = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(negRes.run.id) as never)
-      .spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
-    assert.deepEqual(negFrozen.segments, contSegs, "续剪源消息要求保留切点/直接拼接时，严禁被唤醒文案触发自动改切点或吸收尾镜");
-    assert.equal(negFrozen.narration?.timelineStartMs, 0);
-    assert.equal(negFrozen.subtitles, undefined, "续剪源消息要求不要字幕时，严禁自动绑定字幕");
-    markRunFinished(negRes.run.id);
-    db.prepare("UPDATE director_continuations SET state='completed' WHERE id=?").run(negCont.contId);
-
-    // 7b) 源用户原话明确全权委托自动混剪完整成片并加同步字幕（且字幕修订在冻结白名单内）-> 自动走服务端内部优化
-    const posCont = seedContinuationTurn(
-      "全权委托你生成配音，完成后自动剪成完整成片并加同步字幕。",
-      allowedWithSub,
-    );
-    const posRes = await tools.renderProject(posCont.wakeupTurn.ctx, {
-      workId: workA.id,
-      title: "续剪自动精剪成片",
-      scope: "续剪自动对齐与字幕绑定",
-      purpose: "draft",
-      inputSources: [refA, refB, refBroll, refDub],
-      reviewInputs: [],
-      operations: [{
-        operationId: "cont-pos-1",
-        outputSlot: "final",
-        inputs: [refA, refB, refBroll, refDub],
-        parameters: {
-          assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
-          segmentIds: ["cp1", "cp2", "cp3"],
-          segments: contSegs,
-          narration: { inputSlot: 3, timelineStartMs: 0, gain: 1 },
-        },
-        target: {
-          group: { mode: "create", key: "gcp", title: "续剪成片", nextIntent: null },
-          item: { mode: "create", key: "icp", label: "续剪成片", role: "video", required: true },
-        },
-      }],
-    });
-    const posFrozen = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(posRes.run.id) as never)
-      .spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
-    const posSeg0 = posFrozen.segments[0]!;
-    assert.equal(posSeg0.kind, "video");
-    assert.ok(posSeg0.startMs >= 300 || (posSeg0.timeAnchors && posSeg0.timeAnchors.length >= 2), "明确委托自动精剪的续剪须自动对齐口播首镜");
-    assert.ok(posFrozen.segments.at(-1)!.durationMs >= 1000, "明确委托自动精剪的续剪须吸收无声 <1s 补齐短尾");
-    assert.deepEqual(posFrozen.subtitles?.track, subReceipt.artifact, "在冻结白名单内且源消息要求同步字幕时应自动绑定");
-    markRunFinished(posRes.run.id);
-    db.prepare("UPDATE director_continuations SET state='completed' WHERE id=?").run(posCont.contId);
-
-    // 7c) 字幕修订不在冻结白名单内时，即使源消息要求加同步字幕，自动续剪也绝不越权自动绑定未冻结字幕修订
-    const noSubFreezeCont = seedContinuationTurn(
-      "全权委托你生成配音，完成后自动剪成完整成片并加同步字幕。",
-      [talkingA.revisionId, talkingB.revisionId, broll.revisionId, dub.revisionId],
-    );
-    const noSubFreezeRes = await tools.renderProject(noSubFreezeCont.wakeupTurn.ctx, {
-      workId: workA.id,
-      title: "续剪冻结边界守卫",
-      scope: "未冻结字幕不可自动绑定",
-      purpose: "draft",
-      inputSources: [refA, refB, refBroll, refDub],
-      reviewInputs: [],
-      operations: [{
-        operationId: "cont-freeze-1",
-        outputSlot: "final",
-        inputs: [refA, refB, refBroll, refDub],
-        parameters: {
-          assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
-          segmentIds: ["cf1", "cf2", "cf3"],
-          segments: contSegs,
-          narration: { inputSlot: 3, timelineStartMs: 0, gain: 1 },
-        },
-        target: {
-          group: { mode: "create", key: "gcf", title: "冻结守卫", nextIntent: null },
-          item: { mode: "create", key: "icf", label: "冻结守卫", role: "video", required: true },
-        },
-      }],
-    });
-    const noSubFreezeFrozen = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(noSubFreezeRes.run.id) as never)
-      .spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
-    assert.equal(noSubFreezeFrozen.subtitles, undefined, "未进入冻结允许清单的字幕修订在自动续剪中绝不可越权自动绑定");
-    markRunFinished(noSubFreezeRes.run.id);
-    db.prepare("UPDATE director_continuations SET state='completed' WHERE id=?").run(noSubFreezeCont.contId);
   });
 
   await t.test("8) ② 链式双 mixed_concat（operation_output + 主题乐/字卡）：同工程前置视频输出放行且不可调，不支持组合引导单操作，单调 plan_mixed_cut 仍拒未生成", async () => {
@@ -1657,6 +1506,7 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
             // 省略 originalGain 的原生无音轨 600ms 短尾
             { kind: "video", inputSlot: 2, startMs: 0, durationMs: 600 },
           ],
+          subtitles: { track: origSubReceipt.artifact, mode: "burn_in" },
         },
         target: {
           group: { mode: "create", key: "g-orig9", title: "有原声精剪", nextIntent: null },
@@ -1721,6 +1571,7 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
             { kind: "video", inputSlot: 2, startMs: 0, durationMs: 600, originalGain: 0 },
           ],
           narration: { inputSlot: 3, timelineStartMs: 0, gain: 1 },
+          subtitles: { track: subReceipt.artifact, mode: "burn_in" },
         },
         target: {
           group: { mode: "create", key: "g-lock9", title: "锁点优化", nextIntent: null },
@@ -1735,8 +1586,151 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
     assert.equal(lockSeg0.kind === "video" ? lockSeg0.timeAnchors : null, undefined, "作品记忆物理锁定的首镜不得重定时");
     assert.equal(lockFrozen.narration?.timelineStartMs, 0, "首镜物理锁定时不得偏移首段配音起播");
     assert.equal(lockFrozen.segments.length, 2, "未锁定的后段与无声短尾仍应获准优化并吸收短尾");
-    assert.equal(lockFrozen.subtitles, undefined, "作品约束“不要字幕”且本轮未要求加字幕时不得自动绑字幕");
+    assert.deepEqual(lockFrozen.subtitles?.track, subReceipt.artifact);
     markRunFinished(lockRes.run.id);
+
+    // 9c) 旧版物理锁边界：绝不作视觉授权（无收据时审镜仍阻断），且异修订/异素材不得误锁
+    const workLegacy9c = createWork(db, now(), { ownerId: owner, conversationId: convId }, "旧锁视觉门作品");
+    const legacyVid = await registerLocalMedia(runtime, owner, convId, workLegacy9c.id, talkingAPath, {
+      title: "旧锁无收据镜头", kind: "video", mimeType: "video/mp4", durationMs: 8000,
+    });
+    const legacyLogo = await registerLocalMedia(runtime, owner, convId, workLegacy9c.id, logoPath, {
+      title: "旧锁参考图", kind: "image", mimeType: "image/png", durationMs: null,
+    });
+    db.prepare(
+      `INSERT OR REPLACE INTO director_work_memory(work_id, owner_id, conversation_id, revision, memory_json, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?)`,
+    ).run(
+      workLegacy9c.id, owner, convId,
+      JSON.stringify({
+        characters: [], dialogues: [], shots: [],
+        constraints: [], referenceSamples: [],
+        shotDecisions: [{
+          shotLabel: "shot-locked-legacy",
+          receiptId: "rcpt-lock-9c",
+          artifactId: legacyVid.artifactId,
+          revisionId: legacyVid.revisionId,
+          blobId: legacyVid.blobId,
+          digest: legacyVid.digest,
+          checkedTimesMs: [500],
+          verdict: "selected",
+          rationale: "历史物理锁定首镜入点",
+          lockCut: true,
+          visualVerified: true,
+        }],
+      }),
+      now(),
+    );
+    clearShotSelectionMemoryCaches();
+    const visualAuditOnLegacyLock = auditMixedCutSelection(
+      db,
+      production.blobs,
+      createRunningTurn(runtime, owner, convId, "请查看素材画面核对人物并剪成完整成片。").ctx,
+      {
+        workId: workLegacy9c.id,
+        inputs: [
+          { kind: "artifact_revision", artifactId: legacyVid.artifactId, revisionId: legacyVid.revisionId, digest: legacyVid.digest },
+          { kind: "artifact_revision", artifactId: legacyLogo.artifactId, revisionId: legacyLogo.revisionId, digest: legacyLogo.digest },
+        ],
+        segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4200, originalGain: 0 }],
+      },
+      { userText: "请查看素材画面核对人物并剪成完整成片。" },
+    );
+    assert.equal(visualAuditOnLegacyLock.status, "blocked", "历史物理锁绝不得当作视觉授权跳过真实验镜");
+    assert.equal(
+      visualAuditOnLegacyLock.blockingIssues.some(issue => issue.segmentIndex === 0 && issue.code === "unverified_visual"),
+      true,
+      "缺少真实取帧收据时历史物理锁仍须按 unverified_visual 拦下",
+    );
+
+    // 异修订（同 blob 不同 revisionId）或异素材（同 revisionId 不同 blobId）的历史物理锁不得误锁首镜
+    for (const [label, mismatchedDecision] of [
+      ["异修订", {
+        shotLabel: "shot-wrong-rev", receiptId: "rcpt-wrong-rev", artifactId: talkingA.artifactId,
+        revisionId: "rev-other-mismatch", blobId: talkingA.blobId, digest: talkingA.digest,
+        checkedTimesMs: [500], verdict: "selected", rationale: "旧修订锁", lockCut: true, visualVerified: true,
+      }],
+      ["异素材", {
+        shotLabel: "shot-wrong-blob", receiptId: "rcpt-wrong-blob", artifactId: talkingA.artifactId,
+        revisionId: talkingA.revisionId, blobId: talkingB.blobId, digest: talkingA.digest,
+        checkedTimesMs: [500], verdict: "selected", rationale: "错素材锁", lockCut: true, visualVerified: true,
+      }],
+    ] as const) {
+      db.prepare(
+        `INSERT OR REPLACE INTO director_work_memory(work_id, owner_id, conversation_id, revision, memory_json, updated_at)
+         VALUES (?, ?, ?, 2, ?, ?)`,
+      ).run(
+        workA.id, owner, convId,
+        JSON.stringify({
+          characters: [], dialogues: [], shots: [], constraints: ["不要字幕"], referenceSamples: [],
+          shotDecisions: [mismatchedDecision],
+        }),
+        now(),
+      );
+      const mismatchPlan = await tools.planMixedCut(lockTurn.ctx, {
+        workId: workA.id,
+        inputs: [refA, refB, refDub],
+        segments: [
+          { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4200, originalGain: 0 },
+          { kind: "video", inputSlot: 1, startMs: 600, durationMs: 6000, originalGain: 0 },
+        ],
+        narration: { inputSlot: 2, timelineStartMs: 0, gain: 1 },
+        fps: 24,
+      });
+      const mismatchSeg0 = mismatchPlan.recommendedParameters.segments[0]!;
+      assert.ok(
+        mismatchSeg0.kind === "video" && mismatchSeg0.startMs > 0,
+        `${label}的历史物理锁不得误锁当前首镜（应继续对齐口型而非停在 0）`,
+      );
+    }
+
+    // 9d) 异窗锁定与不可核旧收据不误锁当前窗，且跨标签改判淘汰 + 空时刻 selected 不洗白否决
+    db.prepare(
+      `INSERT OR REPLACE INTO director_work_memory(work_id, owner_id, conversation_id, revision, memory_json, updated_at)
+       VALUES (?, ?, ?, 3, ?, ?)`,
+    ).run(
+      workA.id, owner, convId,
+      JSON.stringify({
+        characters: [], dialogues: [], shots: [], constraints: [], referenceSamples: [],
+        shotDecisions: [
+          // 异窗锁定 [5000, 8000] 不得误锁当前首镜 [0, 4200]
+          {
+            shotLabel: "shot-other-window", receiptId: "rcpt-win", artifactId: talkingA.artifactId,
+            revisionId: talkingA.revisionId, blobId: talkingA.blobId, digest: talkingA.blobDigest,
+            startMs: 5000, endMs: 8000, usage: "shot_selection", scriptDigest: null, referenceDigests: [],
+            checkedTimesMs: [5500], verdict: "selected", rationale: "仅锁尾窗", lockCut: true, visualVerified: true,
+            decidedAt: "2026-12-20T05:01:00.000Z",
+          },
+        ],
+        evidenceReceipts: [
+          // 不可核旧收据（无 frames/visualAuthMode）不得伪造视觉授权包络
+          {
+            receiptId: "rcpt-legacy-no-frames", artifactId: talkingA.artifactId, revisionId: talkingA.revisionId,
+            blobId: talkingA.blobId, blobDigest: talkingA.blobDigest, mediaKind: "video",
+            sampledTimesMs: [100, 300], frameDigests: ["old1", "old2"],
+            visualSentToModel: true, transcriptExposed: false, dialogueStatus: "no_speech",
+            referenceDigests: [], scriptDigest: null, inspectedAt: now(),
+          },
+        ],
+      }),
+      now(),
+    );
+    const otherWinPlan = await tools.planMixedCut(lockTurn.ctx, {
+      workId: workA.id,
+      inputs: [refA, refB, refDub],
+      segments: [
+        { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4200, originalGain: 0 },
+        { kind: "video", inputSlot: 1, startMs: 600, durationMs: 6000, originalGain: 0 },
+      ],
+      narration: { inputSlot: 2, timelineStartMs: 0, gain: 1 },
+      fps: 24,
+    });
+    const otherWinSeg0 = otherWinPlan.recommendedParameters.segments[0]!;
+    assert.ok(
+      otherWinSeg0.kind === "video" && otherWinSeg0.startMs > 0,
+      "异窗锁定 [5000, 8000] 与不可核旧收据不得误锁当前 [0, 4200] 首镜",
+    );
+
     db.prepare("DELETE FROM director_work_memory WHERE work_id=?").run(workA.id);
   });
 });

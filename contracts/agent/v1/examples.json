@@ -13470,5 +13470,94 @@
       "mode": "burn_in",
       "windows": []
     }
+  },
+  {
+    "name": "MediaOutboundPolicy accepts allow_bound_model",
+    "schema": "MediaOutboundPolicy",
+    "valid": true,
+    "value": "allow_bound_model"
+  },
+  {
+    "name": "MediaOutboundPolicy accepts local_only",
+    "schema": "MediaOutboundPolicy",
+    "valid": true,
+    "value": "local_only"
+  },
+  {
+    "name": "MediaOutboundPolicy rejects unknown value",
+    "schema": "MediaOutboundPolicy",
+    "valid": false,
+    "value": "cloud_unrestricted"
+  },
+  {
+    "name": "Conversation supports optional mediaOutboundPolicy",
+    "schema": "Conversation",
+    "valid": true,
+    "value": {
+      "id": "conversation_1",
+      "title": "本地隐私剪辑",
+      "revision": 2,
+      "updatedAt": "2026-11-14T08:00:00Z",
+      "mediaOutboundPolicy": "local_only"
+    }
+  },
+  {
+    "name": "MessageInput accepts optional mediaOutboundPolicy on new message",
+    "schema": "MessageInput",
+    "valid": true,
+    "value": {
+      "commandId": "cmd_local_1",
+      "text": "按素材时长直接本地拼接",
+      "target": null,
+      "skillId": null,
+      "proposalRef": null,
+      "mode": "new",
+      "steerRequestId": null,
+      "mediaOutboundPolicy": "local_only"
+    }
+  },
+  {
+    "name": "MessageInput accepts optional mediaOutboundPolicy on steer message",
+    "schema": "MessageInput",
+    "valid": true,
+    "value": {
+      "commandId": "cmd_local_steer_1",
+      "text": "切成本地处理，不要再外发画面",
+      "target": null,
+      "skillId": null,
+      "proposalRef": null,
+      "mode": "steer",
+      "steerRequestId": "request_1",
+      "mediaOutboundPolicy": "local_only"
+    }
+  },
+  {
+    "name": "MessageInput rejects invalid mediaOutboundPolicy",
+    "schema": "MessageInput",
+    "valid": false,
+    "value": {
+      "commandId": "cmd_local_bad",
+      "text": "继续剪辑",
+      "target": null,
+      "skillId": null,
+      "proposalRef": null,
+      "mode": "new",
+      "steerRequestId": null,
+      "mediaOutboundPolicy": "always_upload"
+    }
+  },
+  {
+    "name": "RequestReceipt supports optional mediaOutboundPolicy",
+    "schema": "RequestReceipt",
+    "valid": true,
+    "value": {
+      "receiptId": "rcp_local_1",
+      "requestId": "request_1",
+      "messageId": "message_1",
+      "state": "queued",
+      "replayed": false,
+      "runId": null,
+      "mediaOutboundPolicy": "local_only"
+    }
   }
 ]

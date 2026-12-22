@@ -1090,6 +1090,15 @@ export const contractsSchema: Record<string, unknown> = {
       ],
       "additionalProperties": false
     },
+    "MediaOutboundPolicy": {
+      "type": "string",
+      "enum": [
+        "allow_bound_model",
+        "local_only"
+      ],
+      "default": "allow_bound_model",
+      "description": "结构化媒体出站隐私策略。allow_bound_model 允许当轮用户挂载、UI 作品库勾选与本会话作品自身产出的媒体发往绑定模型；local_only 物理禁止任何媒体字节（含上传首图、历史图像、抽帧与转写）外发至云端模型。"
+    },
     "Conversation": {
       "type": "object",
       "properties": {
@@ -1108,6 +1117,9 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "updatedAt": {
           "$ref": "#/$defs/Time"
+        },
+        "mediaOutboundPolicy": {
+          "$ref": "#/$defs/MediaOutboundPolicy"
         }
       },
       "required": [
@@ -1303,6 +1315,9 @@ export const contractsSchema: Record<string, unknown> = {
           "minItems": 0,
           "maxItems": 24,
           "uniqueItems": true
+        },
+        "mediaOutboundPolicy": {
+          "$ref": "#/$defs/MediaOutboundPolicy"
         }
       },
       "required": [
@@ -1756,6 +1771,9 @@ export const contractsSchema: Record<string, unknown> = {
               "type": "null"
             }
           ]
+        },
+        "mediaOutboundPolicy": {
+          "$ref": "#/$defs/MediaOutboundPolicy"
         }
       },
       "required": [
@@ -3520,6 +3538,9 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "audioProtection": {
               "$ref": "#/$defs/MixedConcatAudioProtection"
+            },
+            "lipSync": {
+              "$ref": "#/$defs/MixedConcatLipSync"
             }
           },
           "required": [
@@ -3948,6 +3969,14 @@ export const contractsSchema: Record<string, unknown> = {
           },
           "minItems": 0,
           "maxItems": 24
+        },
+        "afterRun": {
+          "type": "string",
+          "enum": [
+            "auto_edit_draft",
+            "deliver_raw_only"
+          ],
+          "description": "提案执行完毕后的结构化后处理意图：auto_edit_draft 表示完成后自动接续本地混剪/字幕与交付前 QC；deliver_raw_only 或缺省表示仅交付原片/配音候选并停等。"
         }
       },
       "required": [
@@ -6327,6 +6356,13 @@ export const contractsSchema: Record<string, unknown> = {
           "type": "string",
           "minLength": 1,
           "maxLength": 2000
+        },
+        "afterRun": {
+          "type": "string",
+          "enum": [
+            "auto_edit_draft",
+            "deliver_raw_only"
+          ]
         }
       },
       "required": [
@@ -8225,6 +8261,13 @@ export const contractsSchema: Record<string, unknown> = {
           "type": "string",
           "minLength": 1,
           "maxLength": 2000
+        },
+        "afterRun": {
+          "type": "string",
+          "enum": [
+            "auto_edit_draft",
+            "deliver_raw_only"
+          ]
         }
       },
       "required": [
@@ -10768,6 +10811,10 @@ export const contractsSchema: Record<string, unknown> = {
             "outputSlot"
           ],
           "additionalProperties": false
+        },
+        "autoQc": {
+          "type": "boolean",
+          "description": "纯本地完整初剪在无付费提案时显式开启交付前物理质检（Path B delivery_qc）；默认缺省/false 不触发额外后台 QC 回合。"
         }
       },
       "required": [
@@ -10887,6 +10934,9 @@ export const contractsSchema: Record<string, unknown> = {
           },
           "minItems": 1,
           "maxItems": 24
+        },
+        "autoQc": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -11311,6 +11361,38 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "unreferencedAttempt": {
           "type": "boolean"
+        },
+        "isLocalTransitionDraft": {
+          "type": "boolean",
+          "description": "是否为纯本地 FFmpeg 混剪/局改过渡草稿（L2，默认素材主视图折叠）。"
+        },
+        "downloadFileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "服务端生成的可读脱敏下载文件名（含标题、候选/版本号与真实扩展名）。"
+        },
+        "projectRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "关联的已封存代码工程修订（未定稿亦可直接导出 archive.zip）。"
+        },
+        "subtitleRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "关联的同步字幕修订或带字幕草稿修订（未定稿亦可直接导出 SRT/VTT）。"
         }
       },
       "required": [
@@ -11377,6 +11459,10 @@ export const contractsSchema: Record<string, unknown> = {
         "createdAt": {
           "$ref": "#/$defs/Time"
         },
+        "isLocalTransitionDraft": {
+          "type": "boolean",
+          "description": "整组资产是否均为纯本地 FFmpeg 剪辑过渡草稿（L2）；默认素材主视图折叠，开启 includeLocalDrafts 后展示。"
+        },
         "latestVersion": {
           "$ref": "#/$defs/LibraryAssetVersion"
         },
@@ -11424,6 +11510,11 @@ export const contractsSchema: Record<string, unknown> = {
           },
           "minItems": 0,
           "maxItems": 50
+        },
+        "localDraftCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "当前筛选条件下归属 L2 纯本地剪辑过渡草稿的条目数（用于默认折叠时提示一键展开数量）。"
         },
         "nextCursor": {
           "anyOf": [
@@ -12032,6 +12123,9 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "progress": {
           "$ref": "#/$defs/RequestProgress"
+        },
+        "mediaOutboundPolicy": {
+          "$ref": "#/$defs/MediaOutboundPolicy"
         }
       },
       "required": [
@@ -12430,6 +12524,9 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "audioProtection": {
               "$ref": "#/$defs/MixedConcatAudioProtection"
+            },
+            "lipSync": {
+              "$ref": "#/$defs/MixedConcatLipSync"
             }
           },
           "required": [
@@ -12452,6 +12549,45 @@ export const contractsSchema: Record<string, unknown> = {
           "$ref": "#/$defs/CodeProjectParameters"
         }
       ]
+    },
+    "MixedConcatLipSync": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "speakerName": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "identityReference": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "segmentIndices": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 23
+              },
+              "minItems": 1,
+              "maxItems": 24,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "additionalProperties": false
+        }
+      ],
+      "description": "结构化口型同步与交付前口型核验开关，取代聊天文本正则猜测。"
     },
     "OrderedConcatAudioMode": {
       "type": "string",
@@ -16103,6 +16239,9 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "audioProtection": {
               "$ref": "#/$defs/MixedConcatAudioProtection"
+            },
+            "autoQc": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -16231,6 +16370,9 @@ export const contractsSchema: Record<string, unknown> = {
                   "type": "null"
                 }
               ]
+            },
+            "autoQc": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -16286,6 +16428,9 @@ export const contractsSchema: Record<string, unknown> = {
               "minimum": 1,
               "maximum": 120000,
               "description": "从第一段原片入点之前恢复指定毫秒，不改变其余保留段。"
+            },
+            "autoQc": {
+              "type": "boolean"
             }
           },
           "required": [

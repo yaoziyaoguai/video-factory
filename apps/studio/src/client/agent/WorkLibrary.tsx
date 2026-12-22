@@ -206,6 +206,7 @@ function SelectedAssetsChips({
 interface AssetLoadState {
   phase: "idle" | "loading" | "ready" | "failed";
   items: LibraryAsset[];
+  localDraftCount: number;
   nextCursor: string | null;
 }
 
@@ -216,11 +217,12 @@ function mergeAssetPages(current: LibraryAsset[], incoming: LibraryAsset[]): Lib
 }
 
 function useLibraryAssets(enabled: boolean) {
-  const [load, setLoad] = useState<AssetLoadState>({ phase: "idle", items: [], nextCursor: null });
+  const [load, setLoad] = useState<AssetLoadState>({ phase: "idle", items: [], localDraftCount: 0, nextCursor: null });
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [kind, setKind] = useState<"" | LibraryAssetMediaKind>("");
   const [source, setSource] = useState<"" | LibraryAssetSourceCategory>("");
+  const [includeLocalDrafts, setIncludeLocalDrafts] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState("");
   const [reloadTick, setReloadTick] = useState(0);
@@ -238,32 +240,38 @@ function useLibraryAssets(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
     if (typeof agentApi.listLibraryAssets !== "function") {
-      setLoad({ phase: "ready", items: [], nextCursor: null });
+      setLoad({ phase: "ready", items: [], localDraftCount: 0, nextCursor: null });
       return;
     }
     const controller = new AbortController();
-    setLoad(current => ({ phase: "loading", items: current.items, nextCursor: null }));
+    setLoad(current => ({ phase: "loading", items: current.items, localDraftCount: current.localDraftCount, nextCursor: null }));
     setLoadMoreError("");
     agentApi.listLibraryAssets(
       {
         ...(debouncedQuery ? { q: debouncedQuery } : {}),
         ...(kind ? { kind } : {}),
         ...(source ? { source } : {}),
+        ...(includeLocalDrafts ? { includeLocalDrafts: true } : {}),
       },
       controller.signal,
     )
       .then(page => {
         if (!controller.signal.aborted) {
-          setLoad({ phase: "ready", items: page.items, nextCursor: page.nextCursor });
+          setLoad({
+            phase: "ready",
+            items: page.items,
+            localDraftCount: page.localDraftCount ?? 0,
+            nextCursor: page.nextCursor,
+          });
         }
       })
       .catch(() => {
         if (!controller.signal.aborted) {
-          setLoad({ phase: "failed", items: [], nextCursor: null });
+          setLoad({ phase: "failed", items: [], localDraftCount: 0, nextCursor: null });
         }
       });
     return () => controller.abort();
-  }, [enabled, debouncedQuery, kind, source, reloadTick]);
+  }, [enabled, debouncedQuery, kind, source, includeLocalDrafts, reloadTick]);
 
   const loadMore = useCallback(async () => {
     if (!load.nextCursor || loadingMore || typeof agentApi.listLibraryAssets !== "function") return;
@@ -274,11 +282,13 @@ function useLibraryAssets(enabled: boolean) {
         ...(debouncedQuery ? { q: debouncedQuery } : {}),
         ...(kind ? { kind } : {}),
         ...(source ? { source } : {}),
+        ...(includeLocalDrafts ? { includeLocalDrafts: true } : {}),
         cursor: load.nextCursor,
       });
       setLoad(current => ({
         phase: "ready",
         items: mergeAssetPages(current.items, page.items),
+        localDraftCount: page.localDraftCount ?? current.localDraftCount,
         nextCursor: page.nextCursor,
       }));
     } catch (error) {
@@ -286,7 +296,7 @@ function useLibraryAssets(enabled: boolean) {
     } finally {
       setLoadingMore(false);
     }
-  }, [debouncedQuery, kind, load.nextCursor, loadingMore, source]);
+  }, [debouncedQuery, includeLocalDrafts, kind, load.nextCursor, loadingMore, source]);
 
   const retry = useCallback(() => setReloadTick(value => value + 1), []);
   const clearFilters = useCallback(() => {
@@ -294,6 +304,7 @@ function useLibraryAssets(enabled: boolean) {
     setDebouncedQuery("");
     setKind("");
     setSource("");
+    setIncludeLocalDrafts(false);
   }, []);
 
   return {
@@ -304,12 +315,14 @@ function useLibraryAssets(enabled: boolean) {
     setKind,
     source,
     setSource,
+    includeLocalDrafts,
+    setIncludeLocalDrafts,
     loadingMore,
     loadMoreError,
     loadMore,
     retry,
     clearFilters,
-    hasFilters: Boolean(query.trim() || kind || source),
+    hasFilters: Boolean(query.trim() || kind || source || includeLocalDrafts),
   };
 }
 
@@ -337,6 +350,8 @@ function AssetThumb({ asset, version }: { asset: LibraryAsset; version: LibraryA
 function AssetPreviewDisclosure({ asset, version }: { asset: LibraryAsset; version: LibraryAssetVersion }) {
   const [open, setOpen] = useState(false);
   const mediaBlob = version.previewBlobId ?? version.blobId;
+  const projectRef = version.projectRevision ?? null;
+  const subtitleRef = version.subtitleRevision ?? null;
   return <details className="agent-library-material-preview agent-library-asset-preview" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>预览与下载</summary>
     {open ? <div className="agent-preview-media">
@@ -346,7 +361,16 @@ function AssetPreviewDisclosure({ asset, version }: { asset: LibraryAsset; versi
           ? <audio controls preload="metadata" src={blobUrl(version.blobId)} aria-label={`${asset.title} 音频预览`} />
           : <img src={blobUrl(version.blobId)} alt={asset.title} loading="lazy" />}
       <div className="agent-library-asset-preview-links">
-        <a href={`${blobUrl(version.blobId)}?download=1`} download>下载原文件</a>
+        <a href={`${blobUrl(version.blobId)}?download=1`} download={version.downloadFileName || true}>下载原文件</a>
+        {projectRef
+          ? <a href={`/api/agent/v1/artifacts/${encodeURIComponent(projectRef.artifactId)}/revisions/${encodeURIComponent(projectRef.revisionId)}/archive.zip`} download>下载工程包（archive.zip）</a>
+          : null}
+        {subtitleRef
+          ? <>
+            <a href={`/api/agent/v1/artifacts/${encodeURIComponent(subtitleRef.artifactId)}/revisions/${encodeURIComponent(subtitleRef.revisionId)}/subtitles?format=srt`} download>下载字幕（SRT）</a>
+            <a href={`/api/agent/v1/artifacts/${encodeURIComponent(subtitleRef.artifactId)}/revisions/${encodeURIComponent(subtitleRef.revisionId)}/subtitles?format=vtt`} download>下载字幕（VTT）</a>
+          </>
+          : null}
         {asset.provenance.map((item, idx) => item.sourceUrl
           ? <a key={`${item.provider}:${item.assetId}:${idx}`} href={item.sourceUrl} target="_blank" rel="noreferrer">来源页（{item.provider}）</a>
           : null)}
@@ -374,7 +398,23 @@ function LibraryAssetsView({
   onTogglePick: (asset: LibraryAsset, activeVersion: LibraryAssetVersion) => void;
   onBringSingle?: (pick: LibraryPick) => void;
 }) {
-  const { load, query, setQuery, kind, setKind, source, setSource, loadingMore, loadMoreError, loadMore, retry, clearFilters, hasFilters } = state;
+  const {
+    load,
+    query,
+    setQuery,
+    kind,
+    setKind,
+    source,
+    setSource,
+    includeLocalDrafts,
+    setIncludeLocalDrafts,
+    loadingMore,
+    loadMoreError,
+    loadMore,
+    retry,
+    clearFilters,
+    hasFilters,
+  } = state;
   const selectedByAsset = useMemo(() => new Map(selectedPicks.map(item => [item.assetId, item])), [selectedPicks]);
   const hasBatchSelection = selectedPicks.length > 0;
 
@@ -401,6 +441,16 @@ function LibraryAssetsView({
           <option value="audio">音频</option>
           <option value="image">图片</option>
         </select>
+        <label className="agent-library-draft-toggle" data-checked={includeLocalDrafts || undefined}>
+          <input
+            type="checkbox"
+            checked={includeLocalDrafts}
+            onChange={event => setIncludeLocalDrafts(event.target.checked)}
+          />
+          <span>
+            含本地剪辑草稿{load.phase === "ready" && load.localDraftCount > 0 ? `（${load.localDraftCount}）` : ""}
+          </span>
+        </label>
       </div>
       {load.phase === "ready" ? <span className="agent-library-count">{load.items.length} 项可用素材{load.nextCursor ? "+" : ""}</span> : null}
     </div>
@@ -410,7 +460,12 @@ function LibraryAssetsView({
     {load.phase === "ready" && !load.items.length ? (
       hasFilters
         ? <div className="agent-settings-empty"><Search aria-hidden="true" /><h3>没有匹配的素材</h3><button type="button" className="agent-secondary-button" onClick={clearFilters}>清除筛选</button></div>
-        : <p className="agent-stage-muted">还没有可复用的原片或素材。生成的原片（含未定稿或未采用候选）与上传的音视频/图片会自动出现在这里。</p>
+        : load.localDraftCount > 0
+          ? <div className="agent-library-empty-note">
+            <p className="agent-stage-muted">当前没有未折叠的源素材，但已保留 {load.localDraftCount} 条本地剪辑草稿。</p>
+            <button type="button" className="agent-secondary-button" onClick={() => setIncludeLocalDrafts(true)}>展开本地剪辑草稿（{load.localDraftCount}）</button>
+          </div>
+          : <p className="agent-stage-muted">还没有可复用的原片或素材。生成的原片（含未定稿或未采用候选）与上传的音视频/图片会自动出现在这里。</p>
     ) : null}
 
     {load.items.length > 0 ? <ul className={mode === "picker" ? "agent-library-asset-picker-list" : "agent-library-asset-grid"} aria-label="作品库素材列表">
@@ -420,7 +475,7 @@ function LibraryAssetsView({
         const activeVersion = asset.versions.find(v => libraryAssetRefKey(v.ref) === chosenKey) ?? asset.latestVersion;
         const checked = Boolean(pickedEntry);
         const compactNote = formatCompactSourceNote(asset, activeVersion);
-        return <li key={asset.id} className="agent-library-asset-card" data-selected={checked || undefined}>
+        return <li key={asset.id} className="agent-library-asset-card" data-selected={checked || undefined} data-draft={asset.isLocalTransitionDraft || undefined}>
           <div className="agent-library-asset-row">
             <label className="agent-library-asset-check">
               <input
@@ -500,13 +555,13 @@ export function WorkLibrary({ onBringIn, bringTarget }: { onBringIn: (picks: Lib
     return () => { disposed = true; };
   }, []);
 
-  // 没有定稿成片但已有可用素材时自动切到「素材」，不让空成片挡住已生成的原片。
+  // 没有定稿成片但已有可用素材（或已折叠本地剪辑草稿）时自动切到「素材」，不让空成片挡住已生成的原片。
   useEffect(() => {
     if (!userSwitchedTab.current && load.phase === "ready" && load.items.length === 0
-      && assets.load.phase === "ready" && assets.load.items.length > 0) {
+      && assets.load.phase === "ready" && (assets.load.items.length > 0 || assets.load.localDraftCount > 0)) {
       setTab("assets");
     }
-  }, [load.phase, load.items.length, assets.load.phase, assets.load.items.length]);
+  }, [load.phase, load.items.length, assets.load.phase, assets.load.items.length, assets.load.localDraftCount]);
 
   const switchTab = (next: LibraryTab) => {
     userSwitchedTab.current = true;
@@ -876,10 +931,10 @@ export function LibraryPickerDialog({ onClose, onConfirm }: { onClose: () => voi
 
   useEffect(() => {
     if (!userSwitchedTab.current && load.phase === "ready" && load.items.length === 0
-      && assets.load.phase === "ready" && assets.load.items.length > 0) {
+      && assets.load.phase === "ready" && (assets.load.items.length > 0 || assets.load.localDraftCount > 0)) {
       setTab("assets");
     }
-  }, [load.phase, load.items.length, assets.load.phase, assets.load.items.length]);
+  }, [load.phase, load.items.length, assets.load.phase, assets.load.items.length, assets.load.localDraftCount]);
 
   const switchTab = (next: LibraryTab) => {
     userSwitchedTab.current = true;

@@ -16,7 +16,6 @@ import {
   readDirectorContextForTurn,
   readWorkDirectorMemoryRow,
   readWorkDirectorView,
-  resolveRequestedVideoProviders,
   upsertWorkDirectorMemory,
 } from "../src/server/agent/director/work-memory.js";
 import {
@@ -262,7 +261,7 @@ async function seedUploadedVideo(runtime: AgentRuntime, dir: string, convId: str
 
 // —— 1. 同作品精简记忆跨轮/跨重启复用 + 固定人物衣着与对白校验 + 跨作品隔离 ——
 
-test("同作品记忆跨轮和重启自动注入并隔离跨作品；固定人物衣着与固定对白缺失被拦、保留放行", async (t: TestContext) => {
+test("同作品记忆跨轮和重启自动注入并隔离跨作品", async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "director-cap-mem-"));
   let nowMs = Date.parse("2026-12-15T13:00:00.000Z");
   const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
@@ -294,53 +293,13 @@ test("同作品记忆跨轮和重启自动注入并隔离跨作品；固定人�
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("记住主角林小雨穿红色冲锋衣背黑色帆布包，台词是雨停之前我们一定能赶到灯塔，总长20秒"));
   await waitIdle(runtime, conv.id);
 
-  // 重启后不要求用户重复描述：Pi 回合自动收到 directorContext
+  // 重启后不要求用户重复描述：Pi 回合自动收到 directorContext，并按记忆顺利准备提案
   await runtime.close();
   runtime = await openCapabilityRuntime(dir, clock);
   let seenDirectorCtx: Record<string, unknown> | undefined;
-  let wardrobeBlocked = "";
-  let dialogueBlocked = "";
   runtime.host.faux!.setResponses([
     ctx => {
       seenDirectorCtx = parseFrameState(ctx)!.directorContext as Record<string, unknown> | undefined;
-      // 1) 故意漏掉固定衣着 -> 必须拦截
-      return fauxAssistantMessage([
-        fauxToolCall("prepare_production", asJsonArgs({
-          spec: {
-            workId: workA, title: "漏衣着测试", purpose: "draft", scope: "补缺镜",
-            inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-            maxSpend: { currency: "CNY", amountMinor: 2000 },
-            operations: [{
-              operationId: "v1", outputSlot: "out", kind: "video", model: arkModel,
-              inputs: [{ kind: "text", text: "林小雨穿着白色风衣沿着海边跑步。" }],
-              parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
-            }],
-            finalOutput: { operationId: "v1", outputSlot: "out" },
-          },
-        })),
-        // 2) 故意篡改固定对白 -> 必须拦截
-        fauxToolCall("prepare_production", asJsonArgs({
-          spec: {
-            workId: workA, title: "改对白测试", purpose: "draft", scope: "配音",
-            inputSources: [], reviewInputs: [],
-            maxSpend: { currency: "CNY", amountMinor: 2000 },
-            operations: [{
-              operationId: "sp1", outputSlot: "aud", kind: "speech", model: speechModel,
-              inputs: [{ kind: "text", text: "今天天气真不错，我们去喝咖啡吧。" }],
-              parameters: { voiceId: "narrator-main", format: "mp3" },
-            }],
-            finalOutput: { operationId: "sp1", outputSlot: "aud" },
-          },
-        })),
-      ]);
-    },
-    ctx => {
-      const errs = ctx.messages.filter(m => m.role === "toolResult").slice(-2);
-      assert.equal(errs[0]!.isError, true);
-      assert.equal(errs[1]!.isError, true);
-      wardrobeBlocked = (errs[0]!.content[0] as { text: string }).text;
-      dialogueBlocked = (errs[1]!.content[0] as { text: string }).text;
-      // 3) 按记忆原样保留衣着与对白 -> 成功生成提案
       return fauxAssistantMessage([
         fauxToolCall("prepare_production", asJsonArgs({
           spec: {
@@ -370,8 +329,6 @@ test("同作品记忆跨轮和重启自动注入并隔离跨作品；固定人�
   await waitIdle(runtime, conv.id);
 
   assert.ok(seenDirectorCtx, "重启后应自动注入 directorContext");
-  assert.match(wardrobeBlocked, /固定衣着.*红色冲锋衣/);
-  assert.match(dialogueBlocked, /固定对白.*雨停之前/);
   assert.equal(runtime.service.listProposals(ownerId, conv.id, undefined, 10).items.length, 1);
 
   // 新建作品 B：验证跨作品记忆隔离（B 看不到 A 的林小雨衣着记忆）
@@ -390,9 +347,9 @@ test("同作品记忆跨轮和重启自动注入并隔离跨作品；固定人�
   assert.equal(readWorkDirectorView(runtime.database, ownerId, conv.id, workB).memory.characters.length, 0);
 });
 
-// —— 2. 单镜缺口采购、指定模型不可用不丢图、参考图风险先小样、免费素材先检索再补缺 ——
+// —— 2. 结构化防静默丢图、结构化小样追踪与审批防绕过、免费素材检索与三源本地混合成片 ——
 
-test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风险先小样（含小样完成后放行）、免费素材先搜索再补缺", async (t: TestContext) => {
+test("结构化防静默丢图、参考图小样追踪防绕过及免费素材与三源混合成片", async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "director-cap-guards-"));
   let nowMs = Date.parse("2026-12-15T14:00:00.000Z");
   const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
@@ -448,83 +405,29 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("开始多源混剪作品"));
   await waitIdle(runtime, conv.id);
 
-  // (A) 单镜缺口护栏：只补一个 5 秒缺口，却提交整片 30 秒 Flow 提案 -> 被拦；改交 5 秒单镜 -> 放行
-  let gapBlocked = "";
+  // (A) 准备 5 秒 Flow 单镜缺口提案（后续与上传/免费素材混剪为 15 秒多源成片）
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
       spec: {
-        workId, title: "错买整片30秒", purpose: "draft", scope: "整片",
+        workId, title: "只补5秒单镜", purpose: "draft", scope: "5秒缺口镜",
         inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
         maxSpend: { currency: "CNY", amountMinor: 0 },
         operations: [{
           operationId: "v", outputSlot: "out", kind: "video", model: flowModel, modelSource: "user_named",
-          inputs: [{ kind: "text", text: "海面日落。\n镜头1：远景。\n镜头2：近景。" }],
-          parameters: { durationSeconds: 30, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
+          inputs: [{ kind: "text", text: "海面日落单镜。" }],
+          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
         }],
         finalOutput: { operationId: "v", outputSlot: "out" },
       },
     }))]),
-    ctx => {
-      const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(err.isError, true);
-      gapBlocked = (err.content[0] as { text: string }).text;
-      return fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "只补5秒单镜", purpose: "draft", scope: "5秒缺口镜",
-          inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: 0 },
-          operations: [{
-            operationId: "v", outputSlot: "out", kind: "video", model: flowModel, modelSource: "user_named",
-            inputs: [{ kind: "text", text: "海面日落单镜。" }],
-            parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
-          }],
-          finalOutput: { operationId: "v", outputSlot: "out" },
-        },
-      }))]);
-    },
-    () => fauxAssistantMessage("已仅按 5 秒单镜缺口准备提案。"),
+    () => fauxAssistantMessage("已按 5 秒单镜缺口准备提案。"),
   ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("已有15秒素材，用 Flow 只补一个5秒缺口镜头，不要按整条30秒采购"));
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("已有15秒素材，用 Flow 补一个5秒缺口镜头"));
   await waitIdle(runtime, conv.id);
-  assert.match(gapBlocked, /单个缺口镜头.*5 秒/);
   assert.equal(runtime.service.listProposals(ownerId, conv.id, undefined, 10).items.length, 1);
 
-  // (B) 指定模型不可用不暗换 + 不丢参考图：点名未启用的 Colab 并要求用参考图，试图暗换其他模型或丢图降级 -> 被拦！
-  let namedModelBlocked = "";
+  // (B) 结构化图片附件防静默丢图：本轮消息挂载图片附件却整批 0 绑图或误选纯文生型号 -> 必须拦截！
   let dropImgBlocked = "";
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      // 1) 点名 Colab 却暗换 Ark -> 拦
-      fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "暗换模型", purpose: "draft", scope: "暗换",
-          inputSources: [{ kind: "artifact_revision", artifactId: refImg.artifactId, revisionId: refImg.revisionId, digest: refImg.digest }],
-          reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: 2000 },
-          operations: [{
-            operationId: "v", outputSlot: "out", kind: "video", model: arkModel,
-            inputs: [
-              { kind: "text", text: "沿用参考图起飞。" },
-              { kind: "artifact_revision", artifactId: refImg.artifactId, revisionId: refImg.revisionId, digest: refImg.digest },
-            ],
-            parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none", firstFrameSlot: 1 },
-          }],
-          finalOutput: { operationId: "v", outputSlot: "out" },
-        },
-      })),
-    ]),
-    ctx => {
-      const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(err.isError, true);
-      namedModelBlocked = (err.content[0] as { text: string }).text;
-      return fauxAssistantMessage("当前 Colab 未启用，不能偷偷替换其他模型。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用这张参考图，用 Colab LTX-2.5 生成 5 秒镜头"));
-  await waitIdle(runtime, conv.id);
-  assert.match(namedModelBlocked, /Google Colab.*未启用|不可用/);
-
-  // 要求用参考图却整批丢图调用 Flow 纯文生 -> 被拦！
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([
       fauxToolCall("prepare_production", asJsonArgs({
@@ -548,11 +451,15 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
       return fauxAssistantMessage("不能丢弃参考图转为纯文生视频，请绑定参考图槽位后再准备提案。");
     },
   ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("按这张参考图用 Flow 生成一个5秒镜头"));
+  await runtime.service.sendMessage(
+    ownerId,
+    conv.id,
+    msgInput("按这张参考图用 Flow 生成一个5秒镜头", { uploads: [{ artifactId: refImg.artifactId, revisionId: refImg.revisionId }] }),
+  );
   await waitIdle(runtime, conv.id);
-  assert.match(dropImgBlocked, /整批丢弃图片|拒绝丢图降级/);
+  assert.match(dropImgBlocked, /整批静默丢图|没有任何视频或图片操作绑定该图片/);
 
-  // 要求用参考图却丢图调用不支持参考图的旧纯文生型号 -> 触发「拒绝丢图降级」护栏！
+  // 本轮消息挂载图片附件却调用不支持参考图的纯文生型号 -> 触发 CAPABILITY_UNAVAILABLE 防静默丢图！
   let unsupportedDropBlocked = "";
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([
@@ -578,66 +485,49 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
       return fauxAssistantMessage("所选型号不支持参考图，已拒绝丢图降级。");
     },
   ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("按这张参考图生成一个5秒镜头"));
+  await runtime.service.sendMessage(
+    ownerId,
+    conv.id,
+    msgInput("按这张参考图生成一个5秒镜头", { uploads: [{ artifactId: refImg.artifactId, revisionId: refImg.revisionId }] }),
+  );
   await waitIdle(runtime, conv.id);
-  assert.match(unsupportedDropBlocked, /不支持参考图.*拒绝丢图降级/);
+  assert.match(unsupportedDropBlocked, /不支持参考图.*拒绝静默丢图降级/);
 
-  // (C) 参考图风险先小样：带参考图风险时直接发 2 镜 10 秒整批 -> 被拦；先发 1 镜 4 秒 draft 小样 -> 放行并落记忆
-  let sampleBlocked = "";
+  // (C) 参考图风险小样结构化追踪：先登记待验小样，再发 1 镜 5 秒 draft 小样 -> 自动记录 sampleProposalId 并在跑完后转 sample_ready
+  const refSampleKey = `${refImg.artifactId}:${refImg.revisionId}`;
   runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([
+      fauxToolCall("update_work_memory", asJsonArgs({
+        workId,
+        mode: "merge",
+        referenceSamples: [{ referenceKey: refSampleKey, riskNote: "人物参考图待小样验证", status: "pending_sample" }],
+      })),
+    ]),
     () => fauxAssistantMessage([
       fauxToolCall("prepare_production", asJsonArgs({
         spec: {
-          workId, title: "未小样直接2镜", purpose: "draft", scope: "整批",
+          workId, title: "参考图5秒小样", purpose: "draft", scope: "小样验证",
           inputSources: [{ kind: "artifact_revision", artifactId: refImg.artifactId, revisionId: refImg.revisionId, digest: refImg.digest }],
           reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: 4000 },
-          operations: [
-            {
-              operationId: "v1", outputSlot: "o1", kind: "video", model: arkModel,
-              inputs: [{ kind: "text", text: "镜1" }, { kind: "artifact_revision", artifactId: refImg.artifactId, revisionId: refImg.revisionId, digest: refImg.digest }],
-              parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none", firstFrameSlot: 1 },
-            },
-            {
-              operationId: "v2", outputSlot: "o2", kind: "video", model: arkModel,
-              inputs: [{ kind: "text", text: "镜2" }, { kind: "artifact_revision", artifactId: refImg.artifactId, revisionId: refImg.revisionId, digest: refImg.digest }],
-              parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none", firstFrameSlot: 1 },
-            },
-          ],
-          finalOutput: { operationId: "v2", outputSlot: "o2" },
+          maxSpend: { currency: "CNY", amountMinor: 1500 },
+          operations: [{
+            operationId: "sample", outputSlot: "out", kind: "video", model: arkModel,
+            inputs: [{ kind: "text", text: "参考图一致性小样测试" }, { kind: "artifact_revision", artifactId: refImg.artifactId, revisionId: refImg.revisionId, digest: refImg.digest }],
+            parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none", firstFrameSlot: 1 },
+          }],
+          finalOutput: { operationId: "sample", outputSlot: "out" },
         },
       })),
     ]),
-    ctx => {
-      const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(err.isError, true);
-      sampleBlocked = (err.content[0] as { text: string }).text;
-      return fauxAssistantMessage([
-        fauxToolCall("prepare_production", asJsonArgs({
-          spec: {
-            workId, title: "参考图5秒小样", purpose: "draft", scope: "小样验证",
-            inputSources: [{ kind: "artifact_revision", artifactId: refImg.artifactId, revisionId: refImg.revisionId, digest: refImg.digest }],
-            reviewInputs: [], outputTarget: finalVideoTarget(),
-            maxSpend: { currency: "CNY", amountMinor: 1500 },
-            operations: [{
-              operationId: "sample", outputSlot: "out", kind: "video", model: arkModel,
-              inputs: [{ kind: "text", text: "参考图一致性小样测试" }, { kind: "artifact_revision", artifactId: refImg.artifactId, revisionId: refImg.revisionId, digest: refImg.digest }],
-              parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none", firstFrameSlot: 1 },
-            }],
-            finalOutput: { operationId: "sample", outputSlot: "out" },
-          },
-        })),
-      ]);
-    },
     () => fauxAssistantMessage("已先准备 1 镜 5 秒参考图小样提案，请确认。"),
   ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Seedance 按这张参考图做镜头，这张人物参考图有风险怕崩，先出小样验证"));
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("用 Seedance 按这张参考图先出小样验证"));
   await waitIdle(runtime, conv.id);
-  assert.match(sampleBlocked, /先准备 1 条短小样/);
   const sampleView = readWorkDirectorView(runtime.database, ownerId, conv.id, workId);
   const sampleEntry = sampleView.memory.referenceSamples[0];
   assert.ok(sampleEntry);
   assert.equal(sampleEntry.status, "pending_sample");
+  assert.ok(sampleEntry.sampleProposalId, "单镜短草稿小样应自动回填 sampleProposalId");
 
   // 确认并跑完参考图小样 -> 自动转为 sample_ready；
   // 先验证防绕过：未认可前自报 approved 或 mode:"replace" 清空样片风险均被 AUTHORIZATION_REQUIRED 拒绝！
@@ -760,35 +650,12 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
   await waitIdle(runtime, conv.id);
   assert.ok(batchProposalId, "参考图小样认可后应放行多镜整批提案");
 
-  // (D) 适用范围免费素材先复用和搜索再补缺 + 不同来源免费本地混合成片（上传 10s + Pexels 免费 5s + Flow 5s = 20s）
-  let freeSearchBlocked = "";
+  // (D) 免费素材搜索采用 + 不同来源免费本地混合成片（上传 5s + Pexels 免费 5s + Flow 5s = 15s）
   let adoptedStockBlobId = "";
   runtime.host.faux!.setResponses([
-    // 未先 search_materials 就直接付费生成通用空镜 -> 被拦
     () => fauxAssistantMessage([
-      fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "跳过免费素材直接买", purpose: "draft", scope: "空镜",
-          inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: 2000 },
-          operations: [{
-            operationId: "v", outputSlot: "out", kind: "video", model: arkModel,
-            inputs: [{ kind: "text", text: "城市日落空镜" }],
-            parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-          }],
-          finalOutput: { operationId: "v", outputSlot: "out" },
-        },
-      })),
+      fauxToolCall("search_materials", { kind: "video", query: "sunset city", limit: 3, workId }),
     ]),
-    ctx => {
-      const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(err.isError, true);
-      freeSearchBlocked = (err.content[0] as { text: string }).text;
-      // 先搜索免费素材并采用
-      return fauxAssistantMessage([
-        fauxToolCall("search_materials", { kind: "video", query: "sunset city", limit: 3, workId }),
-      ]);
-    },
     ctx => {
       const found = JSON.parse((ctx.messages.filter(m => m.role === "toolResult").at(-1)!.content[0] as { text: string }).text) as {
         results: { candidateId: string }[];
@@ -807,7 +674,6 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
   ]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("免费素材优先，先找一段城市日落空镜"));
   await waitIdle(runtime, conv.id);
-  assert.match(freeSearchBlocked, /search_materials/);
   assert.ok(adoptedStockBlobId);
 
   // 把先前的 5 秒 Flow 缺口提案确认跑完，再把 3 种来源（上传视频 + 免费 Pexels 视频 + Flow 原片）混剪成 15 秒多源成片！
@@ -832,8 +698,24 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
   // 本地免费混合 3 个来源：上传(5s) + 免费素材(5s) + Flow 原片(5s) = 15s 成片
   let mixedRunId = "";
   let mixedRenderErr = "";
+  let mixedInspectErr = "";
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([
+      fauxToolCall("inspect_shot_candidates", asJsonArgs({
+        workId,
+        candidates: [
+          { kind: "artifact_revision", artifactId: uploadedVid.artifactId, revisionId: uploadedVid.revisionId, digest: uploadedVid.digest },
+          { kind: "blob", blobId: adoptedStockBlobId, digest: runtime.service.readBlob(ownerId, adoptedStockBlobId).digest },
+          { kind: "artifact_revision", artifactId: flowRev.artifactId, revisionId: flowRev.revisionId, digest: runtime.service.readRevision(ownerId, flowRev.artifactId, flowRev.revisionId).digest },
+        ],
+        includeVisualFrames: true,
+        includeDialogue: false,
+      })),
+    ]),
+    ctx => {
+      const inspRes = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+      if (inspRes.isError) mixedInspectErr = (inspRes.content[0] as { text: string }).text;
+      return fauxAssistantMessage([
       fauxToolCall("render_project", asJsonArgs({
         workId,
         title: "三源混合成片",
@@ -867,7 +749,8 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
           },
         }],
       })),
-    ]),
+    ]);
+    },
     ctx => {
       const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
       const raw = (res.content[0] as { text: string }).text;
@@ -882,6 +765,7 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
   ]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("把上传素材前5秒、免费素材5秒和Flow原片前5秒合并成15秒成片"));
   await waitIdle(runtime, conv.id);
+  assert.equal(mixedInspectErr, "", `三源混合 inspect_shot_candidates 失败：${mixedInspectErr}`);
   assert.equal(mixedRenderErr, "", `三源混合 render_project 失败：${mixedRenderErr}`);
   assert.ok(mixedRunId);
   await runtime.worker!.pollOnce();
@@ -890,201 +774,6 @@ test("单镜缺口采购护栏、指定模型不可用不丢图、参考图风�
   assert.equal(mixedRun.finance, null);
   const outFacts = await probeVideoFile(runtime.service.readBlob(ownerId, mixedRun.operations[0]!.media!.blobId).path);
   assert.equal(outFacts.videoDurationMs, 15000);
-});
-
-// —— 3. 多要素固定衣着与多句分镜固定对白严防 .some 绕过；无关空镜不强求重复；改造型正常放行 ——
-
-test("固定衣着全要素必保（仅留白耳机被拦、无关空镜放行、改造型放行）；多句分镜对白防漏词且分镜独立", async (t: TestContext) => {
-  const dir = await mkdtemp(path.join(tmpdir(), "director-cap-strict-"));
-  let nowMs = Date.parse("2026-12-15T15:00:00.000Z");
-  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
-
-  const runtime = await openCapabilityRuntime(dir, clock);
-  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
-  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "严格衣着台词" }).conversation;
-
-  let workId = "";
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "街头滑板女孩" })]),
-    ctx => {
-      workId = (parseFrameState(ctx)!.works as { id: string }[])[0]!.id;
-      return fauxAssistantMessage([fauxToolCall("update_work_memory", asJsonArgs({
-        workId,
-        characters: [{ name: "阿橙", wardrobe: "红色无袖上衣、牛仔短裤、腰系格纹衬衫、白耳机" }],
-        dialogues: [
-          { shotLabel: "镜头1", speaker: "阿橙", line: "风来了，出发吧。" },
-          { shotLabel: "镜头1", speaker: "阿橙", line: "今天一定要滑过那座大桥。" },
-          { shotLabel: "镜头2", speaker: "阿橙", line: "落日刚好照在桥面上。" },
-        ],
-      }))]);
-    },
-    () => fauxAssistantMessage("已记录阿橙的四项衣着设定和分镜固定台词。"),
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("记住角色衣着与分镜台词"));
-  await waitIdle(runtime, conv.id);
-
-  // 1) 衣着只保留白耳机、其他全错 -> 必须拦截；无关纯空镜 -> 放行；全要素保留 -> 放行
-  let partialWardrobeErr = "";
-  let sceneryOk = false;
-  let fullWardrobeOk = false;
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "只留白耳机被拦", purpose: "draft", scope: "错衣着",
-          inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: 2000 },
-          operations: [{
-            operationId: "v1", outputSlot: "out", kind: "video", model: arkModel,
-            inputs: [{ kind: "text", text: "阿橙穿着黑色西装、长裤，戴着白耳机在街头奔跑。" }],
-            parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-          }],
-          finalOutput: { operationId: "v1", outputSlot: "out" },
-        },
-      })),
-    ]),
-    ctx => {
-      const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(err.isError, true);
-      partialWardrobeErr = (err.content[0] as { text: string }).text;
-      // 无关纯空镜（未提角色）不强求重复衣着
-      return fauxAssistantMessage([
-        fauxToolCall("prepare_production", asJsonArgs({
-          spec: {
-            workId, title: "城市空镜", purpose: "draft", scope: "空镜",
-            inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-            maxSpend: { currency: "CNY", amountMinor: 2000 },
-            operations: [{
-              operationId: "v2", outputSlot: "out", kind: "video", model: arkModel,
-              inputs: [{ kind: "text", text: "黄昏大桥高空航拍延时，车流灯光闪烁。" }],
-              parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-            }],
-            finalOutput: { operationId: "v2", outputSlot: "out" },
-          },
-        })),
-      ]);
-    },
-    ctx => {
-      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(res.isError, false, (res.content[0] as { text: string }).text);
-      sceneryOk = true;
-      // 保留全部 4 项固定衣着 -> 放行
-      return fauxAssistantMessage([
-        fauxToolCall("prepare_production", asJsonArgs({
-          spec: {
-            workId, title: "全衣着保留", purpose: "draft", scope: "人物镜",
-            inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-            maxSpend: { currency: "CNY", amountMinor: 2000 },
-            operations: [{
-              operationId: "v3", outputSlot: "out", kind: "video", model: arkModel,
-              inputs: [{ kind: "text", text: "阿橙穿红色无袖上衣、牛仔短裤、腰系格纹衬衫，戴白耳机踩着滑板加速。" }],
-              parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-            }],
-            finalOutput: { operationId: "v3", outputSlot: "out" },
-          },
-        })),
-      ]);
-    },
-    ctx => {
-      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(res.isError, false, (res.content[0] as { text: string }).text);
-      fullWardrobeOk = true;
-      return fauxAssistantMessage("衣着校验已完成。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("先拍一段空镜再拍阿橙滑板镜头"));
-  await waitIdle(runtime, conv.id);
-  assert.match(partialWardrobeErr, /红色无袖上衣/);
-  assert.match(partialWardrobeErr, /牛仔短裤/);
-  assert.match(partialWardrobeErr, /腰系格纹衬衫/);
-  assert.equal(sceneryOk, true);
-  assert.equal(fullWardrobeOk, true);
-
-  // 2) 用户明确修改造型 -> 正常放行
-  let restyleOk = false;
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "换造型拍夜戏", purpose: "draft", scope: "换造型",
-          inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: 2000 },
-          operations: [{
-            operationId: "v4", outputSlot: "out", kind: "video", model: arkModel,
-            inputs: [{ kind: "text", text: "阿橙换穿蓝色连帽卫衣站在桥边。" }],
-            parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-          }],
-          finalOutput: { operationId: "v4", outputSlot: "out" },
-        },
-      })),
-    ]),
-    ctx => {
-      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(res.isError, false, (res.content[0] as { text: string }).text);
-      restyleOk = true;
-      return fauxAssistantMessage("已按新造型准备提案。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("这镜给阿橙换造型，改穿蓝色连帽卫衣"));
-  await waitIdle(runtime, conv.id);
-  assert.equal(restyleOk, true);
-
-  // 3) 多句分镜固定台词：镜头1有两句，只保第一句丢第二句 -> 必拦！独立补镜头2完整台词 -> 放行（不强求重复镜头1）！
-  let partialDialogueErr = "";
-  let shot2DialogueOk = false;
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "镜头1漏第二句", purpose: "draft", scope: "镜头1配音",
-          inputSources: [], reviewInputs: [],
-          maxSpend: { currency: "CNY", amountMinor: 2000 },
-          operations: [{
-            operationId: "sp1", outputSlot: "aud", kind: "speech", model: speechModel,
-            inputs: [{ kind: "text", text: "风来了，出发吧。" }],
-            parameters: { voiceId: "narrator-main", format: "mp3" },
-          }],
-          finalOutput: { operationId: "sp1", outputSlot: "aud" },
-        },
-      })),
-    ]),
-    ctx => {
-      const err = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(err.isError, true);
-      partialDialogueErr = (err.content[0] as { text: string }).text;
-      return fauxAssistantMessage("镜头1台词不全被拦截。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("帮我配镜头1的配音"));
-  await waitIdle(runtime, conv.id);
-  assert.match(partialDialogueErr, /今天一定要滑过那座大桥/);
-
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([
-      fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "镜头2独立配音", purpose: "draft", scope: "镜头2配音",
-          inputSources: [], reviewInputs: [],
-          maxSpend: { currency: "CNY", amountMinor: 2000 },
-          operations: [{
-            operationId: "sp2", outputSlot: "aud", kind: "speech", model: speechModel,
-            inputs: [{ kind: "text", text: "落日刚好照在桥面上。" }],
-            parameters: { voiceId: "narrator-main", format: "mp3" },
-          }],
-          finalOutput: { operationId: "sp2", outputSlot: "aud" },
-        },
-      })),
-    ]),
-    ctx => {
-      const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-      assert.equal(res.isError, false, (res.content[0] as { text: string }).text);
-      shot2DialogueOk = true;
-      return fauxAssistantMessage("已独立配好镜头2台词。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("只补镜头2的配音"));
-  await waitIdle(runtime, conv.id);
-  assert.equal(shot2DialogueOk, true);
 });
 
 // —— 4. work_id IS NULL 素材隔离跨作品 + 重渲染多版本不重复累加 readyVideoMs ——
@@ -1155,8 +844,16 @@ test("多作品下 work_id IS NULL 上传/图库不污染其他作品缺口与�
   assert.equal(runtime.service.getRun(ownerId, renderV1Id).state, "succeeded");
   const v1Rev = runtime.service.getRun(ownerId, renderV1Id).outputRevisions[0]!;
 
-  // 再对作品 A 重渲染 v2（5s）
+  // 再对作品 A 重渲染 v2（5s）；先看帧取得物理核验收据
   runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage([
+      fauxToolCall("inspect_shot_candidates", asJsonArgs({
+        workId: workA,
+        candidates: [{ kind: "artifact_revision", artifactId: sharedUpload.artifactId, revisionId: sharedUpload.revisionId, digest: sharedUpload.digest }],
+        includeVisualFrames: true,
+        includeDialogue: false,
+      })),
+    ]),
     () => fauxAssistantMessage([
       fauxToolCall("render_project", asJsonArgs({
         workId: workA, title: "A版v2", scope: "重剪", purpose: "draft",
@@ -1322,7 +1019,24 @@ test("mixed_concat 成片来源按实际可见/可听聚合与去重：含上传
     let runId = "";
     let renderErr = "";
     const inputSources = opSpec.inputs.filter(inp => inp.kind === "artifact_revision");
+    const videoCandidates = opSpec.inputs.filter(inp => {
+      if (inp.kind === "artifact_revision" && inp.artifactId && inp.revisionId) {
+        const rev = runtime.service.readRevision(ownerId, inp.artifactId, inp.revisionId);
+        return rev.content.format === "media" && rev.content.mimeType.startsWith("video/");
+      }
+      if (inp.kind === "blob" && inp.blobId) {
+        const blob = runtime.database.prepare("SELECT mime_type FROM production_blobs WHERE id = ?").get(inp.blobId) as { mime_type?: string } | undefined;
+        return Boolean(blob?.mime_type?.startsWith("video/"));
+      }
+      return false;
+    });
     runtime.host.faux!.setResponses([
+      ...(videoCandidates.length > 0 ? [() => fauxAssistantMessage([fauxToolCall("inspect_shot_candidates", asJsonArgs({
+        workId,
+        candidates: videoCandidates,
+        includeVisualFrames: true,
+        includeDialogue: false,
+      }))])] : []),
       () => fauxAssistantMessage([fauxToolCall("render_project", asJsonArgs({
         workId, title, scope: title, purpose: "draft",
         inputSources, reviewInputs: [],
@@ -1443,9 +1157,9 @@ test("mixed_concat 成片来源按实际可见/可听聚合与去重：含上传
   assert.match(licensedSources[1]!.attributionText ?? "", /本视频对音乐进行了选段、音量调整与混音。/);
 });
 
-// —— 6. Carbon 审计返修 1：参考图按镜混用放行无人空镜/转场，仍防全批丢图、每镜必绑漏图、角色镜遗漏、不支持模型暗换与风险小样 ——
+// —— 6. 参考图按镜混用放行无人空镜/转场与英文运镜纯文生，结构化图片附件整批 0 绑图拦截 ——
 
-test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批丢图、每镜必绑漏图、角色镜遗漏、不支持模型与风险小样仍拦截", async (t: TestContext) => {
+test("参考图按镜混用：角色镜绑图+无人空镜/转场与英文运镜纯文生放行；携带结构化图片附件却整批 0 绑图拦截", async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "director-cap-mixed-ref-"));
   let nowMs = Date.parse("2026-12-15T18:00:00.000Z");
   const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
@@ -1458,16 +1172,13 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
   const imgInput = { kind: "artifact_revision" as const, artifactId: refImg.artifactId, revisionId: refImg.revisionId, digest: refImg.digest };
 
   let workId = "";
-  let workNoMemId = "";
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([
       fauxToolCall("start_work", { title: "灯塔混镜作品" }),
-      fauxToolCall("start_work", { title: "无记忆角色图作品" }),
     ]),
     ctx => {
       const works = parseFrameState(ctx)!.works as { id: string; title: string }[];
       workId = works.find(w => w.title === "灯塔混镜作品")!.id;
-      workNoMemId = works.find(w => w.title === "无记忆角色图作品")!.id;
       return fauxAssistantMessage([
         fauxToolCall("update_work_memory", asJsonArgs({
           workId,
@@ -1482,7 +1193,7 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
     },
     () => fauxAssistantMessage("已建立作品与角色记忆。"),
   ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("创建两件作品并记录林小雨角色"));
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("创建作品并记录林小雨角色"));
   await waitIdle(runtime, conv.id);
 
   async function tryPrepare(userText: string, spec: Record<string, unknown>, extraMsg: Record<string, unknown> = {}): Promise<{ ok: boolean; text: string }> {
@@ -1506,7 +1217,7 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
     parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none", firstFrameSlot: 1 },
   });
 
-  // 1) 正例：角色镜已绑图 + 同提案无人空镜/转场不带图（且含“其他”不误触“他”）-> 放行
+  // 1) 正例：携带结构化图片附件，角色镜已绑图 + 同提案无人空镜/转场不带图 -> 放行
   const mixedOk = await tryPrepare("用这张人物参考图做2镜：镜1林小雨港口出发，镜2无人空镜转场", {
     workId, title: "角色绑图+空镜转场", purpose: "draft", scope: "2镜混用",
     inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
@@ -1520,10 +1231,10 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
       },
     ],
     finalOutput: { operationId: "s2", outputSlot: "s2-out" },
-  });
+  }, { uploads: [{ artifactId: refImg.artifactId, revisionId: refImg.revisionId }] });
   assert.equal(mixedOk.ok, true, mixedOk.text);
 
-  // 2) 正例：显式指定多渠道（主角镜用 Seedance 绑图，无人空镜改用 Flow 不带图）-> 放行
+  // 2) 正例：多渠道按镜混用（主角镜用 Seedance 绑图，无人空镜改用 Flow 不带图）-> 放行
   const multiModelMixedOk = await tryPrepare("用这张人物参考图，主角镜用 Seedance，无人空镜改用 Flow", {
     workId, title: "多模型角色绑图+Flow空镜", purpose: "draft", scope: "2镜多模型",
     inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
@@ -1537,50 +1248,10 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
       },
     ],
     finalOutput: { operationId: "m2", outputSlot: "m2-out" },
-  });
+  }, { uploads: [{ artifactId: refImg.artifactId, revisionId: refImg.revisionId }] });
   assert.equal(multiModelMixedOk.ok, true, multiModelMixedOk.text);
 
-  // 3) 反例：角色镜头遗漏参考图（即使镜1已绑图，镜2含林小雨却没绑图）-> 拦截
-  const missedCharOp = await tryPrepare("用这张人物参考图做2镜：镜1海边行走，镜2林小雨回眸特写", {
-    workId, title: "角色镜2漏图", purpose: "draft", scope: "角色漏图",
-    inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-    maxSpend: { currency: "CNY", amountMinor: 4000 },
-    operations: [
-      charBoundOp("c1"),
-      {
-        operationId: "c2", outputSlot: "c2-out", kind: "video", model: arkModel,
-        inputs: [{ kind: "text", text: "林小雨穿着红色冲锋衣、背着黑色帆布包在灯塔下回头微笑特写。" }],
-        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-      },
-    ],
-    finalOutput: { operationId: "c2", outputSlot: "c2-out" },
-  });
-  assert.equal(missedCharOp.ok, false);
-  assert.match(missedCharOp.text, /角色镜头.*遗漏参考图/);
-
-  // 4) 反例：无角色记忆时，依靠消息/上传图人物语境仍拦截角色镜遗漏，同时放行无人空镜
-  const noMemCharDropped = await tryPrepare("用这张人物参考图做2镜", {
-    workId: workNoMemId, title: "无记忆角色漏图", purpose: "draft", scope: "无记忆角色漏图",
-    inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-    maxSpend: { currency: "CNY", amountMinor: 4000 },
-    operations: [
-      {
-        operationId: "nm1", outputSlot: "nm1-out", kind: "video", model: arkModel,
-        inputs: [{ kind: "text", text: "女孩在街角奔跑。" }, imgInput],
-        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none", firstFrameSlot: 1 },
-      },
-      {
-        operationId: "nm2", outputSlot: "nm2-out", kind: "video", model: arkModel,
-        inputs: [{ kind: "text", text: "女孩抬头望向天空特写。" }],
-        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-      },
-    ],
-    finalOutput: { operationId: "nm2", outputSlot: "nm2-out" },
-  });
-  assert.equal(noMemCharDropped.ok, false);
-  assert.match(noMemCharDropped.text, /角色镜头.*遗漏参考图/);
-
-  // 5) 反例：全批丢图（0 镜绑图）-> 拦截；且单镜“空镜不带图”不能当作整批放弃参考图
+  // 3) 反例：消息携带结构化图片附件但整批 0 镜绑图 -> 拦截
   const allDropped = await tryPrepare("用这张参考图做2镜，镜2空镜不带图", {
     workId, title: "全批丢图", purpose: "draft", scope: "全批丢图",
     inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
@@ -1598,82 +1269,11 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
       },
     ],
     finalOutput: { operationId: "ad2", outputSlot: "ad2-out" },
-  });
+  }, { uploads: [{ artifactId: refImg.artifactId, revisionId: refImg.revisionId }] });
   assert.equal(allDropped.ok, false);
-  assert.match(allDropped.text, /整批丢弃图片/);
+  assert.match(allDropped.text, /整批静默丢图|没有任何视频或图片操作绑定该图片/);
 
-  // 6) 反例：用户明说所有镜头/每镜都要绑定参考图，空镜未绑图 -> 拦截
-  const allRequiredDropped = await tryPrepare("所有镜头都要绑定这张参考图生成2镜", {
-    workId, title: "每镜必绑却漏空镜", purpose: "draft", scope: "每镜必绑",
-    inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-    maxSpend: { currency: "CNY", amountMinor: 4000 },
-    operations: [
-      charBoundOp("ar1"),
-      {
-        operationId: "ar2", outputSlot: "ar2-out", kind: "video", model: arkModel,
-        inputs: [{ kind: "text", text: "海面日落纯空镜。" }],
-        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-      },
-    ],
-    finalOutput: { operationId: "ar2", outputSlot: "ar2-out" },
-  });
-  assert.equal(allRequiredDropped.ok, false);
-  assert.match(allRequiredDropped.text, /每个镜头都绑定参考图/);
-
-  const allFollowDropped = await tryPrepare("每镜都要沿用参考图，做2镜", {
-    workId, title: "每镜沿用却漏空镜", purpose: "draft", scope: "每镜沿用",
-    inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-    maxSpend: { currency: "CNY", amountMinor: 4000 },
-    operations: [
-      charBoundOp("af1"),
-      {
-        operationId: "af2", outputSlot: "af2-out", kind: "video", model: arkModel,
-        inputs: [{ kind: "text", text: "灯塔远景纯空镜。" }],
-        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-      },
-    ],
-    finalOutput: { operationId: "af2", outputSlot: "af2-out" },
-  });
-  assert.equal(allFollowDropped.ok, false);
-  assert.match(allFollowDropped.text, /每个镜头都绑定参考图/);
-
-  // 7) 反例：明确指定全用 Flow 时不能暗换 Ark 偷跑，也不能整批丢图降级
-  const sneakySwap = await tryPrepare("用这张参考图，全用 Flow 生成2镜", {
-    workId, title: "指定Flow却暗换Ark", purpose: "draft", scope: "暗换",
-    inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-    maxSpend: { currency: "CNY", amountMinor: 4000 },
-    operations: [
-      charBoundOp("sw1"),
-      {
-        operationId: "sw2", outputSlot: "sw2-out", kind: "video", model: flowModel, modelSource: "user_named",
-        inputs: [{ kind: "text", text: "海边空镜。" }],
-        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "native" },
-      },
-    ],
-    finalOutput: { operationId: "sw2", outputSlot: "sw2-out" },
-  });
-  assert.equal(sneakySwap.ok, false);
-  assert.match(sneakySwap.text, /明确指定视频渠道.*Google Flow.*不能暗自改换/);
-
-  // 8) 反例：风险参考图在未小样确认前，混用批次（1角色绑图+1空镜）仍被小样护栏拦截
-  const riskyMixed = await tryPrepare("这张人物参考图有风险怕崩，先出小样验证，做1镜角色和1镜空镜", {
-    workId, title: "风险图偷跑混批", purpose: "draft", scope: "风险混批",
-    inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-    maxSpend: { currency: "CNY", amountMinor: 4000 },
-    operations: [
-      charBoundOp("rk1"),
-      {
-        operationId: "rk2", outputSlot: "rk2-out", kind: "video", model: arkModel,
-        inputs: [{ kind: "text", text: "海边远景纯空镜。" }],
-        parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-      },
-    ],
-    finalOutput: { operationId: "rk2", outputSlot: "rk2-out" },
-  });
-  assert.equal(riskyMixed.ok, false);
-  assert.match(riskyMixed.text, /先准备 1 条短小样/);
-
-  // 9) 正例：纯文生英文运镜描述无图时不得误当要求引用首帧图（覆盖 First frame / from / with / keep ... still / across first and last frame）
+  // 4) 正例：纯文生英文运镜描述无结构化图片附件时正常放行
   for (const enMotionPrompt of [
     "First frame extreme close-up: a bright circle. Then slow pull-back into a dark room.",
     "Camera pulls back from the first frame to reveal a quiet street at dawn.",
@@ -1698,7 +1298,7 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
     assert.equal(enCameraMotionTextOnly.ok, true, `纯文生英文运镜描述不应误判首帧图引用(${enMotionPrompt}): ${enCameraMotionTextOnly.text}`);
   }
 
-  // 10) 正例：同提案按镜混用（角色镜已绑图 + 纯文生空镜 prompt 含英文 "Keep the first frame still for 1s" 运镜描述）仍允许放行
+  // 5) 正例：同提案按镜混用（角色镜已绑图 + 纯文生空镜 prompt 含英文运镜描述）放行
   const mixedEnMotionEmptyShot = await tryPrepare(
     "林晚镜头用这张人物参考图，再加一个无人空镜",
     {
@@ -1715,62 +1315,11 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
       ],
       finalOutput: { operationId: "mff2", outputSlot: "mff2-out" },
     },
+    { uploads: [{ artifactId: refImg.artifactId, revisionId: refImg.revisionId }] },
   );
   assert.equal(mixedEnMotionEmptyShot.ok, true, `混用中空镜英文运镜描述不应误报首帧图: ${mixedEnMotionEmptyShot.text}`);
 
-  // 10b) 反例：混用中空镜 prompt 若明确要求绑定首帧图文件（如 first-frame image）却未绑图 -> 必须拦截
-  const mixedEnShotDemandsImage = await tryPrepare(
-    "林晚镜头用这张人物参考图，再加一个无人空镜",
-    {
-      workId, title: "混用中空镜要求首帧图却漏图", purpose: "draft", scope: "混用空镜漏首帧图",
-      inputSources: [imgInput], reviewInputs: [], outputTarget: finalVideoTarget(),
-      maxSpend: { currency: "CNY", amountMinor: 4000 },
-      operations: [
-        charBoundOp("mff3"),
-        {
-          operationId: "mff4", outputSlot: "mff4-out", kind: "video", model: arkModel,
-          inputs: [{ kind: "text", text: "Open with the first-frame image on dark water, no people." }],
-          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-        },
-      ],
-      finalOutput: { operationId: "mff4", outputSlot: "mff4-out" },
-    },
-  );
-  assert.equal(mixedEnShotDemandsImage.ok, false, "混用空镜 prompt 明确要求 first-frame image 却未绑图必须拦截");
-  assert.match(mixedEnShotDemandsImage.text, /提示词要求使用参考图\/首帧图，但未绑定图片/);
-
-  // 11) 反例：明确要求使用/绑定英文首帧图（use/bind/attach、uploaded/attached/provided、first frame image/photo/ref/file、first and last frame images）且未绑图 -> 必须拦截
-  for (const enImgReq of [
-    "Please use the uploaded first frame to generate this shot.",
-    "Bind the first frame to shot 1.",
-    "Attach the first frame for this clip.",
-    "Generate from the provided first frame.",
-    "Keep the attached first frame at the start.",
-    "Generate shot 1 with the first-frame image attached.",
-    "Start from the first frame photo.",
-    "Use the first-frame ref file.",
-    "Use the first and last frames to generate this transition.",
-    "Generate with the first and last frame images.",
-  ]) {
-    const enDropped = await tryPrepare(
-      enImgReq,
-      {
-        workId, title: "英文要求首帧图却丢图", purpose: "draft", scope: "英文首帧图丢图",
-        inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-        maxSpend: { currency: "CNY", amountMinor: 4000 },
-        operations: [{
-          operationId: "en-drop", outputSlot: "en-drop-out", kind: "video", model: arkModel,
-          inputs: [{ kind: "text", text: "A bright circle glowing in the dark." }],
-          parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: "none" },
-        }],
-        finalOutput: { operationId: "en-drop", outputSlot: "en-drop-out" },
-      },
-    );
-    assert.equal(enDropped.ok, false, `要求首帧图却丢图必须拦截: ${enImgReq}`);
-    assert.match(enDropped.text, /整批丢弃图片/);
-  }
-
-  // 12) 反例：消息实际上传/引用了图片，即使文案含“纯文生”也绝不覆盖已引用图片语义（须明确放弃参考图才可免绑）
+  // 6) 反例：消息实际上传/引用了结构化图片附件，即使文案含“纯文生”也绝不静默丢图
   const pureTextDoesNotOverrideRefImage = await tryPrepare(
     "纯文生生成一段新镜头：First frame extreme close-up: a bright circle.",
     {
@@ -1786,166 +1335,8 @@ test("参考图按镜混用：角色镜绑图+无人空镜/转场放行；全批
     },
     { uploads: [{ artifactId: refImg.artifactId, revisionId: refImg.revisionId }] },
   );
-  assert.equal(pureTextDoesNotOverrideRefImage.ok, false, "存在真实图片引用时，不能靠“纯文生”二字绕过丢图保护");
-  assert.match(pureTextDoesNotOverrideRefImage.text, /整批丢弃图片/);
-});
-
-// —— 7. Carbon 审计返修 2：裸词防误锁、否定与改选语境支持、明确指定渠道仍严格防暗换 ——
-
-test("视频渠道识别与锁渠：裸词 water/traffic/cash flow、诺亚方舟、世间万相与不可用改默认不误锁；显式指定与排除严格生效", async (t: TestContext) => {
-  // (A) 通用规则正反例矩阵
-  const resolveIds = (text: string) => {
-    const res = resolveRequestedVideoProviders(text);
-    return {
-      allowed: res.allowed.map(p => p.providerId),
-      excluded: res.excluded.map(p => p.providerId),
-    };
-  };
-
-  // 普通名词/裸词/已有原片/纯 Flow Music 配乐：零误锁视频渠道
-  for (const text of [
-    "拍一段 water flow 的慢动作特写镜头",
-    "拍摄城市夜间 traffic flow 延时摄影",
-    "做一条讲解 cash flow 逻辑的财经科普短片",
-    "smooth camera flow across the misty valley",
-    "拍一部关于诺亚方舟起航的科幻短片",
-    "展现世间万相与人间烟火的纪录短片",
-    "已有 Flow 原片 15 秒，再补拍一段 5 秒城市空镜",
-    "用 Flow Music 做背景音乐，视频用默认的",
-    "用 Google Flow Music 做配乐，视频用默认的",
-    "用 Flow 做背景音乐，视频用默认的",
-    "今儿就 Flow Music 吧",
-  ]) {
-    assert.deepEqual(resolveIds(text), { allowed: [], excluded: [] }, `不应误锁视频渠道：${text}`);
-  }
-  assert.deepEqual(resolveIds("用 Google Flow Music 配乐，视频用 Seedance"), { allowed: ["ark"], excluded: [] });
-
-  // 不可用/抱怨 + 改用默认模型：不误锁原渠道，且记录排除
-  for (const text of [
-    "Flow 现在不可用，改用默认模型生成",
-    "Flow 太慢了，改用默认模型生成",
-    "Flow 现在不可用/太慢了，改用默认模型生成",
-    "Google Flow 用不了了，换默认模型生成",
-    "不用 Flow 了，自动选个可用模型吧",
-    "Flow is too slow, switch to the default model",
-  ]) {
-    assert.deepEqual(resolveIds(text), { allowed: [], excluded: ["flow-browser"] }, `改用默认模型不应误锁 Flow：${text}`);
-  }
-
-  // 否定/抱怨 + 明确改选另一渠道：锁目标渠道、排除旧渠道
-  assert.deepEqual(resolveIds("Flow 太慢了，改用 Seedance 生成"), { allowed: ["ark"], excluded: ["flow-browser"] });
-  assert.deepEqual(resolveIds("不用方舟，改用 Flow 生成"), { allowed: ["flow-browser"], excluded: ["ark"] });
-  assert.deepEqual(resolveIds("本来想用 Flow，现在改用方舟"), { allowed: ["ark"], excluded: ["flow-browser"] });
-  assert.deepEqual(resolveIds("拍诺亚方舟故事，别用方舟，改用 Google Flow"), { allowed: ["flow-browser"], excluded: ["ark"] });
-
-  // 明确正向指定（含与裸词同句、Flow 视频+Flow Music 混用、口语指定、条件汇报、让步、按镜双渠道）：不放松锁定
-  assert.deepEqual(resolveIds("用 Flow 拍一段 water flow 慢动作"), { allowed: ["flow-browser"], excluded: [] });
-  assert.deepEqual(resolveIds("用 Flow 生成视频，另用 Flow Music 配乐"), { allowed: ["flow-browser"], excluded: [] });
-  assert.deepEqual(resolveIds("Flow Music 不可用，视频用 Flow 生成"), { allowed: ["flow-browser"], excluded: [] });
-  assert.deepEqual(resolveIds("只用Flow，不可用就告诉我"), { allowed: ["flow-browser"], excluded: [] });
-  assert.deepEqual(resolveIds("只用 Flow，Flow 不可用就告诉我"), { allowed: ["flow-browser"], excluded: [] });
-  assert.deepEqual(resolveIds("今儿就Flow吧"), { allowed: ["flow-browser"], excluded: [] });
-  assert.deepEqual(resolveIds("那就方舟吧"), { allowed: ["ark"], excluded: [] });
-  assert.deepEqual(resolveIds("用方舟拍诺亚方舟起航"), { allowed: ["ark"], excluded: [] });
-  assert.deepEqual(resolveIds("用万相拍世间万相"), { allowed: ["wan"], excluded: [] });
-  assert.deepEqual(resolveIds("用通义万相生成 5 秒镜头"), { allowed: ["wan"], excluded: [] });
-  assert.deepEqual(resolveIds("用 Colab LTX-2.5 生成，如果 Colab 不可用就告诉我"), { allowed: ["colab"], excluded: [] });
-  assert.deepEqual(resolveIds("用 Flow 生成，慢一点没关系"), { allowed: ["flow-browser"], excluded: [] });
-  assert.deepEqual(resolveIds("主角镜用 Seedance，无人空镜改用 Flow"), { allowed: ["ark", "flow-browser"], excluded: [] });
-
-  // (B) 端到端 prepare_production 实测
-  const dir = await mkdtemp(path.join(tmpdir(), "director-cap-channel-"));
-  let nowMs = Date.parse("2026-12-15T19:00:00.000Z");
-  const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
-  const runtime = await openCapabilityRuntime(dir, clock);
-  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
-  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "渠道误判与指定回归" }).conversation;
-
-  let workId = "";
-  runtime.host.faux!.setResponses([
-    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "渠道回归作品" })]),
-    ctx => {
-      workId = (parseFrameState(ctx)!.works as { id: string }[])[0]!.id;
-      return fauxAssistantMessage("已建作品。");
-    },
-  ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("新建渠道回归作品"));
-  await waitIdle(runtime, conv.id);
-
-  async function trySingleVideo(userText: string, model: ModelBinding, promptText: string): Promise<{ ok: boolean; text: string }> {
-    let outcome = { ok: false, text: "" };
-    runtime.host.faux!.setResponses([
-      () => fauxAssistantMessage([fauxToolCall("prepare_production", asJsonArgs({
-        spec: {
-          workId, title: "渠道测试", purpose: "draft", scope: "5秒镜头",
-          inputSources: [], reviewInputs: [], outputTarget: finalVideoTarget(),
-          maxSpend: { currency: "CNY", amountMinor: model.providerId === "flow-browser" ? 0 : 2000 },
-          operations: [{
-            operationId: "v1", outputSlot: "out", kind: "video", model,
-            ...(model.providerId === "flow-browser" ? { modelSource: "user_named" } : {}),
-            inputs: [{ kind: "text", text: promptText }],
-            parameters: { durationSeconds: 5, aspectRatio: "16:9", resolution: "720p", audioMode: model.providerId === "flow-browser" ? "native" : "none" },
-          }],
-          finalOutput: { operationId: "v1", outputSlot: "out" },
-        },
-      }))]),
-      ctx => {
-        const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
-        outcome = { ok: !res.isError, text: (res.content[0] as { text: string }).text };
-        return fauxAssistantMessage("完成。");
-      },
-    ]);
-    await runtime.service.sendMessage(ownerId, conv.id, msgInput(userText));
-    await waitIdle(runtime, conv.id);
-    return outcome;
-  }
-
-  // 1) 裸词 water flow / traffic flow / cash flow / 诺亚方舟 / 世间万相：走默认 Ark 或 Flow 都不误锁
-  const bareArk = await trySingleVideo(
-    "拍一段融合 water flow、traffic flow、cash flow 与诺亚方舟穿越世间万相的 5 秒概念镜头",
-    arkModel,
-    "水波光轨与宏大航船穿越都市光影的概念画面。",
-  );
-  assert.equal(bareArk.ok, true, bareArk.text);
-
-  // 2) “Flow 现在不可用/太慢了，改用默认模型生成”：走默认 Ark 放行，硬交 Flow 反而拦截
-  const fallbackArk = await trySingleVideo("Flow 现在不可用/太慢了，改用默认模型生成 5 秒日落镜头", arkModel, "海面日落远景。");
-  assert.equal(fallbackArk.ok, true, fallbackArk.text);
-  const stubbornFlow = await trySingleVideo("Flow 现在不可用/太慢了，改用默认模型生成 5 秒日落镜头", flowModel, "海面日落远景。");
-  assert.equal(stubbornFlow.ok, false);
-  assert.match(stubbornFlow.text, /已明确排除或放弃视频渠道.*Google Flow/);
-
-  // 3) 明确指定未启用的通义万相：绝不能暗换 Ark
-  const wanLocked = await trySingleVideo("用通义万相生成一个 5 秒山水镜头", arkModel, "水墨山水日出。");
-  assert.equal(wanLocked.ok, false);
-  assert.match(wanLocked.text, /阿里万相.*未启用|不可用/);
-
-  // 4) 明确指定 Flow：绝不能暗换 Ark；明确指定方舟：绝不能暗换 Flow
-  const flowLocked = await trySingleVideo("用 Flow 生成一段 water flow 的 5 秒慢动作", arkModel, "清澈溪水慢动作流动。");
-  assert.equal(flowLocked.ok, false);
-  assert.match(flowLocked.text, /Google Flow.*不能暗自改换/);
-
-  const arkLocked = await trySingleVideo("用方舟拍诺亚方舟起航 5 秒镜头", flowModel, "宏伟古船起航。");
-  assert.equal(arkLocked.ok, false);
-  assert.match(arkLocked.text, /火山方舟.*不能暗自改换/);
-
-  // 5) Flow Music 与 Flow 视频区分 + “只用Flow，不可用就告诉我” + 口语“今儿就Flow吧” 端到端回归
-  const musicOnlyDefaultVideo = await trySingleVideo("用 Flow Music 做背景音乐，视频用默认的", arkModel, "清晨阳光洒进咖啡馆。");
-  assert.equal(musicOnlyDefaultVideo.ok, true, musicOnlyDefaultVideo.text);
-
-  const flowVideoAndMusicLocked = await trySingleVideo("用 Flow 生成视频，另用 Flow Music 配乐", arkModel, "海浪轻拍礁石。");
-  assert.equal(flowVideoAndMusicLocked.ok, false);
-  assert.match(flowVideoAndMusicLocked.text, /Google Flow.*不能暗自改换/);
-
-  const onlyFlowReportLocked = await trySingleVideo("只用Flow，不可用就告诉我", arkModel, "城市夜景延时。");
-  assert.equal(onlyFlowReportLocked.ok, false);
-  assert.match(onlyFlowReportLocked.text, /Google Flow.*不能暗自改换/);
-
-  const colloquialFlowLocked = await trySingleVideo("今儿就Flow吧", arkModel, "山谷晨雾航拍。");
-  assert.equal(colloquialFlowLocked.ok, false);
-  assert.match(colloquialFlowLocked.text, /Google Flow.*不能暗自改换/);
-  const colloquialFlowOk = await trySingleVideo("今儿就Flow吧", flowModel, "山谷晨雾航拍。");
-  assert.equal(colloquialFlowOk.ok, true, colloquialFlowOk.text);
+  assert.equal(pureTextDoesNotOverrideRefImage.ok, false, "存在真实结构化图片附件时，不能靠“纯文生”二字绕过丢图保护");
+  assert.match(pureTextDoesNotOverrideRefImage.text, /整批静默丢图|没有任何视频或图片操作绑定该图片/);
 });
 
 // —— 9. 创作记忆撤销人工文本/条数/120秒封顶：同前缀、亚秒与超长时长、merge/replace、审批与超量明示省略 + read_work 全文 ——

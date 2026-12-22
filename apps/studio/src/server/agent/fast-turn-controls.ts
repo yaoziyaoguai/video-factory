@@ -1,38 +1,12 @@
 import type { AgentDatabase } from "./db.js";
 import { stmt } from "./db.js";
 import { operationsFor, snapshotFor, type OperationRow, type RunRow } from "./production-store.js";
-import {
-  COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
-  SUBTITLE_FROM_UPLOAD_TOOL_NAME,
-  type SubtitleShortcutResolution,
-} from "./subtitle-shortcut.js";
-import {
-  EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
-  SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
-} from "./ordered-cut-plan-domain.js";
-import { DELIVER_TEXT_DRAFT_TOOL_NAME } from "./text-creation-domain.js";
 import type { LocalCreationSpec, Run } from "../../shared/agent/generated/contracts.js";
 
-export type SubtitleShortcutKind = SubtitleShortcutResolution["kind"];
-
-export const SUBTITLE_SHORTCUT_TOOLS: Readonly<Record<SubtitleShortcutKind, readonly string[]>> = {
-  upload: [SUBTITLE_FROM_UPLOAD_TOOL_NAME],
-  continue: ["search_materials", COMPOSE_SUBTITLED_AUDIO_TOOL_NAME],
-};
-
-export const SHORTCUT_ONLY_TOOL_NAMES = new Set<string>([
-  SUBTITLE_FROM_UPLOAD_TOOL_NAME,
-  COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
-  DELIVER_TEXT_DRAFT_TOOL_NAME,
-  SAVE_ORDERED_CUT_PLAN_TOOL_NAME,
-  EXECUTE_ORDERED_CUT_PLAN_TOOL_NAME,
-]);
-
-// —— 受控下载进度解析、脱敏格式化与节流（仅限 import_material / compose_subtitled_audio） ——
+// —— 受控下载进度解析、脱敏格式化与节流（仅限 import_material） ——
 
 export const DOWNLOAD_PROGRESS_TOOL_NAMES = new Set<string>([
   "import_material",
-  COMPOSE_SUBTITLED_AUDIO_TOOL_NAME,
 ]);
 
 export interface VerifiedDownloadProgress {
@@ -95,8 +69,8 @@ function formatByteSize(bytes: number): string {
  * 生成不含任何 URL、路径、文件名或凭据的简洁中文下载进度文案。
  * 不带“正在”前缀，以匹配 TaskProgress（`正在${scope}${label}`）与 WorkStagePanel（`正在${label}`）的既有拼接规则。
  */
-export function formatDownloadProgressLabel(toolName: string, progress: VerifiedDownloadProgress): string {
-  const prefix = toolName === COMPOSE_SUBTITLED_AUDIO_TOOL_NAME ? "下载素材并准备合成" : "导入素材";
+export function formatDownloadProgressLabel(_toolName: string, progress: VerifiedDownloadProgress): string {
+  const prefix = "导入素材";
   if (progress.totalBytes !== null && progress.percent !== null) {
     return `${prefix}（${progress.percent}%，${formatByteSize(progress.receivedBytes)} / ${formatByteSize(progress.totalBytes)}）`;
   }

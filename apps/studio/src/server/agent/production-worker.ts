@@ -13,6 +13,12 @@ import type { ProductionCrashHook } from "./production-service.js";
 import { aggregateSources, mergeSources, recordBlobSources } from "./material-store.js";
 import { attemptOutput, attemptsFor, finances, findRunFfmpegMemoryGuardReceipt, heldLocalAttemptRuns, mergeAttemptUsage, mergeBilling, operationsFor, operationOutputRevision, quoteMinor, recordAttemptOutput, runRow, snapshotFor, terminal, toRun, type AttemptRow, type OperationRow, type RunRow } from "./production-store.js";
 import { parseFfmpegMemoryGuardReceipt } from "./ffmpeg-memory-guard.js";
+import {
+  mergeAttemptAdditionalOutputsDetail,
+  parseAttemptAdditionalOutputs,
+  replaceAttemptAdditionalOutputsDetail,
+  type AttemptAdditionalOutputRecord,
+} from "./flow-browser-media.js";
 import { issueSubmitPermit } from "./submit-permit.js";
 import { getWorkRow, parseCreationState, setReviewItemDraft, setVideoOutput, type WorkRow } from "./creative-work.js";
 import { parseEdgeAttemptDub } from "./edge-speech.js";
@@ -1216,15 +1222,19 @@ export class ProductionWorker {
       });
 
       const mergedDetail = mergeDeliveryQcIntoReceipt(baseReceipt, report, measuredFallback);
+      const existingAdditional = parseAttemptAdditionalOutputs(existingOutput?.detail);
+      const finalDetail = existingAdditional.length > 0
+        ? (mergeAttemptAdditionalOutputsDetail(mergedDetail, existingAdditional) ?? mergedDetail)
+        : mergedDetail;
       if (existingOutput) {
         this.db.prepare("UPDATE production_attempt_outputs SET detail = ? WHERE attempt_id = ?")
-          .run(mergedDetail, attempt.id);
+          .run(finalDetail, attempt.id);
       } else {
         recordAttemptOutput(this.db, this.clock(), attempt.id, {
           blobId: blob.id,
           digest: blob.digest,
           exitKind: "completed",
-          detail: mergedDetail,
+          detail: finalDetail,
         });
       }
     } catch (error) {
@@ -1283,7 +1293,10 @@ export class ProductionWorker {
           if (!blob.mime_type.startsWith(expected)) throw new AgentError("INVALID_INPUT", "输出类型不匹配。");
           this.blobs.verify(blob);
           // 业务错误会在外层转成 unknown，发布写入须先由保存点整体撤回。
-          this.db.transaction(() => this.publish(run, op, blob))();
+          this.db.transaction(() => {
+            this.publish(run, op, blob);
+            this.verifyAttemptAdditionalOutputs(run, attempt.id, blob.id, expected);
+          })();
         } catch (error) {
           if (!(error instanceof AgentError)) throw error;
           state = "unknown";
@@ -1316,6 +1329,58 @@ export class ProductionWorker {
     }).immediate();
     this.crash("after-result-commit");
     this.flushContinuationWakeups();
+  }
+  /** 核对同批额外候选输出（additionalOutputs）归属、摘要、类型与磁盘完整性，剔除无效条目且不影响主输出发布。 */
+  private verifyAttemptAdditionalOutputs(
+    run: RunRow,
+    attemptId: string,
+    primaryBlobId: string,
+    expectedMimePrefix: string,
+  ): void {
+    const existingOutput = attemptOutput(this.db, attemptId);
+    if (!existingOutput?.detail) return;
+    const rawList = parseAttemptAdditionalOutputs(existingOutput.detail);
+    if (rawList.length === 0) return;
+    const verified: AttemptAdditionalOutputRecord[] = [];
+    const seen = new Set<string>([primaryBlobId]);
+    let changed = false;
+    for (const entry of rawList) {
+      if (seen.has(entry.blobId)) {
+        changed = true;
+        continue;
+      }
+      try {
+        const extraBlob = this.blobs.get(run.owner_id, entry.blobId);
+        if (
+          extraBlob.conversation_id !== run.conversation_id
+          || extraBlob.digest !== entry.digest
+          || !extraBlob.mime_type.startsWith(expectedMimePrefix)
+        ) {
+          changed = true;
+          continue;
+        }
+        this.blobs.verify(extraBlob);
+        seen.add(extraBlob.id);
+        const normalizedDuration = entry.durationMs ?? extraBlob.duration_ms;
+        if (extraBlob.mime_type !== entry.mimeType || normalizedDuration !== entry.durationMs) {
+          changed = true;
+        }
+        verified.push({
+          blobId: extraBlob.id,
+          digest: extraBlob.digest,
+          mimeType: extraBlob.mime_type,
+          durationMs: normalizedDuration,
+          ordinal: entry.ordinal,
+        });
+      } catch {
+        changed = true;
+      }
+    }
+    if (changed) {
+      const sanitizedDetail = replaceAttemptAdditionalOutputsDetail(existingOutput.detail, verified);
+      this.db.prepare("UPDATE production_attempt_outputs SET detail = ?, updated_at = ? WHERE attempt_id = ?")
+        .run(sanitizedDetail, this.clock(), attemptId);
+    }
   }
   private publish(run: RunRow, op: OperationSpec, blob: BlobRow): void {
     const operation = operationsFor(this.db, run.id).find(o => o.id === op.operationId)!;

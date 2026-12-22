@@ -9,7 +9,7 @@ import type {
 } from "../../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "../db.js";
 import { AgentError } from "../errors.js";
-import { parseFinishingQcReceipt, type FinishingQcReceipt } from "../finishing-qc.js";
+import { parseFinishingQcReceipt } from "../finishing-qc.js";
 import { isSingleShotCandidatePlan } from "../flow-video-plan.js";
 import type { ProductionBlobs } from "../production-blobs.js";
 import {
@@ -20,10 +20,13 @@ import {
   operationsFor,
   runRow,
   snapshotFor,
-  type AttemptRow,
-  type OperationRow,
 } from "../production-store.js";
 import { frozenEdit } from "../remix.js";
+import {
+  findFinalOutputOperationSpec,
+  findMatchingSucceededAttempt,
+  resolveCanonicalRenderOperation,
+} from "../run-output-locator.js";
 import {
   assessOperationStatus,
   classifyAssetUsageStatus,
@@ -368,40 +371,6 @@ function positiveFiniteOrNull(value: unknown): number | null {
 }
 
 /**
- * 仅按精确的运行、操作、成功尝试、completed 收据、实际输出 blobId+digest 与 ok=true 核对本地终剪实测回执；
- * 缺收据或任一项不匹配均返回 null，绝不用声明参数或默认值冒充实测，也不做同步解码。
- */
-function verifiedLocalQcReceiptForOutput(
-  db: AgentDatabase,
-  runId: string,
-  opRow: OperationRow,
-  opAttempts: readonly AttemptRow[],
-  outputBlob: { id: string; digest: string } | undefined,
-): FinishingQcReceipt | null {
-  if (opRow.state !== "succeeded" || !outputBlob || opRow.output_blob_id !== outputBlob.id) {
-    return null;
-  }
-  for (let i = opAttempts.length - 1; i >= 0; i -= 1) {
-    const attempt = opAttempts[i]!;
-    if (attempt.run_id !== runId || attempt.operation_id !== opRow.id || attempt.state !== "succeeded") {
-      continue;
-    }
-    const receipt = attemptOutput(db, attempt.id);
-    if (
-      !receipt
-      || receipt.exit_kind !== "completed"
-      || receipt.blob_id !== outputBlob.id
-      || receipt.digest !== outputBlob.digest
-    ) {
-      continue;
-    }
-    const parsed = parseFinishingQcReceipt(receipt.detail);
-    if (parsed && parsed.ok) return parsed;
-  }
-  return null;
-}
-
-/**
  * 为 Pi 的 read_run 组装接续制作只读视图：
  * 暴露关联授权、每项操作的来源/提交状态/实测分辨率与时长/使用状态/失败与未提交缺口、
  * 同批保留原片与同作品去重可替换候选、可局部换画的原始时间线，以及明确的“未看画/未听音”核验边界。
@@ -440,11 +409,26 @@ export function readRunContinuityDetail(
       : undefined;
     const liveBlob = blob && blob.purged_at === null ? blob : undefined;
     const opAttempts = attempts.filter(a => a.operation_id === opRow.id);
-    const latestAttempt = opAttempts.at(-1);
-    const usage: ProviderUsage | undefined = latestAttempt ? completedUsage(db, latestAttempt.id).usage : undefined;
-    const latestReceipt = latestAttempt ? attemptOutput(db, latestAttempt.id) : undefined;
-    const verifiedLocalQc = verifiedLocalQcReceiptForOutput(db, runId, opRow, opAttempts, blob);
-    const qc = verifiedLocalQc ?? (latestReceipt?.detail ? parseFinishingQcReceipt(latestReceipt.detail) : null);
+    const matchedSucceeded = opRow.state === "succeeded"
+      ? findMatchingSucceededAttempt({
+          runId,
+          operationId: opRow.id,
+          operationState: opRow.state,
+          outputBlobId: opRow.output_blob_id,
+          outputBlobDigest: blob?.digest ?? null,
+          attempts: opAttempts,
+          readAttemptOutput: attemptId => attemptOutput(db, attemptId),
+        })
+      : null;
+    const effectiveAttempt = opRow.state === "succeeded" ? matchedSucceeded?.attempt ?? undefined : opAttempts.at(-1);
+    const usage: ProviderUsage | undefined = effectiveAttempt ? completedUsage(db, effectiveAttempt.id).usage : undefined;
+    const effectiveReceipt = opRow.state === "succeeded"
+      ? matchedSucceeded?.attemptOutput
+      : (effectiveAttempt ? attemptOutput(db, effectiveAttempt.id) : undefined);
+    const parsedReceipt = effectiveReceipt?.detail ? parseFinishingQcReceipt(effectiveReceipt.detail) : null;
+    // 复用同一份 findMatchingSucceededAttempt 核验结果：仅当 blob/digest/completed 收据精确唯一匹配且 ok=true 才认可为已核实本地终剪实测。
+    const verifiedLocalQc = matchedSucceeded?.receiptVerified && parsedReceipt?.ok ? parsedReceipt : null;
+    const qc = verifiedLocalQc ?? parsedReceipt;
     const qcWarnings = qc?.warnings?.length ? [...qc.warnings] : undefined;
     const qcWidth = positiveIntOrNull(verifiedLocalQc?.width);
     const qcHeight = positiveIntOrNull(verifiedLocalQc?.height);
@@ -572,9 +556,8 @@ export function readRunContinuityDetail(
     };
   });
 
-  const finalOpId = snapshot.spec.finalOutput.operationId;
-  const finalOpSpec = opSpecById.get(finalOpId);
-  const finalOpRow = opRows.find(item => item.id === finalOpId);
+  const finalOpSpec = findFinalOutputOperationSpec(snapshot.spec);
+  const finalOpRow = finalOpSpec ? opRows.find(item => item.id === finalOpSpec.operationId) : undefined;
   let editableTimeline: ContinuityEditableTimeline = {
     available: false,
     reason: "本次运行尚未产出可局部修改的混合剪辑成片时间线。",
@@ -586,6 +569,20 @@ export function readRunContinuityDetail(
     } else if (!finalOpRow?.output_revision_id || finalOpRow.state !== "succeeded") {
       editableTimeline = { available: false, reason: "混合成片尚未成功交付，暂不可基于该运行局部修改。" };
     } else {
+      const canonicalCheck = resolveCanonicalRenderOperation({
+        targetOp: finalOpSpec,
+        allOperations: snapshot.spec.operations,
+        operationStatesById: new Map(opRows.map(r => [r.id, r.state] as const)),
+        mode: "flatten_edit",
+      });
+      if (canonicalCheck.kind === "ambiguous" || canonicalCheck.kind === "not_flattenable") {
+        editableTimeline = {
+          available: false,
+          reason: canonicalCheck.kind === "not_flattenable"
+            ? `该成片包装包含无法证明扁平重编物理等价的变换（${canonicalCheck.reason}），已拒绝直接扁平局改以保护未改片段。`
+            : `该成片源镜定位存在歧义（${canonicalCheck.reason}），已拒绝直接局部修改。`,
+        };
+      } else {
       try {
         const frozen = frozenEdit(db, blobs, ownerId, runId, finalOpRow.output_revision_id);
         if (!frozen) {
@@ -668,6 +665,7 @@ export function readRunContinuityDetail(
         }
       } catch {
         editableTimeline = { available: false, reason: "原时间线引用的部分素材已归档或缺失，无法直接续改；请保留旧成片并按需要重新组织可用素材。" };
+      }
       }
     }
   } else if (finalOpSpec?.kind === "video") {

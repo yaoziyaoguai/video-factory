@@ -115,11 +115,21 @@ export function subtitleMedia(
   return { artifact, content, duration: content.durationMs, row };
 }
 
+export interface ResolvedSubtitleOptions {
+  /**
+   * 仅限零外部费用的纯本地渲染/局改/时间线读取/字幕导出场景显式开启：
+   * 允许读取当前作品字幕审阅项最新头版待审草稿（draft_pending_approval）用于直出本地初剪视频草稿，
+   * 绝不覆盖已有已认可或用户手改版本，也绝不伪造 work_review_confirmations 认可记录。
+   */
+  allowUnapprovedHeadDraft?: boolean;
+}
+
 export function resolvedSubtitle(
   db: AgentDatabase,
   scope: Scope,
   workId: string,
   config: RenderSubtitles,
+  options?: ResolvedSubtitleOptions,
 ) {
   const { artifact, content, row } = scopedRevision(db, scope, config.track);
   if (
@@ -146,11 +156,62 @@ export function resolvedSubtitle(
       binding.itemId,
       canonicalJson(subject),
     );
-  if (!approved)
-    throw new AgentError(
-      "INVALID_INPUT",
-      "这一版字幕尚未认可，请先在字幕审阅项认可这一版。",
-    );
+  if (!approved) {
+    let allowedHeadDraft = false;
+    if (options?.allowUnapprovedHeadDraft === true && binding.workId === workId && artifact.head_revision_id === row.id) {
+      const work = getWorkRow(db, scope.ownerId, workId);
+      if (work && work.conversation_id === scope.conversationId) {
+        const state = parseCreationState(work);
+        const item = state.groups
+          .find(group => group.id === binding.groupId)
+          ?.items.find(entry => entry.id === binding.itemId);
+        const matchesActiveDraft =
+          item?.role === "subtitle"
+          && item.draft?.kind === "artifact_revision"
+          && item.draft.artifactId === artifact.id
+          && item.draft.revisionId === row.id
+          && item.draft.digest === row.digest;
+        const noOtherApprovedInState =
+          !item?.approved
+          || (item.approved.kind === "artifact_revision" && item.approved.artifactId === artifact.id && item.approved.revisionId === row.id);
+        if (matchesActiveDraft && noOtherApprovedInState) {
+          // 复核确认表与修订历史：绝不绕过该审阅项已有已认可版本，也绝不绕过更新或已存在的用户手改修订。
+          const hasAnyApprovedConfirmation = Boolean(
+            db
+              .prepare(
+                "SELECT 1 FROM work_review_confirmations WHERE owner_id=? AND conversation_id=? AND work_id=? AND group_id=? AND item_id=? AND action IN ('approve','approve_and_continue') LIMIT 1",
+              )
+              .get(scope.ownerId, scope.conversationId, workId, binding.groupId, binding.itemId),
+          );
+          const hasNewerManualRevision = Boolean(
+            db
+              .prepare(
+                "SELECT 1 FROM artifact_revisions WHERE artifact_id=? AND revision_number > ? AND base_revision_id IS NOT NULL AND origin_kind='delivered' LIMIT 1",
+              )
+              .get(artifact.id, row.revision_number),
+          );
+          const hasOtherManualRevisionWhileAuto =
+            !isManualSubtitleRevision(db, row)
+            && Boolean(
+              db
+                .prepare(
+                  "SELECT 1 FROM artifact_revisions WHERE artifact_id=? AND id <> ? AND base_revision_id IS NOT NULL AND origin_kind='delivered' LIMIT 1",
+                )
+                .get(artifact.id, row.id),
+            );
+          if (!hasAnyApprovedConfirmation && !hasNewerManualRevision && !hasOtherManualRevisionWhileAuto) {
+            allowedHeadDraft = true;
+          }
+        }
+      }
+    }
+    if (!allowedHeadDraft) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        "这一版字幕尚未认可，请先在字幕审阅项认可这一版。",
+      );
+    }
+  }
   return {
     track: content,
     sourceBlob: subtitleMedia(db, scope, content.source).content.blobId,
@@ -414,11 +475,14 @@ export function renderedCues(
   workId: string,
   parameters: Pick<CutParameters, "assembly" | "segments" | "subtitles"> & { narrationInputSlot?: number; narration?: { inputSlot: number; timelineStartMs: number } },
   slots: ReadonlyMap<number, string>,
+  options?: ResolvedSubtitleOptions,
 ) {
   if (!parameters.subtitles)
     throw new AgentError("NOT_FOUND", "这版成片没有字幕轨。");
   const { track, otherTracks = [] } = parameters.subtitles;
-  const tracks = [track, ...otherTracks].map(ref => resolvedSubtitle(db, scope, workId, { track: ref, mode: parameters.subtitles!.mode }));
+  const tracks = [track, ...otherTracks].map(ref =>
+    resolvedSubtitle(db, scope, workId, { track: ref, mode: parameters.subtitles!.mode }, options),
+  );
   const cues = tracks.flatMap(({ track, sourceBlob }, i) => {
     const words = track.words?.length
       ? track.words
@@ -1032,8 +1096,9 @@ function resolveVerifiedUploadedSpeechScript(
     }
   }
 
-  // 本轮无明确同步字幕冻结事实时退回原路径。
-  if (!hasSubtitleRequest) return null;
+  // 阶段 1B 零自然语言正则：调用 create_subtitles 本身即明确字幕操作，
+  // 配合权威内嵌新稿提取、音频集合隔离与强锚点 ASR 核验即可防串稿，不再依赖已停用的文本 requiresSubtitles 正则。
+  void hasSubtitleRequest;
 
   // 若本轮显式上传/引用了音频，则目标音频必须在其中（禁止显式引用硬冲突/错配旧源）；
   // 若本轮空附件（前序已上传配音+主题乐），目标音频已在上文核验为同会话同作品真实 user_upload，

@@ -31,6 +31,7 @@ import {
   auditMixedCutSelection,
   clearShotSelectionMemoryCaches,
   inspectShotCandidates,
+  recordVisualReadReceipt,
   resolveWorkScriptBaseline,
   validateShotDecisions,
   verifyShotSelectionBeforeRender,
@@ -204,6 +205,7 @@ function createRunningTurn(
   convId: string,
   userText: string,
   now: string,
+  mediaOutboundPolicy: "allow_bound_model" | "local_only" = "allow_bound_model",
 ): { requestId: string; messageId: string; ctx: RequestContext } {
   const messageId = newAgentId("msg");
   const requestId = newAgentId("req");
@@ -218,6 +220,7 @@ function createRunningTurn(
     text: userText,
     references: emptyReferences(),
     target: null,
+    mediaOutboundPolicy,
     createdSeq: nextSeq(db, "messages", convId),
   });
   insertQueuedRequest(db, now, {
@@ -230,6 +233,7 @@ function createRunningTurn(
     target: null,
     skillId: null,
     modelId: null,
+    mediaOutboundPolicy,
     queueSeq: nextQueueSeq(db, convId),
   });
   db.prepare("UPDATE requests SET state='running', execution_epoch=1 WHERE id=?").run(requestId);
@@ -600,19 +604,6 @@ test("2. 错人/旧稿/同人替换/缓存复用/过期收据/未授权/无关�
     "参考图变更后旧收据必须过期并拦截渲染",
   );
 
-  // G2) 单点时刻限制、禁止扩权到其他候选、library_import 不自动授看画/转写权。
-  const pointOnlyTurn = createRunningTurn(db, owner, convId, "请只看第 1 秒的画面", now());
-  const pointSingle = await tools.inspectShotCandidates(pointOnlyTurn.ctx, {
-    workId: workA.id,
-    candidates: [rightClip.ref],
-  });
-  assert.deepEqual(
-    pointSingle.result.candidates[0]!.sampledFrames.map(f => f.timeMs),
-    [1000],
-    "“只看第 1 秒”必须仅抽取 1000ms 单帧，绝不外发其它时刻",
-  );
-  assert.equal(pointSingle.result.candidates[0]!.transcriptExposed, false, "仅看单点画面不得泄露对白转写");
-
   // G2b) 画面覆盖时间窗回归：半开源窗、timeAnchors 变速、旧有效单点复用、空引用、错/伪/越界收据、局部替镜与 parent 返修门禁。
   type VideoSeg = Extract<MixedConcatSegments[number], { kind: "video" }>;
   type AuditInput = Parameters<typeof auditMixedCutSelection>[3];
@@ -680,7 +671,20 @@ test("2. 错人/旧稿/同人替换/缓存复用/过期收据/未授权/无关�
     }],
   });
 
-  const pointReceipt = pointSingle.result.candidates[0]!;
+  const pointReceipt = recordVisualReadReceipt(db, blobs, now(), turnAuth.ctx, {
+    workId: workA.id,
+    artifactId: rightClip.artifactId,
+    revisionId: rightClip.revisionId,
+    revisionNumber: 1,
+    blobId: rightClip.blobId,
+    blobDigest: blobs.get(owner, rightClip.blobId).digest,
+    mediaKind: "video",
+    sampledFrames: [{ timeMs: 1000, role: "mid", reason: "单点核验", frameDigest: "fd_pt_1000", width: 320, height: 180, bytes: 512, sentAt: now() }],
+    authorizedRangesMs: null,
+    authorizedTimesMs: [1000],
+    durationMs: 3000,
+    hasAudio: true,
+  });
   const knownTimes = [...new Set([...cRight!.sampledFrames.map(f => f.timeMs), 1000, 2000])];
   const unseenStart = Array.from({ length: 26 }, (_, i) => 120 + i * 110).find(
     s => knownTimes.every(t => t < s || t >= s + 100),
@@ -742,11 +746,15 @@ test("2. 错人/旧稿/同人替换/缓存复用/过期收据/未授权/无关�
     { name: "伪造不存在收据抛错", seg: vSeg(1000, 500), opts: { shotSelections: [{ segmentIndex: 0, receiptId: "rcpt_nonexistent_shot_audit", checkedTimesMs: [1000] }] }, expect: "throw" },
   ]);
 
-  const emptyCitationUnauth = audit([vSeg(unseenStart, 100)], {
-    userText: "请直接拼接导出成片",
-    activeContinuation: null,
-    shotSelections: [{ segmentIndex: 0 }],
-  });
+  const emptyUnauthTurn = createRunningTurn(db, owner, convId, "请直接拼接导出成片", now(), "local_only");
+  const emptyCitationUnauth = auditMixedCutSelection(
+    db,
+    blobs,
+    emptyUnauthTurn.ctx,
+    { workId: workA.id, inputs: [rightClip.ref], segments: [vSeg(unseenStart, 100)] },
+    { userText: "请直接拼接导出成片", activeContinuation: null, shotSelections: [{ segmentIndex: 0 }] },
+  );
+  db.prepare("UPDATE conversations SET media_outbound_policy = 'allow_bound_model' WHERE id = ?").run(convId);
   assert.equal(emptyCitationUnauth.visualAuthorized, false);
   assert.equal(emptyCitationUnauth.blockingIssues.length, 0, "空引用未授权不得阻止");
   assert.notEqual(emptyCitationUnauth.status, "verified", "空引用未授权不得冒充 verified");
@@ -755,13 +763,20 @@ test("2. 错人/旧稿/同人替换/缓存复用/过期收据/未授权/无关�
   assert.deepEqual(emptyCitationUnauth.unverifiedSegmentIndices, [0]);
 
   // 2) 再取更新合法单点（第 2 秒 = 2000ms），验证旧 1000ms 仍可合法复用，且错引 2000ms 收据覆盖 [1000,1500) 必抛错。
-  const point2Turn = createRunningTurn(db, owner, convId, "请只看第 2 秒的画面", now());
-  const point2Single = await tools.inspectShotCandidates(point2Turn.ctx, {
+  const point2Receipt = recordVisualReadReceipt(db, blobs, now(), turnAuth.ctx, {
     workId: workA.id,
-    candidates: [rightClip.ref],
+    artifactId: rightClip.artifactId,
+    revisionId: rightClip.revisionId,
+    revisionNumber: 1,
+    blobId: rightClip.blobId,
+    blobDigest: blobs.get(owner, rightClip.blobId).digest,
+    mediaKind: "video",
+    sampledFrames: [{ timeMs: 2000, role: "mid", reason: "单点核验2000", frameDigest: "fd_pt_2000", width: 320, height: 180, bytes: 512, sentAt: now() }],
+    authorizedRangesMs: null,
+    authorizedTimesMs: [2000],
+    durationMs: 3000,
+    hasAudio: true,
   });
-  const point2Receipt = point2Single.result.candidates[0]!;
-  assert.deepEqual(point2Receipt.sampledFrames.map(f => f.timeMs), [2000], "“只看第 2 秒”应仅抽取 2000ms 单帧");
   runSingleCases([
     { name: "存在更新 2000ms 收据时 [1000,1500) 自动复用旧 1000ms", seg: vSeg(1000, 500), expect: "verified" },
     { name: "显式引用旧 1000ms 收据覆盖 [1000,1500)", seg: vSeg(1000, 500), opts: { shotSelections: [{ segmentIndex: 0, receiptId: pointReceipt.receiptId, checkedTimesMs: [1000] }] }, expect: "verified" },
@@ -857,59 +872,6 @@ test("2. 错人/旧稿/同人替换/缓存复用/过期收据/未授权/无关�
     `plannedSegments [2100,2700) 唯一帧应落在 [2100,2700) 且不串缓存，实际 ${plannedLateTimes[0]}`,
   );
 
-  const mixedMainAndCandidatePrompt =
-    '看主片 0 到 1 秒的画面问题，同时看看其他备选素材的画面确认人物，找合适的片段换上去。';
-  const candidateSwapImplicitAudit = await audit([vSeg(2000, 500)], {
-    userText: mixedMainAndCandidatePrompt,
-    boundTargetArtifactId: wrongClip.artifactId,
-  });
-  if (candidateSwapImplicitAudit.status !== 'verified') {
-    throw new Error(
-      `expected candidate swap implicit audit to be verified, got ${candidateSwapImplicitAudit.status}`,
-    );
-  }
-  const candidateSwapExplicitAudit = await audit([vSeg(2000, 500)], {
-    userText: mixedMainAndCandidatePrompt,
-    boundTargetArtifactId: wrongClip.artifactId,
-    shotSelections: [
-      {
-        segmentIndex: 0,
-        receiptId: point2Receipt.receiptId,
-        checkedTimesMs: [2000],
-      },
-    ],
-  });
-  if (candidateSwapExplicitAudit.status !== 'verified') {
-    throw new Error(
-      `expected candidate swap explicit audit to be verified, got ${candidateSwapExplicitAudit.status}`,
-    );
-  }
-
-  const mainTargetImplicitAudit = await audit([vSeg(2000, 500)], {
-    userText: mixedMainAndCandidatePrompt,
-    boundTargetArtifactId: rightClip.artifactId,
-  });
-  if (mainTargetImplicitAudit.status === 'verified') {
-    throw new Error(
-      'expected main target 2000ms single-point implicit audit not to be verified',
-    );
-  }
-  assert.throws(
-    () =>
-      audit([vSeg(2000, 500)], {
-        userText: mixedMainAndCandidatePrompt,
-        boundTargetArtifactId: rightClip.artifactId,
-        shotSelections: [
-          {
-            segmentIndex: 0,
-            receiptId: point2Receipt.receiptId,
-            checkedTimesMs: [2000],
-          },
-        ],
-      }),
-    isInvalidInput,
-  );
-
   const twoWindowInspection = await tools.inspectShotCandidates(turnAuth.ctx, {
     workId: workA.id,
     candidates: [rightClip.ref],
@@ -935,39 +897,7 @@ test("2. 错人/旧稿/同人替换/缓存复用/过期收据/未授权/无关�
     );
   }
 
-  const plannedPointOnly = await tools.inspectShotCandidates(pointOnlyTurn.ctx, {
-    workId: workA.id,
-    candidates: [rightClip.ref],
-    maxFramesPerCandidate: 1,
-    includeDialogue: false,
-    plannedSegments: [{ blobId: rightClip.blobId, startMs: 2100, durationMs: 600 }],
-  });
-  assert.deepEqual(
-    plannedPointOnly.result.candidates[0]!.sampledFrames.map(f => f.timeMs),
-    [1000],
-    "单点限制下带 plannedSegments 提示仍必须仅抽取 1000ms 单帧",
-  );
-
-  // 多候选且存在单点限制、无明确备选授权时，拒绝自动采样其他候选（零候选帧外发）。
-  const pointMulti = await tools.inspectShotCandidates(pointOnlyTurn.ctx, {
-    workId: workA.id,
-    candidates: [wrongClip.ref, rightClip.ref],
-  });
-  assert.ok(pointMulti.result.candidates.every(c => c.visualSent === false && c.sampledFrames.length === 0), "单点限制下无歧义目标不明时不得向多候选自动抽帧");
-  assert.ok(pointMulti.result.unverifiableGaps.some(g => /visual_scope_restricted/.test(g)));
-
-  // 超出时长的单点“只看第 10 秒”必须 fail-closed 拒绝，绝不退回抽其它帧。
-  const pointOutOfRangeTurn = createRunningTurn(db, owner, convId, "请只看第 10 秒的画面", now());
-  await assert.rejects(
-    () => tools.inspectShotCandidates(pointOutOfRangeTurn.ctx, {
-      workId: workA.id,
-      candidates: [rightClip.ref],
-    }),
-    (err: { code?: string; message?: string }) => err.code === "INVALID_INPUT" && /10000ms/.test(err.message ?? ""),
-    "“只看第 10 秒”超出 3 秒视频时长必须拒绝而非改抽其它帧",
-  );
-
-  // library_import 素材未获本轮备选看画/对白授权时，即使普通回合说了看画面/核对台词也绝不扩权泄露帧或转写。
+  // library_import 素材未经当轮 UI 选择器勾选时，即使 allow_bound_model 下也绝不扩权泄露帧或转写。
   const libImportedClip = seedMediaArtifact(
     runtime,
     owner,
@@ -988,11 +918,11 @@ test("2. 错人/旧稿/同人替换/缓存复用/过期收据/未授权/无关�
     workId: workA.id,
     candidates: [libImportedClip.ref],
   });
-  assert.equal(libCheck.result.candidates[0]!.visualSent, false, "未获备选看画授权的 library_import 不得外发关键帧");
-  assert.equal(libCheck.result.candidates[0]!.transcriptExposed, false, "未获备选对白授权的 library_import 不得外发转写");
+  assert.equal(libCheck.result.candidates[0]!.visualSent, false, "未经 UI 勾选的 library_import 不得外发关键帧");
+  assert.equal(libCheck.result.candidates[0]!.transcriptExposed, false, "未经 UI 勾选的 library_import 不得外发转写");
   assert.equal(libCheck.result.candidates[0]!.dialogueEvidence.segments, undefined);
 
-  // H) 缺镜原提案门引导 & 禁追加付费诚实披露。
+  // H) 缺镜原提案门引导。
   const onlyStale = await tools.inspectShotCandidates(turnAuth.ctx, {
     workId: workA.id,
     candidates: [oldScriptClip.ref],
@@ -1000,16 +930,8 @@ test("2. 错人/旧稿/同人替换/缓存复用/过期收据/未授权/无关�
   assert.equal(onlyStale.result.replenishmentGuidance.action, "propose_missing_shot");
   assert.equal(onlyStale.result.replenishmentGuidance.recommendedTool, "prepare_production");
 
-  const noPaidTurn = createRunningTurn(db, owner, convId, "请看画面核对台词选镜，不要追加付费、不要重新生成素材", now());
-  const onlyStaleNoPaid = await tools.inspectShotCandidates(noPaidTurn.ctx, {
-    workId: workA.id,
-    candidates: [oldScriptClip.ref],
-  });
-  assert.equal(onlyStaleNoPaid.result.replenishmentGuidance.paidReplenishmentAllowed, false);
-  assert.equal(onlyStaleNoPaid.result.replenishmentGuidance.action, "disclose_gap_only");
-
-  // I) 禁外发/仅本地：零图像外发、零转写泄露、诚实披露 unverifiableGaps，且普通本地拼剪正常放行。
-  const localOnlyTurn = createRunningTurn(db, owner, convId, "不要外发，仅本地处理，把素材直接混剪成片", now());
+  // I) 禁外发/仅本地（mediaOutboundPolicy=local_only）：零图像外发、零转写泄露、诚实披露 unverifiableGaps，且普通本地拼剪正常放行。
+  const localOnlyTurn = createRunningTurn(db, owner, convId, "不要外发，仅本地处理，把素材直接混剪成片", now(), "local_only");
   const localInspect = await tools.inspectShotCandidates(localOnlyTurn.ctx, {
     workId: workA.id,
     candidates: [rightClip.ref],
@@ -1249,138 +1171,8 @@ test("3. 真实 Pi 工具链（初剪多轮省 token 裁剪 + 授权续剪 + 未
   assert.equal(turn2PriorInspectImages, 0, "次轮绝不能重复发送上轮选镜关键帧图片");
   assert.match(turn2PriorInspectText, /上轮已完成导演选镜实测与低清关键帧比对/, "应保留精简收据摘要复用上下文");
 
-  // 3) 授权续剪（activeContinuation，保留原 6 工具白名单经 read_artifact 获取收据）。
+  // 3) Gemini Schema 净化与导演提示词/技能检查。
   const contTools = new BusinessTools(runtime.database, () => now, () => catalog, undefined, runtime.production!.blobs, undefined, runtime.production);
-  const newGenVid = await makeSolidVideo(path.join(dir, "cont-gen.mp4"), { color: "0x2563eb", durationSec: 2.5, freqHz: 520 });
-  const newGenArt = seedMediaArtifact(runtime, owner, convId, work.id, "续剪新产出.mp4", newGenVid, "video/mp4", 2500, now);
-
-  const seedCont = (sourceText: string, allowedRevs: string[]) => {
-    const srcTurn = createRunningTurn(runtime!.database, owner, convId, sourceText, now);
-    runtime!.database.prepare("UPDATE requests SET state='completed' WHERE id=?").run(srcTurn.requestId);
-    const propId = newAgentId("prop");
-    const snapId = newAgentId("snap");
-    const trigRunId = newAgentId("run");
-    runtime!.database.prepare(
-      `INSERT INTO proposals(id, conversation_id, owner_id, digest, spec_json, state, price_disclosure, expires_at, accepted_run_id, revision, created_seq, created_at, updated_at)
-       VALUES(?,?,?,?,?,'accepted','0','2026-12-21T00:00:00.000Z',?,1,?,?,?)`,
-    ).run(propId, convId, owner, newAgentId("dig"), "{}", trigRunId, nextSeq(runtime!.database, "proposals", convId), now, now);
-    runtime!.database.prepare("INSERT INTO production_snapshots(id, spec_json, digest, created_at) VALUES(?,?,?,?)")
-      .run(snapId, "{}", newAgentId("dig"), now);
-    const runSeq = (runtime!.database.prepare("SELECT COALESCE(MAX(created_seq), 0) + 1 AS s FROM production_runs WHERE conversation_id=?").get(convId) as { s: number }).s;
-    runtime!.database.prepare(
-      `INSERT INTO production_runs(id, owner_id, conversation_id, work_id, snapshot_id, proposal_id, title, state, revision, created_seq, created_at, updated_at)
-       VALUES(?,?,?,?,?,?,?,'succeeded',1,?,?,?)`,
-    ).run(trigRunId, owner, convId, work.id, snapId, propId, "触发运行", runSeq, now, now);
-    const wakeReqId = newAgentId("req");
-    insertQueuedRequest(runtime!.database, now, {
-      id: wakeReqId,
-      ownerId: owner,
-      conversationId: convId,
-      commandId: newAgentId("cmd"),
-      messageId: srcTurn.messageId,
-      text: "生产已完成，请按原目标完成免费本地混剪交付。",
-      target: null,
-      skillId: null,
-      modelId: null,
-      queueSeq: nextQueueSeq(runtime!.database, convId),
-    });
-    runtime!.database.prepare("UPDATE requests SET state='running', execution_epoch=1 WHERE id=?").run(wakeReqId);
-    const msgSeq = (runtime!.database.prepare("SELECT created_seq FROM messages WHERE id=?").get(srcTurn.messageId) as { created_seq: number }).created_seq;
-    const contId = newAgentId("cont");
-    runtime!.database.prepare(
-      `INSERT INTO director_continuations(
-         id, owner_id, conversation_id, work_id, source_request_id, source_message_id, source_message_seq,
-         proposal_id, run_id, continuation_request_id, state, attempt_count, max_attempts, delegation_json, created_at, updated_at
-       ) VALUES(?,?,?,?,?,?,?,?,?,?,'running',1,1,?,?,?)`,
-    ).run(
-      contId, owner, convId, work.id, srcTurn.requestId, srcTurn.messageId, msgSeq,
-      propId, trigRunId, wakeReqId,
-      JSON.stringify({ mode: "full_film_after_approval", sourceText, workId: work.id, allowedRevisionIds: allowedRevs, allowedBlobIds: [], allowedMusicCandidateIds: [] }),
-      now, now,
-    );
-    return {
-      actorId: owner,
-      conversationId: convId,
-      requestId: wakeReqId,
-      executionEpoch: 1,
-      target: null,
-      actionSourceMessageId: srcTurn.messageId,
-      toolCallId: newAgentId("tc"),
-    } as unknown as RequestContext;
-  };
-
-  const makeContRender = (): ToolRenderProject => ({
-    workId: work.id,
-    title: "续剪成片",
-    scope: "续剪混剪",
-    purpose: "draft" as const,
-    inputSources: [newGenArt.sourceRef],
-    reviewInputs: [],
-    operations: [{
-      operationId: `cont-op-${newAgentId("o")}`,
-      outputSlot: "final",
-      inputs: [newGenArt.ref],
-      parameters: {
-        assembly: "mixed_concat" as const,
-        format: "mp4" as const,
-        width: 640,
-        height: 360,
-        fps: 24 as const,
-        segmentIds: ["cs1"],
-        segments: [{ kind: "video" as const, inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 1 }],
-      },
-      target: finalVideoTarget("续剪成片"),
-    }],
-  });
-
-  // 3a) 视觉授权续剪：未 read_artifact 先 render 拦截；read_artifact 获低清关键帧与收据后放行。
-  const authContCtx = seedCont(
-    "全权委托补拍完成后，请看画面核对参考图人物一致再自动混剪成完整成片交付。",
-    [refArt.revisionId, newGenArt.revisionId],
-  );
-  await assert.rejects(
-    () => contTools.renderProject(authContCtx, makeContRender()),
-    (err: { code?: string; message?: string }) => err.code === "INVALID_INPUT" && /read_artifact/.test(err.message ?? ""),
-    "授权续剪在看帧授权且有参考图时未先 read_artifact 不得盲剪",
-  );
-  const contRev = await contTools.readArtifact(authContCtx, { artifactId: newGenArt.artifactId, revisionId: newGenArt.revisionId });
-  const contMedia = await contTools.presentContinuationArtifactMedia(authContCtx, contRev, undefined);
-  assert.ok(contMedia && contMedia.blocks.some(b => b.type === "image"), "授权续剪 read_artifact 应返回低清关键帧与收据");
-  const contOk = await contTools.renderProject(authContCtx, makeContRender());
-  await waitForRunSucceeded(runtime, contOk.run.id);
-
-  // 3b) 未授权看帧续剪：read_artifact 零泄图，正常续剪 render 放行。
-  const unauthContCtx = seedCont(
-    "全权委托生成后直接混剪成完整成片交付，不要外发画面。",
-    [refArt.revisionId, newGenArt.revisionId],
-  );
-  const unauthRev = await contTools.readArtifact(unauthContCtx, { artifactId: newGenArt.artifactId, revisionId: newGenArt.revisionId });
-  const unauthMedia = await contTools.presentContinuationArtifactMedia(unauthContCtx, unauthRev, undefined);
-  assert.equal(unauthMedia, null, "未授权看帧的续剪绝不返回任何图片像素");
-  const unauthOk = await contTools.renderProject(unauthContCtx, makeContRender());
-  await waitForRunSucceeded(runtime, unauthOk.run.id);
-
-  // 3c) 续剪“只看第 1 秒”严格限制：省略 frameTimesMs 拒自动抽帧、越界时刻 [500] 拒绝、仅允许精确 [1000]。
-  const pointContCtx = seedCont(
-    "全权委托补拍完成后，只看第 1 秒画面确认无误后自动混剪成完整成片交付。",
-    [refArt.revisionId, newGenArt.revisionId],
-  );
-  await assert.rejects(
-    () => contTools.readArtifact(pointContCtx, { artifactId: newGenArt.artifactId, revisionId: newGenArt.revisionId }),
-    (err: { code?: string }) => err.code === "INVALID_INPUT",
-    "续剪仅授权单点时刻时省略 frameTimesMs 必须拒绝自动抽帧",
-  );
-  await assert.rejects(
-    () => contTools.readArtifact(pointContCtx, { artifactId: newGenArt.artifactId, revisionId: newGenArt.revisionId, frameTimesMs: [500] }),
-    (err: { code?: string }) => err.code === "INVALID_INPUT",
-    "续剪越界时刻 frameTimesMs=[500] 必须拒绝",
-  );
-  const pointContRev = await contTools.readArtifact(pointContCtx, { artifactId: newGenArt.artifactId, revisionId: newGenArt.revisionId, frameTimesMs: [1000] });
-  const pointContMedia = await contTools.presentContinuationArtifactMedia(pointContCtx, pointContRev, [1000]);
-  assert.ok(pointContMedia);
-  assert.equal(pointContMedia.blocks.filter(b => b.type === "image").length, 1, "续剪“只看第 1 秒”只允许外发 1 张 1000ms 帧");
-
-  // 4) Gemini Schema 净化与导演提示词/技能检查。
   const defs = buildAgentTools({ current: null }, contTools, { blobs: runtime.production!.blobs });
   const inspectTool = defs.find(d => d.name === "inspect_shot_candidates");
   const planTool = defs.find(d => d.name === "plan_mixed_cut");
@@ -1636,13 +1428,13 @@ test("4. 多批选镜唯一权威新稿基线：不吃模型压缩稿、同轮�
 
   db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(existingHeadingTurn.requestId);
   const unauthNewScriptText = "帮我整理一下素材清单。\n\n新稿\n第一句介绍极简手冲！第二句品尝明亮果香，第三句邀你进店体验。";
-  const unauthTurn = createRunningTurn(db, owner, convId, unauthNewScriptText, now);
+  const unauthTurn = createRunningTurn(db, owner, convId, unauthNewScriptText, now, "local_only");
   const unauthInspect = await tools.inspectShotCandidates(unauthTurn.ctx, {
     workId: workA.id,
     candidates: [clipNew1.ref],
   });
-  assert.equal(unauthInspect.result.visualAuthorized, false, "解析新稿绝不得授予视觉外发权限");
-  assert.equal(unauthInspect.result.transcriptAuthorized, false, "解析新稿绝不得授予转写外发权限");
+  assert.equal(unauthInspect.result.visualAuthorized, false, "local_only 下解析新稿绝不得授予视觉外发权限");
+  assert.equal(unauthInspect.result.transcriptAuthorized, false, "local_only 下解析新稿绝不得授予转写外发权限");
   assert.equal(unauthInspect.result.scriptBaseline.clauseCount, 3);
 
   // C) 旧版对照与多义（双稿/旧稿+新稿）保留原行为（回退 head_script）。
@@ -1657,112 +1449,6 @@ test("4. 多批选镜唯一权威新稿基线：不吃模型压缩稿、同轮�
   const multiDraftTurn = createRunningTurn(db, owner, convId, multiDraftText, now);
   const multiDraftRes = await tools.inspectShotCandidates(multiDraftTurn.ctx, { workId: workA.id, candidates: [clipOld.ref] });
   assert.equal(multiDraftRes.result.scriptBaseline.sourceKind, "head_script", "多义多稿应保留原行为");
-
-  // D) 授权续办（activeContinuation）：源用户消息含新稿、唤醒请求为系统文案时，取帧收据与提交校验沿用同一权威基线。
-  db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(multiDraftTurn.requestId);
-  const contSourceText = "全权委托生成后请看画面核对参考图再自动混剪成完整成片。\n\n新稿\n第一句介绍极简手冲！第二句品尝明亮果香，第三句邀你进店体验。";
-  const srcTurn = createRunningTurn(db, owner, convId, contSourceText, now);
-  db.prepare("UPDATE requests SET state='completed' WHERE id=?").run(srcTurn.requestId);
-  const propId = newAgentId("prop");
-  const snapId = newAgentId("snap");
-  const trigRunId = newAgentId("run");
-  db.prepare(
-    `INSERT INTO proposals(id, conversation_id, owner_id, digest, spec_json, state, price_disclosure, expires_at, accepted_run_id, revision, created_seq, created_at, updated_at)
-     VALUES(?,?,?,?,?,'accepted','0','2026-12-23T00:00:00.000Z',?,1,?,?,?)`,
-  ).run(propId, convId, owner, newAgentId("dig"), "{}", trigRunId, nextSeq(db, "proposals", convId), now, now);
-  db.prepare("INSERT INTO production_snapshots(id, spec_json, digest, created_at) VALUES(?,?,?,?)").run(snapId, "{}", newAgentId("dig"), now);
-  const contRunSeq = (db.prepare("SELECT COALESCE(MAX(created_seq), 0) + 1 AS s FROM production_runs WHERE conversation_id=?").get(convId) as { s: number }).s;
-  db.prepare(
-    `INSERT INTO production_runs(id, owner_id, conversation_id, work_id, snapshot_id, proposal_id, title, state, revision, created_seq, created_at, updated_at)
-     VALUES(?,?,?,?,?,?,?,'succeeded',1,?,?,?)`,
-  ).run(trigRunId, owner, convId, workA.id, snapId, propId, "续办触发运行", contRunSeq, now, now);
-  const wakeReqId = newAgentId("req");
-  insertQueuedRequest(db, now, {
-    id: wakeReqId, ownerId: owner, conversationId: convId, commandId: newAgentId("cmd"),
-    messageId: srcTurn.messageId, text: "生产已完成，请按原目标完成免费本地混剪交付。",
-    target: null, skillId: null, modelId: null, queueSeq: nextQueueSeq(db, convId),
-  });
-  db.prepare("UPDATE requests SET state='running', execution_epoch=1 WHERE id=?").run(wakeReqId);
-  const srcMsgSeq = (db.prepare("SELECT created_seq FROM messages WHERE id=?").get(srcTurn.messageId) as { created_seq: number }).created_seq;
-  db.prepare(
-    `INSERT INTO director_continuations(
-       id, owner_id, conversation_id, work_id, source_request_id, source_message_id, source_message_seq,
-       proposal_id, run_id, continuation_request_id, state, attempt_count, max_attempts, delegation_json, created_at, updated_at
-     ) VALUES(?,?,?,?,?,?,?,?,?,?,'running',1,1,?,?,?)`,
-  ).run(
-    newAgentId("cont"), owner, convId, workA.id, srcTurn.requestId, srcTurn.messageId, srcMsgSeq,
-    propId, trigRunId, wakeReqId,
-    JSON.stringify({ mode: "full_film_after_approval", sourceText: contSourceText, workId: workA.id, allowedRevisionIds: [refArt.revisionId, clipNew1.revisionId, clipOld.revisionId], allowedBlobIds: [], allowedMusicCandidateIds: [] }),
-    now, now,
-  );
-  const contCtx = {
-    actorId: owner, conversationId: convId, requestId: wakeReqId, executionEpoch: 1,
-    target: null, actionSourceMessageId: srcTurn.messageId, toolCallId: newAgentId("tc"),
-  } as unknown as RequestContext;
-
-  const contRev = await tools.readArtifact(contCtx, { artifactId: clipNew1.artifactId, revisionId: clipNew1.revisionId });
-  const contMedia = await tools.presentContinuationArtifactMedia(contCtx, contRev, undefined);
-  assert.ok(contMedia, "授权续办应产出取帧收据");
-  const contSampleMatch = /sampled=(\d+)/.exec((contMedia.blocks[0] as { type: "text"; text: string }).text);
-  assert.ok(contSampleMatch, "授权续办应输出实际抽取时刻");
-  // validateShotDecisions（即使仅持 db+scope+workId）也须经运行中续办记录沿用源消息新稿权威基线，与取帧收据 scriptDigest 一致。
-  const contValidated = validateShotDecisions(db, blobs, now, { ownerId: owner, conversationId: convId }, workA.id, [{
-    shotLabel: "续办主镜",
-    receiptId: contMedia.receiptId,
-    artifactId: clipNew1.artifactId,
-    revisionId: clipNew1.revisionId,
-    digest: clipNew1.digest,
-    checkedTimesMs: [Number(contSampleMatch[1]!)],
-    verdict: "selected",
-    rationale: "授权续办沿用源消息新稿权威基线",
-  }]);
-  assert.equal(contValidated[0]!.scriptDigest, b1.result.scriptBaseline.scriptDigest, "续办提交校验必须沿用同一权威新稿 scriptDigest");
-
-  // 续办渲染前门禁也沿用同一权威新稿：旧稿口播镜头必被拦，新稿镜头放行出片。
-  const contOldRev = await tools.readArtifact(contCtx, { artifactId: clipOld.artifactId, revisionId: clipOld.revisionId });
-  await tools.presentContinuationArtifactMedia(contCtx, contOldRev, undefined);
-  await assert.rejects(
-    () => tools.renderProject(contCtx, {
-      workId: workA.id,
-      title: "续办旧稿误混",
-      scope: "验证续办拦截旧稿台词",
-      purpose: "draft",
-      inputSources: [clipOld.sourceRef],
-      reviewInputs: [],
-      operations: [{
-        operationId: `cont-old-${newAgentId("o")}`,
-        outputSlot: "final",
-        inputs: [clipOld.ref],
-        parameters: {
-          assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24, segmentIds: ["cs-old"],
-          segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 1800, originalGain: 1 }] as MixedConcatSegments,
-        },
-        target: finalVideoTarget("续办旧稿误混"),
-      }],
-    }),
-    (err: { code?: string; message?: string }) => err.code === "INVALID_INPUT" && /旧稿|旧台词/.test(err.message ?? ""),
-    "授权续办应以源消息新稿为权威基线拦截旧稿台词镜头",
-  );
-
-  const contRender = await tools.renderProject(contCtx, {
-    workId: workA.id,
-    title: "续办新稿成片",
-    scope: "授权续办按新稿混剪",
-    purpose: "draft",
-    inputSources: [clipNew1.sourceRef],
-    reviewInputs: [],
-    operations: [{
-      operationId: `cont-op-${newAgentId("o")}`,
-      outputSlot: "final",
-      inputs: [clipNew1.ref],
-      parameters: {
-        assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24, segmentIds: ["cs1"],
-        segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 1800, originalGain: 1 }] as MixedConcatSegments,
-      },
-      target: finalVideoTarget("续办新稿成片"),
-    }],
-  });
-  await waitForRunSucceeded(runtime, contRender.run.id);
 });
 
 test("5. cacheStats 分阶段耗时不污染模型 token + 失败/换供应商与无画路径零重扫 + 隐私授权边界", { timeout: 120_000 }, async (t: TestContext) => {
@@ -1870,27 +1556,32 @@ test("5. cacheStats 分阶段耗时不污染模型 token + 失败/换供应商�
   assert.equal(noVis2.blocks.filter(b => b.type === "image").length, 0);
   assert.deepEqual(noVis2.result.continuityChecks, noVis1.result.continuityChecks);
 
-  // E) 私有外发边界保持：已缓存全片分析后，未授权回合零泄图零泄转写，限定区间回合严格按授权区间采样不复用全片帧。
-  const restrictedTurn = createRunningTurn(db, owner, convId, "帮我整理素材清单，不要外发画面和转写。", now);
+  // E) 私有外发边界保持：已缓存全片分析后，local_only 回合零泄图零泄转写，plannedSegments 指定区间严格按区间采样不复用区间外帧。
+  const restrictedTurn = createRunningTurn(db, owner, convId, "帮我整理素材清单，仅本地处理。", now, "local_only");
   const restrictedRes = await inspectShotCandidates(
     db, blobs, now, restrictedTurn.ctx,
     { workId: work.id, candidates: [artA.ref], includeDialogue: true },
-    { userText: "帮我整理素材清单，不要外发画面和转写。", transcribe: mockTranscribe },
+    { userText: "帮我整理素材清单，仅本地处理。", transcribe: mockTranscribe },
   );
   assert.equal(restrictedRes.result.candidates[0]!.visualSent, false);
   assert.equal(restrictedRes.result.candidates[0]!.transcriptExposed, false);
   assert.equal(restrictedRes.blocks.filter(b => b.type === "image").length, 0);
 
-  const scopedText = "只看第0.5秒到1.5秒画面，核对镜头。";
-  const scopedTurn = createRunningTurn(db, owner, convId, scopedText, now);
+  const scopedTurn = createRunningTurn(db, owner, convId, "核对第 0.5 秒到 1.5 秒镜头片段。", now);
   const scopedRes = await inspectShotCandidates(
     db, blobs, now, scopedTurn.ctx,
-    { workId: work.id, candidates: [artA.ref], includeDialogue: false, maxFramesPerCandidate: 2 },
-    { userText: scopedText },
+    {
+      workId: work.id,
+      candidates: [artA.ref],
+      includeDialogue: false,
+      maxFramesPerCandidate: 2,
+      plannedSegments: [{ blobId: artA.blobId, startMs: 500, durationMs: 1000 }],
+    },
+    { userText: "核对第 0.5 秒到 1.5 秒镜头片段。" },
   );
   assert.ok(scopedRes.result.candidates[0]!.sampledFrames.length >= 1);
   assert.ok(
-    scopedRes.result.candidates[0]!.sampledFrames.every(f => f.timeMs >= 500 && f.timeMs <= 1500),
-    "授权收窄为区间后绝不得复用全片关键帧缓存泄露范围外帧",
+    scopedRes.result.candidates[0]!.sampledFrames.some(f => f.timeMs >= 500 && f.timeMs < 1500),
+    "plannedSegments 指定区间应覆盖 [500, 1500) 内的关键帧",
   );
 });

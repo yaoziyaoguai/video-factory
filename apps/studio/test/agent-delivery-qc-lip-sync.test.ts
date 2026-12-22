@@ -23,7 +23,7 @@ import {
 } from "../src/server/agent/finishing-qc.js";
 import {
   enrichFinishingQcReceiptJson,
-  evaluateLipSyncUserTexts,
+  resolveRealUserLipAuthorization,
   type PersistedLipSyncAudit,
 } from "../src/server/agent/lip-contract.js";
 import { mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
@@ -312,68 +312,61 @@ async function openLipQcRuntime(
 
 // —— 1. 直接复用 lip-contract 唯一授权判定 + 禁外发/锁点优先 + 保留原有 QC 视觉读取权限 ——
 
-test("resolveDeliveryQcConstraints 直接复用 lip-contract 唯一口型授权口径，严格守卫禁外发/锁点/否定并保留原有视觉权限", async (t: TestContext) => {
+test("resolveDeliveryQcConstraints 直接消费结构化 media_outbound_policy、结构化锁点与 lipSync 授权，严守禁外发/锁点边界", async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "delivery-qc-lip-auth-"));
   let nowMs = Date.parse("2026-12-20T14:00:00.000Z");
   const clock = () => { nowMs += 1000; return new Date(nowMs).toISOString(); };
   const { runtime } = await openLipQcRuntime(dir, clock);
   t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
-  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "口型授权一致" }).conversation;
+  const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "口型与外发结构化门禁" }).conversation;
   const scope = { ownerId, conversationId: conv.id, workId: "work-auth" };
 
-  const cases = [
-    {
-      name: "明确授权真口型+交付前核查口型",
-      text: "全权委托你剪成完整成片，按新配音修正主角口型，交付前自己回看并核查口型",
-      expectLip: true,
-      expectVisual: true,
-      expectOutbound: false,
-    },
-    {
-      name: "明确授权真口型但禁外发（禁外发严格优先）",
-      text: "全权委托你剪成完整成片，按新配音修正主角口型，仅本地处理不要外发画面",
-      expectLip: true,
-      expectVisual: false,
-      expectOutbound: true,
-    },
-    {
-      name: "保原声+不要改口型但允许看画面（保留原 QC 视觉读取权）",
-      text: "全权委托你剪成完整成片，保原声，不要改口型，交付前允许你看画面检查有没有错人",
-      expectLip: false,
-      expectVisual: true,
-      expectOutbound: false,
-    },
-    {
-      name: "锁定切点不动口型（锁点优先否决口型）",
-      text: "锁定切点，不动口型，交付前自己回看画面",
-      expectLip: false,
-      expectVisual: true,
-      expectOutbound: false,
-    },
-    {
-      name: "询问句/转述句不产生口型授权",
-      text: "同事刚才说可以按新配音换口型，要不要对口型？你先帮我剪个普通版",
-      expectLip: false,
-      expectVisual: false,
-      expectOutbound: false,
-    },
-    {
-      name: "单镜锁定与第2镜真口型共存",
-      text: "第1镜锁定不动，第2镜按新配音同步口型，交付前检查口型",
-      expectLip: true,
-      expectVisual: true,
-      expectOutbound: false,
-    },
-  ];
+  // 1) 默认 allow_bound_model 允许看画面与核对转写；未配置结构化 lipSync 时不靠文本猜测授权口型
+  const qcDefault = resolveDeliveryQcConstraints(runtime.database, scope, "按新配音修正主角口型");
+  assert.equal(qcDefault.visualFramesAllowed, true);
+  assert.equal(qcDefault.outboundRestricted, false);
+  assert.equal(qcDefault.explicitLipSyncRequested, false, "不再从自由文本正则猜口型授权");
 
-  for (const c of cases) {
-    const directLip = evaluateLipSyncUserTexts([c.text]);
-    const qc = resolveDeliveryQcConstraints(runtime.database, scope, c.text);
-    assert.equal(qc.explicitLipSyncRequested, directLip.authorized, `${c.name}: 必须与 evaluateLipSyncUserTexts 完全一致`);
-    assert.equal(qc.explicitLipSyncRequested, c.expectLip, `${c.name}: explicitLipSyncRequested`);
-    assert.equal(qc.visualFramesAllowed, c.expectVisual, `${c.name}: visualFramesAllowed`);
-    assert.equal(qc.outboundRestricted, c.expectOutbound, `${c.name}: outboundRestricted`);
-  }
+  // 2) 结构化锁点（explicitLocks）严格透传
+  const qcLocked = resolveDeliveryQcConstraints(runtime.database, scope, "普通指令", {
+    explicitLocks: { lockedShotIndices: [1] },
+  });
+  assert.deepEqual(qcLocked.lockedShotIndices, [1]);
+  assert.equal(qcLocked.visualFramesAllowed, true);
+
+  // 3) 切换为 local_only：禁外发严格优先，visualFramesAllowed=false、transcriptAllowed=false、outboundRestricted=true
+  runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'local_only' WHERE id = ?").run(conv.id);
+  const qcLocalOnly = resolveDeliveryQcConstraints(runtime.database, scope, "交付前查看画面并核查口型");
+  assert.equal(qcLocalOnly.outboundRestricted, true);
+  assert.equal(qcLocalOnly.visualFramesAllowed, false);
+  assert.equal(qcLocalOnly.transcriptAllowed, false);
+
+  // 4) 验证结构化 lipSync 授权由 resolveRealUserLipAuthorization 绑定真实快照与源请求决定
+  runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'allow_bound_model' WHERE id = ?").run(conv.id);
+  const reqId = newAgentId("req");
+  const msgId = newAgentId("msg");
+  runtime.database.prepare(
+    `INSERT INTO requests(id,conversation_id,owner_id,command_id,text,mode,queue_seq,message_id,state,execution_epoch,created_at,updated_at)
+     VALUES(?,?,?,?,'执行真口型','new',1,?,'completed',1,?,?)`,
+  ).run(reqId, conv.id, ownerId, cmd(), msgId, clock(), clock());
+  runtime.database.prepare(
+    `INSERT INTO messages(id,conversation_id,owner_id,request_id,role,kind,state,revision,text,references_json,created_seq,created_at,updated_at)
+     VALUES(?,?,?,?,'user','chat','completed',1,'执行真口型','{"artifacts":[],"proposals":[],"runs":[]}',1,?,?)`,
+  ).run(msgId, conv.id, ownerId, reqId, clock(), clock());
+  const snapOn = newAgentId("snp");
+  const snapOff = newAgentId("snp");
+  runtime.database.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)")
+    .run(snapOn, JSON.stringify({ operations: [{ parameters: { lipSync: { enabled: true } } }] }), "d-on", clock());
+  runtime.database.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)")
+    .run(snapOff, JSON.stringify({ operations: [{ parameters: {} }] }), "d-off", clock());
+  assert.equal(
+    resolveRealUserLipAuthorization(runtime.database, { owner_id: ownerId, conversation_id: conv.id, source_request_id: reqId, snapshot_id: snapOn }).authorized,
+    true,
+  );
+  assert.equal(
+    resolveRealUserLipAuthorization(runtime.database, { owner_id: ownerId, conversation_id: conv.id, source_request_id: reqId, snapshot_id: snapOff }).authorized,
+    false,
+  );
 });
 
 // —— 2. 真实口型回执缺失/回退/缺覆盖/本机静态嘴部检测 + 词界代表时点抽样（绝不轻信元数据） ——
@@ -641,6 +634,7 @@ test("端到端真实链路：ProductionWorker 接入 finishing_qc.lipSync 回�
     userPrompt: string;
     lipAudit: PersistedLipSyncAudit | null;
     inspectMode: "unrelated_one_frame" | "full_representative_frames" | "none";
+    localOnly?: boolean;
   }) => {
     const subDir = await mkdtemp(path.join(dir, "case-"));
     nextLipAudit = opts.lipAudit;
@@ -700,6 +694,9 @@ test("端到端真实链路：ProductionWorker 接入 finishing_qc.lipSync 回�
     t.after(async () => { await runtime.close(); });
 
     const conv = runtime.service.createConversation(ownerId, { commandId: cmd(), title: "端到端口型QC" }).conversation;
+    if (opts.localOnly) {
+      runtime.database.prepare("UPDATE conversations SET media_outbound_policy = 'local_only' WHERE id = ?").run(conv.id);
+    }
 
     // 建作品与输入修订（使用真实 FFmpeg 音视频与 seedMediaArtifact，绝不用假音频占位）
     let workId = "";
@@ -734,6 +731,7 @@ test("端到端真实链路：ProductionWorker 接入 finishing_qc.lipSync 回�
         title: "口型成片渲染",
         scope: "按新配音合成两段口型成片",
         purpose: "draft",
+        autoQc: true,
         inputSources: [
           { kind: "artifact_revision", artifactId: srcVideo.artifactId, revisionId: srcVideo.revisionId, digest: srcVideo.digest },
           { kind: "artifact_revision", artifactId: dubAudio.artifactId, revisionId: dubAudio.revisionId, digest: dubAudio.digest },
@@ -759,6 +757,7 @@ test("端到端真实链路：ProductionWorker 接入 finishing_qc.lipSync 回�
             ],
             segmentIds: ["seg-1", "seg-2"],
             narration: { inputSlot: 1, timelineStartMs: 0, gain: 1 },
+            lipSync: { enabled: true },
           },
         }],
       }))]),
@@ -778,6 +777,12 @@ test("端到端真实链路：ProductionWorker 接入 finishing_qc.lipSync 回�
     await runtime.service.sendMessage(ownerId, conv.id, msgInput(opts.userPrompt));
     await waitIdle(runtime, conv.id);
     assert.equal(firstRenderToolError, "", `render_project 首个 toolResult 错误: ${firstRenderToolError}`);
+    if (!renderRunId) {
+      const dbRun = runtime.database.prepare(
+        "SELECT id FROM production_runs WHERE conversation_id = ? ORDER BY created_seq DESC LIMIT 1",
+      ).pluck().get(conv.id) as string | undefined;
+      renderRunId = dbRun ?? "";
+    }
     assert.ok(renderRunId, "本地混剪渲染 runId 必须生成");
 
     // 预先挂好 QC 复查回合响应（若被唤醒）
@@ -882,11 +887,12 @@ test("端到端真实链路：ProductionWorker 接入 finishing_qc.lipSync 回�
   assert.equal(caseFullVerified.receipt.deliveryQc?.verificationBoundary.lipSyncCertified, false, "绝不可承诺音素/唇音认证");
   assert.equal(caseFullVerified.receipt.deliveryQc?.verificationBoundary.audioAuditedByModel, false);
 
-  // 场景 D：明确委托真口型 + 禁外发（仅本地处理） -> 零像素外发，不得标 verified_with_frames 或 verified_local_clean，如实披露
+  // 场景 D：明确委托真口型 + 禁外发（结构化 local_only） -> 零像素外发，不得标 verified_with_frames 或 verified_local_clean，如实披露
   const caseOutboundRestricted = await runScenario({
     userPrompt: "全权委托你剪成完整成片，按新配音修正主角口型，仅本地处理不要外发画面",
     lipAudit: fullAppliedAudit,
     inspectMode: "full_representative_frames",
+    localOnly: true,
   });
   assert.equal(caseOutboundRestricted.observedMouthCrops, 0, "禁外发时绝不得外发任何画面帧或嘴部特写");
   assert.equal(caseOutboundRestricted.receipt.deliveryQc?.lipSyncAudit?.status, "local_only_no_visual_auth");

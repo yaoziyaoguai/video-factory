@@ -4,6 +4,11 @@ import { canonicalJson } from "./util.js";
 import { AgentError } from "./errors.js";
 import { productionAudioFacts, type ArtifactRevisionRow, type AudioInputs } from "./artifact-store.js";
 import { parseFfmpegMemoryGuardReceipt, type FfmpegMemoryGuardReceipt } from "./ffmpeg-memory-guard.js";
+import {
+  findFinalOutputOperationSpec,
+  resolveFinalOutputRecord,
+  type FinalOutputResolution,
+} from "./run-output-locator.js";
 
 export interface RunRow {
   id: string; owner_id: string; conversation_id: string; work_id: string; snapshot_id: string;
@@ -58,6 +63,82 @@ export function operationOutputRevision(db: AgentDatabase, runId: string, operat
 }
 export function attemptsFor(db: AgentDatabase, runId: string): AttemptRow[] {
   return stmt(db, "SELECT * FROM production_attempts WHERE run_id=? ORDER BY ordinal, rowid").all(runId) as AttemptRow[];
+}
+
+/** 统一按冻结 spec.finalOutput 定位该运行的真实最终操作、成功 attempt、输出修订与收据；仅处理快照行缺失或坏 JSON，不吞真实 DB 异常。 */
+export function resolveRunFinalOutput(
+  db: AgentDatabase,
+  run: RunRow,
+  preloaded?: {
+    snapshot?: RunSnapshot;
+    operations?: readonly OperationRow[];
+    attempts?: readonly AttemptRow[];
+  },
+): FinalOutputResolution<OperationRow, AttemptRow> {
+  let snapshot = preloaded?.snapshot;
+  if (!snapshot) {
+    const snapRow = stmt(db, "SELECT spec_json FROM production_snapshots WHERE id=?").get(run.snapshot_id) as { spec_json: string } | undefined;
+    if (!snapRow) {
+      return {
+        ok: false, reason: "snapshot_missing", opSpec: null, opRow: null, succeeded: false,
+        outputBlobId: null, outputBlobDigest: null, outputRevision: null,
+        attempt: null, attemptOutput: undefined, receiptVerified: false,
+      };
+    }
+    try {
+      snapshot = parseRunSnapshot(snapRow.spec_json);
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        return {
+          ok: false, reason: "snapshot_json_corrupt", opSpec: null, opRow: null, succeeded: false,
+          outputBlobId: null, outputBlobDigest: null, outputRevision: null,
+          attempt: null, attemptOutput: undefined, receiptVerified: false,
+        };
+      }
+      throw err;
+    }
+  }
+  const operations = preloaded?.operations ?? operationsFor(db, run.id);
+  const attempts = preloaded?.attempts ?? attemptsFor(db, run.id);
+  const revMediaCheck: { value: { revisionId: string; format: string | null; blobId: string | null } | null } = { value: null };
+  const resolved = resolveFinalOutputRecord({
+    runId: run.id,
+    spec: snapshot.spec,
+    operations,
+    attempts,
+    readAttemptOutput: attemptId => attemptOutput(db, attemptId),
+    readBlobDigest: blobId =>
+      (stmt(db, "SELECT digest FROM production_blobs WHERE id=?").get(blobId) as { digest: string } | undefined)?.digest ?? null,
+    readRevision: revisionId => {
+      // 仅接受属于本 run 且（若操作记录了 output_blob_id）媒体 blobId 一致的精确修订，拒绝凭任意修订冒充。
+      const row = stmt(
+        db,
+        `SELECT r.artifact_id, r.id, r.run_id, json_extract(r.content_json, '$.format') AS format, json_extract(r.content_json, '$.blobId') AS blob_id
+         FROM artifact_revisions r
+         JOIN artifacts a ON a.id = r.artifact_id
+         WHERE r.id=? AND a.owner_id=? AND a.conversation_id=?`,
+      ).get(revisionId, run.owner_id, run.conversation_id) as {
+        artifact_id: string; id: string; run_id: string | null; format: string | null; blob_id: string | null;
+      } | undefined;
+      if (!row) return undefined;
+      if (row.run_id !== null && row.run_id !== run.id) return undefined;
+      revMediaCheck.value = { revisionId: row.id, format: row.format, blobId: row.blob_id };
+      return { artifactId: row.artifact_id, revisionId: row.id };
+    },
+  });
+  // 二次核对：若 opRow 同时记录了 output_blob_id 和 output_revision_id，媒体修订的 blobId 必须匹配（复用同次查询结果）。
+  const checkedRev = revMediaCheck.value;
+  if (
+    resolved.ok
+    && resolved.outputBlobId
+    && resolved.outputRevision
+    && checkedRev?.revisionId === resolved.outputRevision.revisionId
+    && checkedRev.format === "media"
+    && checkedRev.blobId !== resolved.outputBlobId
+  ) {
+    return { ...resolved, outputRevision: null, receiptVerified: false };
+  }
+  return resolved;
 }
 
 // —— C1 尝试效果收据 ——
@@ -346,7 +427,7 @@ export function runInputRevisions(db: AgentDatabase, run: RunRow, preloadedSnaps
 
 // productionAudioFacts 仅在终产物为 mixed_concat 渲染时产出 audioSummary。
 function needsAudioSummary(spec: ProductionSpec | LocalCreationSpec): boolean {
-  const finalOp = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
+  const finalOp = findFinalOutputOperationSpec(spec);
   return finalOp?.kind === "render" && finalOp.parameters.assembly === "mixed_concat";
 }
 
@@ -466,7 +547,7 @@ export function batchToRuns(db: AgentDatabase, rows: readonly (RunRow & { _rowid
         break;
       }
     }
-    const finalOp = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
+    const finalOp = findFinalOutputOperationSpec(spec);
     if (finalOp?.kind === "render") {
       if (finalOp.parameters.assembly === "mixed_concat") {
         anyMixedConcat = true;
@@ -564,7 +645,7 @@ export function runSegments(
 ): RunSegment[] {
   const snapshot = preloadedSnapshot ?? snapshotFor(db, row);
   const spec = snapshot.spec;
-  const finalOperation = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
+  const finalOperation = findFinalOutputOperationSpec(spec);
   if (!finalOperation || finalOperation.kind !== "render") return [];
   const parameters = finalOperation.parameters;
   if (parameters.assembly === "code_project") return [];
