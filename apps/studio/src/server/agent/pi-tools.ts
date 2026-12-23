@@ -56,7 +56,7 @@ import {
   resolveRenderNarrationOriginalGain,
   verifyRenderScopeAndMediaRefs,
 } from "./render-precheck.js";
-import { prepareRenderProjectArguments } from "./render-project-args.js";
+import { prepareEditVideoArguments, prepareRenderProjectArguments } from "./render-project-args.js";
 import { FLOW_MAX_SOURCE_VIDEO_MS, flowSourceVideoSeconds, hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import { projectMimeForExtension } from "../../shared/agent/project-files.js";
 import { VIDEO_TOPIC_CHARTS } from "../../shared/agent/video-topics.js";
@@ -2256,6 +2256,8 @@ export class BusinessTools implements PiBusinessTools {
         {
           ownerId: context.actorId,
           conversationId: context.conversationId,
+          requestId: context.requestId,
+          continuationTriggerRunId: activeContinuation?.run_id ?? null,
           delegatedFullFilm: renderInstCtx.delegatedFullFilm,
           requiresSubtitles: renderInstCtx.requiresSubtitles,
           subtitleDecision: renderInstCtx.subtitleDecision,
@@ -3376,6 +3378,38 @@ export interface ActiveRequestContext {
   nativeRecovery?: boolean;
 }
 
+export type ReadRunWaitInfo = {
+  wokeBy: "changed" | "steer" | "stopped" | "lease_lost" | "timeout" | "ineligible";
+  waitedMs: number;
+};
+
+export function formatUnchangedIncompleteReadRun(
+  run: Run,
+  pollCount: number,
+  waitInfo?: ReadRunWaitInfo,
+): string {
+  const doneOps = run.operations.filter(op => op.state === "succeeded").length;
+  const opStates = run.operations.map(op => `${op.operationId}:${op.state}`).join(", ");
+  const note = waitInfo?.wokeBy === "steer"
+    ? "同轮收到新的用户插话，已立即结束等待；该运行仍未完成且状态无变化。未完成前严禁宣称已完成或已交付，请先响应用户插话并如实说明后台仍在处理中。"
+    : waitInfo?.wokeBy === "lease_lost"
+      ? "后台执行租约已释放或过期，该运行状态尚未终结且无新增进展；无可保证的续办确认前严禁宣称已完成或已交付，请如实向用户说明当前状态。"
+      : waitInfo?.wokeBy === "timeout"
+        ? `已事件等待 ${Math.max(1, Math.round(waitInfo.waitedMs / 1000))}s，本轮本地渲染仍在后台编码中且未完成；未完成前严禁宣称已完成或已交付，也严禁调用 bash sleep 空等；若本轮委托要求出片后当轮复查可再调 read_run 继续受控事件等待，否则请直接如实告知用户后台正在处理中。`
+        : "同轮重复查询，运行状态与完整详情无变化且仍未完成；本轮无需再查 read_run。后台仍在处理中，未完成前严禁宣称已完成或已交付，请直接告知用户正在后台处理并等待完成。";
+  return JSON.stringify({
+    unchangedInTurn: true,
+    runId: run.id,
+    title: run.title,
+    state: run.state,
+    revision: run.revision,
+    progress: `${doneOps}/${run.operations.length} 完成（${opStates}）`,
+    pollCount,
+    ...(waitInfo && waitInfo.wokeBy !== "ineligible" ? { wakeReason: waitInfo.wokeBy, waitedMs: waitInfo.waitedMs } : {}),
+    note,
+  });
+}
+
 export function buildAgentTools(
   holder: { current: ActiveRequestContext | null },
   tools: PiBusinessTools,
@@ -3635,6 +3669,7 @@ export function buildAgentTools(
     name: "edit_video", label: "剪辑现有素材",
     description: "剪辑已有素材（先 read_run 核准修订与参数；Flow 原片须用户另发消息或有效授权续剪许可，参考图/锁点切点勿擅改）：返修已有剪辑稿优先 patch(runId+baseRevisionId)，孤立 MP4 才传 workId+sourceVideo；硬切 endMs 左闭右开取 nextShotFirstFrameMs（勿用 targetLastFrameMs）；timeAnchors 用段内相对毫秒（0 起）；有可见文字/商标勿直接 flipHorizontal；audioProtection 仅护兼容音频直拷贝（视频仍全画面转码）；direct 直剪；recut 裁切；suggest/read/revise 选段。",
     parameters: schemaOf("ToolEditVideo"),
+    prepareArguments: prepareEditVideoArguments,
     async execute(toolCallId, args) {
       const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
@@ -3643,7 +3678,7 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。新建单操作 draft mixed_concat 时，target 写在 operations[0].target（group/item 均为 mode:\"create\"），operations[0].inputs 提供完整 artifactId/revisionId/digest，外层 inputSources 直接传 [] 由服务端自动派生（勿重复复制内层修订；仅附 message_text/已认可稿时才填入，其余场景须完整声明）。配音替换原对白或需口型段设 originalGain:0，明示保留或混音原声设正值。普通授权混剪可见真实画面后可直接调用本工具（服务端自动精修时间线/配乐/已认可字幕，draft 勿覆原片）。",
+    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。新建单操作 draft mixed_concat 时，target 写在 operations[0].target（group/item 均为 mode:\"create\"），operations[0].inputs 提供完整 artifactId/revisionId/digest，外层 inputSources 可省略或传 [] 由服务端自动派生（仅附 message_text/已认可稿时才填入，其余场景须完整声明）。配音替换原对白或需口型段设 originalGain:0，明示保留或混音原声设正值。仅当用户明确要求/授权本地修某角色说话口型时，在 mixed_concat 传 lipSync: { enabled: true, speakerName, identityReference: { artifactId, revisionId } }（对应口播换音段须 originalGain:0 且禁配 copy_if_compatible，未授权严禁开启）；讲解含关键年份/产能/金额等数据节点时可按需配置 dataCards。普通授权混剪可见真实画面后可直接调用本工具（服务端自动精修时间线/配乐/已认可字幕或本作品新生成的同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕，draft 勿覆原片）。",
     parameters: schemaOf("ToolRenderProject"),
     prepareArguments: prepareRenderProjectArguments,
     async execute(toolCallId, args, signal) {
@@ -3750,31 +3785,6 @@ export function buildAgentTools(
     } catch {
       return { available: false };
     }
-  };
-
-  const formatUnchangedIncompleteReadRun = (
-    run: Run,
-    pollCount: number,
-    waitInfo?: { wokeBy: "changed" | "steer" | "stopped" | "lease_lost" | "timeout" | "ineligible"; waitedMs: number },
-  ): string => {
-    const doneOps = run.operations.filter(op => op.state === "succeeded").length;
-    const opStates = run.operations.map(op => `${op.operationId}:${op.state}`).join(", ");
-    const note = waitInfo?.wokeBy === "steer"
-      ? "同轮收到新的用户插话，已立即结束等待；该运行仍未完成且状态无变化。未完成前严禁宣称已完成或已交付，请先响应用户插话并如实说明后台仍在处理中。"
-      : waitInfo?.wokeBy === "lease_lost"
-        ? "后台执行租约已释放或过期，该运行状态尚未终结且无新增进展；无可保证的续办确认前严禁宣称已完成或已交付，请如实向用户说明当前状态。"
-        : "同轮重复查询，运行状态与完整详情无变化且仍未完成；本轮无需再查 read_run。后台仍在处理中，未完成前严禁宣称已完成或已交付，请直接告知用户正在后台处理并等待完成。";
-    return JSON.stringify({
-      unchangedInTurn: true,
-      runId: run.id,
-      title: run.title,
-      state: run.state,
-      revision: run.revision,
-      progress: `${doneOps}/${run.operations.length} 完成（${opStates}）`,
-      pollCount,
-      ...(waitInfo && waitInfo.wokeBy !== "ineligible" ? { wakeReason: waitInfo.wokeBy, waitedMs: waitInfo.waitedMs } : {}),
-      note,
-    });
   };
 
   const readRun: ToolDefinition = {
@@ -4133,7 +4143,10 @@ export function buildAgentTools(
       if (hasCalibrationWarning) {
         extraFacts.push("附带配音字幕校对提示");
       }
-      nextStep = extraFacts.length > 0 ? `${stateText}；${extraFacts.join("，")}。` : `${stateText}。`;
+      const baseNextStep = extraFacts.length > 0 ? `${stateText}；${extraFacts.join("，")}。` : `${stateText}。`;
+      nextStep = liveStatus.reviewState === "pending_review"
+        ? `${baseNextStep}若当前为明确委托直出带字幕初剪草稿且无已认可/手改同源字幕冲突，可直接绑定 { artifactId: "${result.artifact.artifactId}", revisionId: "${liveStatus.currentRevisionId}" } 到 render_project parameters.subtitles（保留待审态）。`
+        : baseNextStep;
     }
 
     const payload = {
@@ -4179,7 +4192,7 @@ export function buildAgentTools(
   const createSubtitles: ToolDefinition = {
     name: "create_subtitles",
     label: "生成字幕",
-    description: "从本作品的配音或原声视频生成带时间码的字幕稿，交给用户校对与认可（自动读取本轮原用户消息明确指定的单句字幕原文，勿传自由文本；勿用 deliver_artifacts 替代校对字幕）。引导用户以工作台当前审阅状态为准：按需点「校对字幕」修改保存并点「认可 vN」，不要点名旧版或催促重复认可；其他待审项优先，处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）。",
+    description: "从本作品的配音或原声视频生成带时间码的字幕稿（自动读取本轮原用户消息明确指定的单句字幕原文，勿传自由文本；勿用 deliver_artifacts 替代校对字幕）。区分两类场景：① 若用户仅要求生成/先审看字幕或明确要求确认字幕后再出片，则停在工作台校对与认可，引导用户以工作台当前审阅状态为准：按需点「校对字幕」修改保存并点「认可 vN」，不要点名旧版或催促重复认可；其他待审项优先，处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）；② 若用户已明确委托整片剪辑渲染并要求加同步字幕（未要求先停下审字幕），应先调用本工具生成时间码字幕草稿，随即直接将返回的 { artifactId, revisionId } 绑定到 render_project 的 parameters.subtitles（{ track: { artifactId, revisionId }, mode: \"burn_in\" }）一次产出带同步字幕的初剪成片草稿（字幕在工作台仍保持待审草稿态供用户按需微调，严禁调 confirm_review 伪造认可）。",
     parameters: schemaOf("ToolCreateSubtitles"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);

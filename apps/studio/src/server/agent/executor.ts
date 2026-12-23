@@ -1683,7 +1683,7 @@ export class ConversationRunner {
 
     const initialLeaseOwner = initialRow.lease_owner;
     const initialRunEpoch = initialRow.execution_epoch;
-    let boundedMs = Math.max(0, options.maxWaitMs ?? 4_000);
+    let boundedMs = Math.max(0, options.maxWaitMs ?? DEFAULT_LOCAL_RENDER_WAIT_MS);
     if (initialRow.lease_until) {
       const leaseMsLeft = Date.parse(initialRow.lease_until) - Date.parse(this.options.clock());
       if (Number.isFinite(leaseMsLeft)) {
@@ -3700,6 +3700,8 @@ export interface RunnerRecyclingOptions {
   sweepIntervalMs?: number;
   nowMs?: () => number;
 }
+
+export const DEFAULT_LOCAL_RENDER_WAIT_MS = 90_000;
 
 export class ConversationRunnerRegistry {
   private readonly runners = new Map<string, ConversationRunner>();

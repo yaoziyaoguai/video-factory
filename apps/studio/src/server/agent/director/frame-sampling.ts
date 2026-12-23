@@ -296,6 +296,8 @@ export interface PlannedShotSelectionFrame {
   shotIndex?: number;
   luma: number;
   visualDeltaFromPrev?: number;
+  /** 同连续镜头内经 FFmpeg 实际解码与像素一致比对、且中间无硬切/突变而被本保留帧去重吸收的时刻（升序去重）。 */
+  dedupVerifiedTimesMs?: number[];
 }
 
 export interface EdgeVisualSummary {
@@ -342,6 +344,8 @@ const DEFAULT_SHOT_SELECTION_MAX_FRAMES = 6;
 const DEFAULT_SUSPECT_SPACING_MS = 150;
 const DEFAULT_DEDUPE_DELTA_THRESHOLD = 5.5;
 const DEFAULT_DEDUPE_LUMA_THRESHOLD = 4.0;
+const LONG_SHOT_UNIFORM_SPAN_THRESHOLD_MS = 3500;
+const LONG_SHOT_UNIFORM_STEP_MS = 2500;
 
 function nearestDecodedFrame(frames: readonly DecodedScanFrame[], targetMs: number): DecodedScanFrame | null {
   if (frames.length === 0) return null;
@@ -414,6 +418,8 @@ export async function planShotSelectionFrames(
   }
 
   const allDecoded: DecodedScanFrame[] = [];
+  const allSpikes: Array<{ frame: DecodedScanFrame; score: number }> = [];
+  const allCutTimesMs: number[] = [];
   const candidates: CandidatePoint[] = [];
   let detectedShotCount = 0;
   let internalCutCount = 0;
@@ -491,8 +497,11 @@ export async function planShotSelectionFrames(
 
     const insideCuts = analysis.cuts.filter(c => c.relation === "inside" && c.atMs > range.startMs && c.atMs < range.endMs);
     internalCutCount += insideCuts.length;
+    for (const cut of insideCuts) {
+      allCutTimesMs.push(cut.beforeMs, cut.atMs);
+    }
 
-    // 切分镜头并为每镜挑 1 个清晰代表锚点（避开近黑帧），同时记录起止边界。
+    // 切分镜头并为每镜挑 1 个清晰代表锚点（避开近黑帧），同时记录起止边界；长连续子镜头按约 2500ms 补充均匀扫描锚点。
     for (let s = 0; s <= insideCuts.length; s++) {
       detectedShotCount += 1;
       const shotStartMs = s === 0 ? range.startMs : Math.max(range.startMs, Math.min(range.endMs, insideCuts[s - 1]!.atMs));
@@ -516,6 +525,23 @@ export async function planShotSelectionFrames(
         });
         const first = segFrames[0]!;
         const last = segFrames.at(-1)!;
+        // 连续子镜头跨度超过 3500ms 时，在授权子镜头内按约 2500ms 步长补充均匀候选锚点，确保任意 >=3000ms 子窗均有实测解码比对帧。
+        if (shotEndMs - shotStartMs > LONG_SHOT_UNIFORM_SPAN_THRESHOLD_MS) {
+          const seenUniformTimes = new Set<number>([anchor.timeMs, first.timeMs, last.timeMs]);
+          for (let t = shotStartMs + LONG_SHOT_UNIFORM_STEP_MS; t < shotEndMs; t += LONG_SHOT_UNIFORM_STEP_MS) {
+            const uniformFrame = nearestDecodedFrame(segFrames, t);
+            if (!uniformFrame || seenUniformTimes.has(uniformFrame.timeMs)) continue;
+            seenUniformTimes.add(uniformFrame.timeMs);
+            candidates.push({
+              timeMs: uniformFrame.timeMs,
+              role: "shot_anchor",
+              reason: `镜头 #${detectedShotCount} 均匀扫描锚点`,
+              priority: 45,
+              shotIndex: detectedShotCount,
+              frame: uniformFrame,
+            });
+          }
+        }
         candidates.push({
           timeMs: first.timeMs,
           role: "boundary",
@@ -579,6 +605,7 @@ export async function planShotSelectionFrames(
       if (delta.score > maxInternalDelta) maxInternalDelta = delta.score;
       if (delta.score >= 16) {
         spikes.push({ frame: cur, score: delta.score });
+        allSpikes.push({ frame: cur, score: delta.score });
       }
     }
     spikes.sort((a, b) => b.score - a.score);
@@ -640,11 +667,20 @@ export async function planShotSelectionFrames(
 
   // 4) 按优先级挑选帧并执行真实 RGB/亮度去重（疑点与硬切前后对照使用更紧凑时间间距）。
   candidates.sort((a, b) => b.priority - a.priority || a.timeMs - b.timeMs);
-  const kept: Array<{ point: CandidatePoint; frame: DecodedScanFrame | null }> = [];
+  const kept: Array<{ point: CandidatePoint; frame: DecodedScanFrame | null; dedupVerifiedTimesMs: Set<number> }> = [];
   let deduplicatedCount = 0;
 
+  const hasIntermediateCutOrSpike = (aMs: number, bMs: number): boolean => {
+    const lo = Math.min(aMs, bMs);
+    const hi = Math.max(aMs, bMs);
+    return (
+      allCutTimesMs.some(ct => ct > lo && ct < hi)
+      || allSpikes.some(s => s.frame.timeMs > lo && s.frame.timeMs < hi)
+    );
+  };
+
   for (const cand of candidates) {
-    if (kept.length >= maxFrames) break;
+    const atBudget = kept.length >= maxFrames;
     const spacing = cand.role === "explicit" || cand.plannedRepresentative
       ? 1
       : cand.role === "suspect"
@@ -655,25 +691,63 @@ export async function planShotSelectionFrames(
     }
 
     if (cand.role !== "explicit" && !cand.plannedRepresentative && cand.frame && kept.length > 0) {
-      const isDuplicate = kept.some(item => {
+      const deltaLimit = cand.preserveContrast ? dedupeDeltaThreshold * 0.75 : dedupeDeltaThreshold;
+      const lumaLimit = cand.preserveContrast ? dedupeLumaThreshold * 0.75 : dedupeLumaThreshold;
+
+      // 优先匹配同一连续镜头且中间无任何内部硬切/高突变疑点的保留帧；异镜头绝不跨硬切互相去重背书。
+      const matchedSameShot = cand.shotIndex !== undefined
+        ? kept.find(item => {
+            if (!item.frame || item.point.shotIndex !== cand.shotIndex) return false;
+            if (cand.role === "suspect" && Math.abs(item.point.timeMs - cand.timeMs) >= minSpacingMs * 2) {
+              return false;
+            }
+            if (hasIntermediateCutOrSpike(item.point.timeMs, cand.timeMs)) {
+              return false;
+            }
+            const delta = computeVisualDelta(cand.frame!.rgb, item.frame.rgb);
+            const lumaMad = grayFrameMad(cand.frame!.luma, item.frame.luma);
+            return delta.score < deltaLimit && lumaMad < lumaLimit;
+          })
+        : undefined;
+
+      if (matchedSameShot) {
+        deduplicatedCount += 1;
+        if (cand.timeMs !== matchedSameShot.point.timeMs) {
+          matchedSameShot.dedupVerifiedTimesMs.add(cand.timeMs);
+        }
+        continue;
+      }
+
+      // 预算已满时仅允许同镜实测去重记录，绝不再新增帧也不做异镜去重。
+      if (atBudget) {
+        continue;
+      }
+
+      // 非分镜锚点（如无 shotIndex 的外部疑点加密帧或与显式帧比对）保留原有邻近去重，但跨异镜或跨硬切/突变绝不去重，且绝不写入 dedupVerifiedTimesMs。
+      const isOtherDuplicate = kept.some(item => {
         if (!item.frame) return false;
-        // 疑点加密帧（硬切前后/异常区间/高突变点）只要附近尚未取过帧，即使静态色块相似也须保留切点对照，只对邻近同质重复帧去重。
+        if (cand.shotIndex !== undefined && item.point.shotIndex !== undefined) {
+          return false;
+        }
         if (cand.role === "suspect" && Math.abs(item.point.timeMs - cand.timeMs) >= minSpacingMs * 2) {
+          return false;
+        }
+        if (hasIntermediateCutOrSpike(item.point.timeMs, cand.timeMs)) {
           return false;
         }
         const delta = computeVisualDelta(cand.frame!.rgb, item.frame.rgb);
         const lumaMad = grayFrameMad(cand.frame!.luma, item.frame.luma);
-        const deltaLimit = cand.preserveContrast ? dedupeDeltaThreshold * 0.75 : dedupeDeltaThreshold;
-        const lumaLimit = cand.preserveContrast ? dedupeLumaThreshold * 0.75 : dedupeLumaThreshold;
         return delta.score < deltaLimit && lumaMad < lumaLimit;
       });
-      if (isDuplicate) {
+      if (isOtherDuplicate) {
         deduplicatedCount += 1;
         continue;
       }
+    } else if (atBudget) {
+      continue;
     }
 
-    kept.push({ point: cand, frame: cand.frame });
+    kept.push({ point: cand, frame: cand.frame, dedupVerifiedTimesMs: new Set<number>() });
   }
 
   // 兜底：至少保留 1 帧有效授权画面（静态单色/低变化素材绝不返回空帧列表）。
@@ -690,6 +764,7 @@ export async function planShotSelectionFrames(
         frame: fallbackFrame,
       },
       frame: fallbackFrame,
+      dedupVerifiedTimesMs: new Set<number>(),
     });
   }
 
@@ -699,6 +774,9 @@ export async function planShotSelectionFrames(
     const deltaFromPrev = prev && entry.frame
       ? Number(computeVisualDelta(prev.rgb, entry.frame.rgb).score.toFixed(2))
       : undefined;
+    const dedupVerifiedTimesMs = entry.dedupVerifiedTimesMs.size > 0
+      ? [...entry.dedupVerifiedTimesMs].filter(t => Number.isInteger(t) && t >= 0 && t !== entry.point.timeMs).sort((a, b) => a - b)
+      : undefined;
     return {
       timeMs: entry.point.timeMs,
       role: entry.point.role,
@@ -706,6 +784,7 @@ export async function planShotSelectionFrames(
       ...(entry.point.shotIndex !== undefined ? { shotIndex: entry.point.shotIndex } : {}),
       luma: entry.frame ? Number(grayMeanLuma(entry.frame.luma).toFixed(1)) : 0,
       ...(deltaFromPrev !== undefined ? { visualDeltaFromPrev: deltaFromPrev } : {}),
+      ...(dedupVerifiedTimesMs?.length ? { dedupVerifiedTimesMs } : {}),
     };
   });
 

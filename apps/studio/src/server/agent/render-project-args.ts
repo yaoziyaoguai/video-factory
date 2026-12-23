@@ -1,11 +1,15 @@
 import type { ContentSourceInput1, InputRef, ReviewInputInput, ReviewTarget } from "../../shared/agent/generated/contracts.js";
 import { validatorFor } from "./validate.js";
 
-// Pi ToolDefinition.prepareArguments 专用的 render_project 最小参数规范化（schema 校验前执行）：
-// 仅限 local draft 单操作 mixed_concat 且明确新建目标（group/item 均为 mode:"create"、无 baseRevisionId 覆写）；
-// 复用唯一契约校验器（validatorFor），不另造 schema、不补必填项、不删未知键、不查库、不猜修订。
+// Pi ToolDefinition.prepareArguments 专用的 render_project / edit_video 最小参数规范化（schema 校验前执行）：
+// - render_project：仅限 local draft 单操作 mixed_concat 且明确新建目标（group/item 均为 mode:"create"、无 baseRevisionId 覆写），
+//   自动补齐可确定性派生的纯结构样板字段（inputSources/reviewInputs/scope/operationId/outputSlot/format/segmentIds）与精确 InputRef->RevisionRef；
+// - edit_video：仅将预期为 RevisionRef 的精确 artifact_revision InputRef（无多余未知键）规范化为 { artifactId, revisionId }；
+// - 复用唯一契约校验器（validatorFor），不删未知键、不猜宽高帧率/增益/媒体 ID、不转换 blob 或非法类型、不查库。
 
 const MAX_RENDER_INPUT_SOURCES = 64;
+const MAX_MIXED_CONCAT_SEGMENTS = 24;
+const ALLOWED_ARTIFACT_REVISION_INPUT_REF_KEYS = new Set(["kind", "artifactId", "revisionId", "digest"]);
 const validateReviewTarget = validatorFor("ReviewTarget");
 const validateInputRef = validatorFor("InputRef");
 const validateContentSource = validatorFor("ContentSourceInput");
@@ -27,13 +31,93 @@ function revKey(ref: { artifactId: string; revisionId: string }): string {
   return `${ref.artifactId}:${ref.revisionId}`;
 }
 
+function normalizeExactArtifactRevisionInputRef(value: unknown): { changed: boolean; value: unknown } {
+  if (!isPlainObject(value) || value.kind !== "artifact_revision") {
+    return { changed: false, value };
+  }
+  if (
+    typeof value.artifactId !== "string"
+    || value.artifactId.length === 0
+    || typeof value.revisionId !== "string"
+    || value.revisionId.length === 0
+  ) {
+    return { changed: false, value };
+  }
+  if (Object.hasOwn(value, "digest") && value.digest !== undefined && typeof value.digest !== "string") {
+    return { changed: false, value };
+  }
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_ARTIFACT_REVISION_INPUT_REF_KEYS.has(key)) {
+      return { changed: false, value };
+    }
+  }
+  return {
+    changed: true,
+    value: {
+      artifactId: value.artifactId,
+      revisionId: value.revisionId,
+    },
+  };
+}
+
+function normalizeSubtitlesRefs(rawSubtitles: unknown): { changed: boolean; value: unknown } {
+  if (!isPlainObject(rawSubtitles)) return { changed: false, value: rawSubtitles };
+  const trackNorm = Object.hasOwn(rawSubtitles, "track")
+    ? normalizeExactArtifactRevisionInputRef(rawSubtitles.track)
+    : { changed: false, value: rawSubtitles.track };
+  let otherChanged = false;
+  let nextOtherTracks: unknown = rawSubtitles.otherTracks;
+  if (Array.isArray(rawSubtitles.otherTracks)) {
+    const mapped = rawSubtitles.otherTracks.map(item => {
+      const res = normalizeExactArtifactRevisionInputRef(item);
+      if (res.changed) otherChanged = true;
+      return res.value;
+    });
+    if (otherChanged) nextOtherTracks = mapped;
+  }
+  if (!trackNorm.changed && !otherChanged) return { changed: false, value: rawSubtitles };
+  return {
+    changed: true,
+    value: {
+      ...rawSubtitles,
+      ...(trackNorm.changed ? { track: trackNorm.value } : {}),
+      ...(otherChanged ? { otherTracks: nextOtherTracks } : {}),
+    },
+  };
+}
+
+function normalizeArrayItemFieldRefs(
+  rawItems: unknown,
+  fields: readonly string[],
+): { changed: boolean; value: unknown } {
+  if (!Array.isArray(rawItems)) return { changed: false, value: rawItems };
+  let anyChanged = false;
+  const nextItems = rawItems.map(item => {
+    if (!isPlainObject(item)) return item;
+    let itemChanged = false;
+    let nextItem: Record<string, unknown> | null = null;
+    for (const field of fields) {
+      if (!Object.hasOwn(item, field)) continue;
+      const res = normalizeExactArtifactRevisionInputRef(item[field]);
+      if (!res.changed) continue;
+      if (!nextItem) nextItem = { ...item };
+      nextItem[field] = res.value;
+      itemChanged = true;
+    }
+    if (itemChanged) anyChanged = true;
+    return nextItem ?? item;
+  });
+  return anyChanged ? { changed: true, value: nextItems } : { changed: false, value: rawItems };
+}
+
 export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
   if (!isPlainObject(rawArgs) || rawArgs.purpose !== "draft") return rawArgs;
   if (!Array.isArray(rawArgs.operations) || rawArgs.operations.length !== 1) return rawArgs;
 
   const rawOp = rawArgs.operations[0];
   if (!isPlainObject(rawOp) || rawOp.baseRevisionId !== undefined) return rawArgs;
-  if (!isPlainObject(rawOp.parameters) || rawOp.parameters.assembly !== "mixed_concat") return rawArgs;
+  const rawParams = rawOp.parameters;
+  if (!isPlainObject(rawParams) || rawParams.assembly !== "mixed_concat") return rawArgs;
 
   // 1) 唯一新草稿单操作：仅将误置在根且操作缺少 target 的明确新建 target 移回 operations[0].target。
   const hasRootTarget = Object.hasOwn(rawArgs, "target") && rawArgs.target !== undefined;
@@ -47,8 +131,10 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
   }
   if (!isCreateTarget(effectiveTarget)) return rawArgs;
 
-  // 2) inputSources 派生：必须已显式提供数组，且 operations[0].inputs 全部合法完整、无摘要或修订冲突。
-  if (!Array.isArray(rawArgs.inputSources) || !Array.isArray(rawOp.inputs)) return rawArgs;
+  // 2) inputSources / reviewInputs 类型保护：显式传入非数组非法类型时原样保留让 Schema 拒绝；仅 undefined 时按空数组派生。
+  if (rawArgs.inputSources !== undefined && !Array.isArray(rawArgs.inputSources)) return rawArgs;
+  if (rawArgs.reviewInputs !== undefined && !Array.isArray(rawArgs.reviewInputs)) return rawArgs;
+  if (!Array.isArray(rawOp.inputs)) return rawArgs;
 
   const opRevOrder: ArtifactRevisionSource[] = [];
   const opRevByKey = new Map<string, ArtifactRevisionSource>();
@@ -86,10 +172,11 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
     }
   }
 
+  const rawInputSources: readonly unknown[] = rawArgs.inputSources ?? [];
   const nextInputSources: ContentSourceInput1[] = [];
   const seenSourceByKey = new Map<string, ArtifactRevisionSource>();
   const seenSourceRevByArtifact = new Map<string, string>();
-  for (const rawSource of rawArgs.inputSources) {
+  for (const rawSource of rawInputSources) {
     if (!validateContentSource(rawSource).ok) return rawArgs;
     const src = rawSource as ContentSourceInput1;
     if (src.kind === "message_text") {
@@ -131,15 +218,149 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
   }
 
   if (nextInputSources.length > MAX_RENDER_INPUT_SOURCES) return rawArgs;
-  if (!movedRootTarget && !derivedInputSources) return rawArgs;
+
+  // 3) 确定性纯结构默认值与 RevisionRef 位置精确 InputRef 规范化（不删未知键、不猜媒体或画幅参数）。
+  const inputSourcesChanged = rawArgs.inputSources === undefined || derivedInputSources;
+  const reviewInputsChanged = rawArgs.reviewInputs === undefined;
+  const derivedScope =
+    rawArgs.scope === undefined && typeof rawArgs.title === "string" && rawArgs.title.trim().length > 0
+      ? rawArgs.title.trim()
+      : undefined;
+  const operationIdChanged = rawOp.operationId === undefined;
+  const outputSlotChanged = rawOp.outputSlot === undefined;
+  const formatChanged = rawParams.format === undefined;
+  const derivedSegmentIds =
+    rawParams.segmentIds === undefined
+    && Array.isArray(rawParams.segments)
+    && rawParams.segments.length >= 1
+    && rawParams.segments.length <= MAX_MIXED_CONCAT_SEGMENTS
+      ? Array.from({ length: rawParams.segments.length }, (_, idx) => `seg_${idx + 1}`)
+      : undefined;
+
+  const subtitlesNorm = Object.hasOwn(rawParams, "subtitles")
+    ? normalizeSubtitlesRefs(rawParams.subtitles)
+    : { changed: false, value: rawParams.subtitles };
+  const lipSyncIdentityNorm =
+    isPlainObject(rawParams.lipSync) && Object.hasOwn(rawParams.lipSync, "identityReference")
+      ? normalizeExactArtifactRevisionInputRef(rawParams.lipSync.identityReference)
+      : { changed: false, value: undefined };
+  const visualPatchesNorm = Object.hasOwn(rawParams, "visualPatches")
+    ? normalizeArrayItemFieldRefs(rawParams.visualPatches, ["image"])
+    : { changed: false, value: rawParams.visualPatches };
+
+  const paramsChanged =
+    formatChanged
+    || derivedSegmentIds !== undefined
+    || subtitlesNorm.changed
+    || lipSyncIdentityNorm.changed
+    || visualPatchesNorm.changed;
+  const opChanged = movedRootTarget || operationIdChanged || outputSlotChanged || paramsChanged;
+
+  if (!opChanged && !inputSourcesChanged && !reviewInputsChanged && derivedScope === undefined) {
+    return rawArgs;
+  }
 
   const nextArgs: Record<string, unknown> = { ...rawArgs };
   if (movedRootTarget) {
     delete nextArgs.target;
-    nextArgs.operations = [{ ...rawOp, target: effectiveTarget }];
   }
-  if (derivedInputSources) {
+  if (inputSourcesChanged) {
     nextArgs.inputSources = nextInputSources;
   }
+  if (reviewInputsChanged) {
+    nextArgs.reviewInputs = [];
+  }
+  if (derivedScope !== undefined) {
+    nextArgs.scope = derivedScope;
+  }
+  if (opChanged) {
+    const nextOp: Record<string, unknown> = { ...rawOp };
+    if (movedRootTarget) nextOp.target = effectiveTarget;
+    if (operationIdChanged) nextOp.operationId = "op_render_1";
+    if (outputSlotChanged) nextOp.outputSlot = "video";
+    if (paramsChanged) {
+      const nextParams: Record<string, unknown> = { ...rawParams };
+      if (formatChanged) nextParams.format = "mp4";
+      if (derivedSegmentIds !== undefined) nextParams.segmentIds = derivedSegmentIds;
+      if (subtitlesNorm.changed) nextParams.subtitles = subtitlesNorm.value;
+      if (lipSyncIdentityNorm.changed && isPlainObject(rawParams.lipSync)) {
+        nextParams.lipSync = { ...rawParams.lipSync, identityReference: lipSyncIdentityNorm.value };
+      }
+      if (visualPatchesNorm.changed) nextParams.visualPatches = visualPatchesNorm.value;
+      nextOp.parameters = nextParams;
+    }
+    nextArgs.operations = [nextOp];
+  }
+  return nextArgs;
+}
+
+export function prepareEditVideoArguments(rawArgs: unknown): unknown {
+  if (!isPlainObject(rawArgs)) return rawArgs;
+
+  const clipsNorm = Object.hasOwn(rawArgs, "clips")
+    ? normalizeArrayItemFieldRefs(rawArgs.clips, ["source"])
+    : { changed: false, value: rawArgs.clips };
+  const sourceVideoNorm = Object.hasOwn(rawArgs, "sourceVideo")
+    ? normalizeExactArtifactRevisionInputRef(rawArgs.sourceVideo)
+    : { changed: false, value: rawArgs.sourceVideo };
+  const pictureReplacementsNorm = Object.hasOwn(rawArgs, "pictureReplacements")
+    ? normalizeArrayItemFieldRefs(rawArgs.pictureReplacements, ["source"])
+    : { changed: false, value: rawArgs.pictureReplacements };
+
+  let musicChanged = false;
+  let nextMusic: unknown = rawArgs.music;
+  if (Object.hasOwn(rawArgs, "music")) {
+    const topMusicNorm = normalizeExactArtifactRevisionInputRef(rawArgs.music);
+    if (topMusicNorm.changed) {
+      musicChanged = true;
+      nextMusic = topMusicNorm.value;
+    } else if (isPlainObject(rawArgs.music) && Object.hasOwn(rawArgs.music, "source")) {
+      const musicSourceNorm = normalizeExactArtifactRevisionInputRef(rawArgs.music.source);
+      if (musicSourceNorm.changed) {
+        musicChanged = true;
+        nextMusic = { ...rawArgs.music, source: musicSourceNorm.value };
+      }
+    }
+  }
+
+  const subtitlesNorm = Object.hasOwn(rawArgs, "subtitles")
+    ? normalizeSubtitlesRefs(rawArgs.subtitles)
+    : { changed: false, value: rawArgs.subtitles };
+  // 覆盖契约实际字段 visualPatches[].source 以及兼容调用侧可能传入的 visualPatches[].image（保留原键名，不删未知键）。
+  const visualPatchesNorm = Object.hasOwn(rawArgs, "visualPatches")
+    ? normalizeArrayItemFieldRefs(rawArgs.visualPatches, ["source", "image"])
+    : { changed: false, value: rawArgs.visualPatches };
+
+  let sourcesChanged = false;
+  let nextSources: unknown = rawArgs.sources;
+  if (rawArgs.action === "suggest" && Array.isArray(rawArgs.sources)) {
+    const mapped = rawArgs.sources.map(item => {
+      const res = normalizeExactArtifactRevisionInputRef(item);
+      if (res.changed) sourcesChanged = true;
+      return res.value;
+    });
+    if (sourcesChanged) nextSources = mapped;
+  }
+
+  if (
+    !clipsNorm.changed
+    && !sourceVideoNorm.changed
+    && !pictureReplacementsNorm.changed
+    && !musicChanged
+    && !subtitlesNorm.changed
+    && !visualPatchesNorm.changed
+    && !sourcesChanged
+  ) {
+    return rawArgs;
+  }
+
+  const nextArgs: Record<string, unknown> = { ...rawArgs };
+  if (clipsNorm.changed) nextArgs.clips = clipsNorm.value;
+  if (sourceVideoNorm.changed) nextArgs.sourceVideo = sourceVideoNorm.value;
+  if (pictureReplacementsNorm.changed) nextArgs.pictureReplacements = pictureReplacementsNorm.value;
+  if (musicChanged) nextArgs.music = nextMusic;
+  if (subtitlesNorm.changed) nextArgs.subtitles = subtitlesNorm.value;
+  if (visualPatchesNorm.changed) nextArgs.visualPatches = visualPatchesNorm.value;
+  if (sourcesChanged) nextArgs.sources = nextSources;
   return nextArgs;
 }

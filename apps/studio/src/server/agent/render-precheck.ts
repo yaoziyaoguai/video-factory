@@ -224,6 +224,8 @@ export function resolveRenderNarrationOriginalGain(
 export interface SubtitleOmissionPrecheckOptions {
   ownerId: string;
   conversationId: string;
+  requestId?: string;
+  continuationTriggerRunId?: string | null;
   delegatedFullFilm: boolean;
   requiresSubtitles: boolean;
   subtitleDecision?: AggregatedSubtitleDecision;
@@ -411,5 +413,46 @@ export function assertDelegatedSubtitleNotOmittedForDataCards(
       "INVALID_INPUT",
       `本作品已有该配音的用户手改字幕草稿 v${status.revisionNumber}（${status.cueCount} 条），为避免静默丢弃用户手改字幕，请在 ${bindHint} 绑定 { track: { artifactId: "${status.trackRef.artifactId}", revisionId: "${status.trackRef.revisionId}" }, mode: "burn_in" } 直接渲染初剪草稿（保留草稿态，绝不伪造审批）。`,
     );
+  }
+
+  if (project.purpose === "draft") {
+    if (
+      status.status === "draft_pending_approval"
+      && (!options.allowedSubtitleRevisionIds || options.allowedSubtitleRevisionIds.has(status.trackRef.revisionId))
+    ) {
+      // 纯结构化因果归属核验（零正则）：仅当该待审头版字幕由本轮请求刚刚生成、由触发本次续剪的配音运行产出，或显式委托标记生效时拦回漏绑。
+      const subtitleRev = getRevisionRow(db, status.trackRef.artifactId, status.trackRef.revisionId);
+      const createdInCurrentRequest =
+        typeof options.requestId === "string"
+        && options.requestId.length > 0
+        && subtitleRev?.request_id === options.requestId;
+      const createdByContinuationRun =
+        typeof options.continuationTriggerRunId === "string"
+        && options.continuationTriggerRunId.length > 0
+        && subtitleRev?.run_id === options.continuationTriggerRunId;
+      const explicitlyDelegatedWithSubtitles = Boolean(options.delegatedFullFilm && options.requiresSubtitles);
+      if (createdInCurrentRequest || createdByContinuationRun || explicitlyDelegatedWithSubtitles) {
+        const causalReason = createdInCurrentRequest
+          ? "本轮已为该配音生成待审头版字幕草稿"
+          : createdByContinuationRun
+            ? "触发本次自动续剪的配音运行已产出该配音的待审头版字幕草稿"
+            : "本作品已有该配音的待审头版字幕草稿";
+        throw new AgentToolError(
+          "INVALID_INPUT",
+          `${causalReason} v${status.revisionNumber}（${status.cueCount} 条），为避免漏绑同步字幕，请在 ${bindHint} 绑定 { track: { artifactId: "${status.trackRef.artifactId}", revisionId: "${status.trackRef.revisionId}" }, mode: "burn_in" } 后重新调用 render_project 一次产出带同步字幕的初剪草稿（保留待审草稿态，绝不伪造审批）。`,
+        );
+      }
+    }
+    if (
+      Boolean(options.delegatedFullFilm && options.requiresSubtitles)
+      && status.status === "none"
+      && !options.allowedSubtitleRevisionIds
+      && options.userTexts.length > 0
+    ) {
+      throw new AgentToolError(
+        "INVALID_INPUT",
+        `本轮用户已明确委托整片渲染并要求同步字幕，请先对该独立配音调用 create_subtitles 生成时间码字幕草稿，再在 ${bindHint} 绑定 { track, mode: "burn_in" } 调用 render_project 一次产出带字幕初剪草稿。`,
+      );
+    }
   }
 }

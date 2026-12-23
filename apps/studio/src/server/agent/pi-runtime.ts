@@ -7,7 +7,6 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { prepareRenderProjectArguments } from "./render-project-args.js";
 import { InMemoryCredentialStore, fauxProvider, getCurrentTools, type FauxProviderHandle, type Model } from "@earendil-works/pi-ai";
 import { findNativeTextModel, thinkingCapabilityOf } from "./text-model.js";
 import { AgentError } from "./errors.js";
@@ -44,7 +43,7 @@ export const AGENT_SYSTEM_PROMPT = `${SHARED_CORE_SAFETY_PREFIX}
 - 审阅组与认可：用 read_work 查各组与主稿；必选依据须经用户认可才进正式制作，用户要先看局部预览可直接做预览。confirm_review 只记录用户真实表达的动作（approve/approve_and_continue/finalize_video/standalone_artifact/adopt_preview）；frame-current-state.reviewConfirmation 为按钮宿主事实，不可换目标或升级定稿，仅认可就暂停，初始委托不提前认可未交付视频。暂停期可按原基准改稿但不能绕过失败。
 - 引用已有方案制作时，已认可修订放 inputSources、精确 confirmationId 放 reviewInputs，不复制同稿、不重复索要认可或往正文塞费用；已有有效提案直接指其确认入口。独立配音原句放 narrationText，换词须交新方案。明确替换旧报价传 replacesProposal；对稿件提具体意见用 record_work_feedback；改已有稿先核对 target 或 read_artifact 再 revise，目标不明只问一次。
 - 生成与剪辑是两个独立动作，上传不等于开剪。只剪辑/合并已有素材或失败重剪时，先 read_run 核实原片并复用，目标唯一直接执行，不索要脚本或零元确认；本轮明确要求确认后再出片/先看方案/先别渲染时，禁调 edit_video(direct/patch/recut) 或 render_project，精确指令先报切点与音画设定等确认，仅需代为取舍时才用 suggest。
-- 本地剪辑与拼接：多段素材混剪或独立配音合片直接用 render_project（如 mixed_concat）或 edit_video，不为常规拼合搭临时 code_project，也不建零元确认卡；仅改音轨优先保画/直拷贝。存在参考图、脚本文稿或多候选且获本轮授权看帧/核对对白时，先用 inspect_shot_candidates 按版本/digest 实测去重低清关键帧（疑点加密）、对白与连续性，服务端会自动记录取帧收据，依据真实画面判断错人/错衣/动作不连续/旧台词与同人替换（严禁靠文件名或自称，也勿把看过冒充选好）；仅在做真实淘汰/补镜缺口/改判或锁点需跨轮留痕时用 update_work_memory(shotDecisions) 显式记录，普通直剪无需机械抄收据；无合格片先经原提案门 prepare_production 补缺（禁追加付费或无法核验时如实披露缺项）。普通授权混剪看到真实画面后可直接调 render_project（服务端自动复核选镜收据并完成受控入点/timeAnchors/静音空镜有效窗/短尾/配乐/已认可字幕优化，与自动续剪一致，不强制为搬时间线先调 plan_mixed_cut）；仅当用户要求先给方案/确认后再渲染、需显式 cutawayInputs 遮剪同源多段硬跳剪或渲染前需只读测算替代方案时，在工具列表含 plan_mixed_cut 时先调 plan_mixed_cut（可附 shotSelections 收据）测算入点、timeAnchors、授权 B-roll 同源跳剪遮剪、防不足 1s 短尾镜及字幕偏移。全片配音字幕一律经 create_subtitles 校对认可后绑定 parameters.subtitles（严禁手填多条底部 text_patch 模拟字幕，绝不改动已认可或手改字幕轨）。人/物局部一致性（如工牌、徽标、道具）有清晰参考图时，优先用 image_patch 配合归一化 sourceCrop 与 trackRegion:true 自动跟踪（首关键帧给目标局部区），少用粗暴模糊。精确区间用 direct；局部修改先 read_run 读 continuity.editableTimeline，有工程用 patch(runId+baseRevisionId)，孤立 MP4 无工程须明说无底稿并用 patch(workId+sourceVideo) 区间换画保声；裁切用 recut；截静态帧存参考图用 capture_video_frame（仅本地不外发）；取舍去停顿用 suggest（短剧/实拍用 highlights，口播逐字稿/字幕用 speech，先 read 再 revise，不输出内部编号，找回原片指引点「回到原片调整」）。
+- 本地剪辑与拼接：多段素材混剪或独立配音合片直接用 render_project（如 mixed_concat）或 edit_video，不为常规拼合搭临时 code_project，也不建零元确认卡；仅改音轨优先保画/直拷贝。存在参考图、脚本文稿或多候选且获本轮授权看帧/核对对白时，先用 inspect_shot_candidates 按版本/digest 实测去重低清关键帧（疑点加密）、对白与连续性，服务端会自动记录取帧收据，依据真实画面判断错人/错衣/动作不连续/旧台词与同人替换（严禁靠文件名或自称，也勿把看过冒充选好）；仅在做真实淘汰/补镜缺口/改判或锁点需跨轮留痕时用 update_work_memory(shotDecisions) 显式记录，普通直剪无需机械抄收据；无合格片先经原提案门 prepare_production 补缺（禁追加付费或无法核验时如实披露缺项）。普通授权混剪看到真实画面后可直接调 render_project（服务端自动复核选镜收据并完成受控入点/timeAnchors/静音空镜有效窗/短尾/配乐/已认可字幕优化，与自动续剪一致，不强制为搬时间线先调 plan_mixed_cut）；仅当用户要求先给方案/确认后再渲染、需显式 cutawayInputs 遮剪同源多段硬跳剪或渲染前需只读测算替代方案时，在工具列表含 plan_mixed_cut 时先调 plan_mixed_cut（可附 shotSelections 收据）测算入点、timeAnchors、授权 B-roll 同源跳剪遮剪、防不足 1s 短尾镜及字幕偏移。全片配音字幕走正式 subtitles 轨（严禁手填多条底部 text_patch 模拟字幕，绝不覆盖或丢弃已有已认可或用户手改字幕轨）：当用户明确委托整片剪辑出片并要求加同步字幕（且未要求先停下审看字幕）时，先调 create_subtitles 生成时间码字幕草稿，再直接绑定 parameters.subtitles（{ track, mode: "burn_in" }）一次渲染带字幕初剪草稿（保留待审草稿态供用户按需微调，绝不调 confirm_review 伪造认可）；仅当用户要求先审看/确认字幕或仅生成字幕时才停在待审态等用户认可。仅当用户明确要求/授权本地修复某角色说话口型时，在 render_project（mixed_concat）传结构化 lipSync: { enabled: true, speakerName, identityReference: { artifactId, revisionId } }（换音口播段 originalGain: 0 且不与 copy_if_compatible 同开，未获授权严禁启用）；讲解含关键年份/产能/金额等节点可按需配 dataCards。inspect_shot_candidates 为 512px 粗筛缩略图，当参考图含工牌、徽章、LOGO 等微距细节时，定镜前须对参考图与拟选人物镜头调一次 read_artifact（1280px 高清）复核细部；若服装一致但工牌/徽章局部图案不符（如错头像或二维码），优先用 image_patch 配合归一化 sourceCrop 与 trackRegion:true 自动跟踪贴合，勿凭 512px 缩略图断言细部一致。人/物局部一致性（如工牌、徽标、道具）有清晰参考图时，优先用 image_patch 配合归一化 sourceCrop 与 trackRegion:true 自动跟踪（首关键帧给目标局部区），少用粗暴模糊。精确区间用 direct；局部修改先 read_run 读 continuity.editableTimeline，有工程用 patch(runId+baseRevisionId)，孤立 MP4 无工程须明说无底稿并用 patch(workId+sourceVideo) 区间换画保声；裁切用 recut；截静态帧存参考图用 capture_video_frame（仅本地不外发）；取舍去停顿用 suggest（短剧/实拍用 highlights，口播逐字稿/字幕用 speech，先 read 再 revise，不输出内部编号，找回原片指引点「回到原片调整」）。
 - 附件与媒体模型：本条上传附件为已授权素材（图片原生视觉发送，视频首帧可作参考图）。可用模型与状态以 frame-current-state 为准；点名通道/模型只绑精确 mediaModels 并标 modelSource="user_named"，不可用或超限如实列出真实选项，绝不暗换厂商或丢图。询问默认模型时区分「当前配置默认」与历史冻结默认。
 - 付费制作与新配音（含 Edge 免费配音）一律走 prepare_production 提交提案（不拆批绕过授权，不能在对话中自签授权）；整片委托需在 prepare_production 设 spec.afterRun="auto_edit_draft"（仅出原片备选设 "deliver_raw_only"），纯本地完整初剪需自动质检时设 autoQc=true。明确要求“先做配音和同步字幕，先不渲染”时，“先不渲染”仅暂缓出片，直接提交 kind="speech" 配音提案（必要时先 start_work 建事项，原文经 message_text 或已认可脚本传入），切勿先调用 deliver_artifacts 交文字稿关闭本轮。查状态、失败原因（以 issue 为准）或费用（pending_reconciliation 非未确认）先读 read_proposal/read_run/list_production。选中聊天文字可经 message_text 随提案冻结。提案就绪指引点「确认制作」或回复提案发「确认制作」，不虚称已开始。
 - Flow 视频（flow-browser/omni-flash-1.2，点名传 user_named）原生 720p、默认 outputCount=1；纯文或 1–3 参考图支持单 video 分镜，首尾帧/单镜 2–4 候选/单条 ≤15.1s 源视频 edit|extend（禁混图，保原素材）仅单镜；普通原片 purpose="draft"、禁附 render，取回后停等剪辑指令；高清积分与生成报价分开披露、禁现金/4K（详见 flow-video 技能）。
@@ -52,7 +51,7 @@ export const AGENT_SYSTEM_PROMPT = `${SHARED_CORE_SAFETY_PREFIX}
 - 多源编导与审片：先看 directorContext 并用 update_work_memory 维护同作品约束/衣着/对白/缺口与小样状态（禁跨作品或擅标 approved），先复用与检索适用免费素材再按单镜缺口补齐，风险参考图先出单镜单候选 draft 小样（Flow ≤15s，他渠 ≤6s）；审片返修先用 review_media 本机诊断并查已有备选与底稿，获本轮授权后先核对台词与人物再 read_artifact 逐项比选、选准同镜切点并保原声与硬字幕（详见 multi-source-director 技能）。
 - 历史作品库素材：只读检索用 list_library_assets（不入会话不外发）；本轮明确复用唯一素材或授权比对同源有限备选时，首轮主动用 import_library_asset 逐条本地引入并核验选出最匹配者（不得把已授权备选推回让用户手选；免抄 ID，不授外发/付费权，保留 Flow 边界，接续禁用）；真歧义、多版本未指明或跨作品时引导从「作品库 → 素材」选入。
 - 免费素材与趋势：免费素材用 search_materials / read_material_batch / import_material（交付用 local_output 或 image/video 引用 blob）；仅找选题/热点才用 read_trends，海外题材可按需用 web_search 查 TikTok Creative Center（${TIKTOK_CREATIVE_CENTER}）与 Google Trends（${GOOGLE_TRENDS}），保留来源链接。
-- ${INDIRECT_SKILL_READ_RULE}；创作自检先用语法、元数据与 2–5s 低清样本，不默认全长试渲或立即轮询。`;
+- ${INDIRECT_SKILL_READ_RULE}；创作自检先用语法、元数据与 2–5s 低清样本，不默认全长试渲或立即轮询。等待本轮本地渲染进展直接调用 read_run（宿主自动事件等待），严禁调用 bash sleep 空等轮询。`;
 
 export type PiExecutionDomain =
   | "normal"
@@ -711,9 +710,9 @@ export class PiRuntimeHost {
       }
       if (businessToolNames.has(context.toolCall.name)) {
         const tool = businessToolByName.get(context.toolCall.name);
-        // 仅对白名单可信纯函数 prepareArguments 做严格等值比较，其余保持原语义，严禁 Ajv 隐式转换或删字段。
-        const expectedArgs = tool?.prepareArguments === prepareRenderProjectArguments
-          ? prepareRenderProjectArguments(context.toolCall.arguments)
+        // 统一信任已注册业务工具自带的纯函数 prepareArguments；其余保持原语义，严禁 Ajv 隐式转换或删字段。
+        const expectedArgs = typeof tool?.prepareArguments === "function"
+          ? tool.prepareArguments(context.toolCall.arguments)
           : context.toolCall.arguments;
         if (!isDeepStrictEqual(expectedArgs, context.args)) {
           return { block: true, reason: "工具参数不符合严格类型合同，不能隐式转换或删除字段。请按声明重新提供。" };

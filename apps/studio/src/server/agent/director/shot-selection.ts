@@ -134,6 +134,8 @@ export interface SampledKeyframeReceiptEntry {
   sentAt?: string;
   /** 该帧发送时所属的授权域标识（防跨授权复用）。 */
   authScope?: string;
+  /** 同连续镜头内经本机 FFmpeg 实测像素一致且无硬切/突变而被本实发代表帧去重覆盖的授权时刻（仅用于源窗覆盖校验，严禁在 checkedTimesMs 中虚报）。 */
+  dedupVerifiedTimesMs?: number[];
 }
 
 export interface ShotEvidenceReceipt {
@@ -441,6 +443,7 @@ interface CachedKeyframePayload {
     bytes: number;
     mimeType: string;
     dataBase64: string;
+    dedupVerifiedTimesMs?: number[];
   }>;
 }
 
@@ -464,8 +467,12 @@ interface CachedAsrPayload {
 }
 
 const LOW_RES_MAX_SIDE = 512;
-const LOW_RES_MAX_BYTES = 48 * 1024;
-const LOW_RES_JPEG_QUALITY = 65;
+const LOW_RES_MAX_BYTES = 96 * 1024;
+const LOW_RES_JPEG_QUALITY = 82;
+const REF_IMAGE_MAX_SIDE = 1024;
+const REF_IMAGE_MAX_BYTES = 180 * 1024;
+const REF_IMAGE_JPEG_QUALITY = 85;
+const INSPECT_CANDIDATE_CONCURRENCY = 3;
 const MAX_CANDIDATES_PER_INSPECT = 12;
 const MAX_REFERENCES_PER_INSPECT = 6;
 const MAX_MEM_PROBE_CACHE = 128;
@@ -596,6 +603,18 @@ function workReceiptFilePath(blobs: ProductionBlobs, scope: { ownerId: string; c
   return path.join(shotCacheDir(blobs), `receipts_${key}.json`);
 }
 
+function sanitizeDedupVerifiedTimesMs(
+  raw: readonly unknown[] | undefined,
+  frameTimeMs: number,
+  isAllowed?: (t: number) => boolean,
+): number[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const cleaned = [...new Set(
+    raw.filter((t): t is number => isNonNegInt(t) && t !== frameTimeMs && (!isAllowed || isAllowed(t))),
+  )].sort((a, b) => a - b);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 function normalizeLoadedReceipt(item: ShotEvidenceReceipt): ShotEvidenceReceipt {
   const { transcriptRangesMs: rawTranscriptRanges, authorizedTimesMs: rawAuthorizedTimes, ...rest } = item;
   const normalizedRanges = normalizeShotTimeRanges(item.authorizedRangesMs);
@@ -612,12 +631,35 @@ function normalizeLoadedReceipt(item: ShotEvidenceReceipt): ShotEvidenceReceipt 
     : effectiveVisualAuthMode === "ranges"
       ? []
       : item.authorizedRangesMs;
+  const authCheckView = {
+    ...(effectiveVisualAuthMode !== undefined ? { visualAuthMode: effectiveVisualAuthMode } : {}),
+    authorizedRangesMs: effectiveRanges,
+    authorizedTimesMs: normalizedTimes ?? rawAuthorizedTimes ?? null,
+  };
+  const allowDedupOnReceipt = effectiveVisualAuthMode === "full" || effectiveVisualAuthMode === "ranges";
+  const sanitizedFrames: SampledKeyframeReceiptEntry[] = Array.isArray(item.sampledFrames)
+    ? item.sampledFrames.map(f => {
+        const { dedupVerifiedTimesMs: rawDedup, ...frameRest } = f;
+        const canKeepDedup = allowDedupOnReceipt
+          && f.role !== "explicit"
+          && Boolean(f.frameDigest?.trim())
+          && Boolean(f.sentAt?.trim())
+          && isFrameTimeWithinReceiptAuth(f.timeMs, authCheckView);
+        const dedup = canKeepDedup
+          ? sanitizeDedupVerifiedTimesMs(rawDedup, f.timeMs, dt => isFrameTimeWithinReceiptAuth(dt, authCheckView))
+          : undefined;
+        return {
+          ...frameRest,
+          ...(dedup ? { dedupVerifiedTimesMs: dedup } : {}),
+        };
+      })
+    : [];
   const hasRealVisual = hasVerifiablePersistedVisualEvidence({
     visualSentToModel: item.visualSentToModel,
     ...(effectiveVisualAuthMode !== undefined ? { visualAuthMode: effectiveVisualAuthMode } : {}),
     authorizedRangesMs: effectiveRanges,
     ...(normalizedTimes !== undefined ? { authorizedTimesMs: normalizedTimes } : {}),
-    frames: Array.isArray(item.sampledFrames) ? item.sampledFrames : [],
+    frames: sanitizedFrames,
   });
   const legacySummaryOnly = Boolean(item.legacySummaryOnly || (item.visualSentToModel && !hasRealVisual));
   const normalizedTranscriptRanges = item.transcriptExposed
@@ -625,6 +667,7 @@ function normalizeLoadedReceipt(item: ShotEvidenceReceipt): ShotEvidenceReceipt 
     : undefined;
   return {
     ...rest,
+    sampledFrames: sanitizedFrames,
     ...(effectiveVisualAuthMode !== undefined ? { visualAuthMode: effectiveVisualAuthMode } : {}),
     authorizedRangesMs: effectiveRanges,
     ...(normalizedTimes !== undefined ? { authorizedTimesMs: normalizedTimes } : {}),
@@ -776,6 +819,12 @@ function saveWorkReceipt(
     receipt.transcriptExposed && normalizedTranscriptRanges && normalizedTranscriptRanges.length > 0,
   );
 
+  const authCheckView = {
+    visualAuthMode: effectiveVisualAuthMode,
+    authorizedRangesMs: persistedRanges ?? null,
+    authorizedTimesMs: persistedTimes ?? null,
+  };
+  const allowDedupOnReceipt = effectiveVisualAuthMode === "full" || effectiveVisualAuthMode === "ranges";
   const { transcriptRangesMs: _rawTranscriptRanges, authorizedTimesMs: _rawAuthTimes, ...restReceipt } = receipt;
   const normalizedReceipt: ShotEvidenceReceipt = {
     ...restReceipt,
@@ -786,11 +835,24 @@ function saveWorkReceipt(
     authorizedRangesMs: persistedRanges ?? null,
     ...(persistedTimes !== undefined ? { authorizedTimesMs: persistedTimes } : {}),
     ...(normalizedWindow ? { sourceWindowMs: normalizedWindow } : {}),
-    sampledFrames: receipt.sampledFrames.map(f => ({
-      ...f,
-      ...(f.sentAt?.trim() ? { sentAt: f.sentAt.trim() } : {}),
-      ...(f.authScope ? { authScope: f.authScope } : receipt.authScope ? { authScope: receipt.authScope } : {}),
-    })),
+    sampledFrames: receipt.sampledFrames.map(f => {
+      const { dedupVerifiedTimesMs: rawDedup, ...frameRest } = f;
+      const sentAt = f.sentAt?.trim();
+      const canKeepDedup = allowDedupOnReceipt
+        && f.role !== "explicit"
+        && Boolean(f.frameDigest?.trim())
+        && Boolean(sentAt)
+        && isFrameTimeWithinReceiptAuth(f.timeMs, authCheckView);
+      const dedup = canKeepDedup
+        ? sanitizeDedupVerifiedTimesMs(rawDedup, f.timeMs, dt => isFrameTimeWithinReceiptAuth(dt, authCheckView))
+        : undefined;
+      return {
+        ...frameRest,
+        ...(sentAt ? { sentAt } : {}),
+        ...(f.authScope ? { authScope: f.authScope } : receipt.authScope ? { authScope: receipt.authScope } : {}),
+        ...(dedup ? { dedupVerifiedTimesMs: dedup } : {}),
+      };
+    }),
   };
 
   const memKey = `${scope.ownerId}\0${scope.conversationId}\0${scope.workId}\0${normalizedReceipt.receiptId}`;
@@ -1454,6 +1516,38 @@ async function compressLowResJpeg(bytes: Buffer, mimeType: string): Promise<{
   };
 }
 
+/** 专用于角色/画面参考图（baseline.references）的清晰压缩：保留胸牌/LOGO/字样细节（<=1024px），同时维持 low_512 上下文去重隔离层级。 */
+async function compressReferenceImageJpeg(bytes: Buffer, mimeType: string): Promise<{
+  dataBase64: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  bytes: number;
+}> {
+  const resized = await resizeImage(bytes, mimeType, {
+    maxWidth: REF_IMAGE_MAX_SIDE,
+    maxHeight: REF_IMAGE_MAX_SIDE,
+    maxBytes: REF_IMAGE_MAX_BYTES,
+    jpegQuality: REF_IMAGE_JPEG_QUALITY,
+  });
+  if (resized) {
+    return {
+      dataBase64: resized.data,
+      mimeType: resized.mimeType,
+      width: resized.width,
+      height: resized.height,
+      bytes: Math.floor((resized.data.length * 3) / 4),
+    };
+  }
+  return {
+    dataBase64: bytes.toString("base64"),
+    mimeType,
+    width: 0,
+    height: 0,
+    bytes: bytes.length,
+  };
+}
+
 function canonicalRangesForCacheKey(ranges: readonly TimeRangeMs[] | undefined): TimeRangeMs[] | null {
   if (!ranges?.length) return null;
   const sorted = [...ranges].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
@@ -1592,7 +1686,7 @@ async function extractLowResKeyframesCached(
     ? canonicalTimesForCacheKey(options.preferredTimesMs)
     : undefined;
   const keyRaw = JSON.stringify({
-    v: 2,
+    v: 3,
     blobDigest,
     ranges: canonicalRangesForCacheKey(options.authorizedRanges),
     explicitOnly: canonicalTimesForCacheKey(options.explicitOnlyTimesMs),
@@ -1684,12 +1778,30 @@ async function extractLowResKeyframesCached(
       }
     }
     if (options.authorizedRanges?.length || options.explicitTimesMs?.length) {
-      const gatedFrames = plan.frames.filter(f =>
-        isTimeInVisualAuthBounds(f.timeMs, {
-          authorizedRangesMs: options.authorizedRanges,
-          authorizedTimesMs: options.explicitTimesMs,
-        }),
-      );
+      const hasRanges = Boolean(options.authorizedRanges?.length);
+      const gatedFrames = plan.frames
+        .filter(f =>
+          isTimeInVisualAuthBounds(f.timeMs, {
+            authorizedRangesMs: options.authorizedRanges,
+            authorizedTimesMs: options.explicitTimesMs,
+          }),
+        )
+        .map(f => {
+          if (!f.dedupVerifiedTimesMs?.length) return f;
+          if (!hasRanges) {
+            const { dedupVerifiedTimesMs: _drop, ...rest } = f;
+            return rest;
+          }
+          const filteredDedup = f.dedupVerifiedTimesMs.filter(dt =>
+            isTimeInVisualAuthBounds(dt, {
+              authorizedRangesMs: options.authorizedRanges,
+              authorizedTimesMs: options.explicitTimesMs,
+            }),
+          );
+          if (filteredDedup.length === f.dedupVerifiedTimesMs.length) return f;
+          const { dedupVerifiedTimesMs: _drop, ...rest } = f;
+          return filteredDedup.length ? { ...rest, dedupVerifiedTimesMs: filteredDedup } : rest;
+        });
       plan = { ...plan, frames: gatedFrames };
     }
   }
@@ -1702,6 +1814,11 @@ async function extractLowResKeyframesCached(
     const meta = plan.frames[i]!;
     const raw = rawFrames[i]!;
     const compact = await compressLowResJpeg(raw, "image/jpeg");
+    const dedupVerifiedTimesMs = sanitizeDedupVerifiedTimesMs(
+      meta.dedupVerifiedTimesMs,
+      meta.timeMs,
+      dt => dt < facts.videoDurationMs,
+    );
     compressedFrames.push({
       timeMs: meta.timeMs,
       role: meta.role,
@@ -1712,6 +1829,7 @@ async function extractLowResKeyframesCached(
       bytes: compact.bytes,
       mimeType: compact.mimeType,
       dataBase64: compact.dataBase64,
+      ...(dedupVerifiedTimesMs ? { dedupVerifiedTimesMs } : {}),
     });
   }
 
@@ -2038,7 +2156,7 @@ export function recordVisualReadReceipt(
   });
   const hasExplicitPerFrameSentAt = params.sampledFrames.some(f => Boolean(f.sentAt?.trim()));
   const allowCompatWholeStamp = params.framesDeliveredToModel !== false && !hasExplicitPerFrameSentAt;
-  const stampedFrames: SampledKeyframeReceiptEntry[] = params.sampledFrames.map(f => {
+  const preStampedFrames: SampledKeyframeReceiptEntry[] = params.sampledFrames.map(f => {
     const sentAt = f.sentAt?.trim() || (allowCompatWholeStamp ? now : undefined);
     return {
       ...f,
@@ -2046,7 +2164,7 @@ export function recordVisualReadReceipt(
       ...(params.authScope && !f.authScope ? { authScope: params.authScope } : {}),
     };
   });
-  const visualSent = stampedFrames.some(f => Boolean(f.frameDigest?.trim()) && Boolean(f.sentAt?.trim()));
+  const visualSent = preStampedFrames.some(f => Boolean(f.frameDigest?.trim()) && Boolean(f.sentAt?.trim()));
   const normalizedRanges = normalizeShotTimeRanges(params.authorizedRangesMs);
   const normalizedTimes = normalizeShotTimesMs(params.authorizedTimesMs);
   const visualAuthMode = resolveEffectiveVisualAuthMode(visualSent, {
@@ -2068,6 +2186,32 @@ export function recordVisualReadReceipt(
       : visualAuthMode === "points"
         ? []
         : undefined;
+  // read_artifact 单点/显式抽帧（explicit 或 points 模式）绝不保留 dedupVerifiedTimesMs；仅范围/全片去重采样保留受授权校验的同镜去重时刻。
+  const receiptAuthView = {
+    visualAuthMode,
+    authorizedRangesMs: effectiveRangesMs,
+    authorizedTimesMs: effectiveTimesMs ?? null,
+  };
+  const allowDedupInReceipt = visualAuthMode === "full" || visualAuthMode === "ranges";
+  const stampedFrames: SampledKeyframeReceiptEntry[] = preStampedFrames.map(f => {
+    const { dedupVerifiedTimesMs: rawDedup, ...frameRest } = f;
+    const canKeepDedup = allowDedupInReceipt
+      && f.role !== "explicit"
+      && Boolean(f.frameDigest?.trim())
+      && Boolean(f.sentAt?.trim())
+      && isFrameTimeWithinReceiptAuth(f.timeMs, receiptAuthView);
+    const dedup = canKeepDedup
+      ? sanitizeDedupVerifiedTimesMs(
+          rawDedup,
+          f.timeMs,
+          dt => (params.durationMs === null || dt < params.durationMs) && isFrameTimeWithinReceiptAuth(dt, receiptAuthView),
+        )
+      : undefined;
+    return {
+      ...frameRest,
+      ...(dedup ? { dedupVerifiedTimesMs: dedup } : {}),
+    };
+  });
   const timesMs = stampedFrames.map(f => f.timeMs);
   const frameDigests = stampedFrames.map(f => f.frameDigest);
   // 缺省走 visual_read（保留获准 read_artifact 真帧选镜兼容）；但若读取目标本身就是当前作品参考图，则按真实范围归为 reference 防止参考图收据越权当选镜。
@@ -2625,7 +2769,7 @@ export async function inspectShotCandidates(
       } else {
         const refBlob = blobs.get(scope.ownerId, ref.blobId);
         const { bytes: rawImg, mimeType } = await readModelImage(refFile, ref.mimeType, refBlob.size_bytes, options.signal);
-        const compact = await compressLowResJpeg(rawImg, mimeType);
+        const compact = await compressReferenceImageJpeg(rawImg, mimeType);
         frameDigest = sha256Hex(Buffer.from(compact.dataBase64, "base64")).slice(0, 16);
         width = compact.width;
         height = compact.height;
@@ -2714,11 +2858,51 @@ export async function inspectShotCandidates(
     });
   }
 
-  // 2) 逐候选实测本地信号、对白/旧稿、去重低清关键帧（疑点加密）与取帧收据。
+  // 2) 候选分析：先同步准备授权/元数据，对视频候选做有界并发只读预取（probe/signal/asr/keyframe），
+  // 再严格按 resolvedCandidates 原始下标 0..N-1 串行完成上下文去重、返回块组装与收据落库，保证顺序与去重 100% 确定性一致。
   const candidateReports: InspectedCandidateReport[] = [];
   const edgeVisualsByKey = new Map<string, { edge?: EdgeVisualSummary; width: number | null; height: number | null }>();
   const keyById = new Map<string, string>();
+  const allowBoundaryScanReuse = Boolean(!forceRefreshApplied && !input.forceRefresh);
 
+  interface PreparedCandidateContext {
+    idx: number;
+    cand: (typeof resolvedCandidates)[number];
+    candidateKey: string;
+    file: string;
+    candAccess: MediaOutboundAccessDecision;
+    allowCandVisual: boolean;
+    allowCandTranscript: boolean;
+    flowOriginalProtected: boolean;
+    preliminaryFlags: string[];
+    embeddedWords: SpeechBoundary[] | null;
+    subtitleWords: SpeechBoundary[] | null;
+    extraSuspectTimes: number[];
+  }
+
+  interface PrefetchedVideoAnalysis {
+    facts: VideoFileFacts;
+    probeCacheHit: boolean;
+    probeDurationMs: number;
+    scanned: Awaited<ReturnType<typeof scanLocalMediaSignalsCached>>["signals"];
+    sigHit: boolean;
+    signalDurationMs: number;
+    suspectRangesMs: TimeRangeMs[];
+    extraFlags: string[];
+    dialogueEvidence: CandidateDialogueEvidence;
+    candTranscriptExposed: boolean;
+    candTranscriptRangesMs: TimeRangeMs[];
+    asrCacheHit: boolean;
+    asrDurationMs: number;
+    asrUnavailableGap: string | null;
+    kfPayload?: CachedKeyframePayload;
+    kfCacheHit: boolean;
+    edgeVisuals?: EdgeVisualSummary;
+    edgeCacheHit: boolean;
+    keyframeDurationMs: number;
+  }
+
+  const preparedCandidates: PreparedCandidateContext[] = [];
   for (let idx = 0; idx < resolvedCandidates.length; idx++) {
     if (options.signal?.aborted) throw createAbortError(options.signal);
     const cand = resolvedCandidates[idx]!;
@@ -2736,11 +2920,6 @@ export async function inspectShotCandidates(
     if (candAccess.transcriptAllowed) anyAssetTranscriptAllowed = true;
     const allowCandVisual = (input.includeVisualFrames ?? true) && candAccess.visualAllowed;
     const allowCandTranscript = (input.includeDialogue ?? true) && candAccess.transcriptAllowed;
-    if (!allowCandVisual && candAccess.reason === "cross_session_library_import_unconfirmed") {
-      unverifiableGaps.add(
-        `cross_session_library_import_unconfirmed:${candidateKey}（该素材为跨会话引入的 library_import 且未经当轮 UI 选择器勾选，严禁向模型外发画面帧或转写）`,
-      );
-    }
 
     const flowOriginalProtected = !options.activeContinuation
       && isFlowOriginalRevision(db, cand.revisionId, cand.blob.id)
@@ -2750,6 +2929,403 @@ export async function inspectShotCandidates(
     const preliminaryFlags: string[] = [];
     if (cand.staleRevision) preliminaryFlags.push("stale_revision");
     if (flowOriginalProtected) preliminaryFlags.push("flow_original_protected");
+
+    const embeddedWords = cand.mediaKind === "video" && cand.content?.dub?.boundaries?.length
+      ? cand.content.dub.boundaries
+      : null;
+    const subtitleWords = cand.mediaKind === "video" && !embeddedWords && cand.artifactId && cand.revisionId
+      ? findExistingAlignedWords(db, scope, input.workId, cand.artifactId, cand.revisionId)
+      : null;
+    const extraSuspectTimes = cand.mediaKind === "video"
+      ? [
+          ...(cand.revisionId ? (input.suspectTimesMsByCandidate?.[cand.revisionId] ?? []) : []),
+          ...(input.suspectTimesMsByCandidate?.[cand.blob.id] ?? []),
+          ...(input.suspectTimesMsByCandidate?.[candidateKey] ?? []),
+        ]
+      : [];
+
+    preparedCandidates.push({
+      idx,
+      cand,
+      candidateKey,
+      file,
+      candAccess,
+      allowCandVisual,
+      allowCandTranscript,
+      flowOriginalProtected,
+      preliminaryFlags,
+      embeddedWords,
+      subtitleWords,
+      extraSuspectTimes,
+    });
+  }
+
+  const analyzeVideoCandidate = async (
+    prep: PreparedCandidateContext,
+    batchSignal: AbortSignal,
+  ): Promise<PrefetchedVideoAnalysis> => {
+    if (batchSignal.aborted) throw createAbortError(options.signal ?? batchSignal);
+    const { cand, candidateKey, file, candAccess, allowCandVisual, allowCandTranscript, embeddedWords, subtitleWords, extraSuspectTimes } = prep;
+    const extraFlags: string[] = [];
+
+    let facts: VideoFileFacts;
+    let probeCacheHit = false;
+    const probeStartMs = performance.now();
+    try {
+      const probed = await probeVideoFileCached(blobs, cand.blob.digest, file, {
+        ...(input.forceRefresh ? { forceRefresh: true } : {}),
+        signal: batchSignal,
+      });
+      facts = probed.facts;
+      probeCacheHit = probed.cacheHit;
+    } catch (error) {
+      if (error instanceof InvalidVideoFile) {
+        throw new AgentToolError("INVALID_INPUT", `候选视频无法解码：${error.message}`);
+      }
+      throw error;
+    }
+    const probeDurationMs = performance.now() - probeStartMs;
+    const durationMs = facts.videoDurationMs;
+    const signalScope: TimeRangeMs = { startMs: 0, endMs: durationMs };
+
+    const signalStartMs = performance.now();
+    const { signals: scanned, cacheHit: sigHit, reusableBoundaryScan } = await scanLocalMediaSignalsCached(
+      cand.blob.digest,
+      file,
+      durationMs,
+      {
+        isVideo: true,
+        hasAudio: facts.hasAudio,
+        scope: signalScope,
+        isScoped: false,
+        frameRate: facts.nominalFrameRate ?? facts.frameRate,
+        diskCacheDir: shotCacheDir(blobs),
+        ...(input.forceRefresh ? { forceRefresh: true } : {}),
+        ...(allowBoundaryScanReuse ? { includeReusableBoundaryScan: true } : {}),
+        signal: batchSignal,
+      },
+    );
+    const signalDurationMs = performance.now() - signalStartMs;
+
+    const localIssues: ReviewDiagnosticIssue[] = [
+      ...scanned.blackIntervals.map(b => ({ kind: "black_frame" as const, severity: "warning" as const, startMs: b.startMs, endMs: b.endMs, message: "黑帧" })),
+      ...scanned.freezeIntervals.map(f => ({ kind: "frozen_frame" as const, severity: "warning" as const, startMs: f.startMs, endMs: f.endMs, message: "冻结" })),
+      ...scanned.repeatedPairs.map(p => ({ kind: "repeated_visual" as const, severity: "warning" as const, startMs: p.second.startMs, endMs: p.second.endMs, message: "重复画面" })),
+      ...scanned.audioOnFrozen.map(r => ({ kind: "audio_on_frozen_visual" as const, severity: "warning" as const, startMs: r.startMs, endMs: r.endMs, message: "有声静画" })),
+      ...scanned.silentActiveMotion.map(r => ({ kind: "silent_active_motion" as const, severity: "warning" as const, startMs: r.startMs, endMs: r.endMs, message: "静音动作" })),
+    ];
+    const suspectRangesMs = extractSuspectRangesFromIssues(localIssues);
+    if (scanned.blackIntervals.length > 0 || scanned.freezeIntervals.length > 0 || scanned.repeatedPairs.length > 0) {
+      extraFlags.push("visual_defect");
+    }
+    if (scanned.audioOnFrozen.length > 0 || scanned.silentActiveMotion.length > 0) {
+      extraFlags.push("av_mismatch");
+    }
+
+    // 对白与旧稿核对（经 media-outbound-gateway 确定性放行全轨对白，local_only 与未勾选跨会话 library_import 零外发）。
+    let dialogueEvidence: CandidateDialogueEvidence = {
+      status: allowCandTranscript ? (facts.hasAudio ? "skipped" : "no_speech") : "not_authorized",
+      sourceKind: "none",
+      currentScriptOverlap: 0,
+      staleScriptOverlap: 0,
+      matchedCurrentClauses: [],
+      matchedStaleClauses: [],
+      note: allowCandTranscript
+        ? (facts.hasAudio ? "未执行对白比对。" : "该候选视频不含音轨。")
+        : candAccess.reason === "cross_session_library_import_unconfirmed"
+          ? "该素材为跨会话引入的 library_import 且未经当轮 UI 选择器勾选，禁止启动识音或暴露语音文本。"
+          : "当前请求处于 local_only 本地模式或受门禁限制，未启动识音且未暴露语音文本。",
+    };
+    let candTranscriptExposed = false;
+    let candTranscriptRangesMs: TimeRangeMs[] = [];
+    let asrCacheHit = false;
+    let asrDurationMs = 0;
+    let asrUnavailableGap: string | null = null;
+    const speechRanges: TimeRangeMs[] = [signalScope];
+
+    if (facts.hasAudio) {
+      // 严守：未授权对白/转写时，绝不泄露转写片段或触发新 ASR；无外发前提下不向模型返回任何未许可语音文本。
+      let words: SpeechBoundary[] | null = allowCandTranscript ? (embeddedWords ?? subtitleWords) : null;
+      let speechSourceKind: CandidateDialogueEvidence["sourceKind"] = embeddedWords
+        ? "tts_boundaries"
+        : subtitleWords
+          ? "subtitle_track"
+          : "none";
+
+      if (!words && allowCandTranscript) {
+        const asrStartMs = performance.now();
+        try {
+          const leadMs = facts.audioLeadMs ?? 0;
+          const cachedAsr = !input.forceRefresh ? readCachedAsrWords(blobs, cand.blob.digest, leadMs) : null;
+          if (cachedAsr) {
+            words = cachedAsr.words;
+            speechSourceKind = "cached_asr";
+            asrCacheHit = true;
+          } else {
+            const runAsr = options.transcribe ?? transcribeSource;
+            try {
+              const timing: SpeechTiming = await runInMediaLane(
+                "asr",
+                () => runAsr(file, batchSignal, undefined, leadMs),
+                batchSignal,
+              );
+              words = timing.words;
+              speechSourceKind = "asr";
+              writeCachedAsrWords(blobs, {
+                blobDigest: cand.blob.digest,
+                audioLeadMs: leadMs,
+                words: timing.words,
+                ...(timing.uncertainMs?.length ? { uncertainMs: timing.uncertainMs } : {}),
+              });
+            } catch (error) {
+              if (options.signal?.aborted || batchSignal.aborted) {
+                throw createAbortError(options.signal ?? batchSignal);
+              }
+              dialogueEvidence = {
+                status: "unavailable",
+                sourceKind: "none",
+                currentScriptOverlap: 0,
+                staleScriptOverlap: 0,
+                matchedCurrentClauses: [],
+                matchedStaleClauses: [],
+                note: error instanceof AgentError && error.code === "QUEUE_FULL"
+                  ? "本机语音识别正忙，未能提取该候选对白。"
+                  : "本机语音识别不可用或执行失败，无法核对音频口播内容。",
+              };
+              asrUnavailableGap = `asr_unavailable:${candidateKey}`;
+            }
+          }
+        } finally {
+          asrDurationMs = performance.now() - asrStartMs;
+        }
+      }
+
+      if (words?.length) {
+        const evalRes = evaluateDialogueAgainstScript(words, baseline.script, speechRanges, allowCandTranscript, speechSourceKind);
+        dialogueEvidence = evalRes.evidence;
+        candTranscriptExposed = evalRes.transcriptExposed;
+        candTranscriptRangesMs = evalRes.transcriptRangesMs;
+        if (evalRes.suspectRangesMs.length) suspectRangesMs.push(...evalRes.suspectRangesMs);
+        if (evalRes.evidence.status === "stale_script_match") {
+          extraFlags.push("stale_script_dialogue");
+        } else if (evalRes.evidence.status === "mismatch") {
+          extraFlags.push("dialogue_mismatch");
+        }
+      }
+    }
+
+    let kfPayload: CachedKeyframePayload | undefined;
+    let kfCacheHit = false;
+    let edgeVisuals: EdgeVisualSummary | undefined;
+    let edgeCacheHit = false;
+    let keyframeDurationMs = 0;
+
+    if (allowCandVisual) {
+      const plannedPreferredTimesMs: number[] = [];
+      if (input.plannedSegments?.length) {
+        const mediaDurationMs =
+          typeof facts.videoDurationMs === "number" && Number.isFinite(facts.videoDurationMs)
+            ? facts.videoDurationMs
+            : 0;
+        if (mediaDurationMs > 0) {
+          const candArtifactId = "artifactId" in cand && typeof cand.artifactId === "string"
+            ? cand.artifactId
+            : "artifact" in cand && cand.artifact && typeof cand.artifact === "object" && "id" in cand.artifact && typeof cand.artifact.id === "string"
+              ? cand.artifact.id
+              : undefined;
+          const candRevisionId = "revisionId" in cand && typeof cand.revisionId === "string"
+            ? cand.revisionId
+            : undefined;
+          const candBlobId = cand.blob.id;
+          const seen = new Set<number>();
+          const pushMidpoint = (startMs: number, endMs: number) => {
+            if (!(endMs > startMs)) return;
+            const mid = Math.floor((startMs + endMs) / 2);
+            if (!seen.has(mid)) {
+              seen.add(mid);
+              plannedPreferredTimesMs.push(mid);
+            }
+          };
+          for (const seg of input.plannedSegments) {
+            const segArtifactId = typeof seg.artifactId === "string" && seg.artifactId.trim() ? seg.artifactId.trim() : undefined;
+            const segRevisionId = typeof seg.revisionId === "string" && seg.revisionId.trim() ? seg.revisionId.trim() : undefined;
+            const segBlobId = typeof seg.blobId === "string" && seg.blobId.trim() ? seg.blobId.trim() : undefined;
+            if (!segRevisionId && !segBlobId) continue;
+            if (segArtifactId !== undefined && candArtifactId !== segArtifactId) continue;
+            if (segRevisionId !== undefined && candRevisionId !== segRevisionId) continue;
+            if (segBlobId !== undefined && candBlobId !== segBlobId) continue;
+            if (
+              typeof seg.startMs !== "number" ||
+              !Number.isFinite(seg.startMs) ||
+              seg.startMs < 0 ||
+              typeof seg.durationMs !== "number" ||
+              !Number.isFinite(seg.durationMs) ||
+              seg.durationMs <= 0
+            ) {
+              continue;
+            }
+            const winStartMs = Math.max(0, seg.startMs);
+            const winEndMs = Math.min(mediaDurationMs, seg.startMs + seg.durationMs);
+            if (!(winEndMs > winStartMs)) continue;
+            pushMidpoint(winStartMs, winEndMs);
+          }
+        }
+      }
+      const kfStartMs = performance.now();
+      try {
+        const extracted = await extractLowResKeyframesCached(blobs, cand.blob.digest, file, facts, {
+          ...(suspectRangesMs.length ? { suspectRangesMs } : {}),
+          ...(extraSuspectTimes.length ? { suspectTimesMs: extraSuspectTimes } : {}),
+          ...(plannedPreferredTimesMs.length ? { preferredTimesMs: plannedPreferredTimesMs } : {}),
+          maxFrames,
+          ...(input.forceRefresh ? { forceRefresh: true } : {}),
+          ...(allowBoundaryScanReuse && reusableBoundaryScan ? { reusableBoundaryScan } : {}),
+          signal: batchSignal,
+        });
+        kfPayload = extracted.payload;
+        kfCacheHit = extracted.cacheHit;
+        edgeVisuals = extracted.payload.plan.edgeVisuals;
+      } finally {
+        keyframeDurationMs = performance.now() - kfStartMs;
+      }
+    } else {
+      extraFlags.push("unverified_visual");
+      // 仅本地计算并按版本/范围缓存轻量首尾边缘摘要供连续性分析，绝不解码高清、不读取外发帧缓存、不外发任何帧。
+      const edgeStartMs = performance.now();
+      try {
+        const edgeRes = await extractLocalEdgeVisualsCached(blobs, cand.blob.digest, file, facts, {
+          ...(suspectRangesMs.length ? { suspectRangesMs } : {}),
+          ...(input.forceRefresh ? { forceRefresh: true } : {}),
+          ...(allowBoundaryScanReuse && reusableBoundaryScan ? { reusableBoundaryScan } : {}),
+          signal: batchSignal,
+        });
+        edgeVisuals = edgeRes.edgeVisuals;
+        edgeCacheHit = edgeRes.cacheHit;
+      } finally {
+        keyframeDurationMs = performance.now() - edgeStartMs;
+      }
+    }
+
+    return {
+      facts,
+      probeCacheHit,
+      probeDurationMs,
+      scanned,
+      sigHit,
+      signalDurationMs,
+      suspectRangesMs,
+      extraFlags,
+      dialogueEvidence,
+      candTranscriptExposed,
+      candTranscriptRangesMs,
+      asrCacheHit,
+      asrDurationMs,
+      asrUnavailableGap,
+      ...(kfPayload ? { kfPayload } : {}),
+      kfCacheHit,
+      ...(edgeVisuals ? { edgeVisuals } : {}),
+      edgeCacheHit,
+      keyframeDurationMs,
+    };
+  };
+
+  // 有界并发预取全部视频候选（同批相同 blobDigest 自动串行排队以复用缓存且避免重复 ASR/FFmpeg）。
+  const videoTasks = preparedCandidates.filter(p => p.cand.mediaKind === "video");
+  const prefetchedVideos = new Map<number, PrefetchedVideoAnalysis>();
+  if (videoTasks.length > 0) {
+    const batchAbort = new AbortController();
+    const onParentAbort = () => {
+      if (!batchAbort.signal.aborted) {
+        batchAbort.abort(options.signal?.reason);
+      }
+    };
+    if (options.signal) {
+      if (options.signal.aborted) throw createAbortError(options.signal);
+      options.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const inflightByDigest = new Map<string, Promise<void>>();
+    let nextTaskPos = 0;
+    const fatalState: { entry: { idx: number; error: unknown } | null } = { entry: null };
+    const recordFatal = (idx: number, error: unknown): void => {
+      if (fatalState.entry === null || idx < fatalState.entry.idx) {
+        fatalState.entry = { idx, error };
+      }
+    };
+    const workerCount = Math.min(INSPECT_CANDIDATE_CONCURRENCY, videoTasks.length);
+    const runWorker = async (): Promise<void> => {
+      while (true) {
+        if (options.signal?.aborted || batchAbort.signal.aborted || fatalState.entry !== null) return;
+        const pos = nextTaskPos++;
+        if (pos >= videoTasks.length) return;
+        const prep = videoTasks[pos]!;
+        const digestKey = prep.cand.blob.digest;
+        const prevDigestTail = inflightByDigest.get(digestKey);
+        let releaseDigest!: () => void;
+        const curDigestPromise = new Promise<void>(resolve => { releaseDigest = resolve; });
+        const chainedTail = prevDigestTail ? prevDigestTail.then(() => curDigestPromise) : curDigestPromise;
+        inflightByDigest.set(digestKey, chainedTail);
+        try {
+          if (prevDigestTail) {
+            await prevDigestTail;
+          }
+          if (options.signal?.aborted || batchAbort.signal.aborted || fatalState.entry !== null) return;
+          const result = await analyzeVideoCandidate(prep, batchAbort.signal);
+          prefetchedVideos.set(prep.idx, result);
+        } catch (error) {
+          // 1) 外部调用方主动中止：不参与 fatal 竞选，统一由 Promise.all 后按外部 signal 抛出标准 AbortError。
+          if (options.signal?.aborted) {
+            return;
+          }
+          // 2) 同伴率先失败触发内部 batchAbort 所连带抛出的普通 AbortError：绝不覆盖同伴真实业务根因异常。
+          const isInternalCascadeAbort =
+            batchAbort.signal.aborted
+            && !(error instanceof AgentToolError)
+            && !(error instanceof AgentError)
+            && (error as { name?: unknown })?.name === "AbortError";
+          if (isInternalCascadeAbort) {
+            return;
+          }
+          // 3) 仅真实根因异常参与最小 idx 确定性竞选，并立即中止其余在途与未启动任务。
+          recordFatal(prep.idx, error);
+          if (!batchAbort.signal.aborted) {
+            batchAbort.abort(error);
+          }
+          return;
+        } finally {
+          releaseDigest();
+          if (inflightByDigest.get(digestKey) === chainedTail) {
+            inflightByDigest.delete(digestKey);
+          }
+        }
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    } finally {
+      options.signal?.removeEventListener("abort", onParentAbort);
+    }
+    if (options.signal?.aborted) throw createAbortError(options.signal);
+    if (fatalState.entry !== null) throw fatalState.entry.error;
+  }
+
+  // 严格按 resolvedCandidates 原始下标 0..N-1 串行执行上下文去重、mediaBlocks 拼装、收据落库与统计汇总。
+  for (const prep of preparedCandidates) {
+    if (options.signal?.aborted) throw createAbortError(options.signal);
+    const {
+      idx,
+      cand,
+      candidateKey,
+      file,
+      candAccess,
+      allowCandVisual,
+      flowOriginalProtected,
+      preliminaryFlags,
+    } = prep;
+    if (!allowCandVisual && candAccess.reason === "cross_session_library_import_unconfirmed") {
+      unverifiableGaps.add(
+        `cross_session_library_import_unconfirmed:${candidateKey}（该素材为跨会话引入的 library_import 且未经当轮 UI 选择器勾选，严禁向模型外发画面帧或转写）`,
+      );
+    }
 
     if (cand.mediaKind === "image") {
       let visualSent = false;
@@ -2901,244 +3477,51 @@ export async function inspectShotCandidates(
       continue;
     }
 
-    // 视频候选：探测（缓存）、本地信号（缓存）、对白核对（严格鉴权）、去重低清关键帧（疑点加密 + 缓存）。
-    let facts: VideoFileFacts;
-    const probeStartMs = performance.now();
-    try {
-      const probed = await probeVideoFileCached(blobs, cand.blob.digest, file, {
-        ...(input.forceRefresh ? { forceRefresh: true } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
-      });
-      facts = probed.facts;
-      if (probed.cacheHit) cacheStats.probeCacheHits += 1;
-    } catch (error) {
-      if (error instanceof InvalidVideoFile) {
-        throw new AgentToolError("INVALID_INPUT", `候选视频无法解码：${error.message}`);
-      }
-      throw error;
-    } finally {
-      probeElapsedMs += performance.now() - probeStartMs;
-    }
+    const prefetched = prefetchedVideos.get(idx)!;
+    const {
+      facts,
+      probeCacheHit,
+      probeDurationMs,
+      scanned,
+      sigHit,
+      signalDurationMs,
+      suspectRangesMs,
+      extraFlags,
+      dialogueEvidence,
+      candTranscriptExposed,
+      candTranscriptRangesMs,
+      asrCacheHit,
+      asrDurationMs,
+      asrUnavailableGap,
+      kfPayload,
+      kfCacheHit,
+      edgeVisuals,
+      edgeCacheHit,
+      keyframeDurationMs,
+    } = prefetched;
     const durationMs = facts.videoDurationMs;
-    const signalScope: TimeRangeMs = { startMs: 0, endMs: durationMs };
-    const allowBoundaryScanReuse = Boolean(!forceRefreshApplied && !input.forceRefresh);
-
-    const signalStartMs = performance.now();
-    const { signals: scanned, cacheHit: sigHit, reusableBoundaryScan } = await (async () => {
-      try {
-        return await scanLocalMediaSignalsCached(cand.blob.digest, file, durationMs, {
-          isVideo: true,
-          hasAudio: facts.hasAudio,
-          scope: signalScope,
-          isScoped: false,
-          frameRate: facts.nominalFrameRate ?? facts.frameRate,
-          diskCacheDir: shotCacheDir(blobs),
-          ...(input.forceRefresh ? { forceRefresh: true } : {}),
-          ...(allowBoundaryScanReuse ? { includeReusableBoundaryScan: true } : {}),
-          ...(options.signal ? { signal: options.signal } : {}),
-        });
-      } finally {
-        signalElapsedMs += performance.now() - signalStartMs;
-      }
-    })();
+    probeElapsedMs += probeDurationMs;
+    signalElapsedMs += signalDurationMs;
+    asrElapsedMs += asrDurationMs;
+    keyframeElapsedMs += keyframeDurationMs;
+    if (probeCacheHit) cacheStats.probeCacheHits += 1;
     if (sigHit) cacheStats.signalCacheHits += 1;
-
-    const localIssues: ReviewDiagnosticIssue[] = [
-      ...scanned.blackIntervals.map(b => ({ kind: "black_frame" as const, severity: "warning" as const, startMs: b.startMs, endMs: b.endMs, message: "黑帧" })),
-      ...scanned.freezeIntervals.map(f => ({ kind: "frozen_frame" as const, severity: "warning" as const, startMs: f.startMs, endMs: f.endMs, message: "冻结" })),
-      ...scanned.repeatedPairs.map(p => ({ kind: "repeated_visual" as const, severity: "warning" as const, startMs: p.second.startMs, endMs: p.second.endMs, message: "重复画面" })),
-      ...scanned.audioOnFrozen.map(r => ({ kind: "audio_on_frozen_visual" as const, severity: "warning" as const, startMs: r.startMs, endMs: r.endMs, message: "有声静画" })),
-      ...scanned.silentActiveMotion.map(r => ({ kind: "silent_active_motion" as const, severity: "warning" as const, startMs: r.startMs, endMs: r.endMs, message: "静音动作" })),
-    ];
-    const suspectRangesMs = extractSuspectRangesFromIssues(localIssues);
-    if (scanned.blackIntervals.length > 0 || scanned.freezeIntervals.length > 0 || scanned.repeatedPairs.length > 0) {
-      preliminaryFlags.push("visual_defect");
-    }
-    if (scanned.audioOnFrozen.length > 0 || scanned.silentActiveMotion.length > 0) {
-      preliminaryFlags.push("av_mismatch");
-    }
-
-    // 对白与旧稿核对（经 media-outbound-gateway 确定性放行全轨对白，local_only 与未勾选跨会话 library_import 零外发）。
-    let dialogueEvidence: CandidateDialogueEvidence = {
-      status: allowCandTranscript ? (facts.hasAudio ? "skipped" : "no_speech") : "not_authorized",
-      sourceKind: "none",
-      currentScriptOverlap: 0,
-      staleScriptOverlap: 0,
-      matchedCurrentClauses: [],
-      matchedStaleClauses: [],
-      note: allowCandTranscript
-        ? (facts.hasAudio ? "未执行对白比对。" : "该候选视频不含音轨。")
-        : candAccess.reason === "cross_session_library_import_unconfirmed"
-          ? "该素材为跨会话引入的 library_import 且未经当轮 UI 选择器勾选，禁止启动识音或暴露语音文本。"
-          : "当前请求处于 local_only 本地模式或受门禁限制，未启动识音且未暴露语音文本。",
-    };
-    let candTranscriptExposed = false;
-    let candTranscriptRangesMs: TimeRangeMs[] = [];
-    const speechRanges: TimeRangeMs[] = [signalScope];
-    const embeddedWords = cand.content?.dub?.boundaries?.length ? cand.content.dub.boundaries : null;
-    const subtitleWords = !embeddedWords && cand.artifactId && cand.revisionId
-      ? findExistingAlignedWords(db, scope, input.workId, cand.artifactId, cand.revisionId)
-      : null;
-
-    if (facts.hasAudio) {
-      // 严守：未授权对白/转写时，绝不泄露转写片段或触发新 ASR；无外发前提下不向模型返回任何未许可语音文本。
-      let words: SpeechBoundary[] | null = allowCandTranscript ? (embeddedWords ?? subtitleWords) : null;
-      let speechSourceKind: CandidateDialogueEvidence["sourceKind"] = embeddedWords
-        ? "tts_boundaries"
-        : subtitleWords
-          ? "subtitle_track"
-          : "none";
-
-      if (!words && allowCandTranscript) {
-        const asrStartMs = performance.now();
-        try {
-          const leadMs = facts.audioLeadMs ?? 0;
-          const cachedAsr = !input.forceRefresh ? readCachedAsrWords(blobs, cand.blob.digest, leadMs) : null;
-          if (cachedAsr) {
-            words = cachedAsr.words;
-            speechSourceKind = "cached_asr";
-            cacheStats.asrCacheHits += 1;
-          } else {
-            const runAsr = options.transcribe ?? transcribeSource;
-            try {
-              const timing: SpeechTiming = await runInMediaLane(
-                "asr",
-                () => runAsr(file, options.signal, undefined, leadMs),
-                options.signal,
-              );
-              words = timing.words;
-              speechSourceKind = "asr";
-              writeCachedAsrWords(blobs, {
-                blobDigest: cand.blob.digest,
-                audioLeadMs: leadMs,
-                words: timing.words,
-                ...(timing.uncertainMs?.length ? { uncertainMs: timing.uncertainMs } : {}),
-              });
-            } catch (error) {
-              if (options.signal?.aborted) throw createAbortError(options.signal);
-              dialogueEvidence = {
-                status: "unavailable",
-                sourceKind: "none",
-                currentScriptOverlap: 0,
-                staleScriptOverlap: 0,
-                matchedCurrentClauses: [],
-                matchedStaleClauses: [],
-                note: error instanceof AgentError && error.code === "QUEUE_FULL"
-                  ? "本机语音识别正忙，未能提取该候选对白。"
-                  : "本机语音识别不可用或执行失败，无法核对音频口播内容。",
-              };
-              unverifiableGaps.add(`asr_unavailable:${candidateKey}`);
-            }
-          }
-        } finally {
-          asrElapsedMs += performance.now() - asrStartMs;
-        }
-      }
-
-      if (words?.length) {
-        const evalRes = evaluateDialogueAgainstScript(words, baseline.script, speechRanges, allowCandTranscript, speechSourceKind);
-        dialogueEvidence = evalRes.evidence;
-        candTranscriptExposed = evalRes.transcriptExposed;
-        candTranscriptRangesMs = evalRes.transcriptRangesMs;
-        if (candTranscriptExposed) anyTranscriptExposed = true;
-        if (evalRes.suspectRangesMs.length) suspectRangesMs.push(...evalRes.suspectRangesMs);
-        if (evalRes.evidence.status === "stale_script_match") {
-          preliminaryFlags.push("stale_script_dialogue");
-        } else if (evalRes.evidence.status === "mismatch") {
-          preliminaryFlags.push("dialogue_mismatch");
-        }
-      }
-    }
-
-    // 关键帧提取与去重（仅在获视觉授权时向 Pi 发送低清关键帧，未授权时零图像块外发）。
-    const extraSuspectTimes = [
-      ...(cand.revisionId ? (input.suspectTimesMsByCandidate?.[cand.revisionId] ?? []) : []),
-      ...(input.suspectTimesMsByCandidate?.[cand.blob.id] ?? []),
-      ...(input.suspectTimesMsByCandidate?.[candidateKey] ?? []),
-    ];
+    if (asrCacheHit) cacheStats.asrCacheHits += 1;
+    if (kfCacheHit) cacheStats.keyframeCacheHits += 1;
+    if (asrUnavailableGap) unverifiableGaps.add(asrUnavailableGap);
+    if (candTranscriptExposed) anyTranscriptExposed = true;
+    preliminaryFlags.push(...extraFlags);
 
     let sampledFrames: SampledKeyframeReceiptEntry[] = [];
     let deduplicatedFrameCount = 0;
     let suspectFrameCount = 0;
-    let kfCacheHit = false;
-    let edgeCacheHit = false;
     let visualSent = false;
-    let edgeVisuals: EdgeVisualSummary | undefined;
     let candVisualAuthScope: string | undefined;
     const candVisualAuthMode: DirectorShotVisualAuthMode = allowCandVisual ? "full" : "none";
 
-    if (allowCandVisual) {
-      const plannedPreferredTimesMs: number[] = [];
-      if (input.plannedSegments?.length) {
-        const mediaDurationMs =
-          typeof facts.videoDurationMs === "number" && Number.isFinite(facts.videoDurationMs)
-            ? facts.videoDurationMs
-            : 0;
-        if (mediaDurationMs > 0) {
-          const candArtifactId = "artifactId" in cand && typeof cand.artifactId === "string"
-            ? cand.artifactId
-            : "artifact" in cand && cand.artifact && typeof cand.artifact === "object" && "id" in cand.artifact && typeof cand.artifact.id === "string"
-              ? cand.artifact.id
-              : undefined;
-          const candRevisionId = "revisionId" in cand && typeof cand.revisionId === "string"
-            ? cand.revisionId
-            : undefined;
-          const candBlobId = cand.blob.id;
-          const seen = new Set<number>();
-          const pushMidpoint = (startMs: number, endMs: number) => {
-            if (!(endMs > startMs)) return;
-            const mid = Math.floor((startMs + endMs) / 2);
-            if (!seen.has(mid)) {
-              seen.add(mid);
-              plannedPreferredTimesMs.push(mid);
-            }
-          };
-          for (const seg of input.plannedSegments) {
-            const segArtifactId = typeof seg.artifactId === "string" && seg.artifactId.trim() ? seg.artifactId.trim() : undefined;
-            const segRevisionId = typeof seg.revisionId === "string" && seg.revisionId.trim() ? seg.revisionId.trim() : undefined;
-            const segBlobId = typeof seg.blobId === "string" && seg.blobId.trim() ? seg.blobId.trim() : undefined;
-            if (!segRevisionId && !segBlobId) continue;
-            if (segArtifactId !== undefined && candArtifactId !== segArtifactId) continue;
-            if (segRevisionId !== undefined && candRevisionId !== segRevisionId) continue;
-            if (segBlobId !== undefined && candBlobId !== segBlobId) continue;
-            if (
-              typeof seg.startMs !== "number" ||
-              !Number.isFinite(seg.startMs) ||
-              seg.startMs < 0 ||
-              typeof seg.durationMs !== "number" ||
-              !Number.isFinite(seg.durationMs) ||
-              seg.durationMs <= 0
-            ) {
-              continue;
-            }
-            const winStartMs = Math.max(0, seg.startMs);
-            const winEndMs = Math.min(mediaDurationMs, seg.startMs + seg.durationMs);
-            if (!(winEndMs > winStartMs)) continue;
-            pushMidpoint(winStartMs, winEndMs);
-          }
-        }
-      }
-      const kfStartMs = performance.now();
-      const { payload: kfPayload, cacheHit } = await (async () => {
-        try {
-          return await extractLowResKeyframesCached(blobs, cand.blob.digest, file, facts, {
-            ...(suspectRangesMs.length ? { suspectRangesMs } : {}),
-            ...(extraSuspectTimes.length ? { suspectTimesMs: extraSuspectTimes } : {}),
-            ...(plannedPreferredTimesMs.length ? { preferredTimesMs: plannedPreferredTimesMs } : {}),
-            maxFrames,
-            ...(input.forceRefresh ? { forceRefresh: true } : {}),
-            ...(allowBoundaryScanReuse && reusableBoundaryScan ? { reusableBoundaryScan } : {}),
-            ...(options.signal ? { signal: options.signal } : {}),
-          });
-        } finally {
-          keyframeElapsedMs += performance.now() - kfStartMs;
-        }
-      })();
-      kfCacheHit = cacheHit;
-      if (cacheHit) cacheStats.keyframeCacheHits += 1;
+    if (allowCandVisual && kfPayload) {
       deduplicatedFrameCount = kfPayload.plan.deduplicatedCount;
       suspectFrameCount = kfPayload.plan.suspectCount;
-      edgeVisuals = kfPayload.plan.edgeVisuals;
       const candAuthScope = JSON.stringify([
         "inspect:video",
         executionDomainTag,
@@ -3147,7 +3530,7 @@ export async function inspectShotCandidates(
       ]);
       candVisualAuthScope = candAuthScope;
 
-      // 逐帧先完成真实放入返回块或同轮严格实发去重，再记账该帧 sentAt，绝不按整批帧数预置 visualSent。
+      // 逐帧先完成真实放入返回块或同轮严格实发去重，再记账该帧 sentAt 与同镜去重覆盖时刻，绝不按整批帧数预置 visualSent。
       const pendingBlocks: ShotToolContentBlock[] = [];
       const deliveredFrames: SampledKeyframeReceiptEntry[] = [];
       for (const frame of kfPayload.frames) {
@@ -3168,6 +3551,11 @@ export async function inspectShotCandidates(
           resolutionTier: "low_512",
           cropKey: "full",
         });
+        const dedupVerifiedTimesMs = sanitizeDedupVerifiedTimesMs(
+          frame.dedupVerifiedTimesMs,
+          frame.timeMs,
+          dt => dt < durationMs,
+        );
         if (canDedupEvidenceKey(frameEvidenceKey)) {
           cacheStats.turnImageDeduped += 1;
           pendingBlocks.push({
@@ -3184,6 +3572,7 @@ export async function inspectShotCandidates(
             bytes: frame.bytes,
             sentAt: now,
             authScope: candAuthScope,
+            ...(dedupVerifiedTimesMs ? { dedupVerifiedTimesMs } : {}),
           });
         } else {
           if (!options.liveContextVisualKeys) deliveredFrameKeys.add(frameEvidenceKey);
@@ -3207,6 +3596,7 @@ export async function inspectShotCandidates(
             bytes: frame.bytes,
             sentAt: now,
             authScope: candAuthScope,
+            ...(dedupVerifiedTimesMs ? { dedupVerifiedTimesMs } : {}),
           });
         }
       }
@@ -3233,22 +3623,6 @@ export async function inspectShotCandidates(
       });
       for (const blk of pendingBlocks) {
         mediaBlocks.push(blk.type === "text" ? { type: "text", text: blk.text.replace("__RCPT__", tempReceiptId) } : blk);
-      }
-    } else {
-      preliminaryFlags.push("unverified_visual");
-      // 仅本地计算并按版本/范围缓存轻量首尾边缘摘要供连续性分析，绝不解码高清、不读取外发帧缓存、不外发任何帧。
-      const edgeStartMs = performance.now();
-      try {
-        const edgeRes = await extractLocalEdgeVisualsCached(blobs, cand.blob.digest, file, facts, {
-          ...(suspectRangesMs.length ? { suspectRangesMs } : {}),
-          ...(input.forceRefresh ? { forceRefresh: true } : {}),
-          ...(allowBoundaryScanReuse && reusableBoundaryScan ? { reusableBoundaryScan } : {}),
-          ...(options.signal ? { signal: options.signal } : {}),
-        });
-        edgeVisuals = edgeRes.edgeVisuals;
-        edgeCacheHit = edgeRes.cacheHit;
-      } finally {
-        keyframeElapsedMs += performance.now() - edgeStartMs;
       }
     }
 
@@ -3860,8 +4234,8 @@ function resolveSegmentVisualSourceWindow(
   return { startMs: 0, endMs: Math.max(0, durationMs) };
 }
 
-/** 收集收据在半开画面源窗及收据持久授权/当前授权点区间内实际发送给模型的可核帧时刻。 */
-function collectAuthorizedReceiptFrameTimesInWindow(
+/** 严格收集收据在半开画面源窗及授权边界内「直接向模型发送过真帧图像」的时刻（不含同镜去重时刻，用于 checkedTimesMs 反伪造核验）。 */
+function collectDirectlySentReceiptFrameTimesInWindow(
   receipt: ShotEvidenceReceipt,
   sourceWindow: TimeRangeMs,
   authConstraint?: VisualFrameAuthConstraint,
@@ -3888,6 +4262,46 @@ function collectAuthorizedReceiptFrameTimesInWindow(
       continue;
     }
     validTimes.add(t);
+  }
+  return validTimes;
+}
+
+/**
+ * 收集收据在半开画面源窗及收据持久授权/当前授权边界内覆盖的可核视觉时刻：
+ * - 包含直接实发真帧时刻 `frame.timeMs`；
+ * - 当某已通过收据授权校验的实发帧附带同连续镜头无硬切/无突变 FFmpeg 实测去重时刻 `dedupVerifiedTimesMs` 时，
+ *   其中满足 `sourceWindow`、收据持久授权与 `authConstraint` 边界的时刻亦可证明该连续镜头子窗已被该实发代表帧覆盖。
+ */
+function collectAuthorizedReceiptFrameTimesInWindow(
+  receipt: ShotEvidenceReceipt,
+  sourceWindow: TimeRangeMs,
+  authConstraint?: VisualFrameAuthConstraint,
+): Set<number> {
+  const validTimes = collectDirectlySentReceiptFrameTimesInWindow(receipt, sourceWindow, authConstraint);
+  if (receipt.legacySummaryOnly || !receipt.visualSentToModel) return validTimes;
+  if (receipt.visualAuthMode !== "full" && receipt.visualAuthMode !== "ranges") return validTimes;
+  if (!(sourceWindow.endMs > sourceWindow.startMs)) return validTimes;
+  const receiptRanges = receipt.authorizedRangesMs;
+  if (receipt.visualAuthMode === "ranges" && (!receiptRanges || receiptRanges.length === 0)) return validTimes;
+  const allowedTimes = authConstraint?.allowedTimesMs ?? [];
+  const allowedRanges = authConstraint?.allowedRangesMs ?? [];
+  const hasCurrentConstraint = allowedTimes.length > 0 || allowedRanges.length > 0;
+  for (const frame of receipt.sampledFrames) {
+    if (!frame.dedupVerifiedTimesMs?.length || frame.role === "explicit") continue;
+    if (!frame.frameDigest?.trim() || !frame.sentAt?.trim()) continue;
+    if (!isFrameTimeWithinReceiptAuth(frame.timeMs, receipt)) continue;
+    for (const dt of frame.dedupVerifiedTimesMs) {
+      if (!isNonNegInt(dt)) continue;
+      if (!isTimeInDeclaredDecisionWindow(dt, sourceWindow)) continue;
+      if (!isFrameTimeWithinReceiptAuth(dt, receipt)) continue;
+      if (
+        hasCurrentConstraint
+        && !isTimeInVisualAuthBounds(dt, { authorizedTimesMs: allowedTimes, authorizedRangesMs: allowedRanges })
+      ) {
+        continue;
+      }
+      validTimes.add(dt);
+    }
   }
   return validTimes;
 }
@@ -4160,12 +4574,13 @@ export function auditMixedCutSelection(
       throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 的取帧收据已过期（${stale.join("、")}），请重新取帧核验。`);
     }
     const sourceWindow = resolveSegmentVisualSourceWindow(seg);
-    const validTimes = collectAuthorizedReceiptFrameTimesInWindow(
+    const segAuthConstraint = resolveVisualAuthConstraintForRef(segRef);
+    const coveredTimes = collectAuthorizedReceiptFrameTimesInWindow(
       receipt,
       sourceWindow,
-      resolveVisualAuthConstraintForRef(segRef),
+      segAuthConstraint,
     );
-    if (validTimes.size === 0) {
+    if (coveredTimes.size === 0) {
       const reason = !receipt.visualSentToModel
         ? "仅含转写或本地信号、未向模型发送可核视觉帧，不可冒充看帧证据"
         : receipt.legacySummaryOnly
@@ -4177,11 +4592,17 @@ export function auditMixedCutSelection(
       );
     }
     if (cite.checkedTimesMs?.length) {
+      // 显式声明 checkedTimesMs 必须严格核对模型直接收到的真帧时刻（严禁虚报被去重未实发的时刻）。
+      const directlySentTimes = collectDirectlySentReceiptFrameTimesInWindow(
+        receipt,
+        sourceWindow,
+        segAuthConstraint,
+      );
       for (const t of cite.checkedTimesMs) {
-        if (!validTimes.has(t)) {
+        if (!directlySentTimes.has(t)) {
           throw new AgentToolError(
             "INVALID_INPUT",
-            `shotSelections[#${cite.segmentIndex}] 声明核对过 t=${t}ms，不在收据 ${receipt.receiptId} 于实际源区间 [${sourceWindow.startMs}ms, ${sourceWindow.endMs}ms) 内的授权实发帧时刻中。`,
+            `shotSelections[#${cite.segmentIndex}] 声明核对过 t=${t}ms，不在收据 ${receipt.receiptId} 于实际源区间 [${sourceWindow.startMs}ms, ${sourceWindow.endMs}ms) 内的直接实发真帧时刻中。`,
           );
         }
       }
@@ -4926,6 +5347,22 @@ export async function presentLowResContinuationMedia(
         blocks.push({ type: "text", text: `t=${frame.timeMs}ms（${frame.role}：${frame.reason}）` });
         blocks.push(imgBlock);
       }
+      const dedupVerifiedTimesMs = (!hasPointConstraint || Boolean(authorizedRanges?.length))
+        ? sanitizeDedupVerifiedTimesMs(
+            frame.dedupVerifiedTimesMs,
+            frame.timeMs,
+            dt =>
+              dt < facts.videoDurationMs
+              && (
+                !authorizedRanges?.length && !hasPointConstraint
+                  ? true
+                  : isTimeInVisualAuthBounds(dt, {
+                      authorizedRangesMs: authorizedRanges,
+                      authorizedTimesMs: hasPointConstraint ? auth.allowedTimesMs : undefined,
+                    })
+              ),
+          )
+        : undefined;
       sampled.push({
         timeMs: frame.timeMs,
         role: frame.role,
@@ -4936,6 +5373,7 @@ export async function presentLowResContinuationMedia(
         bytes: frame.bytes,
         sentAt: now,
         authScope: videoAuthScope,
+        ...(dedupVerifiedTimesMs ? { dedupVerifiedTimesMs } : {}),
       });
     }
     const receipt = recordVisualReadReceipt(db, blobs, now, context, {

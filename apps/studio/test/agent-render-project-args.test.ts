@@ -217,10 +217,15 @@ test("1. Pi render_project prepareArguments 最小规范化与 start_work 说明
   const validatedOthers = validate(preserveOthersArgs) as { inputSources: unknown[] };
   assert.deepEqual(validatedOthers.inputSources, [msgSrc, scriptRev, twelveInputs[0], twelveInputs[1], twelveInputs[2]]);
 
-  // 安全反例：缺失必填 inputSources（undefined）绝不代填，由 schema 拒绝。
+  // 正例 4（S25-P4-A1）：缺省 inputSources（undefined）在合法 operations[0].inputs 下自动派生；显式非数组非法类型原样保留并由 schema 拒绝。
   const missingInputSources = { ...makeMixedConcatBase(twelveInputs.slice(0, 2), makeCreateTarget()) } as Record<string, unknown>;
   delete missingInputSources.inputSources;
-  assert.throws(() => validate(missingInputSources), /inputSources/);
+  const validatedOmittedSources = validate(missingInputSources) as { inputSources: unknown[] };
+  assert.deepEqual(validatedOmittedSources.inputSources, twelveInputs.slice(0, 2));
+
+  const nonArrayInputSources = { ...makeMixedConcatBase(twelveInputs.slice(0, 2), makeCreateTarget()), inputSources: "not-an-array" };
+  assert.equal(prepare(nonArrayInputSources), nonArrayInputSources, "显式非数组 inputSources 不得改写");
+  assert.throws(() => validate(nonArrayInputSources), /inputSources/);
 
   // 安全反例：任意操作引用缺 digest 或空摘要 -> 不规范化并被 schema 拒绝。
   const missingDigestInputs = [
@@ -512,9 +517,12 @@ test("2. 端到端受控调用：render_project 规范化受理与跨会话/冲�
   }));
   assert.equal(badDigestBlocked.isError, true, "错误 digest 必须被服务端拒绝");
 
-  // E) 安全反例 3：缺失必填 inputSources 仍被 schema 拒绝。
-  const missingSourcesBlocked = await invokeRender(buildPayload({ workId: work3.id, inputSources: undefined }));
-  assert.equal(missingSourcesBlocked.isError, true, "缺失 inputSources 必须被 schema 拒绝");
+  // E) S25-P4-A1：缺省 inputSources 自动派生受理；显式传入非数组非法 inputSources 仍被 schema 拒绝。
+  const workOmitted = newWork("缺省inputSources派生作品");
+  const omittedSourcesOk = await invokeRender(buildPayload({ workId: workOmitted.id, inputSources: undefined }));
+  assert.equal(omittedSourcesOk.isError, false, `缺省 inputSources 应自动派生并受理成功: ${textsOf(omittedSourcesOk.parts).join("\n")}`);
+  const badSourcesBlocked = await invokeRender(buildPayload({ workId: work3.id, inputSources: "not-an-array" }));
+  assert.equal(badSourcesBlocked.isError, true, "显式非数组 inputSources 必须被 schema 拒绝");
 
   // F) 安全反例 4：误置在根的 mode:existing 覆写 target 仍被 schema 拒绝。
   const existingRootBlocked = await invokeRender(buildPayload({
