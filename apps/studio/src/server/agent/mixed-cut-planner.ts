@@ -2141,11 +2141,44 @@ function hasTailAnchoredOverlay(
   return false;
 }
 
+function isCausallyCreatedDraftSubtitle(
+  db: AgentDatabase,
+  workSubStatus: WorkSourceSubtitleStatus,
+  options: {
+    purpose?: ToolRenderProject["purpose"] | undefined;
+    requestId?: string | undefined;
+    continuationTriggerRunId?: string | null | undefined;
+    allowedSubtitleRevisionIds?: ReadonlySet<string> | undefined;
+  },
+): boolean {
+  if (options.purpose !== "draft") return false;
+  if (workSubStatus.status !== "draft_pending_approval" || workSubStatus.manualEdited) return false;
+  if (
+    options.allowedSubtitleRevisionIds
+    && !options.allowedSubtitleRevisionIds.has(workSubStatus.trackRef.revisionId)
+  ) {
+    return false;
+  }
+  const hasRequestId = typeof options.requestId === "string" && options.requestId.length > 0;
+  const hasTriggerRunId =
+    typeof options.continuationTriggerRunId === "string" && options.continuationTriggerRunId.length > 0;
+  if (!hasRequestId && !hasTriggerRunId) return false;
+  const subtitleRev = getRevisionRow(db, workSubStatus.trackRef.artifactId, workSubStatus.trackRef.revisionId);
+  if (!subtitleRev) return false;
+  return (
+    (hasRequestId && subtitleRev.request_id === options.requestId)
+    || (hasTriggerRunId && subtitleRev.run_id === options.continuationTriggerRunId)
+  );
+}
+
 interface CorePlanContext {
   db: AgentDatabase;
   blobs: ProductionBlobs;
   scope: { ownerId: string; conversationId: string };
   workId: string;
+  purpose?: ToolRenderProject["purpose"];
+  requestId?: string;
+  continuationTriggerRunId?: string | null;
   requestText?: string;
   cutConstraints?: ExplicitCutConstraints;
   inputs: InputRef[];
@@ -3207,14 +3240,21 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
         `当前作品已有待审字幕草稿 v${workSubStatus.revisionNumber}（${workSubStatus.cueCount} 条${workSubStatus.manualEdited ? "，含用户手改" : ""}），请直接通过 parameters.subtitles 绑定该待审字幕草稿渲染初剪草稿（或认可后再渲染），不要用 ${bulkTextPatches.indices.size} 条底部 text_patch 模拟全片字幕。`,
       );
     }
-    // 解除旧阻断：允许 plan_mixed_cut 或已委托优化绑定同源待审字幕草稿直出初剪成片草稿（保持草稿态，绝不伪造 approved）。
+    // 解除旧阻断：允许 plan_mixed_cut、已委托优化或同轮/续剪纯结构化因果产出的待审头版字幕草稿直出初剪成片草稿（保持草稿态，绝不伪造 approved）。
     const allowedByFreeze =
       !ctx.allowedSubtitleRevisionIds || ctx.allowedSubtitleRevisionIds.has(workSubStatus.trackRef.revisionId);
+    const causallyCreatedDraftSubtitle = isCausallyCreatedDraftSubtitle(ctx.db, workSubStatus, {
+      purpose: ctx.purpose,
+      requestId: ctx.requestId,
+      continuationTriggerRunId: ctx.continuationTriggerRunId,
+      allowedSubtitleRevisionIds: ctx.allowedSubtitleRevisionIds,
+    });
     const shouldBindDraft =
       allowedByFreeze
       && (
         !ctx.enforceBulkTextPatchGuard
         || (ctx.allowSegmentOptimization && requestsSubsByTurn)
+        || causallyCreatedDraftSubtitle
       );
     let canProjectOriginalDraft = true;
     if (shouldBindDraft && workSubFromOriginalAudio) {
@@ -3882,6 +3922,8 @@ export async function refineMixedConcatForRender(
   probes: ReadonlyMap<string, RenderFileProbe>,
   options: {
     requestText?: string;
+    requestId?: string;
+    continuationTriggerRunId?: string | null;
     subtitleDecision?: AggregatedSubtitleDecision;
     cutConstraints?: ExplicitCutConstraints;
     parent?: string;
@@ -3894,11 +3936,13 @@ export async function refineMixedConcatForRender(
 
   const cutConstraints = options.cutConstraints ?? aggregateExplicitCutConstraints(options.requestText ? [options.requestText] : []);
   const subtitleDecision = resolvePlannerSubtitleDecision(options.subtitleDecision, options.requestText);
+  const forbidsSubs =
+    subtitleDecision.forbidsSubtitles
+    || subtitleDecision.conflict
+    || subtitleDecision.factsCorrupt;
   const requestsSubsByTurn =
     subtitleDecision.requiresSubtitles
-    && !subtitleDecision.forbidsSubtitles
-    && !subtitleDecision.conflict
-    && !subtitleDecision.factsCorrupt;
+    && !forbidsSubs;
 
   // 在优化任意前置操作前先按权威图校验一次性核验整批多操作 operation_output 合法性与不支持组合，避免先耗资源分析前置 op 再报错。
   const futureSlotsByOpId = resolveProjectFutureVideoSlots(
@@ -4023,7 +4067,59 @@ export async function refineMixedConcatForRender(
         );
       return canArrangeMusic || canDuckMusic;
     })();
-    if (!allowSegmentOptimization && !allowSilentBrollWindowing && !allowMusicOptimization && bottomCandidateCount < BULK_SUBTITLE_TEXT_PATCH_MIN_COUNT) {
+    // 纯结构化因果待审头版字幕自动绑定候选：仅当草稿渲染未绑字幕、未禁字幕且存在同轮请求或触发续剪配音运行刚产出的未手改待审头版字幕草稿时进入精修绑定，
+    // 即使显式锁切点（allowSegmentOptimization === false）也绝不改切点、仅无损绑定字幕轨。
+    const hasCausalSubtitleBindCandidate = (() => {
+      if (
+        input.purpose !== "draft"
+        || params.subtitles
+        || forbidsSubs
+        || !(options.requestId || options.continuationTriggerRunId)
+      ) {
+        return false;
+      }
+      const causalOpts = {
+        purpose: input.purpose,
+        requestId: options.requestId,
+        continuationTriggerRunId: options.continuationTriggerRunId,
+        allowedSubtitleRevisionIds: options.allowedSubtitleRevisionIds,
+      };
+      if (hasAudibleNarration && params.narration) {
+        const narBlobId = resolveRefBlobIdForPlanner(op.inputs[params.narration.inputSlot], options.mediaIndex, db);
+        if (!narBlobId) return false;
+        return isCausallyCreatedDraftSubtitle(
+          db,
+          findWorkSubtitleStatusForSourceBlob(db, scope, input.workId, narBlobId),
+          causalOpts,
+        );
+      }
+      if (!params.narration && audibleOriginalCount > 0) {
+        const audibleBlobIds = new Set<string>();
+        for (const seg of params.segments) {
+          if (!isAudibleOriginalVideo(seg)) continue;
+          const blobId = resolveRefBlobIdForPlanner(op.inputs[seg.inputSlot], options.mediaIndex, db);
+          if (blobId) audibleBlobIds.add(blobId);
+        }
+        let approvedCount = 0;
+        const draftMatches: WorkSourceSubtitleStatus[] = [];
+        for (const blobId of audibleBlobIds) {
+          const st = findWorkSubtitleStatusForSourceBlob(db, scope, input.workId, blobId);
+          if (st.status === "approved") approvedCount += 1;
+          else if (st.status === "draft_pending_approval") draftMatches.push(st);
+        }
+        return approvedCount === 0
+          && draftMatches.length === 1
+          && isCausallyCreatedDraftSubtitle(db, draftMatches[0]!, causalOpts);
+      }
+      return false;
+    })();
+    if (
+      !allowSegmentOptimization
+      && !allowSilentBrollWindowing
+      && !allowMusicOptimization
+      && !hasCausalSubtitleBindCandidate
+      && bottomCandidateCount < BULK_SUBTITLE_TEXT_PATCH_MIN_COUNT
+    ) {
       nextOps.push(op);
       continue;
     }
@@ -4033,6 +4129,9 @@ export async function refineMixedConcatForRender(
       blobs,
       scope,
       workId: input.workId,
+      purpose: input.purpose,
+      ...(options.requestId !== undefined ? { requestId: options.requestId } : {}),
+      ...(options.continuationTriggerRunId !== undefined ? { continuationTriggerRunId: options.continuationTriggerRunId } : {}),
       ...(options.requestText !== undefined ? { requestText: options.requestText } : {}),
       subtitleDecision,
       cutConstraints,

@@ -2228,6 +2228,8 @@ export class BusinessTools implements PiBusinessTools {
             probes,
             {
               ...(refineUserText !== undefined ? { requestText: refineUserText } : {}),
+              requestId: context.requestId,
+              continuationTriggerRunId: activeContinuation?.run_id ?? null,
               subtitleDecision: renderInstCtx.subtitleDecision,
               cutConstraints: renderInstCtx.cutConstraints,
               ...(parent ? { parent } : {}),

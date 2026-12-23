@@ -916,9 +916,9 @@ describe("S25-P4-A1: formatUnchangedIncompleteReadRun 四类分支精确提示",
   });
 });
 
-describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.renderProject 纯结构化因果防漏绑端到端", () => {
-  test("同请求刚建字幕漏绑真拦回、绑定直通零伪造审批、跨新请求无字幕零误拦、续剪关联触发 run_id 漏绑真拦回", { timeout: 120_000 }, async (t: TestContext) => {
-    const root = await mkdtemp(path.join(tmpdir(), "frame-s25-p4-a2-e2e-"));
+describe("S25-P4-A2/A4: 真实 BusinessTools.createSubtitles + BusinessTools.renderProject 纯结构化因果自动绑定与兜底守卫端到端", () => {
+  test("同请求 mixed_concat 漏传字幕无缝自动绑定、timed_narrated_concat 兜底拦回、跨新请求零误绑零误拦、自动续剪关联 run_id 无缝自动绑定", { timeout: 120_000 }, async (t: TestContext) => {
+    const root = await mkdtemp(path.join(tmpdir(), "frame-s25-p4-a4-e2e-"));
     const runtime = await buildLocalRuntime(root);
     t.after(async () => {
       await runtime.close();
@@ -928,12 +928,12 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
     const db = runtime.database;
     const blobs = runtime.production!.blobs;
     const production = runtime.production!;
-    const owner = "owner-s25-p4-a2";
+    const owner = "owner-s25-p4-a4";
     let tick = 0;
     const clock = () => new Date(Date.UTC(2026, 11, 23, 5, 0, ++tick)).toISOString();
     const convId = runtime.service.createConversation(owner, {
-      commandId: "cmd-conv-a2",
-      title: "P4-A2 真实因果字幕防漏",
+      commandId: "cmd-conv-a4",
+      title: "P4-A4 真实因果字幕自动绑定",
     }).conversation.id;
     const work = createWork(db, clock(), { ownerId: owner, conversationId: convId }, "星辰智造初剪作品");
 
@@ -989,8 +989,8 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
       };
     };
 
-    const vid = await registerMedia("art-vid-a2", "video", vidPath, "video/mp4", 4000);
-    const nar = await registerMedia("art-nar-a2", "audio", narPath, "audio/mpeg", 4000, {
+    const vid = await registerMedia("art-vid-a4", "video", vidPath, "video/mp4", 4000);
+    const nar = await registerMedia("art-nar-a4", "audio", narPath, "audio/mpeg", 4000, {
       voice: "zh-CN-XiaoxiaoNeural",
       rate: "+0%",
       granularity: "word",
@@ -1040,7 +1040,7 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
       } as unknown as RequestContext;
     };
 
-    const buildRenderPayload = (
+    const buildMixedRenderPayload = (
       groupKey: string,
       subtitles?: { track: { artifactId: string; revisionId: string }; mode: "burn_in" },
     ): ToolRenderProject => ({
@@ -1074,11 +1074,59 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
       ],
     });
 
+    const buildTimedNarratedPayload = (
+      groupKey: string,
+      subtitles?: { track: { artifactId: string; revisionId: string }; mode: "burn_in" },
+    ): ToolRenderProject => ({
+      workId: work.id,
+      title: `定长旁白-${groupKey}`,
+      scope: `定长旁白-${groupKey}`,
+      purpose: "draft",
+      inputSources: [vid.inputRef, nar.inputRef],
+      reviewInputs: [],
+      operations: [
+        {
+          operationId: "op_timed_1",
+          outputSlot: "video",
+          inputs: [vid.inputRef, nar.inputRef],
+          target: {
+            group: { mode: "create", key: groupKey, title: `定长-${groupKey}`, nextIntent: null },
+            item: { mode: "create", key: `item_${groupKey}`, label: "旁白草稿", role: "video", required: true },
+          },
+          parameters: {
+            assembly: "timed_narrated_concat",
+            format: "mp4",
+            width: 640,
+            height: 360,
+            fps: 24,
+            segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000 }],
+            narrationInputSlot: 1,
+            segmentIds: ["seg_1"],
+            ...(subtitles ? { subtitles } : {}),
+          },
+        },
+      ],
+    });
+
+    const readPersistedOpSubtitles = (runId: string): unknown => {
+      const row = db.prepare(
+        `SELECT s.spec_json
+         FROM production_runs r
+         JOIN production_snapshots s ON s.id = r.snapshot_id
+         WHERE r.id = ?`,
+      ).get(runId) as { spec_json: string } | undefined;
+      assert.ok(row, `应存在运行 ${runId} 对应的 production_snapshots 快照`);
+      const spec = JSON.parse(row!.spec_json) as {
+        operations: Array<{ parameters: { subtitles?: unknown } }>;
+      };
+      return spec.operations[0]?.parameters?.subtitles;
+    };
+
     const tools = new BusinessTools(db, clock, LOCAL_CATALOG, undefined, blobs, undefined, production);
 
-    // 1) 同 requestId：先调真实 BusinessTools.createSubtitles 生成待审头版字幕，紧接着同 requestId 调真实 BusinessTools.renderProject 漏绑 parameters.subtitles
-    //    -> 绝不手工传 delegatedFullFilm: true，仍由纯结构化 request_id 因果校验抛出 INVALID_INPUT 并给出精确 { artifactId, revisionId }
-    const ctx1 = openRunningRequest("req-a2-1", "msg-a2-1", "请直接剪好这条带同步字幕的初剪成片草稿。");
+    // 1) 同 requestId：先调真实 BusinessTools.createSubtitles 生成待审头版字幕，紧接着同 requestId 调真实 BusinessTools.renderProject
+    //    （mixed_concat, purpose: "draft", 省略 parameters.subtitles）-> 服务端无缝自动绑定并一次受理成功，且不伪造审批！
+    const ctx1 = openRunningRequest("req-a4-1", "msg-a4-1", "请直接剪好这条带同步字幕的初剪成片草稿。");
     const subReceipt = await tools.createSubtitles(
       { ...ctx1, toolCallId: "tc-sub-1" },
       { workId: work.id, source: nar.revRef, stylePreset: "clean_bottom" },
@@ -1086,10 +1134,29 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
     const subRevRow = db.prepare("SELECT request_id, run_id FROM artifact_revisions WHERE id = ?").get(
       subReceipt.artifact.revisionId,
     ) as { request_id: string | null; run_id: string | null };
-    assert.equal(subRevRow.request_id, "req-a2-1", "真实 createSubtitles 应将 request_id 写入 artifact_revisions");
+    assert.equal(subRevRow.request_id, "req-a4-1", "真实 createSubtitles 应将 request_id 写入 artifact_revisions");
 
+    const autoBoundReceipt = await tools.renderProject(
+      { ...ctx1, toolCallId: "tc-render-autobind-1" },
+      buildMixedRenderPayload("grp_autobind_same_req"),
+    );
+    assert.ok(autoBoundReceipt.run.id, "同请求 mixed_concat 漏传字幕时应由服务端自动绑定并一次受理成功");
+    assert.deepEqual(
+      readPersistedOpSubtitles(autoBoundReceipt.run.id),
+      { track: subReceipt.artifact, mode: "burn_in" },
+      "落库 production_snapshots.spec_json 应精确自动绑定同轮待审头版字幕草稿",
+    );
+    assert.equal(
+      db.prepare("SELECT COUNT(*) FROM work_review_confirmations WHERE work_id = ?").pluck().get(work.id),
+      0,
+      "自动绑定待审字幕草稿直出初剪绝不得伪造 work_review_confirmations 审批记录",
+    );
+
+    // 2) 非 mixed_concat（timed_narrated_concat）不走 refineMixedConcatForRender：同 requestId 漏绑时，
+    //    仍由后置 render-precheck.ts 抛出 INVALID_INPUT 并给出精确 { artifactId, revisionId } 绑定指引；绑定后受理成功且零伪造审批
+    db.prepare("UPDATE production_runs SET state = 'succeeded' WHERE id = ?").run(autoBoundReceipt.run.id);
     await assert.rejects(
-      () => tools.renderProject({ ...ctx1, toolCallId: "tc-render-omit-1" }, buildRenderPayload("grp_omit_same_req")),
+      () => tools.renderProject({ ...ctx1, toolCallId: "tc-timed-omit-1" }, buildTimedNarratedPayload("grp_timed_omit")),
       (err: unknown) =>
         err instanceof AgentToolError
         && err.code === "INVALID_INPUT"
@@ -1097,37 +1164,39 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
         && err.message.includes(`revisionId: "${subReceipt.artifact.revisionId}"`)
         && err.message.includes('mode: "burn_in"')
         && err.message.includes("绝不伪造审批"),
-      "同请求刚生成待审字幕却漏绑 parameters.subtitles 时，真实 BusinessTools.renderProject 必须拦回并给精确绑定指引",
+      "timed_narrated_concat 同请求漏绑待审字幕时应由 render-precheck.ts 兜底拦回并给精确绑定指引",
     );
-
-    // 2) 按指引绑定 parameters.subtitles: { track, mode: "burn_in" } 后调用真实 BusinessTools.renderProject -> 受理成功，零伪造审批
-    const boundReceipt = await tools.renderProject(
-      { ...ctx1, toolCallId: "tc-render-bound-1" },
-      buildRenderPayload("grp_bound_same_req", { track: subReceipt.artifact, mode: "burn_in" }),
+    const timedBoundReceipt = await tools.renderProject(
+      { ...ctx1, toolCallId: "tc-timed-bound-1" },
+      buildTimedNarratedPayload("grp_timed_bound", { track: subReceipt.artifact, mode: "burn_in" }),
     );
-    assert.ok(boundReceipt.run.id, "绑定同轮待审头版字幕草稿后应受理成功");
+    assert.ok(timedBoundReceipt.run.id, "timed_narrated_concat 按指引显式绑定同轮待审字幕后应受理成功");
     assert.equal(
       db.prepare("SELECT COUNT(*) FROM work_review_confirmations WHERE work_id = ?").pluck().get(work.id),
       0,
-      "绑定待审字幕草稿直出初剪绝不得伪造 work_review_confirmations 审批记录",
+      "timed_narrated_concat 绑定待审字幕草稿绝不得伪造审批记录",
     );
 
-    // 3) 换到下一轮新请求（不同 requestId）调无字幕 BusinessTools.renderProject -> 0 误拦，正常受理无字幕净版草稿
-    db.prepare("UPDATE production_runs SET state = 'succeeded' WHERE id = ?").run(boundReceipt.run.id);
-    db.prepare("UPDATE requests SET state = 'completed' WHERE id = 'req-a2-1'").run();
-    const ctx2 = openRunningRequest("req-a2-2", "msg-a2-2", "下一轮先帮我出一版不带字幕的净版草稿。");
+    // 3) 换到下一轮新请求（不同 requestId）省略 parameters.subtitles 调 BusinessTools.renderProject -> 0 误绑、0 误拦，正常受理无字幕净版草稿
+    db.prepare("UPDATE production_runs SET state = 'succeeded' WHERE id = ?").run(timedBoundReceipt.run.id);
+    db.prepare("UPDATE requests SET state = 'completed' WHERE id = 'req-a4-1'").run();
+    const ctx2 = openRunningRequest("req-a4-2", "msg-a4-2", "下一轮先帮我出一版不带字幕的净版草稿。");
     const cleanNextTurnReceipt = await tools.renderProject(
       { ...ctx2, toolCallId: "tc-render-clean-2" },
-      buildRenderPayload("grp_clean_next_req"),
+      buildMixedRenderPayload("grp_clean_next_req"),
     );
     assert.ok(cleanNextTurnReceipt.run.id, "跨到新请求渲染无字幕净版草稿不得被旧轮待审字幕误拦");
+    assert.equal(
+      readPersistedOpSubtitles(cleanNextTurnReceipt.run.id),
+      undefined,
+      "跨到新请求未声明字幕时绝不得误自动绑定旧轮待审字幕",
+    );
 
-    // 4) 自动续剪场景：使用独立会话按真实生产落库形态构造（续剪请求复用 source_message_id，无更新用户消息干扰），
-    //    待审头版字幕修订关联触发本次续剪的 run_id（且 request_id 为 null，非当轮 create_subtitles 所建）；
-    //    真实 BusinessTools.renderProject 漏绑 parameters.subtitles 时精准拦回给绑定指引，绑定后直通且零伪造审批！
+    // 4) 自动续剪场景：待审头版字幕修订关联触发本次续剪的 run_id（request_id = NULL），
+    //    真实 BusinessTools.renderProject（mixed_concat）省略 parameters.subtitles 时服务端同样无缝自动绑定并一次受理成功，零伪造审批！
     const contConvId = runtime.service.createConversation(owner, {
-      commandId: "cmd-conv-a2-cont",
-      title: "P4-A2 续剪因果防漏",
+      commandId: "cmd-conv-a4-cont",
+      title: "P4-A4 续剪因果自动绑定",
     }).conversation.id;
     const contWork = createWork(db, clock(), { ownerId: owner, conversationId: contConvId }, "续剪带字幕作品");
 
@@ -1174,10 +1243,10 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
     const contNow = clock();
     const contSrcMsgSeq = nextSeq(db, "messages", contConvId);
     insertMessage(db, contNow, {
-      id: "msg-cont-src-a2",
+      id: "msg-cont-src-a4",
       conversationId: contConvId,
       ownerId: owner,
-      requestId: "req-cont-src-a2",
+      requestId: "req-cont-src-a4",
       role: "user",
       kind: "chat",
       state: "completed",
@@ -1187,22 +1256,22 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
       createdSeq: contSrcMsgSeq,
     });
     insertQueuedRequest(db, contNow, {
-      id: "req-cont-src-a2",
+      id: "req-cont-src-a4",
       conversationId: contConvId,
       ownerId: owner,
-      commandId: "cmd-req-cont-src-a2",
+      commandId: "cmd-req-cont-src-a4",
       text: "请先配音并直接自动剪辑交付带字幕初剪成片。",
       target: null,
       skillId: null,
       modelId: null,
       queueSeq: nextQueueSeq(db, contConvId),
-      messageId: "msg-cont-src-a2",
+      messageId: "msg-cont-src-a4",
     });
-    db.prepare("UPDATE requests SET state = 'completed' WHERE id = 'req-cont-src-a2'").run();
+    db.prepare("UPDATE requests SET state = 'completed' WHERE id = 'req-cont-src-a4'").run();
 
-    const triggerPropId = "prop-speech-a2";
-    const triggerSnapId = "snp-speech-a2";
-    const triggerRunId = "run-speech-trigger-a2";
+    const triggerPropId = "prop-speech-a4";
+    const triggerSnapId = "snp-speech-a4";
+    const triggerRunId = "run-speech-trigger-a4";
     db.prepare(
       `INSERT INTO proposals(id, conversation_id, owner_id, digest, spec_json, state, price_disclosure, expires_at, accepted_run_id, revision, created_seq, created_at, updated_at)
        VALUES (?, ?, ?, ?, '{}', 'accepted', '0', ?, ?, 1, ?, ?, ?)`,
@@ -1217,9 +1286,9 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
        VALUES (?, ?, ?, ?, ?, ?, '配音运行', 'succeeded', 1, ?, ?, ?)`,
     ).run(triggerRunId, owner, contConvId, contWork.id, triggerSnapId, triggerPropId, nextRunSeq, contNow, contNow);
 
-    const contVid = await registerContMedia("art-vid-cont-a2", "video", vidPath, "video/mp4", 4000);
+    const contVid = await registerContMedia("art-vid-cont-a4", "video", vidPath, "video/mp4", 4000);
     const contNar = await registerContMedia(
-      "art-nar-cont-a2",
+      "art-nar-cont-a4",
       "audio",
       narPath,
       "audio/mpeg",
@@ -1237,7 +1306,6 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
       triggerRunId,
     );
 
-    // 按 production-worker 真实路径，由触发本次续剪的配音运行产出同源待审头版字幕草稿（request_id = NULL, run_id = triggerRunId）
     const contSubReceipt = registerSubtitle(
       db,
       clock(),
@@ -1263,19 +1331,18 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
     assert.equal(contSubRow.request_id, null);
     assert.equal(contSubRow.run_id, triggerRunId);
 
-    // 创建真实自动续剪运行中请求（command_id = cont:cont-a2-1，复用 source_message_id）
-    const contReqId = "req-a2-cont";
+    const contReqId = "req-a4-cont";
     insertQueuedRequest(db, clock(), {
       id: contReqId,
       conversationId: contConvId,
       ownerId: owner,
-      commandId: "cont:cont-a2-1",
+      commandId: "cont:cont-a4-1",
       text: "请先配音并直接自动剪辑交付带字幕初剪成片。",
       target: null,
       skillId: null,
       modelId: null,
       queueSeq: nextQueueSeq(db, contConvId),
-      messageId: "msg-cont-src-a2",
+      messageId: "msg-cont-src-a4",
     });
     db.prepare("UPDATE requests SET state = 'running', execution_epoch = 1 WHERE id = ?").run(contReqId);
     const contCtx = {
@@ -1285,11 +1352,11 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
       executionEpoch: 1,
       target: null,
       toolCallId: "tc-cont-render",
-      actionSourceMessageId: "msg-cont-src-a2",
+      actionSourceMessageId: "msg-cont-src-a4",
     } as unknown as RequestContext;
 
     const delegationPayload = {
-      sourceMessageId: "msg-cont-src-a2",
+      sourceMessageId: "msg-cont-src-a4",
       sourceMessageSeq: contSrcMsgSeq,
       workId: contWork.id,
       allowedRevisionIds: [contVid.revRef.revisionId, contNar.revRef.revisionId, contSubReceipt.artifact.revisionId],
@@ -1302,12 +1369,12 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
          state, attempt_count, max_attempts, delegation_json, cancel_reason, created_at, updated_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 'running', 1, 2, ?, NULL, ?, ?)`,
     ).run(
-      "cont-a2-1",
+      "cont-a4-1",
       owner,
       contConvId,
       contWork.id,
-      "req-cont-src-a2",
-      "msg-cont-src-a2",
+      "req-cont-src-a4",
+      "msg-cont-src-a4",
       contSrcMsgSeq,
       triggerPropId,
       triggerRunId,
@@ -1317,61 +1384,48 @@ describe("S25-P4-A2: 真实 BusinessTools.createSubtitles + BusinessTools.render
       contNow,
     );
 
-    const buildContRenderPayload = (
-      groupKey: string,
-      subtitles?: { track: { artifactId: string; revisionId: string }; mode: "burn_in" },
-    ): ToolRenderProject => ({
-      workId: contWork.id,
-      title: `续剪初稿-${groupKey}`,
-      scope: `续剪混剪-${groupKey}`,
-      purpose: "draft",
-      inputSources: [contVid.inputRef, contNar.inputRef],
-      reviewInputs: [],
-      operations: [
-        {
-          operationId: "op_render_1",
-          outputSlot: "video",
-          inputs: [contVid.inputRef, contNar.inputRef],
-          target: {
-            group: { mode: "create", key: groupKey, title: `续剪-${groupKey}`, nextIntent: null },
-            item: { mode: "create", key: `item_${groupKey}`, label: "续剪成片草稿", role: "video", required: true },
+    const contAutoBoundReceipt = await tools.renderProject(
+      { ...contCtx, toolCallId: "tc-cont-autobind" },
+      {
+        workId: contWork.id,
+        title: "续剪初稿-自动绑字幕",
+        scope: "续剪混剪-自动绑字幕",
+        purpose: "draft",
+        inputSources: [contVid.inputRef, contNar.inputRef],
+        reviewInputs: [],
+        operations: [
+          {
+            operationId: "op_render_1",
+            outputSlot: "video",
+            inputs: [contVid.inputRef, contNar.inputRef],
+            target: {
+              group: { mode: "create", key: "grp_cont_autobind", title: "续剪-自动绑字幕", nextIntent: null },
+              item: { mode: "create", key: "item_cont_autobind", label: "续剪成片草稿", role: "video", required: true },
+            },
+            parameters: {
+              assembly: "mixed_concat",
+              format: "mp4",
+              width: 640,
+              height: 360,
+              fps: 24,
+              segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 0 }],
+              segmentIds: ["seg_1"],
+              narration: { inputSlot: 1, timelineStartMs: 0, gain: 1 },
+            },
           },
-          parameters: {
-            assembly: "mixed_concat",
-            format: "mp4",
-            width: 640,
-            height: 360,
-            fps: 24,
-            segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 4000, originalGain: 0 }],
-            segmentIds: ["seg_1"],
-            narration: { inputSlot: 1, timelineStartMs: 0, gain: 1 },
-            ...(subtitles ? { subtitles } : {}),
-          },
-        },
-      ],
-    });
-
-    await assert.rejects(
-      () => tools.renderProject({ ...contCtx, toolCallId: "tc-cont-omit" }, buildContRenderPayload("grp_cont_omit")),
-      (err: unknown) =>
-        err instanceof AgentToolError
-        && err.code === "INVALID_INPUT"
-        && err.message.includes("自动续剪")
-        && err.message.includes(`artifactId: "${contSubReceipt.artifact.artifactId}"`)
-        && err.message.includes(`revisionId: "${contSubReceipt.artifact.revisionId}"`)
-        && err.message.includes('mode: "burn_in"'),
-      "自动续剪中由触发 run_id 产出的待审头版字幕漏绑时，真实 BusinessTools.renderProject 必须拦回并给精确绑定指引",
+        ],
+      },
     );
-
-    const contBoundReceipt = await tools.renderProject(
-      { ...contCtx, toolCallId: "tc-cont-bound" },
-      buildContRenderPayload("grp_cont_bound", { track: contSubReceipt.artifact, mode: "burn_in" }),
+    assert.ok(contAutoBoundReceipt.run.id, "自动续剪 mixed_concat 漏传字幕时应由服务端自动绑定并一次受理成功");
+    assert.deepEqual(
+      readPersistedOpSubtitles(contAutoBoundReceipt.run.id),
+      { track: contSubReceipt.artifact, mode: "burn_in" },
+      "自动续剪落库快照应自动绑定触发 run_id 产出的待审头版字幕草稿",
     );
-    assert.ok(contBoundReceipt.run.id, "自动续剪按指引绑定触发 run_id 产出的待审字幕草稿后应受理成功");
     assert.equal(
       db.prepare("SELECT COUNT(*) FROM work_review_confirmations WHERE work_id = ?").pluck().get(contWork.id),
       0,
-      "自动续剪直绑待审字幕草稿同样绝不得伪造审批记录",
+      "自动续剪自动绑定待审字幕草稿同样绝不得伪造审批记录",
     );
   });
 });
