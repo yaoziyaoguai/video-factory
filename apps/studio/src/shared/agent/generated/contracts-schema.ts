@@ -7146,6 +7146,45 @@ export const contractsSchema: Record<string, unknown> = {
       ],
       "additionalProperties": false
     },
+    "RemoveProviderConnection": {
+      "type": "object",
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "connectionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "commandId",
+        "expectedRevision",
+        "connectionId"
+      ],
+      "additionalProperties": false
+    },
+    "RemoveProviderConnectionReceipt": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "replayed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "revision",
+        "replayed"
+      ],
+      "additionalProperties": false
+    },
     "AvailableProviderModels": {
       "type": "object",
       "properties": {

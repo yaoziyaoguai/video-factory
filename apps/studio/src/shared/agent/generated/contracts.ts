@@ -1795,6 +1795,8 @@ export interface ContractPayloads {
   ProviderConnectionSettings: ProviderConnectionSettings;
   SaveProviderConnection: SaveProviderConnection;
   SaveProviderConnectionReceipt: SaveProviderConnectionReceipt;
+  RemoveProviderConnection: RemoveProviderConnection;
+  RemoveProviderConnectionReceipt: RemoveProviderConnectionReceipt;
   AvailableProviderModels: AvailableProviderModels;
   ProviderDirectoryModel: ProviderDirectoryModel;
   ThinkingLevel: ThinkingLevel;
@@ -4781,6 +4783,23 @@ export interface SaveProviderConnection {
  * via the `definition` "SaveProviderConnectionReceipt".
  */
 export interface SaveProviderConnectionReceipt {
+  revision: number;
+  replayed: boolean;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "RemoveProviderConnection".
+ */
+export interface RemoveProviderConnection {
+  commandId: Id;
+  expectedRevision: number;
+  connectionId: string;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "RemoveProviderConnectionReceipt".
+ */
+export interface RemoveProviderConnectionReceipt {
   revision: number;
   replayed: boolean;
 }

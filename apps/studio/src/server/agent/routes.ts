@@ -180,6 +180,10 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     reply.header("cache-control", "no-store");
     return service.saveProviderConnection(requireOwner(request), request.body);
   });
+  app.post("/settings/model-connections/remove", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    return service.removeProviderConnection(requireOwner(request), request.body);
+  });
   app.get<{ Params: { connectionId: string } }>("/settings/model-connections/:connectionId/models", async (request, reply) => {
     reply.header("cache-control", "no-store");
     return service.listAvailableProviderModels(request.params.connectionId);

@@ -21,7 +21,7 @@ import {
 } from "./conversation-uploads.js";
 import type { MediaRetention } from "./media-retention.js";
 import {
-  readProviderConnections, saveProviderConnection, listAvailableProviderModels, probeProviderConnection,
+  readProviderConnections, saveProviderConnection, removeProviderConnection, listAvailableProviderModels, probeProviderConnection,
   currentMediaBindings, invalidateRemovedMediaBindings, clearSpeechProviderDefault,
 } from "./provider-connections.js";
 import type {
@@ -264,6 +264,18 @@ export class AgentService {
     if (!this.options.providerConnections) throw new AgentError("CAPABILITY_UNAVAILABLE", "当前入口未启用供应商连接设置。");
     const beforeTextRevisions = snapshotTextRevisionsByConnection(this.options.db);
     const result = saveProviderConnection(this.options.db, this.options.clock, ownerId, input);
+    if (!result.receipt.replayed) {
+      invalidateCooldownsForChangedConnections(this.options.db, beforeTextRevisions);
+    }
+    this.options.refreshMediaModels?.();
+    for (const id of result.changedConversations) this.options.hub.notifyCommitted(id);
+    return result.receipt;
+  }
+
+  removeProviderConnection(ownerId: string, input: unknown) {
+    if (!this.options.providerConnections) throw new AgentError("CAPABILITY_UNAVAILABLE", "当前入口未启用供应商连接设置。");
+    const beforeTextRevisions = snapshotTextRevisionsByConnection(this.options.db);
+    const result = removeProviderConnection(this.options.db, this.options.clock, ownerId, input);
     if (!result.receipt.replayed) {
       invalidateCooldownsForChangedConnections(this.options.db, beforeTextRevisions);
     }

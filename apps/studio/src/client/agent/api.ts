@@ -1,5 +1,5 @@
 import type { EditCommand, EditJob, EditJobs, UploadSessionState } from "../../shared/agent/generated/contracts.js";
-import type { ProviderConnectionProbe, ProviderConnectionSettings, SaveProviderConnection, SaveProviderConnectionReceipt, AvailableProviderModels } from "../../shared/agent/generated/contracts.js";
+import type { ProviderConnectionProbe, ProviderConnectionSettings, RemoveProviderConnection, RemoveProviderConnectionReceipt, SaveProviderConnection, SaveProviderConnectionReceipt, AvailableProviderModels } from "../../shared/agent/generated/contracts.js";
 import { getAuthGeneration, notifyAuthenticationLoss, takeInitialBootstrap } from "../auth-api.js";
 import { hashBlobSha256 } from "./sha256.js";
 import { DRAFT_SEND_HEADER, DRAFT_SEND_VERSION } from "../../shared/agent/draft-send-protocol.js";
@@ -1441,6 +1441,11 @@ export const agentApi = {
   saveProviderConnection: (input: SaveProviderConnection) => {
     invalidateSettingsResources("model-connections");
     return requestJson<SaveProviderConnectionReceipt>("POST", "/api/agent/v1/settings/model-connections", input)
+      .finally(() => invalidateSettingsResources("model-connections"));
+  },
+  removeProviderConnection: (input: RemoveProviderConnection) => {
+    invalidateSettingsResources("model-connections");
+    return requestJson<RemoveProviderConnectionReceipt>("POST", "/api/agent/v1/settings/model-connections/remove", input)
       .finally(() => invalidateSettingsResources("model-connections"));
   },
   probeProviderConnection: (id: string) => requestJson<ProviderConnectionProbe>("GET", `/api/agent/v1/settings/model-connections/${encodeURIComponent(id)}/probe`),

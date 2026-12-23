@@ -72,6 +72,7 @@ import {
   publishTurnDiagnostic,
   NativeTurnTiming,
   saveServerTurnDiagnostic,
+  type DiagnosticFailureCategory,
   type ProviderFailureCategory,
   type TurnModelDiagnostic,
 } from "./turn-diagnostics.js";
@@ -2034,6 +2035,7 @@ export class ConversationRunner {
     let finalRawError: string | undefined;
     let finalStopReason: string | undefined;
     let finalRouteModelId: string | null = null;
+    let silentContinuationStopped = false;
     const routeSwitches: FailoverSwitchRecord[] = [];
     const attemptedDomains = new Set<string>();
     const attemptedRevisionIds = new Set<string>();
@@ -2043,11 +2045,13 @@ export class ConversationRunner {
         this.streamedToolCallOrDraft = true;
         this.options.hub.emitDraft(this.conversationId, draft);
       });
+      const isSystemContinuationCommand = /^(?:qc_cont:|cont-qc:|cont:)/.test(request.command_id ?? "");
       const pendingContinuation = getContinuationForRequest(this.options.db, request.id);
       const startedContinuation = pendingContinuation
         ? this.options.db.transaction(() => startContinuationTurn(this.options.db, claimedAt, request.id))()
         : null;
-      if (pendingContinuation && !startedContinuation) {
+      if ((pendingContinuation || isSystemContinuationCommand) && !startedContinuation) {
+        silentContinuationStopped = true;
         outcome = "stopped";
         return;
       }
@@ -2621,7 +2625,16 @@ export class ConversationRunner {
                     || failureCategory === "rate_limited"
                     || failureCategory === "network_interrupted"
                     || failureCategory === "malformed_tool_call";
+                  // 仅限回合中途（已执行过工具）且本步零输出零副作用时，放行 SDK 固定首包超时 "Request timed out." 有界重试；
+                  // 首步无工具进展（currentToolCount === 0）与 "Connection error." 保持原立即失败契约（含 M7）与跨商副作用边界不变。
+                  const midTurnTransportCategory: DiagnosticFailureCategory | null =
+                    currentToolCount > 0 && stepHadNoOutput && !selfAborted && !stopRequested && rawError === "Request timed out."
+                      ? "request_timeout"
+                      : null;
+                  const retryFailureCategory: DiagnosticFailureCategory | undefined =
+                    failureCategory ?? midTurnTransportCategory ?? undefined;
                   const maxStepRetries = failureCategory === "malformed_tool_call"
+                    || midTurnTransportCategory === "request_timeout"
                     ? Math.min(2, retryPolicy.maxRetries)
                     : retryPolicy.maxRetries;
 
@@ -2730,12 +2743,14 @@ export class ConversationRunner {
                   const canContinueMidTurn = hadSideEffects
                     && noPendingSteer
                     && stepHadNoOutput
-                    && isRecoverableCategory
                     && (
-                      failureCategory === "malformed_tool_call"
-                      || failureCategory === "network_interrupted"
-                      || ((failureCategory === "upstream_unavailable" || failureCategory === "rate_limited")
-                        && this.freshRequest(request.id)?.delivery_closed === 0)
+                      (isRecoverableCategory && (
+                        failureCategory === "malformed_tool_call"
+                        || failureCategory === "network_interrupted"
+                        || ((failureCategory === "upstream_unavailable" || failureCategory === "rate_limited")
+                          && this.freshRequest(request.id)?.delivery_closed === 0)
+                      ))
+                      || midTurnTransportCategory !== null
                     );
                   if (canRetryPreOutput || canContinueMidTurn) {
                     const rewound = canRetryPreOutput
@@ -2752,18 +2767,21 @@ export class ConversationRunner {
                     }
                     if (rewound) reapplyTurnToolPolicyAfterRewind();
                     if (rewound && stepRetryCount < maxStepRetries && stalledRecoveries < maxStalledRecoveries) {
+                      const effectiveCategory = retryFailureCategory!;
                       const baseDelayMs = retryPolicy.delaysMs[Math.min(stepRetryCount, retryPolicy.delaysMs.length - 1)] ?? 2000;
-                      const delayMs = failureCategory === "malformed_tool_call" ? Math.min(baseDelayMs, 800) : baseDelayMs;
+                      const delayMs = effectiveCategory === "malformed_tool_call" ? Math.min(baseDelayMs, 800) : baseDelayMs;
                       stepRetryCount += 1;
                       stalledRecoveries += 1;
                       const waitSec = Math.max(1, Math.round(delayMs / 1000));
-                      const reasonLabel = failureCategory === "malformed_tool_call"
+                      const reasonLabel = effectiveCategory === "malformed_tool_call"
                         ? "模型工具调用格式异常"
-                        : failureCategory === "network_interrupted"
-                          ? "文本模型连接中途断开"
-                          : failureCategory === "rate_limited"
-                            ? "文本模型触发限流"
-                            : "文本模型上游繁忙";
+                        : effectiveCategory === "request_timeout"
+                          ? "文本模型请求超时"
+                          : effectiveCategory === "network_interrupted"
+                            ? "文本模型连接中途断开"
+                            : effectiveCategory === "rate_limited"
+                              ? "文本模型触发限流"
+                              : "文本模型上游繁忙";
                       const actionLabel = canContinueMidTurn ? "自动继续" : "自动重试";
                       this.modelProgressLabel = null;
                       this.reportModelProgress(
@@ -2771,12 +2789,12 @@ export class ConversationRunner {
                           ? `${reasonLabel}，${waitSec} 秒后${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`
                           : `${reasonLabel}，正在${actionLabel}（第 ${stepRetryCount}/${maxStepRetries} 次）`,
                       );
-                      process.emitWarning(`agent turn ${request.id} ${canContinueMidTurn ? "步骤" : "上游"}瞬时异常 [category=${failureCategory}]，${delayMs}ms 后${actionLabel} (${stepRetryCount}/${maxStepRetries})`);
+                      process.emitWarning(`agent turn ${request.id} ${canContinueMidTurn ? "步骤" : "上游"}瞬时异常 [category=${effectiveCategory}]，${delayMs}ms 后${actionLabel} (${stepRetryCount}/${maxStepRetries})`);
                       const pendingRetry = timing.beginRetry({
                         kind: canContinueMidTurn ? "mid_turn_continue" : "pre_output_retry",
                         attempt: stepRetryCount,
                         maxAttempts: maxStepRetries,
-                        failureCategory: failureCategory!,
+                        failureCategory: effectiveCategory,
                         plannedDelayMs: delayMs,
                       });
                       const waited = await this.sleepRetry(delayMs);
@@ -2907,6 +2925,7 @@ export class ConversationRunner {
       this.fastFinishCandidate = null;
       this.renderBatchFastFinishRejected = false;
       this.completedRenderIncompatibleCallIds.clear();
+      const completedTurnLocalRenderRunIds = [...this.localRenderRunIdsInTurn];
       this.localRenderRunIdsInTurn.length = 0;
       this.priorWriteToolFailedInTurn = false;
       this.lastAssistantToolCallCount = 0;
@@ -2942,6 +2961,8 @@ export class ConversationRunner {
           attemptedDomains,
           attemptedRevisionIds,
         },
+        completedTurnLocalRenderRunIds,
+        silentContinuationStopped,
       );
       if (!finalizedAt) {
         this.options.hub.clearDeltas(this.conversationId, request.id);
@@ -3151,6 +3172,8 @@ export class ConversationRunner {
       attemptedDomains: ReadonlySet<string>;
       attemptedRevisionIds: ReadonlySet<string>;
     },
+    turnLocalRenderRunIds: readonly string[] = [],
+    silentContinuationStopped = false,
   ): string | undefined {
     if (!this.options.db.open) return undefined;
     const now = this.options.clock();
@@ -3165,7 +3188,9 @@ export class ConversationRunner {
       finalizeRequestMessages(this.options.db, now, request, outcome);
       finishContinuationTurn(this.options.db, now, request.id, outcome, abortReason ?? undefined);
       recheckContinuationsAfterRequestTerminal(this.options.db, now, this.conversationId, request.owner_id, request.id);
-      const baseNotice = failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason, responseStatus, toolLoopContext) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
+      const baseNotice = silentContinuationStopped && outcome === "stopped"
+        ? null
+        : failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason, responseStatus, toolLoopContext) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
       const switches = routingSummary?.routeSwitches ?? [];
       const recommendContext: RecommendationContext = {
         ownerId: request.owner_id,
@@ -3196,6 +3221,22 @@ export class ConversationRunner {
           ? "已自动尝试其他可用异域文本线路均未成功。"
           : "已自动避开冷却中的默认线路，但改用的备选线路也未成功。";
         notice = `${prefix}${notice}`;
+      }
+      if (outcome === "failed" && notice && turnLocalRenderRunIds.length > 0) {
+        const localRuns = inspectRequestLocalRenderStatuses(
+          this.options.db,
+          { ownerId: request.owner_id, conversationId: this.conversationId, requestId: request.id },
+          turnLocalRenderRunIds,
+        );
+        const hasSucceededOutput = localRuns.some(
+          run => run.state === "succeeded"
+            && run.finalOutput !== null
+            && Boolean(run.finalOutput.artifactId)
+            && Boolean(run.finalOutput.revisionId),
+        );
+        if (hasSucceededOutput) {
+          notice = `${notice}本回合已生成的成片已在作品卡保存就绪，可直接预览或下载，无需重新发起整片渲染。`;
+        }
       }
       if (notice) {
         insertMessage(this.options.db, now, {

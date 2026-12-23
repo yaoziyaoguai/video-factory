@@ -27,6 +27,12 @@ import {
 // 文本模型上下文窗口只按已核实容量注册；Faux 只替换模型响应，HTTP、SQLite、SDK、
 // 会话持久化都是真实实现。
 
+export const MAX_PRIOR_VISUAL_TOOL_RESULTS_IN_TURN = 3;
+export const MAX_PRIOR_VISUAL_IMAGES_IN_TURN = 16;
+
+const IMAGE_DIMENSION_NOTE_LINE_RE =
+  /^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by [\d.]+ to map to original image\.\]$/;
+
 const INDIRECT_SKILL_READ_RULE = "阅读技能参考文件用 read_skill_file";
 const NATIVE_SKILL_READ_RULE = "阅读技能参考文件用原生 read（/skills 下只读资源）；代码工程在 /workspace 用 write/edit/bash 准备和执行";
 
@@ -191,9 +197,68 @@ export function findCurrentTurnStartIndex(
 }
 
 /**
+ * 计算同回合内已滑出活跃视觉窗口、需在请求投影中折叠 image 块的前序 toolResult 下标集合。
+ * 供 `collectLiveContextVisualKeys` 与 `pi.on("context")` 共用，确保两者对“哪一帧仍在当前上下文存活”
+ * 保持单一真相源，防止早期帧被折叠后模型再次调用 `read_artifact` 复看时被误判为仍存活而跳过送图。
+ */
+export function computeCollapsedPriorVisualToolResultIndices(
+  messages: readonly unknown[],
+  currentTurnStartIndex: number,
+): Set<number> {
+  const collapsed = new Set<number>();
+  if (currentTurnStartIndex < 0) return collapsed;
+  let lastAssistantIndex = -1;
+  for (let i = messages.length - 1; i >= currentTurnStartIndex; i--) {
+    const candidate = messages[i] as { role?: unknown } | undefined;
+    if (candidate?.role === "assistant") {
+      lastAssistantIndex = i;
+      break;
+    }
+  }
+  if (lastAssistantIndex <= currentTurnStartIndex) return collapsed;
+  let keptVisualResults = 0;
+  let keptVisualImages = 0;
+  let budgetExceeded = false;
+  for (let i = lastAssistantIndex - 1; i >= currentTurnStartIndex; i--) {
+    const candidate = messages[i] as {
+      role?: unknown;
+      isError?: unknown;
+      content?: unknown;
+    } | undefined;
+    if (
+      !candidate
+      || candidate.role !== "toolResult"
+      || candidate.isError
+      || !Array.isArray(candidate.content)
+    ) {
+      continue;
+    }
+    let imageCount = 0;
+    for (const block of candidate.content) {
+      if (block && typeof block === "object" && (block as { type?: unknown }).type === "image") {
+        imageCount += 1;
+      }
+    }
+    if (imageCount === 0) continue;
+    if (
+      !budgetExceeded
+      && keptVisualResults < MAX_PRIOR_VISUAL_TOOL_RESULTS_IN_TURN
+      && keptVisualImages + imageCount <= MAX_PRIOR_VISUAL_IMAGES_IN_TURN
+    ) {
+      keptVisualResults += 1;
+      keptVisualImages += imageCount;
+    } else {
+      budgetExceeded = true;
+      collapsed.add(i);
+    }
+  }
+  return collapsed;
+}
+
+/**
  * 直接从当前活跃 Pi 上下文收集仍真实存活的画面证据键（不依赖任何全局跨用户/跨会话 Map）：
- * 仅扫描 currentTurn 起未出错的 toolResult，且仅当 details.visualEvidence 中的短摘要 d
- * 真实匹配当前消息 content 中仍保留的 image 块时才认定可复用；缺失、裁剪或摘要后保守返回空集以重新送图。
+ * 仅扫描 currentTurn 起未出错且未被同回合视觉窗口折叠的 toolResult，且仅当 details.visualEvidence 中的短摘要 d
+ * 真实匹配当前消息 content 中仍保留的 image 块时才认定可复用；缺失、裁剪、折叠或摘要后保守排除以允许重新送图。
  */
 export function collectLiveContextVisualKeys(
   messages: readonly unknown[],
@@ -204,7 +269,9 @@ export function collectLiveContextVisualKeys(
   );
   const liveKeys = new Set<string>();
   if (start < 0) return liveKeys;
+  const collapsed = computeCollapsedPriorVisualToolResultIndices(messages, start);
   for (let i = start; i < messages.length; i++) {
+    if (collapsed.has(i)) continue;
     const msg = messages[i] as {
       role?: string;
       isError?: boolean;
@@ -393,6 +460,11 @@ export class PiRuntimeHost {
           const currentTurn = findCurrentTurnStartIndex(
             event.messages as readonly { role?: string; customType?: string }[],
           );
+          // 同回合有界活跃视觉窗口：与 collectLiveContextVisualKeys 共用同一折叠下标集合，
+          // 绝不折叠用户消息自带图片与最新一批（最后一条 assistant 之后）toolResult，且不修改持久 JSONL。
+          const collapsedPriorVisualToolResultIndices = currentTurn >= 0 && !isLocalOnly
+            ? computeCollapsedPriorVisualToolResultIndices(event.messages, currentTurn)
+            : new Set<number>();
           const seenLiveEvidenceInTurn = new Set<string>();
           for (const [index, original] of event.messages.entries()) {
             if (
@@ -439,6 +511,29 @@ export class PiRuntimeHost {
               messages.push({ ...original, content: sanitized } as typeof original);
               continue;
             }
+            // 同回合活跃视觉窗口折叠：保留全部非图像文字事实，仅折叠超出近期窗口的前序步骤图像块并移除紧贴其前的纯尺寸行；
+            // 被折叠的图像不计入 seenLiveEvidenceInTurn，确保模型后续主动复看时可重新获取真实画面。
+            if (collapsedPriorVisualToolResultIndices.has(index) && original.role === "toolResult") {
+              const foldedContent: typeof content = [];
+              let insertedFoldNotice = false;
+              const foldNotice = `[本回合前序步骤已核验该画面（tool=${original.toolName}），图像字节已从当前请求上下文折叠以降低延迟；文字记录与作品记忆完整保留，如需复看可再次调用 ${original.toolName}]`;
+              for (const block of content) {
+                if (block.type === "image") {
+                  const prev = foldedContent.at(-1);
+                  if (prev?.type === "text" && IMAGE_DIMENSION_NOTE_LINE_RE.test(prev.text)) {
+                    foldedContent.pop();
+                  }
+                  if (!insertedFoldNotice) {
+                    foldedContent.push({ type: "text", text: foldNotice });
+                    insertedFoldNotice = true;
+                  }
+                  continue;
+                }
+                foldedContent.push(block);
+              }
+              messages.push({ ...original, content: foldedContent } as typeof original);
+              continue;
+            }
             // 同请求当前轮（含同批并行工具调用）投影去重：仅读取挂在 toolResult.details 上的单向短哈希，
             // 当同请求、同会话、同版本/基线、同授权、同时间、同分辨率、同裁剪的真实图像块已在本轮前文存活
             // 且当前结果未标主动重看时，在本次投影副本中省去重复图像块，绝不改持久 JSONL。
@@ -457,7 +552,6 @@ export class PiRuntimeHost {
                   entryByDigest.set(entry.d, list);
                 }
                 const nextContent: typeof content = [];
-                const dimensionNoteRe = /^\[Image: original \d+x\d+, displayed at \d+x\d+\. Multiply coordinates by [\d.]+ to map to original image\.\]$/;
                 for (const block of content) {
                   if (block.type === "image") {
                     const digest = visualImageBlockDigest(block);
@@ -465,7 +559,7 @@ export class PiRuntimeHost {
                     const evidenceKey = queue?.length ? (queue.length > 1 ? queue.shift() : queue[0]) : undefined;
                     if (evidenceKey && !recorded.forceRefresh && seenLiveEvidenceInTurn.has(evidenceKey)) {
                       const prev = nextContent.at(-1);
-                      if (prev?.type === "text" && dimensionNoteRe.test(prev.text)) {
+                      if (prev?.type === "text" && IMAGE_DIMENSION_NOTE_LINE_RE.test(prev.text)) {
                         nextContent.pop();
                       }
                       nextContent.push({

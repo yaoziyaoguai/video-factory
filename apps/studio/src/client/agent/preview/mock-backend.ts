@@ -7,7 +7,7 @@ import type {
   ExternalMembershipQuote, FeedbackInput, FeedbackReceipt, FreeServiceSettingsDirectory, LibraryVideo, LibraryVideoPage,
   MaterialBatch, MaterialBatchIndexItem, Message, MessageInput, MessagePage, ModelBinding, ModelEntry, OperationSelectionSource,
   OperationSpec, ProductionSpec, Proposal, ProposalModelLabel, ProviderConnection, ProviderConnectionProbe,
-  ProviderConnectionSettings, ProviderDirectoryModel, RebindProposal, RemixTimeline, RequestProgress, RequestReceipt,
+  ProviderConnectionSettings, ProviderDirectoryModel, RebindProposal, RemixTimeline, RemoveProviderConnection, RemoveProviderConnectionReceipt, RequestProgress, RequestReceipt,
   ReviewApprovalHistoryItem, ReviewApprovalHistoryPage, Run, RunOperation, SaveBudgetPolicy, SaveFreeServiceSettingsReceipt,
   SaveProviderConnection, SaveProviderConnectionReceipt, SaveUserProfile, SaveUserProfileReceipt, SkillPackagesView, Snapshot,
   StorageCleanupReceipt, StorageUsage, StudioAccount, StudioAccounts, TextDelta, ThinkingLevel, UpdateStudioAccount, UserProfile,
@@ -2195,6 +2195,19 @@ function saveConnectionInMemory(input: SaveProviderConnection): RouteResult {
   return { status: 200, body: { revision: connectionsRevision, replayed: false } satisfies SaveProviderConnectionReceipt };
 }
 
+function removeConnectionInMemory(input: RemoveProviderConnection): RouteResult {
+  if (input.expectedRevision !== connectionsRevision) {
+    return errorResult(409, "STALE_REVISION", "模型配置已被更新，请重新读取。");
+  }
+  const exists = providerConnections.some(item => item.id === input.connectionId);
+  if (!exists) {
+    return errorResult(404, "NOT_FOUND", "连接不存在。");
+  }
+  providerConnections = providerConnections.filter(item => item.id !== input.connectionId);
+  connectionsRevision += 1;
+  return { status: 200, body: { revision: connectionsRevision, replayed: false } satisfies RemoveProviderConnectionReceipt };
+}
+
 const previewVersions: EditDecision[] = [];
 let editSample: EditJob | undefined;
 function buildSixSecondCandidates(durationsMs: readonly number[]) {
@@ -2473,6 +2486,9 @@ function route(method: string, url: string, body: unknown): RouteResult | null {
   }
   if (method === "POST" && path === "/api/agent/v1/settings/model-connections") {
     return saveConnectionInMemory(body as SaveProviderConnection);
+  }
+  if (method === "POST" && path === "/api/agent/v1/settings/model-connections/remove") {
+    return removeConnectionInMemory(body as RemoveProviderConnection);
   }
   const connModelsMatch = /^\/api\/agent\/v1\/settings\/model-connections\/([^/]+)\/models$/.exec(path);
   if (method === "GET" && connModelsMatch) {

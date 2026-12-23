@@ -2,7 +2,7 @@ import { providerAdapters } from "../../shared/agent/provider-capabilities.js";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { motion } from "motion/react";
 import { AudioLines, Check, Cpu, Film, Image, Music, Plus, RefreshCw, X } from "lucide-react";
-import type { AvailableProviderModels, Bootstrap, ConnectionModel, ProviderConnection, ProviderConnectionSettings, ProviderDirectoryModel, SaveProviderConnection, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
+import type { AvailableProviderModels, Bootstrap, ConnectionModel, ProviderConnection, ProviderConnectionSettings, ProviderDirectoryModel, RemoveProviderConnection, SaveProviderConnection, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
 import type { FramePage } from "./frame-pages.js";
 import { agentApi, AgentApiError } from "./api.js";
 import {
@@ -115,11 +115,16 @@ export function ModelConnectionsPanel({
   const connectionField = useRef<HTMLSelectElement | null>(null);
   const searchField = useRef<HTMLInputElement | null>(null);
   const [removing, setRemoving] = useState<ConnectionModel | null>(null);
+  const [removingConnection, setRemovingConnection] = useState<ProviderConnection | null>(null);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<{ body: SaveProviderConnection; note: string } | null>(null);
+  const [pendingRemove, setPendingRemove] = useState<{ body: RemoveProviderConnection; name: string } | null>(null);
   const [directories, setDirectories] = useState<Record<string, DirectoryState>>({});
   const [editing, setEditing] = useState<{ mode: "connection" | "model"; connectionId: string | null; modelId: string | null } | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
+  const removeConnectionTrigger = useRef<HTMLButtonElement | null>(null);
+  const removeDialogRef = useRef<HTMLDivElement | null>(null);
+  const connectionsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const active = useRef(true);
   const loadVersion = useRef(0);
   const loadedToken = useRef<string | null>(null);
@@ -199,7 +204,7 @@ export function ModelConnectionsPanel({
 
   // 保存结果未知时保留同一份命令和 revision，已收到回执后只重试读取。
   const commit = async (draft: ProviderConnection, note: string, retry?: SaveProviderConnection): Promise<boolean> => {
-    if (!settings || busy || (pending && !retry)) return false;
+    if (!settings || busy || ((pending || pendingRemove) && !retry)) return false;
     const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, connection: draft };
     setBusy(true); setNotice(null);
     loadVersion.current += 1;
@@ -225,6 +230,59 @@ export function ModelConnectionsPanel({
       return false;
     } finally { if (active.current) setBusy(false); }
   };
+
+  // 物理移除整条供应商连接（含其已保存型号与封存凭据），结果未知时保留原 commandId 供幂等重试。
+  const commitRemoveConnection = async (target: Pick<ProviderConnection, "id" | "name">, retry?: RemoveProviderConnection): Promise<boolean> => {
+    if (!settings || busy || ((pending || pendingRemove) && !retry)) return false;
+    const body = retry ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, connectionId: target.id };
+    const remainingAfter = settings.connections.filter(item => item.id !== target.id);
+    setBusy(true); setNotice(null);
+    loadVersion.current += 1;
+    invalidateSettingsResources("model-connections");
+    try {
+      await agentApi.removeProviderConnection(body);
+      if (!active.current) return false;
+      setPendingRemove(null);
+      setRemovingConnection(null);
+      setEditing(currentEdit => currentEdit?.connectionId === target.id ? null : currentEdit);
+      setDirectories(state => {
+        if (!(target.id in state)) return state;
+        const next = { ...state };
+        delete next[target.id];
+        return next;
+      });
+      if (pickConnectionId === target.id) {
+        const nextConn = remainingAfter.find(item => !connectionIssue(item) && providerAdapters[item.protocol].supportedKinds.includes(kind));
+        selectConnection(nextConn?.id ?? "");
+        if (!nextConn) setDirectoryOpen(false);
+      }
+      const ok = await refreshSaved(`已移除连接「${target.name}」及其凭据。历史作品与已生成素材已保留。`);
+      if (active.current) {
+        if (connectionsHeadingRef.current?.isConnected) connectionsHeadingRef.current.focus();
+        else currentHeading.current?.focus();
+      }
+      return ok;
+    } catch (fault) {
+      if (!active.current) return false;
+      if (fault instanceof AgentApiError) {
+        setPendingRemove(null);
+        setRemovingConnection(null);
+        if (fault.payload.code === "STALE_REVISION") {
+          if (await load(true)) setNotice({ message: "配置已被其他页面修改，已重新读取最新状态，请再次操作。", failed: true });
+        } else setNotice({ message: fault.payload.message, failed: true });
+      } else {
+        setPendingRemove({ body, name: target.name });
+        setRemovingConnection(null);
+        setNotice({ message: "移除连接结果未知，请重试同一命令。", failed: true });
+      }
+      return false;
+    } finally { if (active.current) setBusy(false); }
+  };
+
+  useEffect(() => {
+    if (!removingConnection) return;
+    removeDialogRef.current?.focus();
+  }, [removingConnection]);
 
   // 新型号和同用途默认标记随连接一次写入。跨连接的旧默认由服务端在同一事务中清除。
   const setDefault = async (connection: ProviderConnection, model: ConnectionModel) => {
@@ -377,7 +435,7 @@ export function ModelConnectionsPanel({
     else if (event.key === "Home") { event.preventDefault(); switchKind(kinds[0]!.id); tabRefs.current[kinds[0]!.id]?.focus(); }
     else if (event.key === "End") { event.preventDefault(); const last = kinds[kinds.length - 1]!; switchKind(last.id); tabRefs.current[last.id]?.focus(); }
   };
-  const actionsDisabled = busy || pending !== null || Boolean(error);
+  const actionsDisabled = busy || pending !== null || pendingRemove !== null || Boolean(error);
   const registered = new Map(pickConnection?.models.filter(model => model.kind === kind).map(model => [model.modelId, model]));
   const query = modelSearch.trim().toLowerCase();
   const entries = listing && pickConnection ? listing.models.map(entry => {
@@ -486,6 +544,7 @@ export function ModelConnectionsPanel({
       {!settings && !error && <p className="agent-settings-note" role="status">正在读取模型配置…</p>}
       {notice && <p role={notice.failed ? "alert" : "status"} className={notice.failed ? "agent-settings-directory-error" : "agent-settings-note"}>{notice.message}
         {pending && <button type="button" className="agent-model-config-button" disabled={busy} onClick={() => void commit(pending.body.connection, pending.note, pending.body)}>重试保存</button>}
+        {pendingRemove && <button type="button" className="agent-model-config-button" disabled={busy} onClick={() => void commitRemoveConnection({ id: pendingRemove.body.connectionId, name: pendingRemove.name }, pendingRemove.body)}>重试移除</button>}
       </p>}
       {settings && <article className="agent-current-model" aria-labelledby="model-pool-title">
         <div className="agent-models-heading">
@@ -568,7 +627,7 @@ export function ModelConnectionsPanel({
 
     {settings && <section className="agent-model-connections" aria-labelledby="connections-title">
       <div className="agent-models-heading">
-        <h2 id="connections-title">连接管理</h2>
+        <h2 id="connections-title" tabIndex={-1} ref={connectionsHeadingRef}>连接管理</h2>
         <button type="button" className="agent-model-config-button" disabled={actionsDisabled} onClick={event => editConnection(event.currentTarget, null)}><Plus aria-hidden="true" />添加连接</button>
       </div>
       {connections.length ? connections.map(connection => {
@@ -587,6 +646,7 @@ export function ModelConnectionsPanel({
             <button type="button" className="agent-model-config-button" disabled={actionsDisabled} onClick={event => editConnection(event.currentTarget, connection)}>编辑连接</button>
             {adapter.accountDirectory && <ConnectionTest key={settings.revision} connection={connection} disabled={actionsDisabled || Boolean(issue)} />}
             {directoryButton(connection)}
+            <button type="button" className="agent-text-link" disabled={actionsDisabled} aria-label={`移除连接 ${connection.name}`} onClick={event => { removeConnectionTrigger.current = event.currentTarget; setRemovingConnection(connection); }}>移除连接</button>
           </div>
         </div>;
       }) : <div className="agent-settings-empty">
@@ -594,8 +654,30 @@ export function ModelConnectionsPanel({
         <p>添加一次即可为多个用途选择型号。</p>
       </div>}
     </section>}
+    {removingConnection && settings ? <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !busy) { setRemovingConnection(null); removeConnectionTrigger.current?.focus(); } }}>
+      <motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="remove-connection-title" tabIndex={-1} ref={removeDialogRef}
+        onKeyDown={event => {
+          if (event.key === "Escape" && !busy) {
+            event.preventDefault();
+            event.stopPropagation();
+            setRemovingConnection(null);
+            removeConnectionTrigger.current?.focus();
+          }
+        }}>
+        <header className="agent-modal-header">
+          <div><h3 id="remove-connection-title">移除连接「{removingConnection.name}」？</h3></div>
+          <button type="button" className="agent-icon-button" aria-label="关闭移除确认" disabled={busy} onClick={() => { setRemovingConnection(null); removeConnectionTrigger.current?.focus(); }}><X aria-hidden="true" /></button>
+        </header>
+        <p className="agent-config-note">将移除该连接及其下已保存的 {removingConnection.models.length} 个型号与已保存凭据；不会影响历史作品与已生成素材。</p>
+        <footer className="agent-modal-actions">
+          <button type="button" className="agent-secondary-button" disabled={busy} onClick={() => { setRemovingConnection(null); removeConnectionTrigger.current?.focus(); }}>取消</button>
+          <button type="button" className="agent-primary-button" disabled={busy} onClick={() => void commitRemoveConnection(removingConnection)}>{busy ? "移除中…" : "确认移除连接"}</button>
+        </footer>
+      </motion.div>
+    </div> : null}
     {editing && settings ? <ConnectionEditor visible={visible} mode={editing.mode} connectionId={editing.connectionId} modelId={editing.modelId}
       onRemoveCurrent={current && editing.modelId === current.model.id ? () => { setEditing(null); trigger.current?.focus(); setRemoving(current.model); } : undefined}
+      onRemoveConnection={editing.mode === "connection" && editing.connectionId ? (conn) => { setEditing(null); removeConnectionTrigger.current = trigger.current; setRemovingConnection(conn); } : undefined}
       settings={settings} onSaved={async id => {
         if (editing.mode === "connection") {
           setDirectories(state => {
@@ -617,9 +699,9 @@ export function ModelConnectionsPanel({
 
 // 连接编辑（含新建）与型号能力编辑：Key 共用一份，型号级字段按身份校验推理档位。
 // 默认型号由面板主视图管理。
-function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSaved, onClose, onRemoveCurrent }: {
+function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSaved, onClose, onRemoveCurrent, onRemoveConnection }: {
   visible: boolean; mode: "connection" | "model"; connectionId: string | null; modelId: string | null;
-  settings: ProviderConnectionSettings; onSaved: (id: string) => Promise<void>; onClose: (shouldReload: boolean) => void; onRemoveCurrent?: (() => void) | undefined;
+  settings: ProviderConnectionSettings; onSaved: (id: string) => Promise<void>; onClose: (shouldReload: boolean) => void; onRemoveCurrent?: (() => void) | undefined; onRemoveConnection?: ((connection: ProviderConnection) => void) | undefined;
 }) {
   const initialProtocol = settings.connections.some(item => item.protocol === "openai") ? "openai-chat-completions" : "openai";
   const blank = (): ProviderConnection => ({ id: `provider-${crypto.randomUUID()}`, name: "", protocol: initialProtocol, baseUrl: "", apiKey: null, credentialConfigured: false, enabled: true, models: [] });
@@ -792,6 +874,7 @@ function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSa
     {conflict ? <p className="agent-config-note">输入已保留。关闭面板会重新读取配置，再编辑即可，避免覆盖其他页面的改动。</p> : null}
     <footer className="agent-modal-actions">
       {onRemoveCurrent && <button type="button" className="agent-text-link" disabled={busy || conflict || pending !== null} onClick={onRemoveCurrent}>移除当前型号</button>}
+      {mode === "connection" && !creating && savedConnection && onRemoveConnection && <button type="button" className="agent-text-link" disabled={busy || conflict || pending !== null} onClick={() => onRemoveConnection(savedConnection)}>移除此连接</button>}
       <button type="button" className="agent-secondary-button" disabled={busy} onClick={close}>取消</button><button type="submit" className="agent-primary-button" disabled={busy || conflict || Boolean(existing)}>{busy ? "保存中…" : pending ? "重试保存" : "保存"}</button></footer>
     </form>
   </motion.div></div>;

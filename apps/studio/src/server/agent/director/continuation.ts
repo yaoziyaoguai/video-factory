@@ -1252,6 +1252,7 @@ export function evaluateContinuationBaseFreshness(
     ContinuationRow,
     "id" | "owner_id" | "conversation_id" | "work_id" | "source_request_id" | "continuation_request_id" | "proposal_id" | "run_id" | "delivery_run_id" | "delegation_json" | "created_at"
   >,
+  options?: { incomingRunId?: string },
 ): ContinuationFreshnessVerdict {
   const conv = getConversation(db, cont.owner_id, cont.conversation_id);
   if (!conv || conv.archived_at) {
@@ -1292,10 +1293,26 @@ export function evaluateContinuationBaseFreshness(
       del?.localQcRootRunId,
       qc?.currentRunId,
       qc?.pendingPatchRunId,
+      options?.incomingRunId,
       ...(qc?.checkedRunIds ?? []),
       ...(qc?.runHistory?.map(h => h.runId) ?? []),
     ].filter((id): id is string => typeof id === "string" && id.length > 0),
   );
+  // 若传入本接续多跳 remix 链上的新到达运行，沿 remix_of_run_id 纳入中间祖先，避免误判链内自身补丁为外部取代。
+  if (options?.incomingRunId) {
+    let curId: string | null = options.incomingRunId;
+    const seenChain = new Set<string>([options.incomingRunId]);
+    for (let depth = 0; depth < 32 && curId; depth++) {
+      const row = stmt(db, "SELECT remix_of_run_id FROM production_runs WHERE id = ?")
+        .get(curId) as { remix_of_run_id: string | null } | undefined;
+      const parentId = row?.remix_of_run_id ?? null;
+      if (!parentId || seenChain.has(parentId)) break;
+      seenChain.add(parentId);
+      knownRunIds.add(parentId);
+      if (parentId === del?.localQcRootRunId || parentId === cont.run_id) break;
+      curId = parentId;
+    }
+  }
 
   // 1) QC 当前待检成片的 artifact head 若已被非本接续链的新修订取代，必须按 STALE_REVISION 撤回旧 QC。
   if (qc?.currentArtifactId && qc?.currentRevisionId) {
@@ -1331,28 +1348,50 @@ export function evaluateContinuationBaseFreshness(
   }
 
   // 2) 同作品在锚点运行之后出现非本接续链的新生产/渲染运行（queued/running/succeeded）。
-  const anchorRunId = qc?.currentRunId ?? cont.delivery_run_id ?? cont.run_id;
+  // 当锚点已是具体成片渲染运行（local-qc 或已进入交付 QC / 已绑定 delivery_run_id）时，
+  // 即使是同一 source_request_id 后续发起的新运行（非当前活跃接续请求自身、且不在 knownRunIds 内），也视为已取代旧运行锚点；
+  // 尚未产出 delivery_run_id 的普通提案续剪保持原有 source_request_id 兼容语义。
+  const anchorRunId = options?.incomingRunId ?? qc?.currentRunId ?? cont.delivery_run_id ?? cont.run_id;
+  const strictSameSourceSupersede = isLocalQcContinuationId(cont.id) || Boolean(qc?.active || cont.delivery_run_id);
   if (anchorRunId) {
     const anchorRow = stmt(db, "SELECT rowid, created_at FROM production_runs WHERE id = ?")
       .get(anchorRunId) as { rowid: number; created_at: string } | undefined;
     if (anchorRow) {
-      const newerRun = stmt(db, `
-        SELECT id FROM production_runs
-        WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
-          AND rowid > ?
-          AND state IN ('queued', 'running', 'succeeded')
-          AND COALESCE(source_request_id, '') NOT IN (?, ?)
-          AND id NOT IN (SELECT value FROM json_each(?))
-        LIMIT 1
-      `).get(
-        cont.owner_id,
-        cont.conversation_id,
-        cont.work_id,
-        anchorRow.rowid,
-        cont.source_request_id,
-        cont.continuation_request_id ?? "",
-        JSON.stringify([...knownRunIds]),
-      ) as { id: string } | undefined;
+      const newerRun = strictSameSourceSupersede
+        ? (stmt(db, `
+            SELECT id FROM production_runs
+            WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
+              AND rowid > ?
+              AND state IN ('queued', 'running', 'succeeded')
+              AND (? = '' OR COALESCE(source_request_id, '') <> ?)
+              AND id NOT IN (SELECT value FROM json_each(?))
+            LIMIT 1
+          `).get(
+            cont.owner_id,
+            cont.conversation_id,
+            cont.work_id,
+            anchorRow.rowid,
+            cont.continuation_request_id ?? "",
+            cont.continuation_request_id ?? "",
+            JSON.stringify([...knownRunIds]),
+          ) as { id: string } | undefined)
+        : (stmt(db, `
+            SELECT id FROM production_runs
+            WHERE owner_id = ? AND conversation_id = ? AND work_id = ?
+              AND rowid > ?
+              AND state IN ('queued', 'running', 'succeeded')
+              AND COALESCE(source_request_id, '') NOT IN (?, ?)
+              AND id NOT IN (SELECT value FROM json_each(?))
+            LIMIT 1
+          `).get(
+            cont.owner_id,
+            cont.conversation_id,
+            cont.work_id,
+            anchorRow.rowid,
+            cont.source_request_id,
+            cont.continuation_request_id ?? "",
+            JSON.stringify([...knownRunIds]),
+          ) as { id: string } | undefined);
       if (newerRun) {
         return {
           fresh: false,
@@ -1619,6 +1658,59 @@ function emitProposalAutoEditChanged(db: AgentDatabase, now: string, proposalId:
   });
 }
 
+/**
+ * 原子清理被覆盖或已终止接续/QC 遗留的 `queued` 排队请求及其对应 `system_notice` 消息：
+ * 仅作用于 `state = 'queued'` 的旧请求（不干扰 `running` 或终态请求，也不递归改写 `director_continuations`），
+ * 同步更新关联消息状态、递增版本号并写入 `message.changed` 事件，杜绝孤儿排队请求。
+ */
+function stopPendingQueuedContinuationRequest(
+  db: AgentDatabase,
+  now: string,
+  requestId: string | null | undefined,
+): void {
+  const trimmed = requestId?.trim();
+  if (!trimmed) return;
+  const reqRow = stmt(db, `
+    SELECT id, conversation_id, owner_id, message_id, state
+    FROM requests
+    WHERE id = ?
+  `).get(trimmed) as {
+    id: string;
+    conversation_id: string;
+    owner_id: string;
+    message_id: string;
+    state: string;
+  } | undefined;
+  if (!reqRow || reqRow.state !== "queued") return;
+  stmt(db, "UPDATE requests SET state = 'stopped', updated_at = ? WHERE id = ? AND state = 'queued'")
+    .run(now, trimmed);
+  const queuedMsgs = stmt(db, `
+    SELECT id, conversation_id, owner_id
+    FROM messages
+    WHERE (request_id = ? OR id = ?) AND state = 'queued'
+  `).all(trimmed, reqRow.message_id) as Array<{ id: string; conversation_id: string; owner_id: string }>;
+  if (queuedMsgs.length > 0) {
+    stmt(db, `
+      UPDATE messages
+      SET state = 'stopped', revision = revision + 1, updated_at = ?
+      WHERE (request_id = ? OR id = ?) AND state = 'queued'
+    `).run(now, trimmed, reqRow.message_id);
+    for (const msg of queuedMsgs) {
+      const revRow = stmt(db, "SELECT revision FROM messages WHERE id = ?")
+        .get(msg.id) as { revision: number } | undefined;
+      if (revRow) {
+        insertEvent(db, now, {
+          conversationId: msg.conversation_id,
+          ownerId: msg.owner_id,
+          kind: "message.changed",
+          entityId: msg.id,
+          entityVersion: revRow.revision,
+        });
+      }
+    }
+  }
+}
+
 function cancelContinuationRowAndNotify(
   db: AgentDatabase,
   now: string,
@@ -1627,6 +1719,7 @@ function cancelContinuationRowAndNotify(
   overrideDelegationJson?: string,
 ): void {
   const prev = mapContinuationToAutoEditDetail(row);
+  let storedContinuationRequestId: string | null | undefined = row.continuation_request_id;
   const stopQc = (raw: string | undefined): string | undefined => {
     if (!raw) return undefined;
     const del = parseDelegationPayload(raw);
@@ -1646,6 +1739,7 @@ function cancelContinuationRowAndNotify(
     const rootRunId = (row.delegation_json ? parseDelegationPayload(row.delegation_json)?.localQcRootRunId : undefined) ?? row.run_id;
     const full = rootRunId ? readLocalQcContinuationForRoot(db, rootRunId) : undefined;
     if (full) {
+      storedContinuationRequestId = full.continuation_request_id;
       updateStoredContinuation(db, now, full, {
         state: "cancelled",
         cancel_reason: reason,
@@ -1670,11 +1764,9 @@ function cancelContinuationRowAndNotify(
       emitProposalAutoEditChanged(db, now, row.proposal_id);
     }
   }
-  if (row.continuation_request_id) {
-    const req = getRequestRow(db, row.owner_id, row.continuation_request_id);
-    if (req && req.state === "queued") {
-      stopQueuedRequest(db, now, req, false);
-    }
+  stopPendingQueuedContinuationRequest(db, now, row.continuation_request_id);
+  if (storedContinuationRequestId && storedContinuationRequestId !== row.continuation_request_id) {
+    stopPendingQueuedContinuationRequest(db, now, storedContinuationRequestId);
   }
 }
 
@@ -4141,17 +4233,28 @@ export function findDeliveryQcContinuationForRun(
   const run = stmt(db, "SELECT * FROM production_runs WHERE id = ?").get(runId) as RunRow | undefined;
   if (!run || run.proposal_id !== null) return null;
 
-  // 沿 remix_of_run_id 回溯：若某祖先本地运行已绑定 director_continuations，优先沿用该记录。
+  // 沿 remix_of_run_id 回溯：若任一祖先本地运行已绑定 director_continuations，优先沿用该记录。
   const rootRun = resolveRootLocalRenderRun(db, run);
   if (rootRun.id !== run.id) {
-    const viaAncestor = stmt(db, "SELECT * FROM director_continuations WHERE delivery_run_id = ?")
-      .get(rootRun.id) as ContinuationRow | undefined;
-    if (viaAncestor) return viaAncestor;
+    let ancId = run.remix_of_run_id;
+    const seenAnc = new Set<string>([run.id]);
+    for (let depth = 0; depth < 32 && ancId; depth++) {
+      if (seenAnc.has(ancId)) break;
+      seenAnc.add(ancId);
+      const viaAncestor = stmt(db, "SELECT * FROM director_continuations WHERE delivery_run_id = ?")
+        .get(ancId) as ContinuationRow | undefined;
+      if (viaAncestor) return viaAncestor;
+      if (ancId === rootRun.id) break;
+      const ancRow = stmt(db, "SELECT remix_of_run_id FROM production_runs WHERE id = ?")
+        .get(ancId) as { remix_of_run_id: string | null } | undefined;
+      ancId = ancRow?.remix_of_run_id ?? null;
+    }
   }
 
+  // rootRun 已由 resolveRootLocalRenderRun 沿 remix_of_run_id 唯一确定，整条多跳补丁链共享同一 local-qc 记录。
   const existingLocal = readLocalQcContinuationForRoot(db, rootRun.id);
   if (existingLocal) {
-    return existingLocal.delivery_run_id === run.id || rootRun.id === run.id ? existingLocal : null;
+    return existingLocal;
   }
 
   // 仅当无付费提案的纯本地根运行显式开启结构化 autoQc === true，且作品/会话/源请求未停手未归档时才激活 Path B 本地交付 QC。
@@ -4426,6 +4529,41 @@ function formatRecoveryUnverifiedDisclosure(
 }
 
 /**
+ * 从生产真源 `director_work_memory.evidenceReceipts` 读取同账号、同会话、同作品下
+ * 对指定成片修订已真实向模型外发核验过的帧时间戳（毫秒，升序去重；严格要求 `visualSentToModel === true` 且具备非空 `frameDigest` 与 `sentAt`）。
+ */
+function readPersistedSentFrameTimesForRevision(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string; workId: string },
+  rev: { artifactId: string; revisionId: string },
+): number[] {
+  const times = new Set<number>();
+  const mem = readWorkDirectorMemoryRow(db, scope.ownerId, scope.conversationId, scope.workId)?.memory;
+  for (const receipt of mem?.evidenceReceipts ?? []) {
+    if (
+      receipt.visualSentToModel !== true
+      || receipt.artifactId !== rev.artifactId
+      || receipt.revisionId !== rev.revisionId
+      || !Array.isArray(receipt.frames)
+    ) {
+      continue;
+    }
+    for (const frame of receipt.frames) {
+      if (
+        typeof frame.timeMs === "number"
+        && Number.isInteger(frame.timeMs)
+        && frame.timeMs >= 0
+        && Boolean(frame.frameDigest?.trim())
+        && Boolean(frame.sentAt?.trim())
+      ) {
+        times.add(frame.timeMs);
+      }
+    }
+  }
+  return [...times].sort((a, b) => a - b);
+}
+
+/**
  * 交付前成片渲染终态钩子（由 ProductionWorker.refresh 在运行落入终态的同一 SQLite 事务内调用）：
  * - 读取真实解码回看报告（FinishingQcReceipt.deliveryQc）；
  * - 干净初剪直接放行不额外唤醒；
@@ -4469,9 +4607,13 @@ export function enqueueDeliveryQcOnRunTerminal(
     state: ContinuationState,
     opts?: { cancelReason?: string | null; requestId?: string | null },
   ) => {
+    if (state === "cancelled" || state === "completed") {
+      stopPendingQueuedContinuationRequest(db, now, cont.continuation_request_id);
+    }
     delegation.deliveryQc = qc;
     updateStoredContinuation(db, now, cont, {
       state,
+      ...(qc.currentRunId === run.id ? { delivery_run_id: run.id } : {}),
       delegation_json: canonicalJson(delegation),
       ...(opts?.cancelReason !== undefined ? { cancel_reason: opts.cancelReason } : {}),
       ...(opts?.requestId !== undefined ? { continuation_request_id: opts.requestId } : {}),
@@ -4526,7 +4668,7 @@ export function enqueueDeliveryQcOnRunTerminal(
   }
 
   // 动态复核基版/停手/归档：若源请求/会话已停手归档或延后期间同作品已有更新版本/提案/运行，立即安全撤销旧 QC。
-  const freshness = evaluateContinuationBaseFreshness(db, cont);
+  const freshness = evaluateContinuationBaseFreshness(db, cont, { incomingRunId: run.id });
   if (!freshness.fresh) {
     qc.active = false;
     qc.phase = "done";
@@ -4564,6 +4706,7 @@ export function enqueueDeliveryQcOnRunTerminal(
   if (evaluation.effect === "defer") {
     // 延后期间持久化纯本地 QC 等待态（不标 checkedRunIds），便于阻塞结束后由 recheckContinuationsAfterRequestTerminal / reconcileDirectorContinuations 恢复复核。
     if (isLocalQcContinuationId(cont.id)) {
+      qc.currentRunId = run.id;
       delegation.deliveryQc = qc;
       updateStoredContinuation(db, now, cont, {
         state: "waiting_for_run",
@@ -4571,6 +4714,22 @@ export function enqueueDeliveryQcOnRunTerminal(
         delegation_json: canonicalJson(delegation),
       });
     }
+    return { enqueued: null };
+  }
+
+  // 源请求仍在 running / queued 时（且非当前接续自身请求）：主回合可能仍在同步 read_run / 连续推进新版本，
+  // 严禁抢跑写入 QC system_notice 或入队 requests；持久化延后等待态，待源请求终结后统一复核。
+  if (
+    (sourceRequest.state === "running" || sourceRequest.state === "queued")
+    && cont.continuation_request_id !== sourceRequest.id
+  ) {
+    qc.currentRunId = run.id;
+    delegation.deliveryQc = qc;
+    updateStoredContinuation(db, now, cont, {
+      state: "waiting_for_run",
+      delivery_run_id: run.id,
+      delegation_json: canonicalJson(delegation),
+    });
     return { enqueued: null };
   }
 
@@ -4741,7 +4900,28 @@ export function enqueueDeliveryQcOnRunTerminal(
   }
 
   const effectiveConstraints = resolveEffectiveQcConstraintsForRun(db, run.id, frameAuth.constraints);
-  const currentRunInspectedTimes = qc.inspectedFrameTimesByRun?.[run.id] ?? [];
+  const existingRunInspectedTimes = qc.inspectedFrameTimesByRun?.[run.id] ?? [];
+  const persistedSentTimes = outRef?.artifactId && outRef?.revisionId
+    ? readPersistedSentFrameTimesForRevision(
+        db,
+        { ownerId: cont.owner_id, conversationId: cont.conversation_id, workId: cont.work_id },
+        { artifactId: outRef.artifactId, revisionId: outRef.revisionId },
+      )
+    : [];
+  const currentRunInspectedTimes = [...new Set([
+    ...existingRunInspectedTimes,
+    ...persistedSentTimes,
+  ])].filter(t => Number.isInteger(t) && t >= 0).sort((a, b) => a - b);
+  if (currentRunInspectedTimes.length > 0) {
+    qc.inspectedFrameTimesByRun = {
+      ...(qc.inspectedFrameTimesByRun ?? {}),
+      [run.id]: currentRunInspectedTimes,
+    };
+    if (!qc.visualInspectedRunIds) qc.visualInspectedRunIds = [];
+    if (!qc.visualInspectedRunIds.includes(run.id)) {
+      qc.visualInspectedRunIds.push(run.id);
+    }
+  }
   const currentFrameEval = evaluateDeliveryQcFrameVerification({
     report,
     currentRunId: run.id,
@@ -5138,6 +5318,11 @@ function enqueueQcTurnRequest(
   const commandId = isLocal
     ? `${LOCAL_QC_CMD_PREFIX}${rootRunId}:${run.id}${suffix}`
     : `cont-qc:${cont.id}:${run.id}${suffix}`;
+
+  // 覆盖写入新 continuation_request_id 前，将仍处于 queued 的旧排队请求及其消息原子置为 stopped，杜绝孤儿排队请求。
+  if (cont.continuation_request_id && cont.continuation_request_id !== requestId) {
+    stopPendingQueuedContinuationRequest(db, now, cont.continuation_request_id);
+  }
 
   const promptText = [
     texts.promptHeader,

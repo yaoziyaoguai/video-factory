@@ -5288,6 +5288,46 @@
     }
   },
   {
+    "name": "RemoveProviderConnection",
+    "schema": "RemoveProviderConnection",
+    "valid": true,
+    "value": {
+      "commandId": "cmd-remove-connection-1",
+      "expectedRevision": 1,
+      "connectionId": "connection-1"
+    }
+  },
+  {
+    "name": "RemoveProviderConnectionReceipt",
+    "schema": "RemoveProviderConnectionReceipt",
+    "valid": true,
+    "value": {
+      "revision": 2,
+      "replayed": false
+    }
+  },
+  {
+    "name": "remove provider connection with empty connectionId",
+    "schema": "RemoveProviderConnection",
+    "valid": false,
+    "value": {
+      "commandId": "cmd-remove-connection-bad",
+      "expectedRevision": 1,
+      "connectionId": ""
+    }
+  },
+  {
+    "name": "remove provider connection with extra property",
+    "schema": "RemoveProviderConnection",
+    "valid": false,
+    "value": {
+      "commandId": "cmd-remove-connection-extra",
+      "expectedRevision": 1,
+      "connectionId": "connection-1",
+      "force": true
+    }
+  },
+  {
     "name": "AvailableProviderModels",
     "schema": "AvailableProviderModels",
     "valid": true,

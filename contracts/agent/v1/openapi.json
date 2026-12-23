@@ -2319,6 +2319,75 @@
         }
       }
     },
+    "/settings/model-connections/remove": {
+      "post": {
+        "operationId": "removeProviderConnection",
+        "description": "原子物理移除一条供应商连接及其封存凭据与已保存型号；全局 revision 并发控制与 commandId 幂等重放。若被删连接持有某用途默认型号则清空该默认且不静默切换至其他付费连接；关联未受理 ready 提案标 stale；历史作品、运行与不可变版本完整保留。",
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/RemoveProviderConnectionReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Must match configured UI origin. Missing/foreign origin rejected."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/RemoveProviderConnection"
+              }
+            }
+          }
+        }
+      }
+    },
     "/settings/skills": {
       "get": {
         "operationId": "readSkillPackages",

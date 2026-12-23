@@ -1,6 +1,6 @@
 import { providerAdapters, textBaseUrl } from "../../shared/agent/provider-capabilities.js";
 import { probeAccountModels, readProviderDirectory } from "./provider-directory.js";
-import type { Bootstrap, AvailableProviderModels, ConnectionModel, ImportedSettings, ModelBinding, ProviderConnection, ProviderConnectionSettings, SaveProviderConnection, SaveProviderConnectionReceipt } from "../../shared/agent/generated/contracts.js";
+import type { Bootstrap, AvailableProviderModels, ConnectionModel, ImportedSettings, ModelBinding, ProviderConnection, ProviderConnectionSettings, RemoveProviderConnection, RemoveProviderConnectionReceipt, SaveProviderConnection, SaveProviderConnectionReceipt } from "../../shared/agent/generated/contracts.js";
 import { stmt, type AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { validatorFor } from "./validate.js";
@@ -850,6 +850,41 @@ export function saveProviderConnection(db: AgentDatabase, clock: AgentClock, own
     const changedConversations = invalidateRemovedMediaBindings(db, now, before);
     db.prepare("UPDATE provider_connection_settings SET revision=revision+1 WHERE id=1").run();
     const receipt = { revision: state.revision + 1, replayed: false };
+    storeCommandReceipt(db, now, key, body, receipt);
+    return { receipt, changedConversations };
+  })();
+}
+
+export function removeProviderConnection(
+  db: AgentDatabase,
+  clock: AgentClock,
+  ownerId: string,
+  input: unknown,
+): { receipt: RemoveProviderConnectionReceipt; changedConversations: string[] } {
+  const valid = validatorFor("RemoveProviderConnection")(input);
+  if (!valid.ok) throw new AgentError("INVALID_INPUT", valid.message);
+  const body = input as RemoveProviderConnection;
+  const key = { ownerId, operation: "removeProviderConnection", targetId: body.connectionId, commandId: body.commandId };
+  return db.transaction(() => {
+    const replay = checkCommandReceipt<RemoveProviderConnectionReceipt>(db, key, body);
+    if (replay.kind === "replay") return { receipt: { ...replay.receipt, replayed: true }, changedConversations: [] };
+    const state = readProviderConnections(db);
+    if (body.expectedRevision !== state.revision) throw new AgentError("STALE_REVISION", "配置已更新，请重新读取后再操作。");
+    const target = state.connections.find(item => item.id === body.connectionId);
+    if (!target) throw new AgentError("NOT_FOUND", "连接不存在。");
+    const before = currentMediaBindings(db);
+    const remaining = state.connections.filter(item => item.id !== body.connectionId);
+    const now = clock();
+    // 物理删除目标连接行及其封存凭据；历史不可变执行版本、作品、运行与产物完整保留。
+    db.prepare("DELETE FROM provider_connections WHERE id = ?").run(body.connectionId);
+    projectExecutionVersions(db, remaining, now);
+    // 先由 projectExecutionVersions 更新完 default_entry_id，再清理不再属于任何剩余连接的孤立文本型号条目。
+    db.prepare(
+      "DELETE FROM text_model_entries WHERE id NOT IN (SELECT json_extract(m.value,'$.id') FROM provider_connections c, json_each(c.configuration_json,'$.models') m)",
+    ).run();
+    const changedConversations = invalidateRemovedMediaBindings(db, now, before);
+    db.prepare("UPDATE provider_connection_settings SET revision = revision + 1 WHERE id = 1").run();
+    const receipt: RemoveProviderConnectionReceipt = { revision: state.revision + 1, replayed: false };
     storeCommandReceipt(db, now, key, body, receipt);
     return { receipt, changedConversations };
   })();
