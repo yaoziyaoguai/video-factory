@@ -155,8 +155,8 @@ function seedSucceededLocalRenderRun(
   return { artifactId: artId, revisionId: rev.id };
 }
 
-test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新一批工具图与近3条/<=16张预算，折叠更早图像且保文字与 JSONL 原件", async t => {
-  assert.equal(MAX_PRIOR_VISUAL_TOOL_RESULTS_IN_TURN, 3);
+test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新一批工具图与近8条/<=16张预算，折叠更早图像且保文字与 JSONL 原件", async t => {
+  assert.equal(MAX_PRIOR_VISUAL_TOOL_RESULTS_IN_TURN, 8);
   assert.equal(MAX_PRIOR_VISUAL_IMAGES_IN_TURN, 16);
 
   const root = await mkdtemp(path.join(tmpdir(), "s25-p5-c2-ctx-"));
@@ -225,7 +225,7 @@ test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新�
   };
   const selection = await host.modelForBinding(binding);
 
-  // 1a) 验证条数上限（3 条前序）+ 最新批次并行 2 条全保 + 用户图全保 + 更早 3 条折叠保文字 + JSONL 原件未篡改
+  // 1a) 验证条数上限（8 条前序，前序 11 条每条 1 张）+ 第 12 步最新批次并行 2 条（各 2 张）全保 + 用户图全保 + 更早 3 条折叠保文字 + JSONL 原件未篡改
   const tools = [visualReadTool, visualInspectTool];
   const handle = await host.openConversationSession(
     "conv-ctx-count",
@@ -239,29 +239,39 @@ test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新�
   let capturedBeforeReviewMessages: Message[] = [];
   let capturedAfterReviewMessages: Message[] = [];
   let liveKeysObservedBeforeReview: Set<string> | undefined;
+  const priorSteps: Array<{ tool: "inspect_shot_candidates" | "read_artifact"; tag: string; id: string }> = [
+    { tool: "inspect_shot_candidates", tag: "step1", id: "tc-1" },
+    { tool: "read_artifact", tag: "step2", id: "tc-2" },
+    { tool: "inspect_shot_candidates", tag: "step3", id: "tc-3" },
+    { tool: "read_artifact", tag: "step4", id: "tc-4" },
+    { tool: "inspect_shot_candidates", tag: "step5", id: "tc-5" },
+    { tool: "read_artifact", tag: "step6", id: "tc-6" },
+    { tool: "inspect_shot_candidates", tag: "step7", id: "tc-7" },
+    { tool: "read_artifact", tag: "step8", id: "tc-8" },
+    { tool: "inspect_shot_candidates", tag: "step9", id: "tc-9" },
+    { tool: "read_artifact", tag: "step10", id: "tc-10" },
+    { tool: "inspect_shot_candidates", tag: "step11", id: "tc-11" },
+  ];
   host.faux!.setResponses([
-    () => fauxAssistantMessage([fauxToolCall("inspect_shot_candidates", { tag: "step1", count: 2 }, { id: "tc-1" })]),
-    () => fauxAssistantMessage([fauxToolCall("read_artifact", { tag: "step2", count: 2 }, { id: "tc-2" })]),
-    () => fauxAssistantMessage([fauxToolCall("inspect_shot_candidates", { tag: "step3", count: 2 }, { id: "tc-3" })]),
-    () => fauxAssistantMessage([fauxToolCall("read_artifact", { tag: "step4", count: 2 }, { id: "tc-4" })]),
-    () => fauxAssistantMessage([fauxToolCall("inspect_shot_candidates", { tag: "step5", count: 2 }, { id: "tc-5" })]),
-    () => fauxAssistantMessage([fauxToolCall("read_artifact", { tag: "step6", count: 2 }, { id: "tc-6" })]),
-    // 第 7 步：并行发出 2 条最新工具结果，在最后一条 assistant 之后必须 100% 全部原样保留
+    ...priorSteps.map(step => () => fauxAssistantMessage([
+      fauxToolCall(step.tool, { tag: step.tag, count: 1 }, { id: step.id }),
+    ])),
+    // 第 12 步：并行发出 2 条最新工具结果（每条 2 张图），在最后一条 assistant 之后必须 100% 全部原样保留
     () => fauxAssistantMessage([
-      fauxToolCall("read_artifact", { tag: "step7a", count: 2 }, { id: "tc-7a" }),
-      fauxToolCall("inspect_shot_candidates", { tag: "step7b", count: 2 }, { id: "tc-7b" }),
+      fauxToolCall("read_artifact", { tag: "step12a", count: 2 }, { id: "tc-12a" }),
+      fauxToolCall("inspect_shot_candidates", { tag: "step12b", count: 2 }, { id: "tc-12b" }),
     ]),
-    // 第 8 步：核查投影窗口折叠效果与 collectLiveContextVisualKeys，随后主动再次调用 read_artifact 复看被折叠的 step1
+    // 第 13 步：核查投影窗口折叠效果与 collectLiveContextVisualKeys，随后主动再次调用 read_artifact 复看被折叠的 step1
     (ctx: Context) => {
       capturedBeforeReviewMessages = ctx.messages;
       liveKeysObservedBeforeReview = collectLiveContextVisualKeys(
         handle.session.sessionManager.buildSessionProjection().messages,
       );
       return fauxAssistantMessage([
-        fauxToolCall("read_artifact", { tag: "step1", count: 2 }, { id: "tc-recheck-step1" }),
+        fauxToolCall("read_artifact", { tag: "step1", count: 1 }, { id: "tc-recheck-step1" }),
       ]);
     },
-    // 第 9 步：确认复看已被折叠的 step1 时可真实重新拿到 image 块（防复看死锁）
+    // 第 14 步：确认复看已被折叠的 step1 时可真实重新拿到 image 块（防复看死锁）
     (ctx: Context) => {
       capturedAfterReviewMessages = ctx.messages;
       return fauxAssistantMessage("多步看图核验与复看闭环完成。");
@@ -272,7 +282,7 @@ test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新�
     images: [{ type: "image", data: PNG_1X1_B64, mimeType: "image/png" }],
   });
 
-  assert.ok(capturedBeforeReviewMessages.length > 0, "必须捕获到第 8 步送往模型的投影消息");
+  assert.ok(capturedBeforeReviewMessages.length > 0, "必须捕获到第 13 步送往模型的投影消息");
   const userMsg = capturedBeforeReviewMessages.find(m => m.role === "user");
   assert.ok(userMsg && Array.isArray(userMsg.content), "用户首条消息必须存在");
   assert.equal(
@@ -284,9 +294,9 @@ test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新�
   const toolResults = capturedBeforeReviewMessages.filter(
     (m): m is Extract<Message, { role: "toolResult" }> => m.role === "toolResult",
   );
-  assert.equal(toolResults.length, 8, "应包含 6 条前序 + 2 条最新批次共 8 条 toolResult");
+  assert.equal(toolResults.length, 13, "应包含 11 条前序 + 2 条最新批次共 13 条 toolResult");
 
-  // step1、step2、step3 超出最近 3 条前序窗口 -> 必须折叠 image 块，但 100% 保留文字并移除尺寸行
+  // step1、step2、step3 超出最近 8 条前序窗口 -> 必须折叠 image 块，但 100% 保留文字并移除尺寸行
   for (const [idx, expected] of [
     [0, { tag: "step1", toolName: "inspect_shot_candidates" }],
     [1, { tag: "step2", toolName: "read_artifact" }],
@@ -309,22 +319,22 @@ test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新�
     assert.equal(foldNotices.length, 1, `${expected.tag} 每条 toolResult 必须且仅插入 1 条折叠说明`);
   }
 
-  // step4、step5、step6 落在最近 3 条前序窗口（共 6 张 <= 16 张）-> 必须保留原始图像
-  for (const idx of [3, 4, 5]) {
+  // step4..step11 落在最近 8 条前序窗口（共 8 张 <= 16 张）-> 必须保留原始图像
+  for (let idx = 3; idx <= 10; idx++) {
     const tr = toolResults[idx]!;
-    assert.equal(tr.content.filter(b => b.type === "image").length, 2, `近期前序第 ${idx + 1} 条 toolResult 应保留 2 张图像`);
+    assert.equal(tr.content.filter(b => b.type === "image").length, 1, `近期前序第 ${idx + 1} 条 toolResult 应保留 1 张图像`);
   }
 
-  // step7a、step7b 位于最后一条 assistant 之后 -> 最新一批全部图像 100% 保留
-  for (const idx of [6, 7]) {
+  // step12a、step12b 位于最后一条 assistant 之后 -> 最新一批全部图像 100% 保留
+  for (const idx of [11, 12]) {
     const tr = toolResults[idx]!;
     assert.equal(tr.content.filter(b => b.type === "image").length, 2, `最新批次第 ${idx + 1} 条 toolResult 应保留全部 2 张图像`);
   }
 
-  // P5-C2-FIX3 闭环断言：collectLiveContextVisualKeys 必须排除滑出窗口的 step1/step2/step3，保留 step4..step7b，
-  // 且第 8 步再次调用 read_artifact 复看 step1 时（与早期同 evidenceKey），第 9 步必须真实收到 2 张图像块而不被幽灵去重！
+  // P5-C2-FIX3 闭环断言：collectLiveContextVisualKeys 必须排除滑出窗口的 step1/step2/step3，保留 step4..step11 与 step12a/step12b，
+  // 且第 13 步再次调用 read_artifact 复看 step1 时（与早期同 evidenceKey），第 14 步必须真实收到 1 张图像块而不被幽灵去重！
   const liveKeys: Set<string> | undefined = liveKeysObservedBeforeReview;
-  assert.ok(liveKeys !== undefined, "必须在第 8 步核验 collectLiveContextVisualKeys");
+  assert.ok(liveKeys !== undefined, "必须在第 13 步核验 collectLiveContextVisualKeys");
   for (const foldedTag of ["step1", "step2", "step3"]) {
     assert.equal(
       liveKeys.has(`ev:${foldedTag}:0`),
@@ -332,7 +342,7 @@ test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新�
       `被折叠的早期 ${foldedTag} 不得继续停留在 collectLiveContextVisualKeys 中`,
     );
   }
-  for (const liveTag of ["step4", "step5", "step6", "step7a", "step7b"]) {
+  for (const liveTag of ["step4", "step5", "step6", "step7", "step8", "step9", "step10", "step11", "step12a", "step12b"]) {
     assert.equal(
       liveKeys.has(`ev:${liveTag}:0`),
       true,
@@ -342,12 +352,12 @@ test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新�
   const afterReviewToolResults = capturedAfterReviewMessages.filter(
     (m): m is Extract<Message, { role: "toolResult" }> => m.role === "toolResult",
   );
-  assert.equal(afterReviewToolResults.length, 9);
-  const recheckStep1Result = afterReviewToolResults[8]!;
+  assert.equal(afterReviewToolResults.length, 14);
+  const recheckStep1Result = afterReviewToolResults[13]!;
   assert.equal(
     recheckStep1Result.content.filter(b => b.type === "image").length,
-    2,
-    "再次调用 read_artifact 复看已折叠的早期帧 step1 时必须真实重新送达全部 2 张 image 块，绝不触发复看死锁",
+    1,
+    "再次调用 read_artifact 复看已折叠的早期帧 step1 时必须真实重新送达全部 1 张 image 块，绝不触发复看死锁",
   );
 
   // 验证持久化 JSONL 文件中的原始图像未被篡改
@@ -359,11 +369,16 @@ test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新�
     .filter(Boolean)
     .map(line => JSON.parse(line) as { type?: string; message?: { role?: string; content?: Array<{ type?: string; text?: string }> } })
     .filter(entry => entry.type === "message" && entry.message?.role === "toolResult");
-  assert.equal(persistedToolResultLines.length, 9);
-  for (const entry of persistedToolResultLines) {
+  assert.equal(persistedToolResultLines.length, 14);
+  const expectedImageCounts = [...Array(11).fill(1), 2, 2, 1];
+  persistedToolResultLines.forEach((entry, idx) => {
     const persistedImages = (entry.message?.content ?? []).filter(b => b.type === "image");
-    assert.equal(persistedImages.length, 2, "持久 JSONL 中每条 toolResult 原始 2 张图像不得被篡改");
-  }
+    assert.equal(
+      persistedImages.length,
+      expectedImageCounts[idx],
+      `持久 JSONL 中第 ${idx + 1} 条 toolResult 原始 ${expectedImageCounts[idx]} 张图像不得被篡改`,
+    );
+  });
 
   // 1b) 验证前序累计 16 张图像预算上限：前序 3 条分别为 10 张、6 张、6 张 -> 从后往前只能保留最近 2 条（12 张），第 3 条（+10=22>16）被折叠
   const handleBudget = await host.openConversationSession(

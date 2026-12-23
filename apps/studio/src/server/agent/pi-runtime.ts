@@ -27,7 +27,7 @@ import {
 // 文本模型上下文窗口只按已核实容量注册；Faux 只替换模型响应，HTTP、SQLite、SDK、
 // 会话持久化都是真实实现。
 
-export const MAX_PRIOR_VISUAL_TOOL_RESULTS_IN_TURN = 3;
+export const MAX_PRIOR_VISUAL_TOOL_RESULTS_IN_TURN = 8;
 export const MAX_PRIOR_VISUAL_IMAGES_IN_TURN = 16;
 
 const IMAGE_DIMENSION_NOTE_LINE_RE =
