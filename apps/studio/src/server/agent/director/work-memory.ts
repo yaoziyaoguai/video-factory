@@ -279,7 +279,7 @@ export interface DirectorWorkView {
 
 const MAX_ID_LENGTH = 64;
 const MAX_REFERENCE_KEY_LENGTH = 120;
-const DEFAULT_PROACTIVE_CONTEXT_WINDOW = 64_000;
+export const DEFAULT_PROACTIVE_CONTEXT_WINDOW = 256_000;
 
 /** 仅用于每轮主动注入 [frame-current-state].directorContext 的预算（按模型上下文窗口比例计算），不限制正常写入与读取。 */
 export function proactiveMemoryBudgetChars(contextWindow?: number): number {

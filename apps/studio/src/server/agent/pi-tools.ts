@@ -3685,8 +3685,9 @@ export function buildAgentTools(
     stripDescriptions: true,
     compactRefs: COMPACT_REF_DEFS.has(defName),
   });
-  const stringEnum = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: [...values] });
-  const nullableStringEnum = <T extends string>(values: readonly T[]) => Type.Unsafe<T | null>({ anyOf: [{ type: "string", enum: [...values] }, { type: "null" }] });
+  // 同型非空字符串枚举已精确限定标量类型，省略冗余 type:"string"（与 inlineSchema 对齐，Gemini 净化按 enum 元素自动推导 "string"）。
+  const stringEnum = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ enum: [...values] });
+  const nullableStringEnum = <T extends string>(values: readonly T[]) => Type.Unsafe<T | null>({ anyOf: [{ enum: [...values] }, { type: "null" }] });
 
   const resolveLivePiSessionVisuals = (extCtx?: ExtensionToolContext): {
     sessionId: string | null;
@@ -3708,7 +3709,7 @@ export function buildAgentTools(
   const readArtifact: ToolDefinition = {
     name: "read_artifact",
     label: "读取产物修订",
-    description: "读取当前会话指定修订：文本/工程直读，图片返原图，视频默认（viewMode=\"frames\"）按本轮授权范围或 frameTimesMs（≤8帧）抽高清/标准帧（自动登记取帧收据；同请求当前上下文已有同版本同授权同时间同分辨率画面时自动去重复用，高清补采与主动重看始终重发），或传 viewMode=\"storyboard\" 生成 3x3 全片故事板总览（仅限获完整画面授权的视频，不替代微距/口型逐帧高清核查）；音频只返事实。改前先读基准；严守本轮绑定作品/目标与外发授权。",
+    description: "读取当前会话指定修订：文本/工程直读，图片返原图，视频默认按授权或 frameTimesMs（≤8帧）抽帧（自动记收据与去重），或传 viewMode=\"storyboard\" 生成 3x3 故事板总览（仅完整画面授权，不代微距/口型逐帧核查）；音频只返事实。改前先读，严守作品目标与外发授权。",
     parameters: schemaOf("ToolReadArtifact"),
     async execute(toolCallId, args, signal, _onUpdate, extCtx) {
       const context = requireContext(holder, toolCallId);
@@ -3916,7 +3917,7 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "剪辑已有素材（先 read_run 核准修订与参数；Flow 原片须用户另发消息或有效授权续剪许可，参考图/锁点切点勿擅改）：返修已有剪辑稿优先 patch(runId+baseRevisionId)，孤立 MP4 才传 workId+sourceVideo；若返修退步可调 select_revision(artifactId+revisionId) 零重渲选回同构件更优已成功历史修订（不删历史、不覆已认可版）；硬切 endMs 左闭右开取 nextShotFirstFrameMs（勿用 targetLastFrameMs）；timeAnchors 用段内相对毫秒（0 起）；有可见文字/商标勿直接 flipHorizontal；audioProtection 仅护兼容音频直拷贝（视频仍全画面转码）；direct 直剪；recut 裁切；suggest/read/revise 选段。",
+    description: "剪辑已有素材（先 read_run 核准，Flow 原片须另获指令或续剪许可，勿擅改锁点）：返修剪辑稿优先 patch(runId+baseRevisionId)，孤立 MP4 传 workId+sourceVideo；返修退步调 select_revision 零重渲选回更优历史修订（不删历史、不覆已认可版）；endMs 左闭右开取 nextShotFirstFrameMs（勿用 targetLastFrameMs）；timeAnchors 用段内相对毫秒；有文字/商标勿 flipHorizontal；audioProtection 仅护音频直拷贝（视频全画面转码）；另支持 direct/recut/suggest。",
     parameters: schemaOf("ToolEditVideo"),
     prepareArguments: prepareEditVideoArguments,
     async execute(toolCallId, args) {
@@ -3927,7 +3928,7 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "提交已有素材或冻结工程做免费本地渲染（不建提案/不扣费；支持 code_project 与四种原生拼接）。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。新建单操作 draft mixed_concat 时，target 写在 operations[0].target（group/item 均为 mode:\"create\"），operations[0].inputs 提供完整 artifactId/revisionId/digest，外层 inputSources 可省略或传 [] 由服务端自动派生（仅附 message_text/已认可稿时才填入，其余场景须完整声明）。配音替换原对白或需口型段设 originalGain:0，明示保留或混音原声设正值。仅当用户明确要求/授权本地修某角色说话口型时，在 mixed_concat 传 lipSync: { enabled: true, speakerName, identityReference: { artifactId, revisionId } }（对应口播换音段须 originalGain:0 且禁配 copy_if_compatible，未授权严禁开启）；讲解含关键年份/产能/金额等数据节点时可按需配置 dataCards。普通授权混剪可见真实画面后可直接调用本工具（服务端自动精修时间线/配乐/已认可字幕或本作品新生成的同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕，draft 勿覆原片）。",
+    description: "提交免费本地渲染（code_project 或原生拼接，不建提案/不扣费）。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。新建单操作 draft mixed_concat 时，target 写 operations[0].target，外层 inputSources 可省略或传 [] 自动派生。配音换声或口型段设 originalGain:0，明示保留或混音设正值。获授权本地修口型可传 lipSync（换音段 originalGain:0 且禁配 copy_if_compatible）；数据节点可配 dataCards。普通授权混剪可见真实画面后可直接调用本工具（自动精修时间线/配乐/已认可字幕或同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕，draft 勿覆原片）。",
     parameters: schemaOf("ToolRenderProject"),
     prepareArguments: prepareRenderProjectArguments,
     async execute(toolCallId, args, signal) {
@@ -4201,7 +4202,7 @@ export function buildAgentTools(
     name: "import_library_asset",
     label: "本地复用作品库素材",
     description: "本轮明确复用唯一素材或授权比对同源有限备选时，本地以 library_import 引入（免抄 ID，可幂等，不授外发/付费权，保留 Flow 边界；接续禁用；真歧义/跨作品拒绝）。",
-    parameters: Type.Unsafe<LocalLibraryReuseInput>({
+    parameters: compactSchemaDefs(Type.Unsafe<LocalLibraryReuseInput>({
       type: "object",
       additionalProperties: false,
       $defs: { Id: { type: "string", minLength: 1, maxLength: 64 } },
@@ -4214,13 +4215,13 @@ export function buildAgentTools(
           ],
         },
         query: { type: "string", minLength: 1, maxLength: 120 },
-        mediaKind: { type: "string", enum: ["video", "audio", "image"] },
-        sourceCategory: { type: "string", enum: ["flow", "colab", "generated", "upload", "stock"] },
-        dateRange: { type: "string", enum: ["all", "today", "yesterday", "last_7_days", "last_30_days"] },
+        mediaKind: { enum: ["video", "audio", "image"] },
+        sourceCategory: { enum: ["flow", "colab", "generated", "upload", "stock"] },
+        dateRange: { enum: ["all", "today", "yesterday", "last_7_days", "last_30_days"] },
         versionLabel: { type: "string", minLength: 1, maxLength: 32 },
         workId: { anyOf: [{ $ref: "#/$defs/Id" }, { type: "null" }] },
       },
-    }),
+    }), false),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       if (!(tools instanceof BusinessTools)) {
@@ -4456,7 +4457,7 @@ export function buildAgentTools(
   const createSubtitles: ToolDefinition = {
     name: "create_subtitles",
     label: "生成字幕",
-    description: "从本作品的配音或原声视频生成带时间码的字幕稿（自动读取本轮原用户消息明确指定的单句字幕原文，勿传自由文本；勿用 deliver_artifacts 替代校对字幕）。区分两类场景：① 若用户仅要求生成/先审看字幕或明确要求确认字幕后再出片，则停在工作台校对与认可，引导用户以工作台当前审阅状态为准：按需点「校对字幕」修改保存并点「认可 vN」，不要点名旧版或催促重复认可；其他待审项优先，处理中无需重复提交，空闲且确需继续时可点「用这版字幕继续制作」或在对话中明确要求出片（不保证总有按钮，勿编造「确认并继续」）；② 若用户已明确委托整片剪辑渲染并要求加同步字幕（未要求先停下审字幕），应先调用本工具生成时间码字幕草稿，随即直接将返回的 { artifactId, revisionId } 绑定到 render_project 的 parameters.subtitles（{ track: { artifactId, revisionId }, mode: \"burn_in\" }）一次产出带同步字幕的初剪成片草稿（字幕在工作台仍保持待审草稿态供用户按需微调，严禁调 confirm_review 伪造认可）。",
+    description: "从配音或原声视频生成时间码字幕稿（自动读原消息单句原文，勿用 deliver_artifacts 替代校对字幕）。① 仅做/先审字幕时停待校对，以工作台当前审阅状态为准：点「校对字幕」修改并「认可 vN」，不要点名旧版或催促重复认可；处理中无需重复提交，空闲续做可点「用这版字幕继续制作」或对话中明确要求出片（勿编造「确认并继续」）。② 明确委托整片剪辑渲染并要求加同步字幕（未要求先审）时，生成后直接将返回项绑至 render_project parameters.subtitles 一次出带字幕草稿（保留待审态，禁调 confirm_review 伪造认可）。",
     parameters: schemaOf("ToolCreateSubtitles"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -4561,13 +4562,13 @@ export function buildAgentTools(
     name: "capture_video_frame",
     label: "截取视频静态帧",
     description: "按用户明确指定的时刻本地截 PNG 存作参考/首尾帧素材（不外发）。",
-    parameters: Type.Object({
+    parameters: compactSchemaDefs(Type.Object({
       artifactId: Type.String({ minLength: 1, maxLength: 64 }),
       revisionId: Type.String({ minLength: 1, maxLength: 64 }),
       timeMs: Type.Integer({ minimum: 0, maximum: 86_400_000 }),
       title: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
       workId: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 64 }), Type.Null()])),
-    }),
+    }), false),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
       if (!(tools instanceof BusinessTools)) {
@@ -4585,7 +4586,7 @@ export function buildAgentTools(
     name: "review_media",
     label: "本机审片诊断",
     description: "本机 FFmpeg 诊断黑帧/冻结/静音/重复画面/声画动作风险并列底稿与备选；仅本轮授权核对对白/字幕时开 includeAsr 返分句与词界锚点（不外发帧、不冒称听音/认证唇音）。",
-    parameters: Type.Object({
+    parameters: compactSchemaDefs(Type.Object({
       artifactId: Type.String({ minLength: 1, maxLength: 64 }),
       revisionId: Type.String({ minLength: 1, maxLength: 64 }),
       workId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
@@ -4595,7 +4596,7 @@ export function buildAgentTools(
       })),
       includeAsr: Type.Optional(Type.Boolean()),
       referenceText: Type.Optional(Type.String({ minLength: 1, maxLength: 8000 })),
-    }),
+    }), false),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
       if (!(tools instanceof BusinessTools)) {
@@ -5000,13 +5001,13 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
   // 多轮自底向上结构提取：支持抽取重复中/小标量与复合对象（含跨轮内层去重，保持严格无环 DAG）；
   // ToolDelivery 保留原始分支结构（仅做局部 $defs 短名重命名），确保 Ajv coerceTypes 与 beforeToolCall 严格类型拦截路径不变。
   let syntheticSeq = 0;
-  for (let round = 0; !keepMarkdownInline && round < 3; round++) {
+  for (let round = 0; !keepMarkdownInline && round < 6; round++) {
     const freq = new Map<string, { count: number; sample: Record<string, unknown> }>();
     const countNode = (sub: Record<string, unknown>): Record<string, unknown> => {
       mapSchemaChildren(sub, countNode);
       if (typeof sub.$ref !== "string" && !isMarkdownBranch(sub)) {
         const serialized = JSON.stringify(sub);
-        if (serialized.length >= 32) {
+        if (serialized.length >= 26) {
           const entry = freq.get(serialized);
           if (entry) entry.count += 1;
           else freq.set(serialized, { count: 1, sample: sub });
@@ -5020,20 +5021,26 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
         mapSchemaChildren(defVal, countNode);
       }
     }
-    // 选择不互相包含且净省字符最多的一批重复子 Schema 抽入 $defs。
+    // 选择不互相包含且按真实净省字节降序的一批重复子 Schema 抽入 $defs。
+    const netSavings = (serialized: string, count: number): number =>
+      (count - 1) * serialized.length - count * 21 - 10;
     const candidates = [...freq.entries()]
-      .filter(([s, info]) => info.count >= 2 && info.count * s.length > (s.length + 10) + info.count * 22)
-      .sort((a, b) => b[0].length - a[0].length);
+      .filter(([s, info]) => info.count >= 2 && netSavings(s, info.count) > 0)
+      .sort((a, b) =>
+        netSavings(b[0], b[1].count) - netSavings(a[0], a[1].count)
+        || b[0].length - a[0].length
+        || a[0].localeCompare(b[0]),
+      );
     if (candidates.length === 0) break;
 
     const extracted = new Map<string, string>();
     const addedThisRound = new Set<string>();
     for (const [serialized, info] of candidates) {
-      let alreadyCovered = false;
+      let overlapsPicked = false;
       for (const picked of extracted.keys()) {
-        if (picked.includes(serialized)) { alreadyCovered = true; break; }
+        if (picked.includes(serialized) || serialized.includes(picked)) { overlapsPicked = true; break; }
       }
-      if (alreadyCovered) continue;
+      if (overlapsPicked) continue;
       const name = `_s${syntheticSeq++}`;
       defs[name] = structuredClone(info.sample);
       extracted.set(serialized, name);
@@ -5058,7 +5065,7 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
     }
   }
 
-  // 统计实际可达 $ref 频次，按频次降序重命名为短局部键 d0, d1, ...，并剔除孤立未用 $defs。
+  // 统计实际可达 $ref 频次，按频次降序重命名为单字符局部键 a..z / A..Z / 0..9（超 62 个回退 d62..），并剔除孤立未用 $defs。
   const refCounts = new Map<string, number>();
   const collectRefs = (node: unknown): void => {
     if (!node || typeof node !== "object") return;
@@ -5079,9 +5086,12 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
   collectRefs(root);
 
   if (refCounts.size === 0) return root as TSchema;
+  const SHORT_DEF_KEYS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
   const renameMap = new Map<string, string>();
   const ordered = [...refCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  ordered.forEach(([oldName], idx) => renameMap.set(oldName, `d${idx}`));
+  ordered.forEach(([oldName], idx) =>
+    renameMap.set(oldName, idx < SHORT_DEF_KEYS.length ? SHORT_DEF_KEYS[idx]! : `d${idx}`),
+  );
 
   const rewriteRefs = (node: unknown): unknown => {
     if (!node || typeof node !== "object") return node;

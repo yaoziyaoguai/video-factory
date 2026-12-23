@@ -143,6 +143,7 @@ async function openCapabilityRuntime(
   clock: () => string,
   options: {
     fauxResponses?: FauxResponseStep[];
+    fauxContextWindow?: number;
     stockFetch?: typeof fetch;
     flowClient?: FlowBrowserClient;
   } = {},
@@ -176,7 +177,10 @@ async function openCapabilityRuntime(
   return createAgentRuntime({
     dataDir: dir,
     skillsRoot: defaultSkillsRoot,
-    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
+    host: {
+      faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] },
+      ...(options.fauxContextWindow !== undefined ? { fauxContextWindow: options.fauxContextWindow } : {}),
+    },
     models: [{
       binding: { providerId: FAUX_PROVIDER, modelId: FAUX_TEXT_MODEL, connectionId: "offline", configurationRevisionId: "cap" },
       name: "Faux Text",
@@ -1571,8 +1575,32 @@ test("创作记忆常规全量主动注入、超量仅主动注入明示省略�
   assert.equal(fullDirectView.memory.shots.length, 30);
   assert.equal(fullDirectView.memory.shots[29]!.notes, hugeShots[29]!.notes);
 
-  // 同一 ~16k 记忆：在 64k 窗口触发整项省略，而在 272k / 1M 大窗口下完全全量注入不截短
+  // 同一 ~16k 记忆：默认 256k 窗口（预算 32,000 字符）下全量主动注入不截短，64k 显式小窗口触发整项省略，272k / 1M 大窗口全量注入
+  assert.equal(proactiveMemoryBudgetChars(), 32_000, "默认 256k 窗口主动记忆预算应为 32000 字符");
+  const proactiveDefault256k = readDirectorContextForTurn(runtime.database, ownerId, conv.id, workId);
+  assert.equal(proactiveDefault256k?.activeWork.historySummary.memoryOmitted, undefined, "默认 256k 窗口下 ~16k 多镜记忆应全量注入不省略");
+  assert.equal(proactiveDefault256k?.activeWork.memory.shots.length, 30);
+  assert.equal(proactiveDefault256k?.activeWork.memory.shots[29]!.notes, hugeShots[29]!.notes);
+
+  let default256kActiveWork: Record<string, unknown> | undefined;
+  runtime.host.faux!.setResponses([
+    ctx => {
+      const dc = parseFrameState(ctx)!.directorContext as { activeWork?: Record<string, unknown> } | undefined;
+      default256kActiveWork = dc?.activeWork;
+      return fauxAssistantMessage("默认 256k 窗口已收到完整 30 镜记忆。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("默认 256k 窗口核对 30 镜创作记忆"));
+  await waitIdle(runtime, conv.id);
+  assert.ok(default256kActiveWork, "默认 256k 窗口 Pi 回合应收到 directorContext.activeWork");
+  const default256kMem = default256kActiveWork.memory as { shots: { notes?: string }[] };
+  const default256kHist = default256kActiveWork.historySummary as { memoryOmitted?: unknown };
+  assert.equal(default256kHist.memoryOmitted, undefined, "默认 256k 窗口下 Pi 回合主动注入不得触发 memoryOmitted");
+  assert.equal(default256kMem.shots.length, 30, "默认 256k 窗口下 Pi 回合主动注入应包含全部 30 镜");
+  assert.equal(default256kMem.shots[29]!.notes, hugeShots[29]!.notes);
+
   const budget64k = proactiveMemoryBudgetChars(64_000);
+  assert.equal(budget64k, 8_000, "显式 64k 窗口主动记忆预算仍保持 8000 字符");
   const proactive64k = readDirectorContextForTurn(runtime.database, ownerId, conv.id, workId, [], 64_000);
   assert.ok(proactive64k?.activeWork.historySummary.memoryOmitted, "64k 窗口超比例预算时主动注入须明示 memoryOmitted");
   assert.ok(proactive64k.activeWork.historySummary.memoryOmitted.fullChars > budget64k);
@@ -1594,33 +1622,56 @@ test("创作记忆常规全量主动注入、超量仅主动注入明示省略�
   assert.equal(proactive1M?.activeWork.historySummary.memoryOmitted, undefined, "1M 大窗口下全量注入不提前省略");
   assert.equal(proactive1M?.activeWork.memory.shots.length, 30);
 
+  // 2b) 显式小窗口（fauxContextWindow: 64_000）安全降级验证：超比例预算时主动注入明示 memoryOmitted，read_work 完整取回全文且安全门禁全生效
+  const smallDir = await mkdtemp(path.join(tmpdir(), "director-mem-proactive-64k-"));
+  const smallWindowRuntime = await openCapabilityRuntime(smallDir, clock, { fauxContextWindow: 64_000 });
+  t.after(async () => { await smallWindowRuntime.close(); await rm(smallDir, { recursive: true, force: true }); });
+  const smallConv = smallWindowRuntime.service.createConversation(ownerId, { commandId: cmd(), title: "64k 小窗口省略与全文取回" }).conversation;
+  let smallWorkId = "";
+  smallWindowRuntime.host.faux!.setResponses([
+    () => fauxAssistantMessage([fauxToolCall("start_work", { title: "64k 小窗口超量记忆作品" })]),
+    ctx => {
+      smallWorkId = (parseFrameState(ctx)!.works as { id: string }[])[0]!.id;
+      return fauxAssistantMessage("已创建小窗口验证作品。");
+    },
+  ]);
+  await smallWindowRuntime.service.sendMessage(ownerId, smallConv.id, msgInput("创建小窗口验证作品"));
+  await waitIdle(smallWindowRuntime, smallConv.id);
+  upsertWorkDirectorMemory(smallWindowRuntime.database, clock(), { ownerId, conversationId: smallConv.id }, {
+    workId: smallWorkId,
+    mode: "replace",
+    goal: { targetDurationSeconds: 210.5, aspectRatio: "16:9", notes: `总目标超长说明-${"细节".repeat(300)}-${hugeTailMarker}` },
+    shots: hugeShots,
+    referenceSamples: hugeSamples,
+  });
+
   let injectedMemoryOmitted: unknown;
   let readWorkResultText = "";
   let badCallsErrors: string[] = [];
-  runtime.host.faux!.setResponses([
+  smallWindowRuntime.host.faux!.setResponses([
     ctx => {
       const dc = parseFrameState(ctx)!.directorContext as { activeWork?: { historySummary?: { memoryOmitted?: unknown } } } | undefined;
       injectedMemoryOmitted = dc?.activeWork?.historySummary?.memoryOmitted;
       return fauxAssistantMessage([
-        fauxToolCall("read_work", asJsonArgs({ workId })),
+        fauxToolCall("read_work", asJsonArgs({ workId: smallWorkId })),
         // 负例：非正时长、超长 ID / referenceKey、越权 approved、replace 丢弃第 14 条未认可小样均必须拒绝
         fauxToolCall("update_work_memory", asJsonArgs({
-          workId, shots: [{ label: "零秒非法", durationSeconds: 0, sourceKind: "gap" }],
+          workId: smallWorkId, shots: [{ label: "零秒非法", durationSeconds: 0, sourceKind: "gap" }],
         })),
         fauxToolCall("update_work_memory", asJsonArgs({
-          workId, goal: { targetDurationSeconds: -5 },
+          workId: smallWorkId, goal: { targetDurationSeconds: -5 },
         })),
         fauxToolCall("update_work_memory", asJsonArgs({
-          workId, characters: [{ name: "角色", wardrobe: "蓝外套", referenceArtifactId: "a".repeat(65) }],
+          workId: smallWorkId, characters: [{ name: "角色", wardrobe: "蓝外套", referenceArtifactId: "a".repeat(65) }],
         })),
         fauxToolCall("update_work_memory", asJsonArgs({
-          workId, referenceSamples: [{ referenceKey: "k".repeat(121), riskNote: "超长键", status: "pending_sample" }],
+          workId: smallWorkId, referenceSamples: [{ referenceKey: "k".repeat(121), riskNote: "超长键", status: "pending_sample" }],
         })),
         fauxToolCall("update_work_memory", asJsonArgs({
-          workId, referenceSamples: [{ referenceKey: "huge-ref-14", riskNote: "尝试擅自认可", status: "approved" }],
+          workId: smallWorkId, referenceSamples: [{ referenceKey: "huge-ref-14", riskNote: "尝试擅自认可", status: "approved" }],
         })),
         fauxToolCall("update_work_memory", asJsonArgs({
-          workId, mode: "replace", shots: [{ label: "清空小样", durationSeconds: 2, sourceKind: "gap" }], referenceSamples: hugeSamples.slice(0, 13),
+          workId: smallWorkId, mode: "replace", shots: [{ label: "清空小样", durationSeconds: 2, sourceKind: "gap" }], referenceSamples: hugeSamples.slice(0, 13),
         })),
       ]);
     },
@@ -1635,10 +1686,10 @@ test("创作记忆常规全量主动注入、超量仅主动注入明示省略�
       return fauxAssistantMessage("已通过 read_work 取回完整记忆并校验安全边界。");
     },
   ]);
-  await runtime.service.sendMessage(ownerId, conv.id, msgInput("查看完整创作记忆"));
-  await waitIdle(runtime, conv.id);
+  await smallWindowRuntime.service.sendMessage(ownerId, smallConv.id, msgInput("查看完整创作记忆"));
+  await waitIdle(smallWindowRuntime, smallConv.id);
 
-  assert.ok(injectedMemoryOmitted, "Pi 回合收到的 directorContext 应带明示省略标记");
+  assert.ok(injectedMemoryOmitted, "64k 显式小窗口下 Pi 回合收到的 directorContext 应带明示省略标记");
   const parsedReadWork = JSON.parse(readWorkResultText) as {
     directorMemory?: { revision: number; memory: { goal?: { notes?: string | null }; shots: { notes?: string }[]; referenceSamples: { referenceKey: string }[] } };
   };

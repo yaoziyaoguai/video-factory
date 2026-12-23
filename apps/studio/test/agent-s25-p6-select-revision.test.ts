@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test, type TestContext } from "node:test";
-import { validateToolArguments, type Tool } from "@earendil-works/pi-ai";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  fauxAssistantMessage,
+  fauxToolCall,
+  getCurrentTools,
+  getSystemMessageText,
+  validateToolArguments,
+  type FauxResponseStep,
+  type Tool,
+} from "@earendil-works/pi-ai";
 import {
   getArtifactRow,
   getRevisionRow,
@@ -34,7 +44,12 @@ import { AgentError, AgentToolError } from "../src/server/agent/errors.js";
 import type { FinishingQcReceipt } from "../src/server/agent/finishing-qc.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
-import { defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
+import {
+  DEFAULT_PROACTIVE_CONTEXT_WINDOW,
+  proactiveMemoryBudgetChars,
+} from "../src/server/agent/director/work-memory.js";
+import { assembleOfflineAgent, defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
+import { buildAgentSystemPrompt, DEFAULT_RUNTIME_CONTEXT_WINDOW } from "../src/server/agent/pi-runtime.js";
 import { buildAgentTools, BusinessTools } from "../src/server/agent/pi-tools.js";
 import type { DeliveryQcDefect, DeliveryQcReport } from "../src/server/agent/qc/delivery-qc.js";
 import { prepareEditVideoArguments } from "../src/server/agent/render-project-args.js";
@@ -948,5 +963,147 @@ describe("S25-P6-S2-A1: 契约、insertRevision 唯一索引修复与 select_rev
       (err: unknown) => err instanceof AgentError && err.code === "AUTHORIZATION_REQUIRED",
     );
     assert.equal(getArtifactRow(runtime.database, owner, artId)?.head_revision_id, v4.revisionId, "已认可版本绝不可被回退");
+  });
+
+  test("S25-P6-HF1/HF2 256k 默认上下文窗口基线与显式 64k 小窗口冷启动预算门禁（coldUsage < 47600）", async (t: TestContext) => {
+    // 1) 校验 256k 默认基线常量与自动压缩阈值（256_000 - 32_768 = 223_232）
+    assert.equal(DEFAULT_RUNTIME_CONTEXT_WINDOW, 256_000);
+    assert.equal(DEFAULT_PROACTIVE_CONTEXT_WINDOW, 256_000);
+    assert.equal(proactiveMemoryBudgetChars(), 32_000);
+    assert.equal(proactiveMemoryBudgetChars(64_000), 8_000);
+
+    const defaultRoot = await mkdtemp(path.join(tmpdir(), "frame-s25-p6-hf2-default-"));
+    const defaultApp = await assembleOfflineAgent({ dataDir: defaultRoot, uiOrigin: "http://127.0.0.1:4318", fauxTokensPerSecond: 0 });
+    t.after(async () => {
+      await defaultApp.close();
+      await rm(defaultRoot, { recursive: true, force: true });
+    });
+    const owner = "local-owner";
+    const defaultConvId = defaultApp.service.createConversation(owner, { commandId: "p6-hf2-default-256k", title: "256k 默认基线校验" }).conversation.id;
+    const defaultSelection = await defaultApp.host.modelForBinding(defaultApp.service.bootstrap(owner).models[0]!.binding);
+    assert.equal(defaultSelection.model.contextWindow, 256_000, "默认离线宿主模型上下文窗口应为 256_000");
+    const defaultHandle = await defaultApp.host.openConversationSession(defaultConvId, "s1", undefined, [], defaultSelection);
+    try {
+      const defaultCompaction = defaultHandle.session.settingsManager.getCompactionSettings();
+      assert.equal(defaultCompaction.enabled, true);
+      assert.equal(defaultCompaction.reserveTokens, 32_768);
+      assert.equal(defaultCompaction.keepRecentTokens, 12_000);
+      assert.equal(defaultSelection.model.contextWindow - defaultCompaction.reserveTokens, 223_232, "默认 256k 自动压缩阈值应为 223_232");
+    } finally {
+      defaultHandle.session.dispose();
+    }
+
+    // 2) 即便显式指定 64k 小窗口（fauxContextWindow: 64_000），HF1 去重后的全量业务工具集 + normal 系统提示词 + 20 作品/50 产物/10 参考图首轮 coldUsage 仍严格 < 47_600 < 48_000
+    const root = await mkdtemp(path.join(tmpdir(), "frame-s25-p6-hf1-budget-"));
+    const app = await assembleOfflineAgent({
+      dataDir: root,
+      uiOrigin: "http://127.0.0.1:4318",
+      fauxTokensPerSecond: 0,
+      fauxContextWindow: 64_000,
+    });
+    t.after(async () => {
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const convId = app.service.createConversation(owner, { commandId: "p6-hf1-budget", title: "冷启动预算守卫" }).conversation.id;
+    const db = app.database;
+    const now = new Date().toISOString();
+    const works = Array.from({ length: 20 }, (_, i) =>
+      createWork(db, now, { ownerId: owner, conversationId: convId }, `短片 ${i}`),
+    );
+    const selection = await app.host.modelForBinding(app.service.bootstrap(owner).models[0]!.binding);
+    assert.equal(selection.model.contextWindow, 64_000, "显式 fauxContextWindow: 64_000 应准确生效");
+    const seed = await app.host.openConversationSession(convId, "s1", undefined, [], selection);
+    const smallCompaction = seed.session.settingsManager.getCompactionSettings();
+    assert.equal(smallCompaction.reserveTokens, 16_000);
+    assert.equal(selection.model.contextWindow - smallCompaction.reserveTokens, 48_000);
+    execFileSync("ffmpeg", [
+      "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=10",
+      "-frames:v", "10", "-threads", "1", path.join(root, "story-%02d.jpg"),
+    ]);
+    const images = await Promise.all(
+      Array.from({ length: 10 }, async (_, i) => ({
+        type: "image" as const,
+        mimeType: "image/jpeg",
+        data: (await readFile(path.join(root, `story-${String(i + 1).padStart(2, "0")}.jpg`))).toString("base64"),
+      })),
+    );
+    seed.session.sessionManager.appendMessage({ role: "user", content: images, timestamp: Date.now() });
+    const prior = fauxAssistantMessage("已收到十张不同的参考图。");
+    prior.provider = selection.model.provider;
+    prior.model = selection.model.id;
+    seed.session.sessionManager.appendMessage(prior);
+    seed.session.dispose();
+
+    const putArt = db.prepare(
+      "INSERT INTO artifacts(id,owner_id,conversation_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,'分镜稿','script',?,?,1,?,?,?)",
+    );
+    const putRev = db.prepare(
+      "INSERT INTO artifact_revisions(id,artifact_id,revision_number,digest,content_json,created_at) VALUES(?,?,1,?,'{\"format\":\"markdown\",\"text\":\"分镜\"}',?)",
+    );
+    db.transaction(() => {
+      for (let i = 0; i < 50; i++) {
+        putArt.run(`hf1-art-${i}`, owner, convId, works[i % 20]!.id, `hf1-rev-${i}`, i + 1, now, now);
+        putRev.run(`hf1-rev-${i}`, `hf1-art-${i}`, `hf1-digest-${i}`, now);
+      }
+    })();
+
+    const normalPrompt = buildAgentSystemPrompt(false, "normal");
+    let observedToolCount = 0;
+    let observedPromptMatched = false;
+    let coldUsage: number | undefined;
+    const responses: FauxResponseStep[] = [
+      context => {
+        const firstSystem = context.messages.find(m => m.role === "system");
+        assert.ok(firstSystem && firstSystem.role === "system");
+        observedPromptMatched = getSystemMessageText(firstSystem).includes(normalPrompt);
+        observedToolCount = getCurrentTools(context.messages).length;
+        const projectedImages = context.messages.flatMap(m =>
+          Array.isArray(m.content) ? m.content.filter(b => b.type === "image") : [],
+        );
+        assert.equal(projectedImages.length, 10, "首轮应完整投影 10 张参考图");
+        return fauxAssistantMessage(fauxToolCall("read_work", { workId: works[0]!.id }, { id: "hf1-read-0" }));
+      },
+      context => {
+        const previous = context.messages.find(m => m.role === "assistant" && m.usage.totalTokens > 0);
+        assert.ok(previous && previous.role === "assistant", "应能观测到首轮 coldUsage");
+        coldUsage = previous.usage.totalTokens;
+        return fauxAssistantMessage("已完成冷启动预算核验。");
+      },
+    ];
+    app.faux!.setResponses(responses);
+
+    const reply = await app.service.sendMessage(owner, convId, {
+      commandId: "p6-hf1-budget-turn",
+      text: "读取首件作品核验冷启动预算",
+      target: null,
+      skillId: null,
+      proposalRef: null,
+      mode: "new",
+      steerRequestId: null,
+    });
+    const stateStmt = db.prepare("SELECT state FROM requests WHERE id = ?").pluck();
+    const started = performance.now();
+    while (["queued", "running"].includes(stateStmt.get(reply.receipt.requestId) as string)) {
+      assert.ok(performance.now() - started < 30_000, "冷启动预算核验未在 30s 内到达终态");
+      await delay(10);
+    }
+    assert.equal(stateStmt.get(reply.receipt.requestId), "completed");
+    assert.equal(observedPromptMatched, true, "首轮 system prompt 必须包含完整 normal 系统提示词");
+    assert.ok(observedToolCount >= 26, `首轮应装配全量业务工具集，实际 ${observedToolCount}`);
+    assert.ok(
+      typeof coldUsage === "number" && coldUsage > 0 && coldUsage < 47_600 && coldUsage < 48_000,
+      `显式 64k 小窗口冷启动首轮 coldUsage 必须严格 < 47600（低于 48000 自动压缩线至少 400 tokens 余量），实际 ${coldUsage}`,
+    );
+    t.diagnostic(JSON.stringify({
+      defaultWindow: defaultSelection.model.contextWindow,
+      defaultCompactionThreshold: 223_232,
+      explicit64kWindow: selection.model.contextWindow,
+      observedToolCount,
+      normalPromptChars: normalPrompt.length,
+      coldUsage,
+      headroomBelow48k: 48_000 - coldUsage,
+    }));
   });
 });
