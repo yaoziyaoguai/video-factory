@@ -5,7 +5,7 @@ import type {
 import { providerAdapters, textBaseUrl } from "../../shared/agent/provider-capabilities.js";
 import { stmt, type AgentDatabase } from "./db.js";
 import { resolveRequestMediaOutboundPolicy } from "./media-outbound-gateway.js";
-import { findNativeTextModel, resolveThinkingLevel, thinkingCapabilityOf } from "./text-model.js";
+import { findNativeTextModel, resolveTextModelIdentity, resolveThinkingLevel, thinkingCapabilityOf } from "./text-model.js";
 import { canonicalJson } from "./util.js";
 
 // 默认文本对话跨已启用供应商自动恢复：
@@ -260,8 +260,11 @@ export function readActiveTextPool(db: AgentDatabase): ActiveTextPoolSnapshot {
       continue;
     }
     const effectiveUrl = label.modelBaseUrl ?? conn.baseUrl;
-    if (!effectiveUrl || typeof execution.baseUrl !== "string") continue;
-    if (execution.baseUrl !== textBaseUrl(conn.protocol, effectiveUrl)) continue;
+    if (typeof effectiveUrl !== "string" || !effectiveUrl || typeof label.modelId !== "string"
+      || typeof execution.baseUrl !== "string") continue;
+    const identity = resolveTextModelIdentity(conn, { modelId: label.modelId, baseUrl: label.modelBaseUrl },
+      { protocol: execution.protocol, modelId: label.modelId, baseUrl: execution.baseUrl });
+    if (execution.baseUrl !== textBaseUrl(identity.protocol, identity.baseUrl)) continue;
 
     const known = findNativeTextModel(textApi, label.modelId, execution.baseUrl);
     if (conn.protocol === "openai" && !known) continue;

@@ -2,7 +2,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { FrameSettings } from "../src/client/agent/FrameSettings.js";
-import type { AvailableProviderModels, ProviderConnectionSettings, SaveProviderConnection } from "../src/shared/agent/generated/contracts.js";
+import type { AvailableProviderModels, ProviderConnectionSettings, SaveProviderConnection, TextModelCapability } from "../src/shared/agent/generated/contracts.js";
 
 // 同一连接可承载多种用途。读取目录不写库，切换默认型号只提交一次。
 
@@ -26,17 +26,33 @@ const fixture = (): ProviderConnectionSettings => ({ revision: 1, connections: [
   { modelEntryId: "video-two", unavailableReason: null, thinking: null },
 ] });
 
+function capability(context: number | null, output: number | null, recommendedOutput: number | null): TextModelCapability {
+  return {
+    contextWindow: { reference: context, source: context === null ? null : "pi_catalog", account: null },
+    maxOutput: { reference: output, source: output === null ? null : "pi_catalog", account: null },
+    thinking: context === null ? null : { levels: ["off", "low", "medium", "high"], defaultLevel: "medium" },
+    thinkingSource: context === null ? null : "pi_catalog",
+    recommendation: { contextWindowTokens: context, maxOutputTokens: recommendedOutput, thinkingLevel: "default" },
+    unavailableReason: null, requestOutputMinimum: 16, requestOutputUsesProviderDefault: false,
+  };
+}
+
 const directory = (): AvailableProviderModels => ({ models: [
-  { id: "alpha", name: "甲目录名", kinds: ["text"], status: "listed", contextWindowTokens: 32000, maxOutputTokens: 4000 },
-  { id: "from-supplier", name: "来自供应商", kinds: ["text"], status: "listed", contextWindowTokens: 128000, maxOutputTokens: 8000 },
+  { id: "alpha", name: "甲目录名", kinds: ["text"], status: "listed", contextWindowTokens: 32000, maxOutputTokens: 4000, textCapability: capability(32000, 4000, 4000) },
+  { id: "from-supplier", name: "来自供应商", kinds: ["text"], status: "listed", contextWindowTokens: 128000, maxOutputTokens: 8000, textCapability: capability(128000, 8000, 8000) },
   { id: "retired-one", name: "已下线", kinds: ["text"], status: "retired", contextWindowTokens: null, maxOutputTokens: null },
   { id: "faux-video-2", name: "视频乙", kinds: ["video"], status: "listed", contextWindowTokens: null, maxOutputTokens: null },
 ], hasMore: false, syncedAt: "2026-10-31T06:00:00Z" });
 
-function routes(options: { directory?: (url: string) => Response | Promise<Response>; probe?: (url: string) => Response; failRead?: boolean; settings?: ProviderConnectionSettings; post?: (body: SaveProviderConnection) => Response | Promise<Response> } = {}) {
-  let value = options.settings ?? fixture(); const posts: SaveProviderConnection[] = []; let reads = 0; let syncs = 0;
+function routes(options: { directory?: (url: string) => Response | Promise<Response>; probe?: (url: string) => Response; failRead?: boolean; settings?: ProviderConnectionSettings; post?: (body: SaveProviderConnection) => Response | Promise<Response>; capabilities?: (query: URLSearchParams) => Response | Promise<Response> } = {}) {
+  let value = options.settings ?? fixture(); const posts: SaveProviderConnection[] = []; let reads = 0; let syncs = 0; const capabilityReads: URLSearchParams[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url.includes("/text-capability?")) {
+      const query = new URL(url, "https://frame.example.test").searchParams;
+      capabilityReads.push(query);
+      return options.capabilities?.(query) ?? Response.json(capability(null, null, null));
+    }
     if (url.endsWith("/probe") && options.probe) return options.probe(url);
     if (url.endsWith("/models")) { syncs++; return options.directory?.(url) ?? Response.json(directory()); }
     if (url.endsWith("/settings/model-connections")) {
@@ -57,7 +73,7 @@ function routes(options: { directory?: (url: string) => Response | Promise<Respo
     }
     throw new Error(`Unexpected route ${url}`);
   }));
-  return { posts, get reads() { return reads; }, get syncs() { return syncs; }, options };
+  return { posts, capabilityReads, get reads() { return reads; }, get syncs() { return syncs; }, options };
 }
 const pool = () => within(screen.getByRole("article", { name: /模型池$/ }));
 const rowFor = (name: string) => within(pool().getByRole("group", { name }));
@@ -678,6 +694,7 @@ it("ISS-16 兼容连接可手动登记供应商部署 ID 与真实容量", async
   const dialog = screen.getByRole("dialog",{name:"配置型号"});
   await userEvent.type(within(dialog).getByLabelText("型号名称"),"分镜助手");
   await userEvent.type(within(dialog).getByLabelText("型号 ID"),"ep-director");
+  await userEvent.click(within(dialog).getByText("高级设置"));
   await userEvent.type(within(dialog).getByLabelText("上下文窗口（tokens）"),"32000");
   await userEvent.type(within(dialog).getByLabelText("最大输出（tokens）"),"4096");
   await userEvent.click(within(dialog).getByRole("button",{name:"保存"}));
@@ -868,7 +885,7 @@ it("账户可见的未适配、其他用途、下线和容量缺失型号说明�
   listing.models.push(
     { ...listing.models[1]!, kinds: [], name: "未分类型号", id: "unclassified" },
     { ...listing.models[1]!, kinds: ["image"], name: "图片生成", id: "new-image" },
-    { ...listing.models[1]!, name: "缺容量", id: "unknown-context", contextWindowTokens: null },
+    { ...listing.models[1]!, name: "缺容量", id: "unknown-context", contextWindowTokens: null, textCapability: capability(null, 8000, null) },
   );
   listing.hasMore = true;
   let fail = false;
@@ -1129,4 +1146,383 @@ it("未保存凭据、停用和可用连接均可编辑，浏览和切换不批�
   expect(state.posts).toHaveLength(0);
   expect(state.syncs).toBe(0);
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("S26 手输复用同一连接目录的推荐，显式关闭可保存，取消恢复焦点且不写入", async () => {
+  const api = routes(); page();
+  await screen.findByRole("heading", { name: "型号甲" });
+  await readDirectory();
+  expect(await screen.findByRole("button", { name: "加入模型池 来自供应商" })).toBeEnabled();
+  const add = screen.getByRole("button", { name: "手动添加文本型号" });
+  await userEvent.click(add);
+  let dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByLabelText("型号 ID")).toHaveFocus();
+  await userEvent.type(dialog.getByLabelText("型号 ID"), "from-supplier");
+  await userEvent.tab();
+  expect(dialog.getByText(/推荐 · 上下文窗口 128,000 · 最大输出 8,000/)).toBeVisible();
+  expect(dialog.getByText("高级设置").closest("details")).not.toHaveAttribute("open");
+  await userEvent.keyboard("{Escape}");
+  expect(add).toHaveFocus();
+  expect(api.posts).toHaveLength(0);
+  await userEvent.click(add);
+  dialog = within(screen.getByRole("dialog"));
+  await userEvent.type(dialog.getByLabelText("型号 ID"), "from-supplier");
+  await userEvent.selectOptions(dialog.getByLabelText("推理强度"), "off");
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(api.posts).toHaveLength(1));
+  expect(api.capabilityReads).toHaveLength(0);
+  expect(api.posts[0]!.connection.models.at(-1)).toMatchObject({
+    modelId: "from-supplier", name: "from-supplier", contextWindowTokens: 128_000, maxOutputTokens: 8000,
+    thinkingLevel: "off", isDefault: false,
+  });
+});
+
+it("S26 编辑回读实际注册值，允许调 OpenAI 窗口并且只主动采用推荐", async () => {
+  const settings = fixture();
+  settings.modelStatuses[0] = {
+    ...settings.modelStatuses[0]!, textCapability: capability(272_000, 128_000, 16_384),
+    textExecution: { contextWindowTokens: 32_000, maxOutputTokens: 1000, thinkingLevel: "medium" },
+  };
+  const api = routes({ settings }); page();
+  await userEvent.click(await screen.findByRole("button", { name: "编辑型号 型号甲" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(/当前执行配置 · 上下文窗口 32,000 · 最大输出 1,000 · 推理中/)).toBeVisible();
+  expect(dialog.getByRole("option", { name: "跟随模型默认（中）" })).toBeVisible();
+  await userEvent.click(dialog.getByText("高级设置"));
+  const window = dialog.getByLabelText("上下文窗口（tokens）");
+  const output = dialog.getByLabelText("最大输出（tokens）");
+  expect(window).toHaveValue(32_000);
+  expect(output).toHaveValue(1000);
+  await userEvent.clear(window);
+  await userEvent.type(window, "272001");
+  expect(dialog.getByText(/超过该型号上限 272000/)).toBeVisible();
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  expect(api.posts).toHaveLength(0);
+  await userEvent.click(dialog.getByRole("button", { name: "采用推荐" }));
+  expect(window).toHaveValue(272_000);
+  expect(output).toHaveValue(16_384);
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(api.posts).toHaveLength(1));
+  expect(api.posts[0]!.connection.models[0]).toMatchObject({
+    contextWindowTokens: 272_000, maxOutputTokens: 16_384, thinkingLevel: "default", isDefault: true,
+  });
+  expect(api.capabilityReads).toHaveLength(0);
+});
+
+it("S26 文本身份失焦读取去重，改址保留手填值并隔离迟到的旧推荐", async () => {
+  let answerFirst!: (response: Response) => void;
+  const oldResponse = new Promise<Response>(resolve => { answerFirst = resolve; });
+  const settings = fixture();
+  settings.connections[0] = { ...settings.connections[0]!, protocol: "openai-chat-completions", models: [] };
+  const api = routes({ settings, capabilities: query => query.get("baseUrl")?.includes("api.openai.com")
+    ? oldResponse : Response.json(capability(null, null, null)) });
+  page();
+  await screen.findByRole("heading", { name: "文本模型池" });
+  await openAdd();
+  await userEvent.click(screen.getByRole("button", { name: "手动添加文本型号" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await userEvent.type(dialog.getByLabelText("型号 ID"), "changed-target");
+  expect(api.capabilityReads).toHaveLength(0);
+  await userEvent.keyboard("{Enter}{Enter}");
+  expect(api.capabilityReads).toHaveLength(1);
+  await userEvent.click(dialog.getByText("高级设置"));
+  await userEvent.type(dialog.getByLabelText("上下文窗口（tokens）"), "14000");
+  await userEvent.type(dialog.getByLabelText("最大输出（tokens）"), "1234");
+  const address = dialog.getByLabelText("此型号接口地址（可选）");
+  await userEvent.type(address, "https://gateway.example.test/v2");
+  expect(api.capabilityReads).toHaveLength(1);
+  await userEvent.tab();
+  expect(await dialog.findByText("推理能力未核实，当前适配按关闭执行。")).toBeVisible();
+  await act(async () => { answerFirst(Response.json(capability(272_000, 128_000, 16_384))); await oldResponse; });
+  expect(api.capabilityReads.map(query => Object.fromEntries(query))).toEqual([
+    { protocol: "openai-chat-completions", baseUrl: "https://api.openai.com/v1", modelId: "changed-target" },
+    { protocol: "openai-chat-completions", baseUrl: "https://gateway.example.test/v2", modelId: "changed-target" },
+  ]);
+  expect(dialog.queryByText(/推荐 · 上下文窗口 272,000/)).toBeNull();
+  expect(dialog.getByLabelText("上下文窗口（tokens）")).toHaveValue(14_000);
+  expect(dialog.getByLabelText("最大输出（tokens）")).toHaveValue(1234);
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(api.posts).toHaveLength(1));
+  expect(api.posts[0]!.connection.models[0]).toMatchObject({ contextWindowTokens: 14_000, maxOutputTokens: 1234, baseUrl: "https://gateway.example.test/v2" });
+});
+
+it("S26 只支持高档的型号仍提供推理选项，已核不支持才显示原生关闭", async () => {
+  const settings = fixture();
+  settings.modelStatuses[0] = { ...settings.modelStatuses[0]!, thinking: { levels: ["high"], defaultLevel: "high" } };
+  settings.modelStatuses[1] = { ...settings.modelStatuses[1]!, textCapability: {
+    ...capability(32_000, 1000, 1000), thinking: { levels: ["off"], defaultLevel: "off" },
+  } };
+  routes({ settings }); page();
+  const select = await screen.findByLabelText("推理强度");
+  expect(within(select).getByRole("option", { name: "跟随模型默认（高）" })).toBeVisible();
+  expect(within(select).queryByRole("option", { name: "关闭" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "编辑型号 型号乙" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("此型号原生不支持推理，按关闭执行。")).toBeVisible();
+  expect(dialog.queryByLabelText("推理强度")).toBeNull();
+});
+
+it.each([
+  ["gpt-6-luna", null, "gpt-6.1-sol"],
+  ["夜间助手", null, "夜间助手"],
+  ["gpt-6-luna", "我的编剧", "我的编剧"],
+] as const)("S26 RC2 改型号 ID 时保留自定义名称，自动名称随 ID 更新（%s / %s）", async (original, manual, expected) => {
+  const settings = fixture();
+  const model = settings.connections[0]!.models[0]!;
+  model.modelId = "gpt-6-luna";
+  model.name = original;
+  const api = routes({ settings, capabilities: () => Response.json(capability(272_000, 128_000, 16_384)) });
+  page();
+  await userEvent.click(await screen.findByRole("button", { name: `编辑型号 ${original}` }));
+  const dialog = within(screen.getByRole("dialog"));
+  const id = dialog.getByLabelText("型号 ID");
+  const name = dialog.getByLabelText("型号名称");
+  if (manual) {
+    await userEvent.clear(name);
+    await userEvent.type(name, manual);
+  }
+  await userEvent.clear(id);
+  await userEvent.type(id, "gpt-6.1-sol");
+  expect(name).toHaveValue(expected);
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(api.posts).toHaveLength(1));
+  expect(api.posts[0]!.connection.models[0]).toMatchObject({ modelId: "gpt-6.1-sol", name: expected, isDefault: true, maxOutputTokens: 1000 });
+});
+
+it.each(["修正容量", "停用型号"] as const)("S26 RC2 连接停用时仍可编辑旧型号并%s", async action => {
+  const settings = fixture();
+  const connection = settings.connections[0]!;
+  connection.enabled = false;
+  connection.models[0]!.isDefault = false;
+  connection.models[1]!.contextWindowTokens = 500_000;
+  settings.modelStatuses[1] = {
+    ...settings.modelStatuses[1]!, unavailableReason: "连接已停用",
+    textCapability: capability(272_000, 128_000, 16_384), textExecution: null,
+  };
+  const api = routes({ settings });
+  page();
+  await userEvent.click(await screen.findByRole("button", { name: "编辑型号 型号乙" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await userEvent.click(dialog.getByText("高级设置"));
+  expect(dialog.getByLabelText("上下文窗口（tokens）")).toHaveValue(500_000);
+  expect(dialog.getByText(/上下文窗口 500000 超过该型号上限 272000/)).toBeVisible();
+  if (action === "修正容量") {
+    const window = dialog.getByLabelText("上下文窗口（tokens）");
+    await userEvent.clear(window);
+    await userEvent.type(window, "272000");
+  } else {
+    await userEvent.click(dialog.getByLabelText("启用此型号"));
+  }
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(api.posts).toHaveLength(1));
+  expect(api.posts[0]!.connection.enabled).toBe(false);
+  expect(api.posts[0]!.connection.models).toEqual(connection.models.map(model => model.id === "second"
+    ? action === "修正容量" ? { ...model, contextWindowTokens: 272_000 } : { ...model, enabled: false }
+    : model));
+  expect(api.capabilityReads).toHaveLength(0);
+});
+
+it("S26 RC2 小窗口在目录加入前和高级设置折叠时提示空上下文预算，足够时清除提醒", async () => {
+  const settings = fixture();
+  settings.connections[0]!.protocol = "openai-chat-completions";
+  const listing = directory();
+  listing.models = [
+    { id: "small", name: "小窗口", kinds: ["text"], status: "listed", contextWindowTokens: 4096, maxOutputTokens: 2048,
+      textCapability: { ...capability(4096, 2048, 1024), requestOutputMinimum: null } },
+    { id: "large", name: "足量窗口", kinds: ["text"], status: "listed", contextWindowTokens: 8192, maxOutputTokens: 1024,
+      textCapability: { ...capability(8192, 1024, 1024), requestOutputMinimum: null } },
+    { id: "protocol-minimum", name: "协议下限", kinds: ["text"], status: "listed", contextWindowTokens: 4096, maxOutputTokens: 1024,
+      textCapability: capability(4096, 1024, 1024) },
+    { id: "provider-default", name: "供应商限制", kinds: ["text"], status: "listed", contextWindowTokens: 4096, maxOutputTokens: 1024,
+      textCapability: { ...capability(4096, 1024, 1024), requestOutputMinimum: null, requestOutputUsesProviderDefault: true } },
+  ];
+  routes({ settings, directory: () => Response.json(listing) });
+  page();
+  await screen.findByRole("heading", { name: "型号甲" });
+  await readDirectory();
+  const budget = /即使上下文为空，输出预算也只有 1 tokens/;
+  const directoryRow = (name: string) => within(screen.getByText(name).closest(".agent-model-row") as HTMLElement);
+  expect(directoryRow("小窗口").getByText(budget)).toBeVisible();
+  expect(directoryRow("小窗口").queryByText(/发给供应商|由供应商决定/)).toBeNull();
+  expect(directoryRow("足量窗口").queryByText(budget)).toBeNull();
+  expect(directoryRow("协议下限").getByText(/发给供应商的输出上限至少为 16 tokens/)).toBeVisible();
+  expect(directoryRow("供应商限制").getByText(/单次请求的输出上限由供应商决定/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "加入模型池 小窗口" })).toBeEnabled();
+  await userEvent.click(screen.getByRole("button", { name: "手动添加文本型号" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await userEvent.type(dialog.getByLabelText("型号 ID"), "small");
+  expect(dialog.getByText("高级设置").closest("details")).not.toHaveAttribute("open");
+  expect(dialog.getByText(budget)).toBeVisible();
+  await userEvent.click(dialog.getByText("高级设置"));
+  const window = dialog.getByLabelText("上下文窗口（tokens）");
+  await userEvent.clear(window);
+  await userEvent.type(window, "8192");
+  expect(dialog.getByLabelText("最大输出（tokens）")).toHaveValue(1024);
+  expect(dialog.queryByText(budget)).toBeNull();
+});
+
+it("S26 RC2 继承和显式同址复用已保存能力且不查询，异址同 ID 请求一次并可保存", async () => {
+  const settings = fixture();
+  const connection = settings.connections[0]!;
+  connection.protocol = "openai-chat-completions";
+  settings.modelStatuses[0] = { ...settings.modelStatuses[0]!, textCapability: capability(32_000, 8000, 8000) };
+  const api = routes({ settings, capabilities: () => Response.json(capability(64_000, 9000, 9000)) });
+  page();
+  await screen.findByRole("heading", { name: "型号甲" });
+  await openAdd();
+  await userEvent.click(screen.getByRole("button", { name: "手动添加文本型号" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await userEvent.type(dialog.getByLabelText("型号 ID"), "alpha");
+  await userEvent.tab();
+  const duplicate = /已登记相同接口地址和型号 ID/;
+  expect(dialog.getByText(duplicate)).toBeVisible();
+  expect(dialog.getByText(/推荐 · 上下文窗口 32,000 · 最大输出 8,000/)).toBeVisible();
+  expect(dialog.getByRole("button", { name: "保存" })).toBeDisabled();
+
+  const address = dialog.getByLabelText("此型号接口地址（可选）");
+  await userEvent.type(address, connection.baseUrl + "/");
+  await userEvent.tab();
+  expect(dialog.getByText(duplicate)).toBeVisible();
+  expect(dialog.getByText(/推荐 · 上下文窗口 32,000 · 最大输出 8,000/)).toBeVisible();
+  expect(api.capabilityReads).toHaveLength(0);
+  expect(api.posts).toHaveLength(0);
+
+  await userEvent.clear(address);
+  await userEvent.type(address, "https://gateway.example.test/v2");
+  await userEvent.tab();
+  expect(await dialog.findByText(/推荐 · 上下文窗口 64,000 · 最大输出 9,000/)).toBeVisible();
+  expect(dialog.queryByText(duplicate)).toBeNull();
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(api.posts).toHaveLength(1));
+  expect(api.capabilityReads.map(query => query.get("baseUrl"))).toEqual(["https://gateway.example.test/v2"]);
+  expect(api.posts[0]!.connection.models.at(-1)).toMatchObject({ modelId: "alpha", baseUrl: "https://gateway.example.test/v2" });
+});
+
+it.each([
+  ["deploy-alpha", null, "deploy-beta"],
+  ["供应商展示名称", null, "供应商展示名称"],
+  ["deploy-alpha", "我改过的名称", "我改过的名称"],
+] as const)("S26 RC3 目录补填改 ID 时只更新自动名称（%s / %s）", async (directoryName, manualName, expected) => {
+  const settings = fixture();
+  const connection = settings.connections[0]!;
+  connection.protocol = "openai-chat-completions";
+  const partial = capability(32_000, null, null);
+  const unknown = capability(null, null, null);
+  const api = routes({
+    settings,
+    directory: () => Response.json({ ...directory(), models: [{
+      id: "deploy-alpha", name: directoryName, status: "listed", kinds: ["text"], contextWindowTokens: 32_000,
+      maxOutputTokens: null, textCapability: partial,
+    }] }),
+    capabilities: () => Response.json(unknown),
+  });
+  page();
+  await screen.findByRole("heading", { name: "型号甲" });
+  await readDirectory();
+  await userEvent.click(screen.getByRole("checkbox", { name: /显示全部/ }));
+  await userEvent.click(await screen.findByRole("button", { name: `配置型号 ${directoryName}` }));
+  const dialog = within(screen.getByRole("dialog"));
+  const id = dialog.getByLabelText("型号 ID");
+  const name = dialog.getByLabelText("型号名称");
+  expect(id).toHaveValue("deploy-alpha");
+  expect(name).toHaveValue(directoryName);
+  if (manualName) {
+    await userEvent.clear(name);
+    await userEvent.type(name, manualName);
+  }
+  await userEvent.clear(id);
+  await userEvent.type(id, "deploy-beta");
+  await userEvent.tab();
+  expect(name).toHaveValue(expected);
+  await dialog.findByText(/推理能力未核实/);
+  await userEvent.click(dialog.getByText("高级设置"));
+  await userEvent.type(dialog.getByLabelText("上下文窗口（tokens）"), "64000");
+  await userEvent.type(dialog.getByLabelText("最大输出（tokens）"), "12000");
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(api.posts).toHaveLength(1));
+  expect(api.posts[0]!.connection.models.at(-1)).toMatchObject({
+    modelId: "deploy-beta", name: expected, contextWindowTokens: 64_000, maxOutputTokens: 12_000, enabled: true, isDefault: false,
+  });
+  expect(api.capabilityReads.map(query => query.get("modelId"))).toEqual(["deploy-beta"]);
+});
+
+it("S26 RC3 同一规范化身份从历史地址改到官方地址时刷新能力并校验保留值", async () => {
+  const official = "https://ark.cn-beijing.volces.com/api/v3";
+  const settings = fixture();
+  settings.connections[0]!.protocol = "ark";
+  const old = settings.connections[0]!.models[0]!;
+  Object.assign(old, {
+    modelId: "doubao-seed-2-1-pro-260915", baseUrl: official + "//", contextWindowTokens: 500_000, maxOutputTokens: 12_000,
+  });
+  settings.modelStatuses[0] = { ...settings.modelStatuses[0]!, textCapability: capability(null, null, null) };
+  const api = routes({ settings, capabilities: () => Response.json(capability(256_000, 128_000, 16_384)) });
+  page();
+  await userEvent.click(await screen.findByRole("button", { name: "编辑型号 型号甲" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const address = dialog.getByLabelText("此型号接口地址（可选）");
+  expect(address).toHaveValue(official + "//");
+  await userEvent.clear(address);
+  await userEvent.type(address, official);
+  await userEvent.tab();
+  expect(await dialog.findByText(/推荐 · 上下文窗口 256,000/)).toBeVisible();
+  expect(api.capabilityReads.map(query => query.get("baseUrl"))).toEqual([official]);
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  expect(await dialog.findByText(/上下文窗口 500000 超过该型号上限 256000/)).toBeVisible();
+  expect(api.posts).toHaveLength(0);
+  const window = dialog.getByLabelText("上下文窗口（tokens）");
+  await userEvent.clear(window);
+  await userEvent.type(window, "256000");
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(api.posts).toHaveLength(1));
+  expect(api.posts[0]!.connection.models[0]).toMatchObject({
+    baseUrl: official, contextWindowTokens: 256_000, maxOutputTokens: 12_000, isDefault: true,
+  });
+});
+
+it.each(["本地查询", "复用目录"] as const)("S26 RC4 旧空连接新增文本型号时按规范地址%s", async source => {
+  const official = "https://ark.cn-beijing.volces.com/api/v3";
+  const modelId = "doubao-seed-2-1-pro-260915";
+  const settings = fixture();
+  settings.connections = [{
+    id: "legacy-empty-ark", name: "旧空方舟连接", protocol: "ark", baseUrl: official + "///",
+    apiKey: null, credentialConfigured: true, enabled: true, models: [],
+  }];
+  settings.modelStatuses = [];
+  const spec: TextModelCapability = { ...capability(256_000, 128_000, 16_384), thinkingSource: "verified_spec", requestOutputMinimum: null };
+  const api = routes({
+    settings,
+    directory: () => Response.json({ ...directory(), models: [{
+      id: modelId, name: modelId, kinds: ["text"], status: "listed",
+      contextWindowTokens: 256_000, maxOutputTokens: 128_000, textCapability: spec,
+    }] }),
+    capabilities: () => Response.json(spec),
+  });
+  page();
+  await screen.findByRole("heading", { name: "文本模型池" });
+  if (source === "复用目录") {
+    await readDirectory();
+    await screen.findByRole("button", { name: `加入模型池 ${modelId}` });
+  } else {
+    await openAdd();
+  }
+  await userEvent.click(screen.getByRole("button", { name: "手动添加文本型号" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await userEvent.type(dialog.getByLabelText("型号 ID"), modelId);
+  await userEvent.tab();
+  expect(await dialog.findByText(/推荐 · 上下文窗口 256,000 · 最大输出 16,384/)).toBeVisible();
+  const thinking = dialog.getByLabelText("推理强度");
+  expect(within(thinking).getByRole("option", { name: "跟随模型默认（中）" })).toBeVisible();
+  if (source === "复用目录") {
+    await userEvent.type(dialog.getByLabelText("此型号接口地址（可选）"), official + "/////");
+    const updatedThinking = await dialog.findByLabelText("推理强度");
+    await userEvent.selectOptions(updatedThinking, "high");
+    expect(updatedThinking).toHaveValue("high");
+  }
+  await userEvent.click(dialog.getByRole("button", { name: "保存" }));
+  await waitFor(() => expect(api.posts).toHaveLength(1));
+  expect(api.capabilityReads.map(query => query.get("baseUrl"))).toEqual(source === "复用目录" ? [] : [official]);
+  expect(api.posts[0]!.connection.models[0]).toMatchObject({
+    modelId, contextWindowTokens: 256_000, maxOutputTokens: 16_384,
+    ...(source === "复用目录" && { baseUrl: official + "/////", thinkingLevel: "high" }),
+  });
 });

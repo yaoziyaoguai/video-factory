@@ -1,6 +1,8 @@
 # Frame Agent v1 接口索引
 
-工作台 API 前缀是 `/api/agent/v1`。当前契约修订 **0.1.68**；HTTP 操作以 [OpenAPI](openapi.json) 为准，HTTP、SSE、Pi 工具和领域对象的结构以 [JSON Schema](contracts.schema.json) 为准。
+工作台 API 前缀是 `/api/agent/v1`。当前契约修订 **0.1.69**；HTTP 操作以 [OpenAPI](openapi.json) 为准，HTTP、SSE、Pi 工具和领域对象的结构以 [JSON Schema](contracts.schema.json) 为准。
+
+**0.1.69** 新增本地只读 `GET /settings/model-connections/text-capability`。已保存条目可附 `textCapability` 和 `textExecution`，目录可附 `textCapability`。保存命令沿用既有结构。详见[行为约定](agreement.md)。
 
 **0.1.68** 在 `ReviewContext` 中用 `itemId` 和 `source` 绑定“用这版继续”的具体稿件，支持用 `supersedesCommandId` 取代尚未受理的旧命令。新增只读 `GET /conversations/{conversationId}/messages/commands/{commandId}` 返回已受理请求的当前状态。自动剪合区分已结束、失败和停止原因，字幕回执可带 `cueCount`。详见[行为约定](agreement.md)。
 

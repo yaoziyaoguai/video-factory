@@ -1,9 +1,10 @@
 import { providerAdapters, textBaseUrl } from "../../shared/agent/provider-capabilities.js";
+import { canonicalTextBaseUrl } from "../../shared/agent/text-model-config.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import type { AvailableProviderModels, ProviderConnection, ProviderDirectoryModel } from "../../shared/agent/generated/contracts.js";
 import { AgentError } from "./errors.js";
 import { openPinnedPublicDispatcher, type HostResolver } from "./network-policy.js";
-import { findNativeTextModel, openaiChatCatalog } from "./text-model.js";
+import { findNativeTextModel, openaiChatCatalog, textModelCapability } from "./text-model.js";
 import { SEEDREAM_IMAGES, OPENAI_IMAGE_MODEL_IDS, OPENAI_SPEECH_MODEL_IDS, MINIMAX_SPEECH_MODEL_IDS, MINIMAX_VIDEO_MODEL_IDS, WAN_VIDEO_MODEL_IDS, COLAB_VIDEO_MODEL_IDS, FLOW_VIDEO_MODEL_IDS, FLOW_MUSIC_MODEL_IDS } from "./media-config.js";
 
 interface DirectoryItem {
@@ -28,7 +29,7 @@ const validatePage = new Ajv2020().compile<{ data: DirectoryItem[]; has_more?: b
   },
 });
 
-// 目录只核对账号可见 ID 与官方生命周期；能力来自 Pi 精确目录与已适配的媒体 profile（A2）。
+// 目录核对账号可见 ID 与生命周期；文本容量的账户声明和本地规格分别保留。
 // 同步是用户动作：更新可选列表，不自动选第一个、不改当前选择或冻结版本。
 // MiniMax/万相没有已核实的账号级型号列表端点：不猜 /models 地址，同步返回本地已适配的
 // 可执行型号目录（与 modelUnavailableReason 同一冻结集合），不把静态目录说成账号实时可见。
@@ -53,12 +54,24 @@ export async function readProviderDirectory(connection: ProviderConnection, fetc
       hasMore: false, syncedAt: new Date().toISOString(),
     };
   }
-  const payload = await fetchAccountModels(connection, fetcher, false, resolveHost);
+  const directoryConnection = { ...connection, baseUrl: canonicalTextBaseUrl(new URL(connection.baseUrl)) };
+  const payload = await fetchAccountModels(directoryConnection, fetcher, false, resolveHost);
   const models = new Map<string, ProviderDirectoryModel>();
   for (const item of payload.data) {
-    models.set(item.id, connection.protocol === "openai"
+    const entry = connection.protocol === "openai"
       ? openaiDirectoryModel(item)
-      : connection.protocol === "ark" ? arkDirectoryModel(item) : compatibleDirectoryModel(item, connection));
+      : connection.protocol === "ark" ? arkDirectoryModel(item) : compatibleDirectoryModel(item, directoryConnection);
+    if (entry.kinds.includes("text") || (connection.protocol === "ark" && entry.kinds.length === 0)) {
+      const capability = textModelCapability(
+        { protocol: connection.protocol, baseUrl: directoryConnection.baseUrl, modelId: item.id },
+        declaredCapacity(item),
+      );
+      if (entry.kinds.includes("text") || capability.thinkingSource === "verified_spec") {
+        if (!entry.kinds.includes("text")) entry.kinds.push("text");
+        entry.textCapability = capability;
+      }
+    }
+    models.set(item.id, entry);
   }
   return { models: [...models.values()], hasMore: payload.has_more ?? false, syncedAt: new Date().toISOString() };
 }
@@ -207,6 +220,13 @@ function openaiDirectoryModel(item: DirectoryItem): ProviderDirectoryModel {
   };
 }
 
+function declaredCapacity(item: DirectoryItem) {
+  return {
+    contextWindowTokens: item.context_window || item.token_limits?.context_window || null,
+    maxOutputTokens: item.max_output_tokens || item.token_limits?.max_output_token_length || null,
+  };
+}
+
 // 火山图片只列已接通报价和执行的具体型号；视频沿用厂商任务和模态。
 function arkDirectoryModel(item: DirectoryItem): ProviderDirectoryModel {
   const tasks = item.task_type ?? [];
@@ -222,8 +242,7 @@ function arkDirectoryModel(item: DirectoryItem): ProviderDirectoryModel {
     id: item.id, name: image?.name ?? item.display_name ?? item.name ?? item.id,
     kinds: image ? ["image"] : isVideo ? ["video"] : tasks.some(task => ["Chat", "TextGeneration", "TextToText"].includes(task)) || outputs.includes("text") ? ["text"] : [],
     status: ["shutdown", "retired"].includes(status) ? "retired" : ["retiring", "deprecated"].includes(status) ? "retiring" : "listed",
-    contextWindowTokens: item.context_window || item.token_limits?.context_window || null,
-    maxOutputTokens: item.max_output_tokens || item.token_limits?.max_output_token_length || null,
+    ...declaredCapacity(item),
   };
 }
 

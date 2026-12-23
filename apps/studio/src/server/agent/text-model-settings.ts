@@ -6,6 +6,7 @@ import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { checkCommandReceipt, storeCommandReceipt } from "./conversation-store.js";
 import { validatorFor } from "./validate.js";
+import { canonicalTextBaseUrl } from "../../shared/agent/text-model-config.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js";
 
 // 文本执行配置的持久化与读取：settings 单例 + 展示条目 + 不可变执行版本（同 SQLite）。
@@ -178,7 +179,7 @@ export function normalizeApiKey(apiKey: string): string {
   return key;
 }
 
-export function normalizeBaseUrl(input: string): string {
+export function normalizeBaseUrl(input: string, purpose?: "text"): string {
   let url: URL;
   try { url = new URL(input.trim()); }
   catch { throw new AgentError("INVALID_INPUT", "接口地址不是有效的 URL。"); }
@@ -189,7 +190,7 @@ export function normalizeBaseUrl(input: string): string {
     || /^[\d.]+$/.test(url.hostname) || url.hostname.includes(":")) {
     throw new AgentError("INVALID_INPUT", "请填写公开模型服务的域名地址。");
   }
-  return url.toString().replace(/\/$/, "");
+  return purpose === "text" ? canonicalTextBaseUrl(url) : url.href.replace(/\/$/, "");
 }
 
 // —— 用户资料 ——

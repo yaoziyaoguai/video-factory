@@ -13,6 +13,7 @@ import { EventHub } from "../src/server/agent/event-log.js";
 import { connectedTextModels, initializeProviderConnections } from "../src/server/agent/provider-connections.js";
 import { defaultTextBindingOf, initializeTextModelSettings, textRegistrationOf } from "../src/server/agent/text-model-settings.js";
 import { findNativeTextModel, openaiChatCatalog, resolveThinkingLevel } from "../src/server/agent/text-model.js";
+import { listActiveTextRoutes, readRequestFailoverPlan, selectNextFailoverCandidate } from "../src/server/agent/text-failover.js";
 import type { ConnectionModel, MessageInput, ModelBinding, ProviderConnection } from "../src/shared/agent/generated/contracts.js";
 import { offlineServiceOptions } from "./helpers/agent-service-options.js";
 
@@ -99,6 +100,81 @@ test("当条按 ID、展示名、唯一简写选型，持续选择仅限当前�
   assert.equal(defaultTextBindingOf(f.db)?.modelId, sol.modelId);
   assert.equal(f.lookups.length, 0);
   assert.throws(() => f.service.sendMessage("other", f.id, message("切换到 Luna")), { code: "NOT_FOUND" });
+});
+
+test("S26 RC2 型号随 ID 改名后，显式点名新旧 ID 不混用", async t => {
+  const entry = { ...luna, name: luna.modelId, isDefault: true };
+  const f = fixture(t, [entry]);
+  assert.equal((await f.send("这次用 gpt-6-luna 写个故事")).model_id, luna.modelId);
+  f.save(openAI([{ ...entry, modelId: sol.modelId, name: sol.modelId }]));
+  f.directory.ids = [];
+  await assert.rejects(f.send("这次用 gpt-6-luna 写个故事"), /未列出该文本型号/);
+  assert.equal(f.count(), 1);
+  assert.equal((await f.send("这次用 gpt-6.1-sol 写个故事")).model_id, sol.modelId);
+  f.directory.ids = [luna.modelId];
+  assert.equal((await f.send("这次用 gpt-6-luna 写个故事")).model_id, luna.modelId);
+});
+
+test("S26 RC3 目录补填后只登记新部署 ID，旧 ID 无法点名新部署", async t => {
+  const f = fixture(t);
+  f.save({
+    ...openAI([text("added-deployment", "deploy-beta", "deploy-beta")]),
+    id: "provider-deployments", protocol: "openai-chat-completions", baseUrl: "https://deployments.example.test/v1",
+  });
+  assert.equal((await f.send("这次用 deploy-alpha 写个故事")).model_id, sol.modelId);
+  assert.equal((await f.send("这次用 deploy-beta 写个故事")).model_id, "deploy-beta");
+  await assert.rejects(f.send("这次用模型 deploy-alpha 写个故事"), /未找到匹配的可用文本模型/);
+  assert.equal(f.lookups.length, 0);
+});
+
+test("S26 RC5 旧空连接继承规范地址的默认型号可授权切换，异址及异协议的投影仍被拒绝", async t => {
+  const f = fixture(t);
+  const official = "https://ark.cn-beijing.volces.com/api/v3";
+  const legacyAddress = official + "//";
+  const connection: ProviderConnection = {
+    ...openAI([]), id: "legacy-empty-ark", name: "旧空方舟连接", protocol: "ark", baseUrl: official,
+  };
+  f.save(connection);
+  const setAddress = f.db.prepare("UPDATE provider_connections SET configuration_json=json_set(configuration_json,'$.baseUrl',?) WHERE id=?");
+  setAddress.run(legacyAddress, connection.id);
+  const model = text("first-ark", "doubao-seed-2-1-pro-260915", "方舟文本", true);
+  f.save({ ...connection, baseUrl: legacyAddress, models: [model] });
+
+  const stored = f.service.readProviderConnections().connections.find(item => item.id === connection.id)!;
+  const binding = defaultTextBindingOf(f.db)!;
+  assert.equal(stored.baseUrl, legacyAddress);
+  assert.equal(stored.models[0]!.baseUrl, null, "型号继续继承连接地址");
+  assert.equal(textRegistrationOf(f.db, binding)?.baseUrl, official);
+  const request = await f.send("写个故事");
+  const plan = readRequestFailoverPlan(f.db, request.id)!;
+  assert.equal(plan.failoverEligible, true, plan.ineligibleReason ?? undefined);
+  const defaultRoute = plan.authorizedRoutes.find(route => route.entryId === model.id)!;
+  assert.deepEqual(defaultRoute.binding, binding);
+  const fallback = selectNextFailoverCandidate(f.db, {
+    ownerId: owner, conversationId: f.id, now: clock(), authorizedRoutes: plan.authorizedRoutes,
+    attemptedDomains: new Set([defaultRoute.domainIdentity]),
+  });
+  assert.ok(fallback);
+  assert.notEqual(fallback.domainIdentity, defaultRoute.domainIdentity);
+
+  for (const differentAddress of [official + "/other//", "https://ark-gateway.example.test/api/v3//"]) {
+    setAddress.run(differentAddress, connection.id);
+    assert.ok(!listActiveTextRoutes(f.db).some(route => route.entryId === model.id));
+  }
+  setAddress.run(legacyAddress, connection.id);
+  f.db.prepare("UPDATE provider_connections SET configuration_json=json_set(configuration_json,'$.protocol','anthropic-messages') WHERE id=?")
+    .run(connection.id);
+  assert.ok(!listActiveTextRoutes(f.db).some(route => route.entryId === model.id));
+  assert.deepEqual(defaultTextBindingOf(f.db), binding);
+
+  f.save({ ...connection, baseUrl: legacyAddress, models: [{ ...model, maxOutputTokens: 8192 }] });
+  assert.notEqual(defaultTextBindingOf(f.db)?.configurationRevisionId, binding.configurationRevisionId);
+  assert.equal(textRegistrationOf(f.db, binding)?.baseUrl, official);
+  assert.equal(selectNextFailoverCandidate(f.db, {
+    ownerId: owner, conversationId: f.id, now: clock(), authorizedRoutes: [defaultRoute],
+    attemptedDomains: new Set(),
+  }), null, "当前地址相同也不能复用已换版本的候选快照");
+  assert.equal(f.lookups.length, 0);
 });
 
 test("可省略型号中间的版本号，同名不同版本提示候选，不忽略显式版本", async t => {

@@ -2008,6 +2008,11 @@ export interface ContractPayloads {
   VisualPatchKeyframes: VisualPatchKeyframes;
   VisualPatchAlign: VisualPatchAlign;
   SubtitleWindows: SubtitleWindows;
+  TextModelIdentity: TextModelIdentity;
+  TextModelCapacity: TextModelCapacity;
+  TextModelThinking: TextModelThinking;
+  TextModelCapability: TextModelCapability2;
+  TextModelExecution: TextModelExecution;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -4771,14 +4776,59 @@ export interface ProviderConnectionSettings {
     /**
      * 只读推理能力：null 表示精确身份未核实或该条目不是文本，不等于不支持推理；已知非推理为 levels:[off]。
      */
-    thinking: {
-      /**
-       * @minItems 1
-       */
-      levels: [ThinkingLevel, ...ThinkingLevel[]];
-      defaultLevel: ThinkingLevel;
-    } | null;
+    thinking: TextModelThinking | null;
+    textCapability?: TextModelCapability;
+    /**
+     * 当前可执行配置的注册值。停用、缺项或未接入时为 null。
+     */
+    textExecution?: TextModelExecution | null;
   }[];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "TextModelThinking".
+ */
+export interface TextModelThinking {
+  /**
+   * @minItems 1
+   */
+  levels: [ThinkingLevel, ...ThinkingLevel[]];
+  defaultLevel: ThinkingLevel;
+}
+/**
+ * 当前文本型号身份的只读能力。
+ */
+export interface TextModelCapability {
+  contextWindow: TextModelCapacity;
+  maxOutput: TextModelCapacity;
+  thinking: TextModelThinking | null;
+  thinkingSource: "pi_catalog" | "verified_spec" | "compatibility" | null;
+  recommendation: {
+    contextWindowTokens: number | null;
+    maxOutputTokens: number | null;
+    thinkingLevel: "default";
+  };
+  unavailableReason: string | null;
+  requestOutputMinimum: number | null;
+  requestOutputUsesProviderDefault: boolean;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "TextModelCapacity".
+ */
+export interface TextModelCapacity {
+  reference: number | null;
+  source: "pi_catalog" | "verified_spec" | "compatibility" | null;
+  account: number | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "TextModelExecution".
+ */
+export interface TextModelExecution {
+  contextWindowTokens: number;
+  maxOutputTokens: number;
+  thinkingLevel: ThinkingLevel;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -4834,6 +4884,24 @@ export interface ProviderDirectoryModel {
   status: "listed" | "retiring" | "retired";
   contextWindowTokens: number | null;
   maxOutputTokens: number | null;
+  textCapability?: TextModelCapability1;
+}
+/**
+ * 该目录的协议、根地址和型号 ID 对应的文本能力与建议。旧客户端容量字段仍保留。
+ */
+export interface TextModelCapability1 {
+  contextWindow: TextModelCapacity;
+  maxOutput: TextModelCapacity;
+  thinking: TextModelThinking | null;
+  thinkingSource: "pi_catalog" | "verified_spec" | "compatibility" | null;
+  recommendation: {
+    contextWindowTokens: number | null;
+    maxOutputTokens: number | null;
+    thinkingLevel: "default";
+  };
+  unavailableReason: string | null;
+  requestOutputMinimum: number | null;
+  requestOutputUsesProviderDefault: boolean;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -6376,4 +6444,32 @@ export interface EditNarrative {
   required: Id[];
   summary: string;
   craft?: EditAssembly;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "TextModelIdentity".
+ */
+export interface TextModelIdentity {
+  protocol:
+    "openai" | "openai-chat-completions" | "anthropic-messages" | "ark" | "minimax" | "wan" | "colab" | "flow-browser";
+  baseUrl: string;
+  modelId: string;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "TextModelCapability".
+ */
+export interface TextModelCapability2 {
+  contextWindow: TextModelCapacity;
+  maxOutput: TextModelCapacity;
+  thinking: TextModelThinking | null;
+  thinkingSource: "pi_catalog" | "verified_spec" | "compatibility" | null;
+  recommendation: {
+    contextWindowTokens: number | null;
+    maxOutputTokens: number | null;
+    thinkingLevel: "default";
+  };
+  unavailableReason: string | null;
+  requestOutputMinimum: number | null;
+  requestOutputUsesProviderDefault: boolean;
 }

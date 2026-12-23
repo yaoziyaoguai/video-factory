@@ -2,9 +2,11 @@ import { providerAdapters } from "../../shared/agent/provider-capabilities.js";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { motion } from "motion/react";
 import { AudioLines, Check, Cpu, Film, Image, Music, Plus, RefreshCw, X } from "lucide-react";
-import type { AvailableProviderModels, Bootstrap, ConnectionModel, ProviderConnection, ProviderConnectionSettings, ProviderDirectoryModel, RemoveProviderConnection, SaveProviderConnection, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
+import type { AvailableProviderModels, Bootstrap, ConnectionModel, ProviderConnection, ProviderConnectionSettings, ProviderDirectoryModel, RemoveProviderConnection, SaveProviderConnection, TextModelCapability, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
+import { normalizedTextIdentity, preserveTextBaseUrl, textIdentityKey, textModelConfigIssues } from "../../shared/agent/text-model-config.js";
 import type { FramePage } from "./frame-pages.js";
 import { agentApi, AgentApiError } from "./api.js";
+import { capacityFields, hasCapacityConflict, recommendationSummary, TextModelFields, textOutputBudgetNote, thinkingLabels, useTextCapability, type CapacityField } from "./TextModelFields.js";
 import {
   getSettingsResourceGeneration,
   invalidateSettingsResources,
@@ -15,9 +17,8 @@ import {
 type Kind = ConnectionModel["kind"];
 const kinds = [{ id: "text", label: "文本大模型", icon: Cpu }, { id: "image", label: "图片模型", icon: Image }, { id: "video", label: "视频模型", icon: Film }, { id: "music", label: "音乐模型", icon: Music }, { id: "speech", label: "配音模型", icon: AudioLines }] as const;
 const protocols = { openai: "OpenAI", "openai-chat-completions": "OpenAI 兼容", "anthropic-messages": "Anthropic", ark: "火山方舟", minimax: "MiniMax", wan: "万相", colab: "Google Colab (LTX-2.5)", "flow-browser": "Google Flow (云端浏览器)" } as const;
-const DEFAULT_MAX_OUTPUT_TOKENS = 16384;
-const thinkingLabels: Record<ThinkingLevel, string> = { off: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" };
 const NEW_CONNECTION = "__new__";
+type EditorSelection = { mode: "connection" | "model"; connectionId: string | null; modelId: string | null; entry?: ProviderDirectoryModel };
 
 interface DirectoryState {
   listing: AvailableProviderModels | null;
@@ -54,20 +55,41 @@ function directoryIssue(entry: ProviderDirectoryModel, kind: Kind, connection: P
   const supported = entry.kinds.filter(id => providerAdapters[connection.protocol].supportedKinds.includes(id));
   if (!supported.length) return "尚未适配此型号，无法确认可执行的用途";
   if (!supported.includes(kind)) return `适用于${kindNames(supported)}，请切换用途`;
-  if (kind === "text" && (!entry.contextWindowTokens || entry.contextWindowTokens < 2 || !entry.maxOutputTokens)) {
-    return "目录未提供有效的上下文窗口和最大输出";
+  if (kind === "text") {
+    if (entry.textCapability?.unavailableReason) return entry.textCapability.unavailableReason;
+    const recommendation = entry.textCapability?.recommendation;
+    if (!recommendation?.contextWindowTokens || !recommendation.maxOutputTokens) return "请补充上下文窗口或最大输出";
   }
   return null;
 }
 
 function directoryModel(entry: ProviderDirectoryModel, kind: Kind): ConnectionModel {
-  const context = kind === "text" ? entry.contextWindowTokens : null;
+  const recommendation = kind === "text" ? entry.textCapability?.recommendation : undefined;
   return {
-    id: `model-${crypto.randomUUID()}`, kind, name: entry.name || entry.id, modelId: entry.id, features: [],
-    contextWindowTokens: context,
-    maxOutputTokens: context && entry.maxOutputTokens ? Math.min(DEFAULT_MAX_OUTPUT_TOKENS, entry.maxOutputTokens, context - 1) : null,
+    id: `model-${crypto.randomUUID()}`, kind,
+    name: kind === "text" ? textModelName(entry.name, entry.id) : entry.name || entry.id, modelId: entry.id, features: [],
+    contextWindowTokens: recommendation?.contextWindowTokens ?? null,
+    maxOutputTokens: recommendation?.maxOutputTokens ?? null,
+    ...(recommendation && { thinkingLevel: recommendation.thinkingLevel }),
     enabled: true, isDefault: false,
   };
+}
+
+function textModelName(name: string, modelId: string) {
+  return Array.from(name.trim() || modelId.trim()).slice(0, 100).join("");
+}
+
+function usesDirectoryAddress(connection: ProviderConnection, model: ConnectionModel) {
+  const identity = normalizedTextIdentity(connection, model);
+  return identity !== null && identity.baseUrl === normalizedTextIdentity(connection, { modelId: model.modelId, baseUrl: null })?.baseUrl;
+}
+
+function editorControls(dialog: HTMLElement): HTMLElement[] {
+  return [...dialog.querySelectorAll<HTMLElement>('a[href], summary, :is(button, input, select, textarea):not(:disabled)')]
+    .filter(control => {
+      const collapsed = control.closest("details:not([open])");
+      return !collapsed || control === collapsed.querySelector("summary");
+    });
 }
 
 function ConnectionTest({ connection, disabled }: { connection: ProviderConnection; disabled: boolean }) {
@@ -120,7 +142,7 @@ export function ModelConnectionsPanel({
   const [pending, setPending] = useState<{ body: SaveProviderConnection; note: string } | null>(null);
   const [pendingRemove, setPendingRemove] = useState<{ body: RemoveProviderConnection; name: string } | null>(null);
   const [directories, setDirectories] = useState<Record<string, DirectoryState>>({});
-  const [editing, setEditing] = useState<{ mode: "connection" | "model"; connectionId: string | null; modelId: string | null } | null>(null);
+  const [editing, setEditing] = useState<EditorSelection | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const removeConnectionTrigger = useRef<HTMLButtonElement | null>(null);
   const removeDialogRef = useRef<HTMLDivElement | null>(null);
@@ -172,11 +194,13 @@ export function ModelConnectionsPanel({
   const current = defaults.get(kind);
   const pool = saved.filter(item => item.model.kind === kind);
   const statuses = new Map(settings?.modelStatuses.map(item => [item.modelEntryId, item]));
+  const directoryEntryFor = (connection: ProviderConnection, model: ConnectionModel) =>
+    model.kind !== "text" || usesDirectoryAddress(connection, model) ? directories[connection.id]?.entries.get(model.modelId) : undefined;
   const reasonFor = (connection: ProviderConnection, model: ConnectionModel) => {
     const issue = connectionIssue(connection);
     if (issue) return `连接${issue}`;
     if (!model.enabled) return "型号已停用";
-    const entry = directories[connection.id]?.entries.get(model.modelId);
+    const entry = directoryEntryFor(connection, model);
     // 兼容端点手填的部署 ID 可能没有目录分类，已验证的执行状态仍以配置响应为准。
     return statuses.get(model.id)?.unavailableReason ?? (entry?.status === "retired" ? "厂商已标记下线" : null);
   };
@@ -411,7 +435,7 @@ export function ModelConnectionsPanel({
     directoryTrigger.current?.focus();
   };
 
-  const openEditor = (button: HTMLButtonElement, target: { mode: "connection" | "model"; connectionId: string | null; modelId: string | null }) => {
+  const openEditor = (button: HTMLButtonElement, target: EditorSelection) => {
     // 固定打开表单时的版本，迟到的后台读取不能把旧草稿配上新 revision。
     loadVersion.current += 1;
     trigger.current = button; setNotice(null); setEditing(target);
@@ -436,7 +460,8 @@ export function ModelConnectionsPanel({
     else if (event.key === "End") { event.preventDefault(); const last = kinds[kinds.length - 1]!; switchKind(last.id); tabRefs.current[last.id]?.focus(); }
   };
   const actionsDisabled = busy || pending !== null || pendingRemove !== null || Boolean(error);
-  const registered = new Map(pickConnection?.models.filter(model => model.kind === kind).map(model => [model.modelId, model]));
+  const registered = new Map(pickConnection?.models.filter(model => model.kind === kind
+    && (kind !== "text" || usesDirectoryAddress(pickConnection, model))).map(model => [model.modelId, model]));
   const query = modelSearch.trim().toLowerCase();
   const entries = listing && pickConnection ? listing.models.map(entry => {
     const model = registered.get(entry.id);
@@ -461,9 +486,13 @@ export function ModelConnectionsPanel({
   const clearButton = kind !== "text" && <button type="button" className="agent-model-config-button agent-model-quiet" disabled={actionsDisabled}
     onClick={() => current ? void clearDefault() : void setEdgeDefault(false)}>取消默认</button>;
   const savedRow = (connection: ProviderConnection, model: ConnectionModel) => {
-    const entry = directories[connection.id]?.entries.get(model.modelId);
+    const entry = directoryEntryFor(connection, model);
     const reason = reasonFor(connection, model);
+    const needsConnectionEdit = connectionIssue(connection) !== null;
     const isDefault = current?.model === model;
+    const textCapability = statuses.get(model.id)?.textCapability;
+    const defaultIssue = model.kind === "text" && !model.isDefault && textCapability && !reason
+      ? Object.values(textModelConfigIssues(model, textCapability))[0] : undefined;
     return <div key={isDefault ? kind : model.id} className="agent-model-row" role="group" aria-label={`${model.name} · ${connection.name}`}>
       <div>
         {isDefault ? <><h3 tabIndex={-1} ref={currentHeading}>{model.name}</h3>{defaultBadge}</> : <strong>{model.name}</strong>}
@@ -471,39 +500,47 @@ export function ModelConnectionsPanel({
         {!model.name.includes(model.modelId) && <code>{model.modelId}</code>}
         {model.features.length > 0 && <p>{model.features.join(" · ")}</p>}
         {reason && <p className="agent-connection-unavailable">{reason}</p>}
+        {defaultIssue && <p className="agent-connection-unavailable">{defaultIssue}请编辑后再设为默认。</p>}
         {listing && pickConnection?.id === connection.id && !entry && <p>未在本次目录中列出</p>}
         {directoryOpen && pickConnection?.id === connection.id && entry && !reason && !entry.kinds.includes(kind) && <p>目录未确认此用途</p>}
         {entry?.status === "retiring" && <p>厂商标记即将下线</p>}
         {kind === "text" && isDefault && (capability
-          ? capability.levels.length > 1
+          ? capability.levels.some(level => level !== "off")
             ? <label className="agent-current-reasoning">推理强度
               <select value={model.thinkingLevel ?? "default"} disabled={actionsDisabled} onChange={event => void changeThinking(event.target.value as ThinkingLevel | "default")}>
                 <option value="default">跟随模型默认（{thinkingLabels[capability.defaultLevel]}）</option>
                 {capability.levels.map(level => <option key={level} value={level}>{thinkingLabels[level]}</option>)}
+                {model.thinkingLevel && model.thinkingLevel !== "default" && !capability.levels.includes(model.thinkingLevel) &&
+                  <option value={model.thinkingLevel}>{thinkingLabels[model.thinkingLevel]}（已选）</option>}
               </select>
             </label>
             : <p className="agent-config-note">此型号原生不支持推理，按关闭执行。</p>
-          : <p className="agent-config-note">推理能力未核实，使用默认档位。</p>)}
+          : <p className="agent-config-note">{statuses.get(model.id)?.textExecution?.thinkingLevel === "off"
+            ? "推理能力未核实，当前按关闭执行。" : "推理能力未核实，使用默认档位。"}</p>)}
       </div>
-      {connectionIssue(connection) ? <div className="agent-model-actions">
-        <button type="button" className="agent-model-config-button" disabled={actionsDisabled} onClick={event => editConnection(event.currentTarget, connection)}>编辑连接</button>
-      </div> : <div className="agent-model-actions">
-        {model.isDefault ? clearButton : !reason && <button type="button" className="agent-model-config-button agent-model-default" disabled={actionsDisabled}
+      <div className="agent-model-actions">
+        {needsConnectionEdit
+          ? <button type="button" className="agent-model-config-button" disabled={actionsDisabled} onClick={event => editConnection(event.currentTarget, connection)}>编辑连接</button>
+          : model.isDefault ? clearButton : !reason && !defaultIssue && <button type="button" className="agent-model-config-button agent-model-default" disabled={actionsDisabled}
           aria-label={`将 ${model.name} 设为默认`} onClick={() => void setDefault(connection, model)}>设为默认</button>}
-        <button type="button" className="agent-model-config-button" aria-label={`编辑型号 ${model.name}`} title="编辑或停用型号" disabled={actionsDisabled}
-          onClick={event => openEditor(event.currentTarget, { mode: "model", connectionId: connection.id, modelId: model.id })}>编辑</button>
-        <button type="button" className="agent-model-config-button agent-model-quiet agent-model-remove" aria-label={`移出 ${model.name}`} disabled={actionsDisabled}
+        {(!needsConnectionEdit || model.kind === "text") && <button type="button" className="agent-model-config-button" aria-label={`编辑型号 ${model.name}`} title="编辑或停用型号" disabled={actionsDisabled}
+          onClick={event => openEditor(event.currentTarget, { mode: "model", connectionId: connection.id, modelId: model.id })}>编辑</button>}
+        {!needsConnectionEdit && <button type="button" className="agent-model-config-button agent-model-quiet agent-model-remove" aria-label={`移出 ${model.name}`} disabled={actionsDisabled}
           onClick={event => {
             if (!model.isDefault) return removeModel(connection, model);
             trigger.current = event.currentTarget;
             setRemoving(model);
-          }}>移出</button>
-      </div>}
+          }}>移出</button>}
+      </div>
     </div>;
   };
 
   const directoryRow = (connection: ProviderConnection, { entry, model, reason }: typeof entries[number]) => {
     const name = entry.name || entry.id;
+    const textCapability = kind === "text" ? entry.textCapability : undefined;
+    const summary = recommendationSummary(textCapability?.recommendation);
+    const budgetNote = textCapability ? textOutputBudgetNote(textCapability.recommendation, textCapability) : null;
+    const needsConfig = !model && textCapability && reason && entry.status !== "retired" && !textCapability.unavailableReason;
     const add = async () => {
       const search = searchField.current;
       const draft = { ...connection, models: [...connection.models, directoryModel(entry, kind)] };
@@ -515,6 +552,10 @@ export function ModelConnectionsPanel({
         {!name.includes(entry.id) && <code>{entry.id}</code>}
         {model && <span>已在池中</span>}
         {reason && <p className="agent-connection-unavailable">{reason}</p>}
+        {!model && summary && <p>推荐 · {summary} tokens</p>}
+        {!model && budgetNote && <p className="agent-connection-unavailable">{budgetNote}</p>}
+        {!model && (hasCapacityConflict(textCapability?.contextWindow) || hasCapacityConflict(textCapability?.maxOutput))
+          && <p>账户目录与本地规格的容量数值不同。</p>}
         {entry.status === "retiring" && <p>厂商标记即将下线</p>}
       </div>
       {!reason && !model && <div className="agent-model-actions">
@@ -523,6 +564,8 @@ export function ModelConnectionsPanel({
         <button type="button" className="agent-text-link" disabled={actionsDisabled || directory?.loading} aria-label={`加入并设为默认 ${name}`}
           onClick={() => void setDefault(connection, directoryModel(entry, kind))}>加入并设为默认</button>
       </div>}
+      {needsConfig && <button type="button" className="agent-model-config-button" disabled={actionsDisabled || directory?.loading}
+        aria-label={`配置型号 ${name}`} onClick={event => openEditor(event.currentTarget, { mode: "model", connectionId: connection.id, modelId: null, entry })}>配置型号</button>}
     </div>;
   };
 
@@ -598,7 +641,7 @@ export function ModelConnectionsPanel({
           <button type="button" className="agent-model-config-button" disabled={directory?.loading || actionsDisabled} onClick={() => void syncDirectory(pickConnection.id)}>
             <RefreshCw aria-hidden="true" />{directory?.loading ? "读取中…" : directory?.error ? "重试读取目录" : listing ? "刷新目录" : "读取目录"}
           </button>
-          {kind === "text" && pickConnection.protocol !== "openai" && <button type="button" className="agent-text-link" disabled={actionsDisabled}
+          {kind === "text" && <button type="button" className="agent-text-link" disabled={actionsDisabled}
             onClick={event => openEditor(event.currentTarget, { mode: "model", connectionId: pickConnection.id, modelId: null })}>手动添加文本型号</button>}
           <button type="button" className="agent-icon-button" aria-label="关闭目录" onClick={closeDirectory}><X aria-hidden="true" /></button>
         </div>
@@ -675,7 +718,7 @@ export function ModelConnectionsPanel({
         </footer>
       </motion.div>
     </div> : null}
-    {editing && settings ? <ConnectionEditor visible={visible} mode={editing.mode} connectionId={editing.connectionId} modelId={editing.modelId}
+    {editing && settings ? <ConnectionEditor visible={visible} {...editing} directoryEntries={editing.connectionId ? directories[editing.connectionId]?.entries : undefined}
       onRemoveCurrent={current && editing.modelId === current.model.id ? () => { setEditing(null); trigger.current?.focus(); setRemoving(current.model); } : undefined}
       onRemoveConnection={editing.mode === "connection" && editing.connectionId ? (conn) => { setEditing(null); removeConnectionTrigger.current = trigger.current; setRemovingConnection(conn); } : undefined}
       settings={settings} onSaved={async id => {
@@ -691,6 +734,7 @@ export function ModelConnectionsPanel({
         await refreshSaved("配置已保存，未发起生成调用。");
         setEditing(null);
         if (trigger.current?.isConnected) trigger.current.focus();
+        else if (searchField.current?.isConnected) searchField.current.focus();
         else currentHeading.current?.focus();
       }}
       onClose={shouldReload => { setEditing(null); trigger.current?.focus(); if (shouldReload || (loadedToken.current !== null && loadedToken.current !== getSettingsResourceGeneration("model-connections"))) void load(true); }} /> : null}
@@ -699,8 +743,9 @@ export function ModelConnectionsPanel({
 
 // 连接编辑（含新建）与型号能力编辑：Key 共用一份，型号级字段按身份校验推理档位。
 // 默认型号由面板主视图管理。
-function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSaved, onClose, onRemoveCurrent, onRemoveConnection }: {
-  visible: boolean; mode: "connection" | "model"; connectionId: string | null; modelId: string | null;
+function ConnectionEditor({ visible, mode, connectionId, modelId, entry, directoryEntries, settings, onSaved, onClose, onRemoveCurrent, onRemoveConnection }: EditorSelection & {
+  visible: boolean;
+  directoryEntries: Map<string, ProviderDirectoryModel> | undefined;
   settings: ProviderConnectionSettings; onSaved: (id: string) => Promise<void>; onClose: (shouldReload: boolean) => void; onRemoveCurrent?: (() => void) | undefined; onRemoveConnection?: ((connection: ProviderConnection) => void) | undefined;
 }) {
   const initialProtocol = settings.connections.some(item => item.protocol === "openai") ? "openai-chat-completions" : "openai";
@@ -710,7 +755,7 @@ function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSa
     const saved = settings.connections.find(item => item.id === connectionId);
     if (!saved) return blank();
     if (mode !== "model" || modelId !== null) return saved;
-    return { ...saved, models: [...saved.models, { id: manualId, kind: "text", modelId: "", name: "", features: [],
+    return { ...saved, models: [...saved.models, { id: manualId, kind: "text", modelId: entry?.id ?? "", name: entry ? textModelName(entry.name, entry.id) : "", features: [],
       enabled: true, isDefault: false, contextWindowTokens: null, maxOutputTokens: null }] };
   });
   const [creating, setCreating] = useState(!connectionId);
@@ -738,17 +783,60 @@ function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSa
   const hasUnsavedChanges = dirty || creatingDirty;
   const modelUnavailable = modelId ? settings.modelStatuses.find(item => item.modelEntryId === modelId)?.unavailableReason ?? null : null;
   const selectable = modelUnavailable === null;
-  // 身份（协议 + 型号级有效地址）改动后，旧 GET 能力不能继续冒充新接口已核实能力；
-  // 保存仍按新身份校验，成功后由 onSaved 重读。未保存的新型号同样按未核实处理。
-  const savedModel = savedConnection?.models.find(item => item.id === modelId);
-  const identityChanged = mode !== "model" ? false : !savedConnection || !savedModel || connection.protocol !== savedConnection.protocol
-    || model?.modelId !== savedModel.modelId || (model?.baseUrl ?? connection.baseUrl) !== (savedModel.baseUrl ?? savedConnection.baseUrl);
-  const capability = identityChanged || !modelId ? null : settings.modelStatuses.find(item => item.modelEntryId === modelId)?.thinking ?? null;
-  const thinkingLevel = model?.thinkingLevel ?? "default";
+  const textModel = model?.kind === "text" ? model : null;
+  const savedModel = savedConnection?.models.find(item => item.id === modelId) ?? null;
+  const identity = textModel ? normalizedTextIdentity(connection, textModel) : null;
+  const identityKey = textIdentityKey(identity);
+  const savedIdentity = savedConnection && savedModel ? normalizedTextIdentity(savedConnection, savedModel) : null;
+  const sameIdentity = savedIdentity !== null && identityKey === textIdentityKey(savedIdentity);
+  const executionAddress = identity && textModel && sameIdentity ? preserveTextBaseUrl(
+    textModel.baseUrl ?? connection.baseUrl, identity.baseUrl, textModel.baseUrl ? savedModel?.baseUrl : savedConnection?.baseUrl,
+  ) : identity?.baseUrl;
+  const sameExecutionAddress = sameIdentity && executionAddress === (savedModel?.baseUrl ?? savedConnection?.baseUrl);
+  const followsModelId = savedModel ? savedModel.name === savedModel.modelId
+    : entry && (!entry.name.trim() || entry.name.trim() === entry.id.trim());
+  const status = savedModel ? settings.modelStatuses.find(item => item.modelEntryId === savedModel.id) : undefined;
+  const duplicate = identity && savedConnection?.models.find(item => item.kind === "text" && item.id !== model?.id
+    && identityKey === textIdentityKey(normalizedTextIdentity(savedConnection, item)));
+  const duplicateStatus = duplicate && executionAddress === (duplicate.baseUrl ?? savedConnection?.baseUrl)
+    ? settings.modelStatuses.find(item => item.modelEntryId === duplicate.id) : undefined;
+  const duplicateIssue = duplicate && !sameIdentity ? "此连接已登记相同接口地址和型号 ID 的文本型号。" : null;
+  const directoryCapability = identity && textModel && executionAddress === identity.baseUrl && usesDirectoryAddress(connection, textModel)
+    ? directoryEntries?.get(identity.modelId)?.textCapability : undefined;
+  const lookup = useTextCapability(identity, directoryCapability ?? (sameExecutionAddress ? status?.textCapability : undefined) ?? duplicateStatus?.textCapability ?? null);
+  const advanced = useRef<HTMLDetailsElement>(null);
+  const nameEdited = useRef(false);
+  const touchedCapacity = useRef(new Set<CapacityField>());
+  const [adopted, setAdopted] = useState<Partial<ConnectionModel>>({});
+  const withRecommendation = (draft: ConnectionModel, capability: TextModelCapability | null): ConnectionModel => {
+    const result = { ...draft, ...adopted };
+    if (!savedModel) for (const field of capacityFields) {
+      if (!touchedCapacity.current.has(field) && adopted[field] === undefined) {
+        result[field] = capability?.recommendation[field] ?? null;
+      }
+    }
+    return result;
+  };
+  const configuredTextModel = textModel ? withRecommendation(textModel, lookup.capability) : null;
+  const previousConfig = sameExecutionAddress && savedModel && (!textModel?.enabled || savedModel.enabled) ? savedModel : null;
   const change = (patch: Partial<ProviderConnection>) => { setConnection(value => ({ ...value, ...patch })); setPending(null); setNotice(""); };
   const changeModel = (patch: Partial<ConnectionModel>) => {
     if (!model) return;
-    change({ models: connection.models.map(item => item.id === model.id ? { ...item, ...patch } : item) });
+    const next = { ...model, ...patch };
+    if (textModel) {
+      if (patch.name !== undefined) nameEdited.current = true;
+      if (patch.modelId !== undefined && followsModelId && !nameEdited.current) {
+        next.name = textModelName("", patch.modelId);
+      }
+      if (textIdentityKey(normalizedTextIdentity(connection, next)) !== lookup.key) setAdopted({});
+      else if (Object.keys(adopted).some(field => Object.hasOwn(patch, field))) {
+        setAdopted(Object.fromEntries(Object.entries(adopted).filter(([field]) => !Object.hasOwn(patch, field))));
+      }
+    }
+    change({ models: connection.models.map(item => item.id === model.id ? next : item) });
+  };
+  const finishTextIdentity = () => {
+    if (!duplicate && !lookup.capability && !lookup.failed) void lookup.load();
   };
   const switchTo = (id: string) => {
     const next = settings.connections.find(item => item.id === id);
@@ -781,7 +869,7 @@ function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSa
         return;
       }
       if (event.key === "Tab" && dialog.current && !dialog.current.contains(document.activeElement)) {
-        const controls = [...dialog.current.querySelectorAll<HTMLElement>('a[href], summary, :is(button, input, select, textarea):not(:disabled)')];
+        const controls = editorControls(dialog.current);
         if (controls.length) {
           event.preventDefault();
           (event.shiftKey ? controls[controls.length - 1] : controls[0])?.focus();
@@ -794,22 +882,53 @@ function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSa
   const keys = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") { event.stopPropagation(); close(); }
     if (event.key !== "Tab") return;
-    const controls = [...event.currentTarget.querySelectorAll<HTMLElement>('a[href], summary, :is(button, input, select, textarea):not(:disabled)')];
+    const controls = editorControls(event.currentTarget);
     const first = controls[0], last = controls[controls.length - 1];
     if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) { event.preventDefault(); last?.focus(); }
     else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialog.current)) { event.preventDefault(); first?.focus(); }
   };
   const submit = async () => {
-    if (busy || conflict || existing) return;
-    const body = pending ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, connection };
+    if (busy || conflict || existing || duplicateIssue) return;
     setBusy(true); setNotice("");
-    invalidateSettingsResources("model-connections");
-    dialog.current?.focus();
-    try { await agentApi.saveProviderConnection(body); if (active.current) await onSaved(connection.id); }
-    catch (fault) {
-      if (!active.current) return;
-      if (fault instanceof AgentApiError) { setPending(null); setConflict(fault.payload.code === "STALE_REVISION"); setNotice(fault.message); }
-      else { setPending(body); setNotice("保存结果未知，请重试同一命令。"); }
+    try {
+      let draft = connection;
+      if (!pending && textModel) {
+        if (!identity) {
+          setNotice("请填写型号 ID 和有效的 HTTPS 接口地址，地址不能包含用户名、密码或查询参数。");
+          return;
+        }
+        const shouldLookup = !sameExecutionAddress && !lookup.failed && !lookup.capability;
+        const capability = shouldLookup ? await lookup.load() : lookup.capability;
+        if (!active.current) return;
+        if (shouldLookup && !capability) {
+          setNotice("本地规格读取失败。可重试，或核对手填值后保存。");
+          return;
+        }
+        const configured = withRecommendation(textModel, capability);
+        const validation = textModelConfigIssues(configured, capability, previousConfig);
+        if (Object.keys(validation).length > 0) {
+          if (validation.contextWindowTokens || validation.maxOutputTokens) {
+            if (advanced.current) advanced.current.open = true;
+          }
+          setNotice("请检查标出的型号设置。");
+          return;
+        }
+        if (capability?.unavailableReason && configured.isDefault && !sameExecutionAddress && configured.enabled) {
+          setNotice(capability.unavailableReason);
+          return;
+        }
+        draft = { ...connection, models: connection.models.map(item => item.id === configured.id
+          ? { ...configured, name: textModelName(configured.name, configured.modelId) } : item) };
+      }
+      const body = pending ?? { commandId: agentApi.newCommandId(), expectedRevision: settings.revision, connection: draft };
+      invalidateSettingsResources("model-connections");
+      dialog.current?.focus();
+      try { await agentApi.saveProviderConnection(body); if (active.current) await onSaved(connection.id); }
+      catch (fault) {
+        if (!active.current) return;
+        if (fault instanceof AgentApiError) { setPending(null); setConflict(fault.payload.code === "STALE_REVISION"); setNotice(fault.message); }
+        else { setPending(body); setNotice("保存结果未知，请重试同一命令。"); }
+      }
     } finally { if (active.current) setBusy(false); }
   };
   return <div className="agent-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}><motion.div className="agent-modal agent-config-dialog" initial={{ scale: 0.975, y: 8 }} animate={{ scale: 1, y: 0 }} transition={{ type: "spring", stiffness: 520, damping: 38 }} role="dialog" aria-modal="true" aria-labelledby="connection-editor-title" tabIndex={-1} ref={dialog} onKeyDown={keys}>
@@ -819,18 +938,25 @@ function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSa
       <button className="agent-icon-button" aria-label="关闭配置" disabled={busy} onClick={close}><X aria-hidden="true" /></button></header>
     <form onSubmit={event => { event.preventDefault(); void submit(); }}><fieldset disabled={busy || conflict || pending !== null} className="agent-connection-fields">
       {mode === "model" && model ? <>
-        <label className="agent-config-field">型号名称<input required maxLength={100} value={model.name} onChange={event => changeModel({ name: event.target.value })} /></label>
-        <label className="agent-config-field">型号 ID<input required value={model.modelId} readOnly={modelId !== null} onChange={event => changeModel({modelId: event.target.value})} /></label>
-        {model.kind === "text" ? <div className="agent-connection-capacity"><label className="agent-config-field">上下文窗口（tokens）<input type="number" min={1} value={model.contextWindowTokens ?? ""} readOnly={connection.protocol === "openai"} onChange={event => changeModel({ contextWindowTokens: event.target.value ? Number(event.target.value) : null })} /></label><label className="agent-config-field">最大输出（tokens）<input type="number" min={1} value={model.maxOutputTokens ?? ""} onChange={event => changeModel({ maxOutputTokens: event.target.value ? Number(event.target.value) : null })} /></label></div> : !selectable ? <p className="agent-config-note">{modelUnavailable}，暂不能设为默认。</p> : null}
-        {model.kind === "text" ? <p className="agent-config-note">{connection.protocol === "openai" ? "上下文窗口按型号目录自动识别，最大输出可在上限内调整。" : "请按实际端点的型号规格填写上下文窗口和最大输出。"}</p> : null}
-        {model.kind === "text" ? (capability
-          ? (capability.levels.length > 1
-            ? <label className="agent-config-field">推理<select value={thinkingLevel} onChange={event => changeModel({ thinkingLevel: event.target.value as ThinkingLevel | "default" })}><option value="default">默认（{thinkingLabels[capability.defaultLevel]}）</option>{capability.levels.map(item => <option key={item} value={item}>{thinkingLabels[item]}</option>)}</select></label>
-            : null)
-          : thinkingLevel !== "default"
-            ? <><label className="agent-config-field">推理<select value={thinkingLevel} onChange={event => changeModel({ thinkingLevel: event.target.value as ThinkingLevel | "default" })}><option value="default">默认</option><option value={thinkingLevel}>{thinkingLabels[thinkingLevel]}</option></select></label><p className="agent-config-note">接口或协议已修改，推理能力未核实；保存时按新接口校验。</p></>
-            : <p className="agent-config-note">推理能力未核实</p>) : null}
-        {connection.protocol !== "flow-browser" ? <label className="agent-config-field">此型号接口地址（可选）<input type="url" value={model.baseUrl ?? ""} placeholder={connection.baseUrl} onChange={event => changeModel({ baseUrl: event.target.value || null })} /></label> : null}
+        {configuredTextModel ? <>
+          <label className="agent-config-field">型号 ID<input required maxLength={200} value={model.modelId} onBlur={finishTextIdentity}
+            aria-invalid={Boolean(duplicateIssue)} aria-describedby={duplicateIssue ? "text-model-duplicate" : undefined}
+            onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); finishTextIdentity(); } }}
+            onChange={event => changeModel({ modelId: event.target.value })} /></label>
+          {duplicateIssue && <p id="text-model-duplicate" role="alert" className="agent-field-error">{duplicateIssue}</p>}
+          <label className="agent-config-field">型号名称<input maxLength={100} placeholder={model.modelId || "可选，默认使用型号 ID"} value={model.name} onChange={event => changeModel({ name: event.target.value })} /></label>
+          <TextModelFields model={configuredTextModel} previous={previousConfig} existing={savedModel !== null} execution={status?.textExecution ?? null}
+            capability={lookup.capability} loading={lookup.loading} failed={lookup.failed} load={lookup.load} advanced={advanced}
+            change={changeModel} adopt={setAdopted} touchCapacity={field => touchedCapacity.current.add(field)} />
+        </> : <>
+          <label className="agent-config-field">型号名称<input required maxLength={100} value={model.name} onChange={event => changeModel({ name: event.target.value })} /></label>
+          <label className="agent-config-field">型号 ID<input required value={model.modelId} readOnly={modelId !== null} onChange={event => changeModel({ modelId: event.target.value })} /></label>
+          {!selectable && <p className="agent-config-note">{modelUnavailable}，暂不能设为默认。</p>}
+        </>}
+        {connection.protocol !== "flow-browser" ? <label className="agent-config-field">此型号接口地址（可选）
+          <input type="url" value={model.baseUrl ?? ""} placeholder={connection.baseUrl} onBlur={configuredTextModel ? finishTextIdentity : undefined}
+            onChange={event => changeModel({ baseUrl: event.target.value || null })} />
+        </label> : null}
         <label className="agent-config-field">特点与用途<textarea rows={2} value={model.features.join("\n")} onChange={event => changeModel({ features: event.target.value.split("\n") })} placeholder="例如：适合长文、支持工具调用" /></label>
         <label className="agent-config-check"><input type="checkbox" checked={model.enabled} onChange={event => changeModel({ enabled: event.target.checked })} />启用此型号</label>
       </> : <>
@@ -859,7 +985,7 @@ function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSa
           ? <p className="agent-config-note">Google Flow 通过云端浏览器服务驱动，无需也不接受 API Key；提交前按官方网页实时核价，视频积分与音乐积分独立核算。</p>
           : <label className="agent-config-field">API Key<input type="text" value={connection.apiKey ?? ""} onChange={event => change({ apiKey: event.target.value || null })} autoComplete="off" spellCheck={false} placeholder={connection.credentialConfigured ? "已保存，不回显；留空保持不变" : connection.protocol === "colab" ? "填写 Hugging Face Read Token（hf_...），或填 host 复用宿主机凭据" : "填写一次，所有已选型号共用"} /></label>}
         {connection.protocol === "colab" ? <p className="agent-config-note">Google Colab 原生通道按实例时长消耗计算单元（CU），与厂商 API 视频型号共存，不产生人民币 API 扣费。</p> : null}
-        {connection.protocol === "openai" ? <p className="agent-config-note">OpenAI 连接承载文本、图片、配音，三类共用这一份 Key；文本容量与推理档位自动识别，无需手填。</p> : null}
+        {connection.protocol === "openai" ? <p className="agent-config-note">OpenAI 连接承载文本、图片和配音，三类共用这一份 Key。</p> : null}
         {!creating && connection.credentialConfigured && providerAdapters[connection.protocol].accountDirectory &&
           <ConnectionTest key={`${connection.id}-${dirty}`} connection={connection} disabled={dirty} />}
         <label className="agent-config-check"><input type="checkbox" checked={connection.enabled} onChange={event => change({ enabled: event.target.checked })} />启用此连接</label>
@@ -875,7 +1001,7 @@ function ConnectionEditor({ visible, mode, connectionId, modelId, settings, onSa
     <footer className="agent-modal-actions">
       {onRemoveCurrent && <button type="button" className="agent-text-link" disabled={busy || conflict || pending !== null} onClick={onRemoveCurrent}>移除当前型号</button>}
       {mode === "connection" && !creating && savedConnection && onRemoveConnection && <button type="button" className="agent-text-link" disabled={busy || conflict || pending !== null} onClick={() => onRemoveConnection(savedConnection)}>移除此连接</button>}
-      <button type="button" className="agent-secondary-button" disabled={busy} onClick={close}>取消</button><button type="submit" className="agent-primary-button" disabled={busy || conflict || Boolean(existing)}>{busy ? "保存中…" : pending ? "重试保存" : "保存"}</button></footer>
+      <button type="button" className="agent-secondary-button" disabled={busy} onClick={close}>取消</button><button type="submit" className="agent-primary-button" disabled={busy || conflict || Boolean(existing || duplicateIssue)}>{busy ? "保存中…" : pending ? "重试保存" : "保存"}</button></footer>
     </form>
   </motion.div></div>;
 }

@@ -21,7 +21,7 @@ import {
 } from "./conversation-uploads.js";
 import type { MediaRetention } from "./media-retention.js";
 import {
-  readProviderConnections, saveProviderConnection, removeProviderConnection, listAvailableProviderModels, probeProviderConnection,
+  readProviderConnections, readLocalTextModelCapability, saveProviderConnection, removeProviderConnection, listAvailableProviderModels, probeProviderConnection,
   currentMediaBindings, invalidateRemovedMediaBindings, clearSpeechProviderDefault,
 } from "./provider-connections.js";
 import type {
@@ -249,7 +249,8 @@ export class AgentService {
     if (!this.options.providerConnections) throw new AgentError("CAPABILITY_UNAVAILABLE", "当前入口未启用供应商连接设置。");
     // 对外读取不回传明文 Key：apiKey 恒为 null，是否就绪由 credentialConfigured 表达（flow-browser 为本机 UDS 绑定状态）；
     // 保存时 null 表示保留已存 Key。内部执行路径仍直接读库取真实凭据。
-    const view = readProviderConnections(this.options.db);
+    const db = this.options.db;
+    const view = db.transaction(() => readProviderConnections(db, true))();
     return {
       ...view,
       connections: view.connections.map(connection => ({
@@ -258,6 +259,11 @@ export class AgentService {
         credentialConfigured: connection.protocol === "flow-browser" ? connection.credentialConfigured : connection.apiKey != null,
       })),
     };
+  }
+
+  readTextModelCapability(input: unknown) {
+    if (!this.options.providerConnections) throw new AgentError("CAPABILITY_UNAVAILABLE", "当前入口未启用供应商连接设置。");
+    return readLocalTextModelCapability(input);
   }
 
   saveProviderConnection(ownerId: string, input: unknown) {

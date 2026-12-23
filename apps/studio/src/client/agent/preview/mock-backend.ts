@@ -10,7 +10,7 @@ import type {
   ProviderConnectionSettings, ProviderDirectoryModel, RebindProposal, RemixTimeline, RemoveProviderConnection, RemoveProviderConnectionReceipt, RequestProgress, RequestReceipt,
   ReviewApprovalHistoryItem, ReviewApprovalHistoryPage, Run, RunOperation, SaveBudgetPolicy, SaveFreeServiceSettingsReceipt,
   SaveProviderConnection, SaveProviderConnectionReceipt, SaveUserProfile, SaveUserProfileReceipt, SkillPackagesView, Snapshot,
-  StorageCleanupReceipt, StorageUsage, StudioAccount, StudioAccounts, TextDelta, ThinkingLevel, UpdateStudioAccount, UserProfile,
+  StorageCleanupReceipt, StorageUsage, StudioAccount, StudioAccounts, TextDelta, TextModelCapability, ThinkingLevel, UpdateStudioAccount, UserProfile,
   Work, WorkPage, EditDecision, EditJob, EditCommand,
 } from "../../../shared/agent/generated/contracts.js";
 import type { FreeServiceId, FreeServiceSettings, SaveFreeServiceSettingsInput } from "../api.js";
@@ -470,13 +470,34 @@ function buildBootstrap(): Bootstrap {
   };
 }
 
+function previewTextCapability(protocol: string, baseUrl: string, modelId: string): TextModelCapability {
+  const known = protocol === "openai" && baseUrl === "https://api.openai.com/v1" && modelId === TEXT_GPT54_BINDING.modelId;
+  const context = known ? 400_000 : null;
+  const output = known ? 16_384 : null;
+  const source = known ? "pi_catalog" : null;
+  return {
+    contextWindow: { reference: context, source, account: null },
+    maxOutput: { reference: output, source, account: null },
+    thinking: known ? CONNECTION_MODEL_META.get("model-openai-gpt54")?.thinking ?? null : null,
+    thinkingSource: source,
+    recommendation: { contextWindowTokens: context, maxOutputTokens: output, thinkingLevel: "default" },
+    unavailableReason: protocol === "openai" && !known ? "预览目录没有该型号的本地规格。" : null,
+    requestOutputMinimum: known ? 16 : null, requestOutputUsesProviderDefault: false,
+  };
+}
+
 function buildProviderConnectionSettings(): ProviderConnectionSettings {
   const modelStatuses: ProviderConnectionSettings["modelStatuses"] = providerConnections.flatMap(conn =>
-    conn.models.map(item => ({
-      modelEntryId: item.id,
-      unavailableReason: null,
-      thinking: CONNECTION_MODEL_META.get(item.id)?.thinking ?? null,
-    })),
+    conn.models.map(item => {
+      if (item.kind !== "text") return { modelEntryId: item.id, unavailableReason: null, thinking: null };
+      const capability = previewTextCapability(conn.protocol, item.baseUrl ?? conn.baseUrl, item.modelId);
+      const execution = conn.enabled && conn.credentialConfigured && item.enabled && capability.unavailableReason === null
+        && item.contextWindowTokens != null && item.maxOutputTokens != null
+        ? { contextWindowTokens: item.contextWindowTokens, maxOutputTokens: item.maxOutputTokens,
+          thinkingLevel: item.thinkingLevel && item.thinkingLevel !== "default" ? item.thinkingLevel : capability.thinking?.defaultLevel ?? "off" as const }
+        : null;
+      return { modelEntryId: item.id, unavailableReason: capability.unavailableReason, thinking: capability.thinking, textCapability: capability, textExecution: execution };
+    }),
   );
   return {
     revision: connectionsRevision,
@@ -2135,7 +2156,8 @@ function errorResult(status: number, code: ContractError["code"], messageText: s
 function directoryModelsFor(connection: ProviderConnection): ProviderDirectoryModel[] {
   if (connection.protocol === "openai") {
     return [
-      { id: "gpt-5.4", name: "GPT-5.4", kinds: ["text"], status: "listed", contextWindowTokens: 400_000, maxOutputTokens: 16_384 },
+      { id: "gpt-5.4", name: "GPT-5.4", kinds: ["text"], status: "listed", contextWindowTokens: 400_000, maxOutputTokens: 16_384,
+        textCapability: previewTextCapability(connection.protocol, connection.baseUrl, "gpt-5.4") },
       { id: "gpt-image-2.5-flare", name: "GPT Image 2.5 Flare", kinds: ["image"], status: "listed", contextWindowTokens: null, maxOutputTokens: null },
     ];
   }
@@ -2483,6 +2505,9 @@ function route(method: string, url: string, body: unknown): RouteResult | null {
   // Model connections
   if (method === "GET" && path === "/api/agent/v1/settings/model-connections") {
     return ok(buildProviderConnectionSettings());
+  }
+  if (method === "GET" && path === "/api/agent/v1/settings/model-connections/text-capability") {
+    return ok(previewTextCapability(query.get("protocol") ?? "", query.get("baseUrl") ?? "", query.get("modelId") ?? ""));
   }
   if (method === "POST" && path === "/api/agent/v1/settings/model-connections") {
     return saveConnectionInMemory(body as SaveProviderConnection);

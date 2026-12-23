@@ -1,12 +1,29 @@
 import { clampThinkingLevel, getSupportedThinkingLevels, type Model } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { NativeTextApi } from "../../shared/agent/provider-capabilities.js";
-import type { ThinkingLevel } from "../../shared/agent/generated/contracts.js";
+import { providerAdapters, textBaseUrl, type NativeTextApi } from "../../shared/agent/provider-capabilities.js";
+import type { ConnectionModel, ProviderConnection, TextModelCapability, TextModelCapacity, TextModelIdentity, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
+import { normalizedTextIdentity } from "../../shared/agent/text-model-config.js";
+import type { StoredTextExecutionConfig } from "./text-model-settings.js";
 
 // 型号能力取自 Pi 锁定目录，并严格匹配协议、地址与型号 ID。
 
 /** Pi 运行时实际可用的文本协议：Google 官方 OpenAI 兼容端点透明升级为原生 google-generative-ai。 */
 export type ResolvedTextApi = NativeTextApi | "google-generative-ai";
+
+export function resolveTextModelIdentity(
+  connection: Pick<ProviderConnection, "protocol" | "baseUrl">,
+  model: Pick<ConnectionModel, "modelId" | "baseUrl">,
+  frozen?: Pick<StoredTextExecutionConfig, "modelId" | "protocol" | "baseUrl">,
+): TextModelIdentity {
+  const { protocol } = connection;
+  const baseUrl = model.baseUrl ?? connection.baseUrl;
+  // 只有该条目的当前执行快照能证明历史地址。新型号一律使用规范地址。
+  if (frozen?.modelId === model.modelId && frozen.protocol === providerAdapters[protocol].textApi
+    && frozen.baseUrl === textBaseUrl(protocol, baseUrl)) {
+    return { protocol, baseUrl, modelId: model.modelId };
+  }
+  return normalizedTextIdentity(connection, model) ?? { protocol, baseUrl, modelId: model.modelId };
+}
 
 /** 精确型号的推理能力；只读投影，不进入保存命令或当前连接 JSON。 */
 export interface TextThinkingCapability {
@@ -153,14 +170,25 @@ export function findVolcengineArkModel(modelId: string, baseUrl: string): Model<
 }
 
 export function findNativeTextModel(api: NativeTextApi | null, modelId: string, baseUrl: string): Model<ResolvedTextApi> | null {
-  if (api === "openai-responses") return findOpenAIChatModel(modelId, baseUrl);
+  return resolveTextSpecification(api, modelId, baseUrl).model;
+}
+
+function resolveTextSpecification(api: NativeTextApi | null, modelId: string, baseUrl: string): {
+  model: Model<ResolvedTextApi> | null;
+  source: TextModelCapacity["source"];
+} {
+  if (api === "openai-responses") {
+    const model = findOpenAIChatModel(modelId, baseUrl);
+    return { model, source: model ? "pi_catalog" : null };
+  }
   if (api === "openai-completions") {
     const google = findGoogleGeminiModel(modelId, baseUrl);
-    if (google) return google;
+    if (google) return { model: google, source: googleCatalog.has(modelId) ? "pi_catalog" : "compatibility" };
     const ark = findVolcengineArkModel(modelId, baseUrl);
-    if (ark) return ark;
+    if (ark) return { model: ark, source: "verified_spec" };
   }
-  return nativeCatalog.get(JSON.stringify([api, baseUrl.replace(/\/$/, ""), modelId])) ?? null;
+  const model = nativeCatalog.get(JSON.stringify([api, baseUrl.replace(/\/$/, ""), modelId])) ?? null;
+  return { model, source: model ? "pi_catalog" : null };
 }
 
 // 已知型号给 Pi 实际支持列表与原生默认有效档位；未知身份返回 null，不冒充“不支持推理”。
@@ -181,4 +209,48 @@ export function resolveThinkingLevel(
 ): ThinkingLevel {
   if (requested !== undefined && requested !== "default") return requested;
   return thinkingCapabilityOf(known)?.defaultLevel ?? "off";
+}
+
+const RECOMMENDED_OUTPUT_LIMIT = 16_384;
+// Pi 1.4.0 的 OpenAI Responses 序列化下限，与保存的模型上限分开展示。
+const RESPONSES_REQUEST_OUTPUT_MINIMUM = 16;
+
+export function textModelCapability(
+  { protocol, baseUrl, modelId }: TextModelIdentity,
+  account?: { contextWindowTokens: number | null; maxOutputTokens: number | null },
+): TextModelCapability {
+  const api = providerAdapters[protocol].textApi;
+  const { model, source } = resolveTextSpecification(api, modelId, textBaseUrl(protocol, baseUrl));
+  const positive = (value: number | null | undefined) => value != null && Number.isSafeInteger(value) && value > 0 ? value : null;
+  const capacity = (value: number | undefined, declared: number | null | undefined): TextModelCapacity => {
+    const reference = positive(value);
+    return {
+      reference, source: reference === null ? null : source,
+      account: positive(declared),
+    };
+  };
+  const contextWindow = capacity(model?.contextWindow, account?.contextWindowTokens);
+  const maxOutput = capacity(model?.maxTokens, account?.maxOutputTokens);
+  const usableLimit = (field: TextModelCapacity): number | null => {
+    const reference = field.source === "compatibility" ? null : field.reference;
+    return reference === null ? field.account
+      : field.account === null ? reference : Math.min(reference, field.account);
+  };
+  const windowLimit = usableLimit(contextWindow);
+  const outputLimit = usableLimit(maxOutput);
+  const contextWindowTokens = windowLimit !== null && windowLimit > 1 ? windowLimit : null;
+  const outputShare = contextWindowTokens === null ? 0 : Math.floor(contextWindowTokens / 4);
+  const maxOutputTokens = outputShare === 0 || outputLimit === null
+    ? null : Math.min(outputLimit, RECOMMENDED_OUTPUT_LIMIT, outputShare);
+  const requestOutputUsesProviderDefault = model?.api === "openai-responses" && !!model.compat
+    && "supportsMaxOutputTokens" in model.compat && model.compat.supportsMaxOutputTokens === false;
+  return {
+    contextWindow, maxOutput, thinking: thinkingCapabilityOf(model), thinkingSource: source,
+    recommendation: { contextWindowTokens, maxOutputTokens, thinkingLevel: "default" },
+    unavailableReason: api === null ? "此连接没有文本适配器"
+      : protocol === "openai" && !model ? "此型号在当前 Pi 目录中没有精确能力，暂不支持" : null,
+    requestOutputMinimum: model?.api === "openai-responses" && !requestOutputUsesProviderDefault
+      ? RESPONSES_REQUEST_OUTPUT_MINIMUM : null,
+    requestOutputUsesProviderDefault,
+  };
 }

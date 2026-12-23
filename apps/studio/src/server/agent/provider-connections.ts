@@ -1,14 +1,15 @@
 import { providerAdapters, textBaseUrl } from "../../shared/agent/provider-capabilities.js";
 import { probeAccountModels, readProviderDirectory } from "./provider-directory.js";
-import type { Bootstrap, AvailableProviderModels, ConnectionModel, ImportedSettings, ModelBinding, ProviderConnection, ProviderConnectionSettings, RemoveProviderConnection, RemoveProviderConnectionReceipt, SaveProviderConnection, SaveProviderConnectionReceipt } from "../../shared/agent/generated/contracts.js";
+import type { Bootstrap, AvailableProviderModels, ConnectionModel, ImportedSettings, ModelBinding, ProviderConnection, ProviderConnectionSettings, RemoveProviderConnection, RemoveProviderConnectionReceipt, SaveProviderConnection, SaveProviderConnectionReceipt, TextModelIdentity } from "../../shared/agent/generated/contracts.js";
+import { canonicalTextBaseUrl, normalizedTextIdentity, preserveTextBaseUrl, textIdentityKey, textModelConfigIssues } from "../../shared/agent/text-model-config.js";
 import { stmt, type AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { validatorFor } from "./validate.js";
 import { canonicalJson, newAgentId, systemClock, type AgentClock } from "./util.js";
 import { checkCommandReceipt, storeCommandReceipt } from "./conversation-store.js";
 import { insertEvent } from "./event-log.js";
-import { normalizeApiKey, normalizeBaseUrl, readTextModelView, textBindingOf, textModelsView, type TextExecutionConfig, type TextSettingsView } from "./text-model-settings.js";
-import { directoryChatModels, findNativeTextModel, googleGeminiNativeBaseUrl, resolveThinkingLevel, thinkingCapabilityOf } from "./text-model.js";
+import { normalizeApiKey, normalizeBaseUrl, readTextModelView, textBindingOf, textModelsView, type StoredTextExecutionConfig, type TextExecutionConfig, type TextSettingsView } from "./text-model-settings.js";
+import { directoryChatModels, findNativeTextModel, googleGeminiNativeBaseUrl, resolveTextModelIdentity, resolveThinkingLevel, textModelCapability, thinkingCapabilityOf } from "./text-model.js";
 import { readArkVideoCurrent, arkVideoCatalog, arkVideoModelView } from "./ark-video-settings.js";
 import {
   arkVideoCatalogEntry, arkVideoModelEntry, arkVideoUnavailableReason,
@@ -28,7 +29,7 @@ import type { QuoteCatalog } from "./artifact-store.js";
 
 // 连接保存当前地址与凭据；执行表仅保存不可变快照，已受理请求继续解析原版本。
 // credentialConfigured 是 apiKey 的派生只读投影，读取时重算，兼容不含该字段的历史行。
-export function readProviderConnections(db: AgentDatabase): ProviderConnectionSettings {
+export function readProviderConnections(db: AgentDatabase, includeTextCapabilities = false): ProviderConnectionSettings {
   const row = db.prepare("SELECT revision FROM provider_connection_settings WHERE id=1").get() as { revision: number };
   const flowReady = flowBrowserSocketPath() !== null;
   const connections = (db.prepare("SELECT json_set(configuration_json,'$.apiKey',frame_open(json_extract(configuration_json,'$.apiKey'))) AS configuration_json FROM provider_connections ORDER BY rowid").all() as { configuration_json: string }[])
@@ -39,14 +40,33 @@ export function readProviderConnections(db: AgentDatabase): ProviderConnectionSe
         credentialConfigured: connection.protocol === "flow-browser" ? flowReady : connection.apiKey != null,
       };
     });
-  return { revision: row.revision, connections, modelStatuses: connections.flatMap(connection => connection.models.map(model => ({
-    modelEntryId: model.id,
-    unavailableReason: modelUnavailableReason(connection, model),
-    // 只读能力：非文本、非 OpenAI 连接与未核实身份都是 null，不解释成“明确不支持推理”。
-    thinking: model.kind === "text"
-      ? thinkingCapabilityOf(nativeModel(connection, model))
-      : null,
-  }))) };
+  const executions = connections.some(connection => connection.models.some(model => model.kind === "text"))
+    ? currentTextExecutions(db) : null;
+  return { revision: row.revision, connections, modelStatuses: connections.flatMap(connection => connection.models.map(model => {
+    const frozen = model.kind === "text" ? executions?.get(model.id) : undefined;
+    const identity = model.kind === "text" ? resolveTextModelIdentity(connection, model, frozen) : undefined;
+    const unavailableReason = modelUnavailableReason(connection, model, identity);
+    const status = { modelEntryId: model.id, unavailableReason, thinking: null };
+    if (!identity) return status;
+    if (!includeTextCapabilities) return { ...status, thinking: thinkingCapabilityOf(nativeModel(identity)) };
+    const capability = textModelCapability(identity);
+    const execution = unavailableReason === null ? frozen : undefined;
+    return {
+      ...status, thinking: capability.thinking, textCapability: capability,
+      textExecution: execution ? {
+        contextWindowTokens: execution.contextWindowTokens,
+        maxOutputTokens: execution.maxOutputTokens,
+        thinkingLevel: execution.thinkingLevel ?? "off",
+      } : null,
+    };
+  })) };
+}
+
+function currentTextExecutions(db: AgentDatabase): Map<string, StoredTextExecutionConfig> {
+  const rows = stmt(db, `SELECT e.id, v.configuration_json FROM text_model_entries e
+    JOIN text_model_versions v ON v.configuration_revision_id=e.current_configuration_revision_id`)
+    .all() as { id: string; configuration_json: string }[];
+  return new Map(rows.map(row => [row.id, JSON.parse(row.configuration_json) as StoredTextExecutionConfig]));
 }
 
 // 配置保存和只读能力状态共用协议地址规则；端口只追加自己的正式路径。
@@ -66,15 +86,39 @@ function providerEndpointReason(protocol: ProviderConnection["protocol"], baseUr
   return null;
 }
 
-function nativeModel(connection: ProviderConnection, model: ConnectionModel) {
-  return findNativeTextModel(providerAdapters[connection.protocol].textApi, model.modelId, textBaseUrl(connection.protocol, model.baseUrl ?? connection.baseUrl));
+function sameTextIdentity(old: ProviderConnection, previous: ConnectionModel, connection: ProviderConnection, model: ConnectionModel): boolean {
+  return previous.kind === "text"
+    && textIdentityKey(normalizedTextIdentity(old, previous)) === textIdentityKey(normalizedTextIdentity(connection, model));
 }
 
-function modelUnavailableReason(connection: ProviderConnection, model: ConnectionModel): string | null {
+function canPreserveUnavailableDefault(old: ProviderConnection, previous: ConnectionModel | undefined, connection: ProviderConnection, model: ConnectionModel, frozen?: StoredTextExecutionConfig): boolean {
+  return Boolean(previous?.isDefault && previous.enabled && old.enabled
+    && sameTextIdentity(old, previous, connection, model)
+    && previous.contextWindowTokens === model.contextWindowTokens && previous.maxOutputTokens === model.maxOutputTokens
+    && (previous.thinkingLevel ?? "default") === (model.thinkingLevel ?? "default")
+    && modelUnavailableReason(old, previous, resolveTextModelIdentity(old, previous, frozen)) !== null);
+}
+
+function nativeModel({ protocol, baseUrl, modelId }: TextModelIdentity) {
+  return findNativeTextModel(providerAdapters[protocol].textApi, modelId, textBaseUrl(protocol, baseUrl));
+}
+
+export function readLocalTextModelCapability(input: unknown) {
+  const validation = validatorFor("TextModelIdentity")(input);
+  if (!validation.ok) throw new AgentError("INVALID_INPUT", validation.message);
+  const identity = input as TextModelIdentity;
+  const baseUrl = normalizeBaseUrl(identity.baseUrl, "text");
+  const modelId = identity.modelId.trim();
+  if (!modelId) throw new AgentError("INVALID_INPUT", "型号 ID 不能为空。");
+  const capability = textModelCapability({ ...identity, baseUrl, modelId });
+  return { ...capability, unavailableReason: providerEndpointReason(identity.protocol, baseUrl) ?? capability.unavailableReason };
+}
+
+function modelUnavailableReason(connection: ProviderConnection, model: ConnectionModel, identity?: TextModelIdentity): string | null {
   if (!connection.enabled) return "连接已停用";
   if (!model.enabled) return "型号已停用";
   if (connection.protocol !== "flow-browser" && !connection.apiKey) return "尚未配置 API Key";
-  const baseUrl = model.baseUrl ?? connection.baseUrl;
+  const baseUrl = identity?.baseUrl ?? model.baseUrl ?? connection.baseUrl;
   const endpointReason = providerEndpointReason(connection.protocol, baseUrl);
   if (endpointReason) return endpointReason;
   if (model.kind === "video") {
@@ -120,10 +164,16 @@ function modelUnavailableReason(connection: ProviderConnection, model: Connectio
       ? null : "已登记；此配音型号的媒体执行参数与报价尚未接入";
   }
   if (model.kind === "text") {
-    const known = nativeModel(connection, model);
+    const resolved = identity ?? resolveTextModelIdentity(connection, model);
+    const known = nativeModel(resolved);
     if (!providerAdapters[connection.protocol].textApi) return "此连接没有文本适配器";
     if (connection.protocol === "openai" && !known) return "此型号在当前 Pi 目录中没有精确能力，暂不支持";
     if (!model.contextWindowTokens || !model.maxOutputTokens) return "请填写型号的上下文窗口和最大输出";
+    // 没有匹配的历史快照时，规范化旧地址不能把超限条目直接带入执行。
+    if (resolved.baseUrl !== (model.baseUrl ?? connection.baseUrl)) {
+      const issue = Object.values(textModelConfigIssues(model, textModelCapability(resolved)))[0];
+      if (issue) return issue;
+    }
     const capability = thinkingCapabilityOf(known);
     const level = resolveThinkingLevel(known, model.thinkingLevel);
     if (capability && !capability.levels.includes(level)) return `型号不支持“${level}”推理档位；请改回默认或选择支持的档位。`;
@@ -551,17 +601,19 @@ function insertTextVersion(db: AgentDatabase, execution: TextExecutionConfig, ap
 
 // 单个文本型号的执行投影：地址/Key/型号/推理不变时沿用执行版本；返回当前 revisionId。
 // 保存与启动归一共同使用这一段，避免归一调用会递增媒体 revision 的全量投影路径。
-function projectTextModel(db: AgentDatabase, text: TextSettingsView, connection: ProviderConnection, model: ConnectionModel, now: string): string | null {
-  if (modelUnavailableReason(connection, model) !== null) return null;
+function projectTextModel(db: AgentDatabase, text: TextSettingsView, connection: ProviderConnection, model: ConnectionModel, now: string, savedIdentity?: TextModelIdentity): string | null {
+  const previous = text.entries.find(item => item.entry.id === model.id);
+  const frozen = previous && (JSON.parse(previous.version.configuration_json) as StoredTextExecutionConfig);
+  const identity = savedIdentity ?? resolveTextModelIdentity(connection, model, frozen);
+  if (modelUnavailableReason(connection, model, identity) !== null) return null;
   const protocol = providerAdapters[connection.protocol].textApi;
   if (!protocol) throw new Error("可执行的文本型号缺少协议适配器");
-  const known = nativeModel(connection, model);
+  const known = nativeModel(identity);
   const execution: TextExecutionConfig = {
-    protocol, baseUrl: textBaseUrl(connection.protocol, model.baseUrl ?? connection.baseUrl), modelId: model.modelId,
+    protocol, baseUrl: textBaseUrl(connection.protocol, identity.baseUrl), modelId: model.modelId,
     contextWindowTokens: model.contextWindowTokens!, maxOutputTokens: model.maxOutputTokens!,
     thinkingLevel: resolveThinkingLevel(known, model.thinkingLevel),
   };
-  const previous = text.entries.find(item => item.entry.id === model.id);
   let revisionId = previous?.version.configuration_revision_id;
   if (!previous || previous.version.configuration_json !== canonicalJson(execution) || previous.version.api_key !== connection.apiKey || (previous.version.binding_format === 1 && protocol !== "openai-responses")) {
     revisionId = insertTextVersion(db, execution, connection.apiKey, now).configurationRevisionId;
@@ -630,7 +682,7 @@ function projectAdditionalMedia(db: AgentDatabase, connection: ProviderConnectio
 // 每次保存从连接配置生成执行投影；地址/Key/型号不变时沿用执行版本，名称备注不影响绑定。
 // 文本按条目投影；视频/图片/配音按默认型号投影当前行，媒体型号先为每个可用型号补齐版本。
 // 同类别全局只有一个当前：切换供应商后清掉旧供应商当前行，不残留可见可执行的旧入口。
-function projectExecutionVersions(db: AgentDatabase, connections: ProviderConnection[], now: string): void {
+function projectExecutionVersions(db: AgentDatabase, connections: ProviderConnection[], now: string, savedTextIdentities?: ReadonlyMap<string, TextModelIdentity>): void {
   let defaultTextId: string | null = null;
   const text = readTextModelView(db);
   let textChanged = false;
@@ -640,7 +692,7 @@ function projectExecutionVersions(db: AgentDatabase, connections: ProviderConnec
   let arkVideoDefault = false;
   for (const connection of connections) for (const model of connection.models) {
     if (model.kind === "text") {
-      const revisionId = projectTextModel(db, text, connection, model, now);
+      const revisionId = projectTextModel(db, text, connection, model, now, savedTextIdentities?.get(model.id));
       if (revisionId === null) continue;
       const previous = text.entries.find(item => item.entry.id === model.id)?.entry;
       textChanged ||= !previous || previous.current_configuration_revision_id !== revisionId || previous.name !== model.name || previous.features_json !== canonicalJson(model.features);
@@ -759,14 +811,28 @@ export function saveProviderConnection(db: AgentDatabase, clock: AgentClock, own
     const resolvedApiKey = body.connection.protocol === "flow-browser"
       ? null
       : body.connection.apiKey === null ? old?.apiKey ?? null : normalizeApiKey(body.connection.apiKey);
+    const oldModels = new Map(old?.models.map(model => [model.id, model]));
+    const previousExecutions = old?.models.some(model => model.kind === "text") ? currentTextExecutions(db) : null;
+    const sameProtocol = old?.protocol === body.connection.protocol;
+    const adapter = providerAdapters[body.connection.protocol];
+    const inheritsMediaAddress = body.connection.models.some(model => model.kind !== "text" && !model.baseUrl);
+    const addressPurpose = adapter.textApi && !inheritsMediaAddress ? "text" : undefined;
+    const saveAddress = (address: string, purpose?: "text", previous?: string | null) =>
+      preserveTextBaseUrl(address, normalizeBaseUrl(address, purpose), sameProtocol ? previous : undefined);
     // credentialConfigured 由服务端按生效凭据（或 flow-browser 本机 UDS 绑定状态）重算；客户端传值只用于回显，不作为事实。
     const connection: ProviderConnection = {
       ...body.connection,
       name: body.connection.name.trim(),
-      baseUrl: normalizeBaseUrl(body.connection.baseUrl),
+      baseUrl: saveAddress(body.connection.baseUrl, addressPurpose, old?.baseUrl),
       apiKey: resolvedApiKey,
       credentialConfigured: body.connection.protocol === "flow-browser" ? flowBrowserSocketPath() !== null : resolvedApiKey != null,
-      models: body.connection.models.map(model => ({ ...model, baseUrl: model.baseUrl ? normalizeBaseUrl(model.baseUrl) : null, name: model.name.trim(), modelId: model.modelId.trim(), features: model.features.map(item => item.trim()).filter(Boolean) })),
+      models: body.connection.models.map(model => {
+        const previous = oldModels.get(model.id);
+        const address = model.baseUrl;
+        const baseUrl = address ? saveAddress(address, model.kind === "text" ? "text" : undefined,
+          previous?.kind === model.kind ? previous.baseUrl : undefined) : null;
+        return { ...model, baseUrl, name: model.name.trim(), modelId: model.modelId.trim(), features: model.features.map(item => item.trim()).filter(Boolean) };
+      }),
     };
     if (!connection.name || connection.models.some(model => !model.name || !model.modelId)) throw new AgentError("INVALID_INPUT", "连接名称、型号名称与型号 ID 不能为空。");
     for (const baseUrl of new Set([connection.baseUrl, ...connection.models.flatMap(model => model.baseUrl ? [model.baseUrl] : [])])) {
@@ -791,8 +857,8 @@ export function saveProviderConnection(db: AgentDatabase, clock: AgentClock, own
         && old.models.some(entry => entry.id === model.id && entry.kind === model.kind && entry.modelId === model.modelId)) continue;
       throw new AgentError("INVALID_INPUT", "此连接尚未接入该用途的执行适配器。");
     }
-    // 推理档位只对文本型号有意义：文本省略归一成明确 default，显式值必须属于该精确身份的能力列表；
-    // 未知身份只接受 default，非文本带具体档位直接拒绝。不静默夹取用户选择。
+    const seenTextIdentities = new Map<string, boolean>();
+    const savedTextIdentities = new Map<string, TextModelIdentity>();
     for (const model of connection.models) {
       if (model.kind !== "text") {
         if (model.thinkingLevel !== undefined && model.thinkingLevel !== "default") {
@@ -801,20 +867,36 @@ export function saveProviderConnection(db: AgentDatabase, clock: AgentClock, own
         delete model.thinkingLevel;
         continue;
       }
-      const known = nativeModel(connection, model);
-      const requested = model.thinkingLevel ?? "default";
-      if (requested !== "default") {
-        const capability = thinkingCapabilityOf(known);
-        if (!capability) throw new AgentError("INVALID_INPUT", `型号“${model.name}”的推理能力未核实，只能选择默认。`);
-        if (!capability.levels.includes(requested)) {
-          throw new AgentError("INVALID_INPUT", `型号“${model.name}”不支持“${requested}”推理档位；请选择默认或其他支持档位。`);
-        }
+      const previous = oldModels.get(model.id);
+      const frozen = previous?.kind === "text" ? previousExecutions?.get(model.id) : undefined;
+      const sameIdentity = old && previous && sameTextIdentity(old, previous, connection, model);
+      const unchangedAddress = sameIdentity && (previous.baseUrl ?? old.baseUrl) === (model.baseUrl ?? connection.baseUrl);
+      const identity = resolveTextModelIdentity(connection, model, unchangedAddress ? frozen : undefined);
+      savedTextIdentities.set(model.id, identity);
+      const previousIdentity = old && previous?.kind === "text" ? resolveTextModelIdentity(old, previous, frozen) : undefined;
+      const canonicalIdentity = { ...identity, baseUrl: canonicalTextBaseUrl(new URL(identity.baseUrl)) };
+      const identityKey = textIdentityKey(canonicalIdentity);
+      const unchangedMatch = seenTextIdentities.get(identityKey);
+      // 仅保留原本就在同一身份下的重复条目，拒绝新增条目或改址造成的重复。
+      if (unchangedMatch !== undefined && (!unchangedMatch || !sameIdentity)) {
+        throw new AgentError("INVALID_INPUT", "此连接已登记相同接口地址和型号 ID 的文本型号。");
       }
-      // 保存边界的输出上限核对（A2）：不得超过该精确型号的最大输出；只在保存时检查一次。
-      if (model.maxOutputTokens !== null && known && model.maxOutputTokens > known.maxTokens) {
-        throw new AgentError("INVALID_INPUT", `型号“${model.name}”的最大输出 ${model.maxOutputTokens} 超过该型号上限 ${known.maxTokens}。`);
-      }
-      model.thinkingLevel = requested;
+      seenTextIdentities.set(identityKey, Boolean(sameIdentity));
+      const activating = sameIdentity && (
+        (model.isDefault && !previous.isDefault)
+        || (model.enabled && !previous.enabled)
+        || (connection.enabled && !old.enabled && model.enabled)
+        || (modelUnavailableReason(old, previous, previousIdentity) !== null && modelUnavailableReason(connection, model, identity) === null)
+      );
+      const sameExecutionAddress = sameIdentity && previousIdentity?.baseUrl === identity.baseUrl;
+      const capability = textModelCapability(canonicalIdentity);
+      // 保留历史地址时仍核对可靠容量，推理档位按实际注册的地址判定。
+      if (identity.baseUrl !== canonicalIdentity.baseUrl) capability.thinking = thinkingCapabilityOf(nativeModel(identity));
+      const issues = textModelConfigIssues(model, capability, sameExecutionAddress && !activating ? previous : null);
+      const issue = Object.values(issues)[0];
+      if (issue) throw new AgentError("INVALID_INPUT", `型号“${model.name}”${issue}`);
+      // 原样保留历史配置（包括省略的 default），不随其他条目的保存改写。
+      if (!sameIdentity || model.thinkingLevel !== previous.thinkingLevel) model.thinkingLevel ??= "default";
     }
     // 同协议 + 同 Key +（同地址或同一已知官方服务商）视为同一入口；空 Key 不跨官方域合并，
     // 不同账号/协议/自定义网关仍可并存。提示复用已有连接，不自动合并或删除用户数据。
@@ -828,14 +910,20 @@ export function saveProviderConnection(db: AgentDatabase, clock: AgentClock, own
     for (const model of connection.models) {
       if (allIds.includes(model.id)) throw new AgentError("INVALID_INPUT", "型号条目标识重复。");
       allIds.push(model.id);
-      const modelKey = `${model.kind}\0${model.modelId}\0${model.baseUrl ?? ""}`;
-      if (seenModelKeys.has(modelKey)) throw new AgentError("INVALID_INPUT", "同一连接内不能重复添加相同用途与型号 ID。");
-      seenModelKeys.add(modelKey);
-      if (model.contextWindowTokens !== null && model.maxOutputTokens !== null && model.maxOutputTokens >= model.contextWindowTokens) throw new AgentError("INVALID_INPUT", "最大输出必须小于上下文窗口。");
-      if (model.isDefault && modelUnavailableReason(connection, model) !== null) {
+      if (model.kind !== "text") {
+        const modelKey = `${model.kind}\0${model.modelId}\0${model.baseUrl ?? ""}`;
+        if (seenModelKeys.has(modelKey)) throw new AgentError("INVALID_INPUT", "同一连接内不能重复添加相同用途与型号 ID。");
+        seenModelKeys.add(modelKey);
+        if (model.contextWindowTokens !== null && model.maxOutputTokens !== null && model.maxOutputTokens >= model.contextWindowTokens) {
+          throw new AgentError("INVALID_INPUT", "最大输出必须小于上下文窗口。");
+        }
+      }
+      if (model.isDefault && modelUnavailableReason(connection, model, savedTextIdentities.get(model.id)) !== null) {
         // 停用可清除默认，不强迫自动换用另一个收费型号。
         if (!connection.enabled || !model.enabled) model.isDefault = false;
-        else throw new AgentError("INVALID_INPUT", "默认型号需要完整配置且已接入执行能力。");
+        else if (model.kind !== "text" || !old || !canPreserveUnavailableDefault(old, oldModels.get(model.id), connection, model, previousExecutions?.get(model.id))) {
+          throw new AgentError("INVALID_INPUT", "默认型号需要完整配置且已接入执行能力。");
+        }
       }
     }
     const defaults = connection.models.filter(model => model.isDefault).map(model => model.kind);
@@ -846,7 +934,7 @@ export function saveProviderConnection(db: AgentDatabase, clock: AgentClock, own
     for (const item of connections) db.prepare("INSERT INTO provider_connections(id,configuration_json) VALUES(?,json_set(?,'$.apiKey',frame_seal(?))) ON CONFLICT(id) DO UPDATE SET configuration_json=excluded.configuration_json").run(item.id, canonicalJson(item), item.apiKey);
     const now = clock();
     if (defaults.includes("speech")) clearEdgeTtsDefaultIfSet(db, now);
-    projectExecutionVersions(db, connections, now);
+    projectExecutionVersions(db, connections, now, savedTextIdentities);
     const changedConversations = invalidateRemovedMediaBindings(db, now, before);
     db.prepare("UPDATE provider_connection_settings SET revision=revision+1 WHERE id=1").run();
     const receipt = { revision: state.revision + 1, replayed: false };

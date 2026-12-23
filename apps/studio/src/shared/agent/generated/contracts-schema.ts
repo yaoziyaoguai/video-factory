@@ -2,7 +2,7 @@
 export const contractsSchema: Record<string, unknown> = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frame.invalid/contracts/v1/payloads",
-  "title": "Frame contract payloads 0.1.68",
+  "title": "Frame contract payloads 0.1.69",
   "$defs": {
     "FreeServiceSettings": {
       "oneOf": [
@@ -7075,24 +7075,22 @@ export const contractsSchema: Record<string, unknown> = {
                 "description": "只读推理能力：null 表示精确身份未核实或该条目不是文本，不等于不支持推理；已知非推理为 levels:[off]。",
                 "anyOf": [
                   {
-                    "type": "object",
-                    "properties": {
-                      "levels": {
-                        "type": "array",
-                        "items": {
-                          "$ref": "#/$defs/ThinkingLevel"
-                        },
-                        "minItems": 1
-                      },
-                      "defaultLevel": {
-                        "$ref": "#/$defs/ThinkingLevel"
-                      }
-                    },
-                    "required": [
-                      "levels",
-                      "defaultLevel"
-                    ],
-                    "additionalProperties": false
+                    "$ref": "#/$defs/TextModelThinking"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "textCapability": {
+                "description": "当前文本型号身份的只读能力。",
+                "$ref": "#/$defs/TextModelCapability"
+              },
+              "textExecution": {
+                "description": "当前可执行配置的注册值。停用、缺项或未接入时为 null。",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TextModelExecution"
                   },
                   {
                     "type": "null"
@@ -7260,6 +7258,10 @@ export const contractsSchema: Record<string, unknown> = {
             "null"
           ],
           "minimum": 1
+        },
+        "textCapability": {
+          "description": "该目录的协议、根地址和型号 ID 对应的文本能力与建议。旧客户端容量字段仍保留。",
+          "$ref": "#/$defs/TextModelCapability"
         }
       },
       "required": [
@@ -17664,6 +17666,198 @@ export const contractsSchema: Record<string, unknown> = {
       },
       "minItems": 1,
       "maxItems": 12
+    },
+    "TextModelIdentity": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "enum": [
+            "openai",
+            "openai-chat-completions",
+            "anthropic-messages",
+            "ark",
+            "minimax",
+            "wan",
+            "colab",
+            "flow-browser"
+          ]
+        },
+        "baseUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "protocol",
+        "baseUrl",
+        "modelId"
+      ],
+      "additionalProperties": false
+    },
+    "TextModelCapacity": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "source": {
+          "enum": [
+            "pi_catalog",
+            "verified_spec",
+            "compatibility",
+            null
+          ]
+        },
+        "account": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        }
+      },
+      "required": [
+        "reference",
+        "source",
+        "account"
+      ],
+      "additionalProperties": false
+    },
+    "TextModelThinking": {
+      "type": "object",
+      "properties": {
+        "levels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ThinkingLevel"
+          },
+          "minItems": 1
+        },
+        "defaultLevel": {
+          "$ref": "#/$defs/ThinkingLevel"
+        }
+      },
+      "required": [
+        "levels",
+        "defaultLevel"
+      ],
+      "additionalProperties": false
+    },
+    "TextModelCapability": {
+      "type": "object",
+      "properties": {
+        "contextWindow": {
+          "$ref": "#/$defs/TextModelCapacity"
+        },
+        "maxOutput": {
+          "$ref": "#/$defs/TextModelCapacity"
+        },
+        "thinking": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextModelThinking"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "thinkingSource": {
+          "enum": [
+            "pi_catalog",
+            "verified_spec",
+            "compatibility",
+            null
+          ]
+        },
+        "recommendation": {
+          "type": "object",
+          "properties": {
+            "contextWindowTokens": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            },
+            "maxOutputTokens": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            },
+            "thinkingLevel": {
+              "const": "default"
+            }
+          },
+          "required": [
+            "contextWindowTokens",
+            "maxOutputTokens",
+            "thinkingLevel"
+          ],
+          "additionalProperties": false
+        },
+        "unavailableReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requestOutputMinimum": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "requestOutputUsesProviderDefault": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "contextWindow",
+        "maxOutput",
+        "thinking",
+        "thinkingSource",
+        "recommendation",
+        "unavailableReason",
+        "requestOutputMinimum",
+        "requestOutputUsesProviderDefault"
+      ],
+      "additionalProperties": false
+    },
+    "TextModelExecution": {
+      "type": "object",
+      "properties": {
+        "contextWindowTokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxOutputTokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "thinkingLevel": {
+          "$ref": "#/$defs/ThinkingLevel"
+        }
+      },
+      "required": [
+        "contextWindowTokens",
+        "maxOutputTokens",
+        "thinkingLevel"
+      ],
+      "additionalProperties": false
     }
   }
 };

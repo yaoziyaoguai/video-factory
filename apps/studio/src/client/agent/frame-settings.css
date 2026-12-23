@@ -511,7 +511,8 @@ html[data-theme="light"] .agent-service-toggle button[aria-checked="true"] span 
 .agent-current-model > p, .agent-model-empty p, .agent-model-row p { margin: 4px 0 0; font-size: 12px; color: var(--frame-muted); }
 .agent-current-model .agent-current-status { color: var(--frame-green); font-weight: 550; }
 .agent-current-status svg { width: 14px; height: 14px; margin-right: 4px; }
-.agent-model-row .agent-connection-unavailable { color: var(--frame-amber); }
+.agent-model-row .agent-connection-unavailable,
+.agent-text-model-summary .agent-connection-unavailable { color: var(--frame-amber); }
 
 .agent-model-picker select, .agent-current-reasoning select, .agent-directory-filters input[type="search"] {
   max-width: 100%;
@@ -600,6 +601,23 @@ html[data-theme="light"] .agent-service-toggle button[aria-checked="true"] span 
 .agent-directory-choices .agent-model-row:last-child { padding-bottom: 5px; }
 .agent-connection-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
 .agent-connection-capacity { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+.agent-text-model-summary,
+.agent-text-model-advanced {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-lg);
+  overflow-wrap: anywhere;
+}
+.agent-text-model-summary { background: var(--frame-shelf); }
+.agent-text-model-summary p { margin: 0; font-size: 13px; line-height: 1.55; }
+.agent-text-model-summary p + p { margin-top: 4px; }
+.agent-text-model-advanced > summary { cursor: pointer; font-size: 13px; font-weight: 650; }
+.agent-text-model-advanced > .agent-model-config-button { margin-top: 10px; }
+.agent-text-model-advanced .agent-config-field { margin-top: 0; }
+@media (max-width: 520px) {
+  .agent-text-model-advanced .agent-connection-capacity { grid-template-columns: minmax(0, 1fr); }
+}
 
 /* —— Skill 包管理 —— */
 .agent-skills-toolbar { padding-bottom: 16px; }

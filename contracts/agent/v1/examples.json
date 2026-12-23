@@ -13640,5 +13640,63 @@
       "runId": null,
       "mediaOutboundPolicy": "local_only"
     }
+  },
+  {
+    "name": "本地查询按精确文本型号身份",
+    "schema": "TextModelIdentity",
+    "valid": true,
+    "value": {
+      "protocol": "openai",
+      "baseUrl": "https://api.openai.com/v1",
+      "modelId": "gpt-6-luna"
+    }
+  },
+  {
+    "name": "本地查询不接受 Key",
+    "schema": "TextModelIdentity",
+    "valid": false,
+    "value": {
+      "protocol": "openai",
+      "baseUrl": "https://api.openai.com/v1",
+      "modelId": "gpt-6-luna",
+      "apiKey": "synthetic"
+    }
+  },
+  {
+    "name": "精确型号的文本能力及推荐",
+    "schema": "TextModelCapability",
+    "valid": true,
+    "value": {
+      "contextWindow": {
+        "reference": 272000,
+        "source": "pi_catalog",
+        "account": null
+      },
+      "maxOutput": {
+        "reference": 128000,
+        "source": "pi_catalog",
+        "account": null
+      },
+      "thinking": {
+        "levels": [
+          "off",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultLevel": "medium"
+      },
+      "thinkingSource": "pi_catalog",
+      "recommendation": {
+        "contextWindowTokens": 272000,
+        "maxOutputTokens": 16384,
+        "thinkingLevel": "default"
+      },
+      "unavailableReason": null,
+      "requestOutputMinimum": 16,
+      "requestOutputUsesProviderDefault": false
+    }
   }
 ]

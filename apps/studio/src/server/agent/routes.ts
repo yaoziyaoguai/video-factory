@@ -176,6 +176,10 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     reply.header("cache-control", "no-store");
     return service.readProviderConnections();
   });
+  app.get("/settings/model-connections/text-capability", async (request, reply) => {
+    reply.header("cache-control", "no-store");
+    return service.readTextModelCapability(request.query);
+  });
   app.post("/settings/model-connections", async (request, reply) => {
     reply.header("cache-control", "no-store");
     return service.saveProviderConnection(requireOwner(request), request.body);

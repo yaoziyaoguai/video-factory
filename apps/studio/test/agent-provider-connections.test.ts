@@ -4,14 +4,18 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, test } from "node:test";
+import { buildBaseOptions } from "@earendil-works/pi-ai/api/simple-options";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { MIGRATIONS, openAgentDatabase, type AgentDatabase } from "../src/server/agent/db.js";
-import { probeProviderConnection } from "../src/server/agent/provider-connections.js";
-import { initializeTextModelSettings, defaultTextBindingOf, readTextModelView, resolveTextBinding, textRegistrationOf } from "../src/server/agent/text-model-settings.js";
+import { probeProviderConnection, readLocalTextModelCapability } from "../src/server/agent/provider-connections.js";
+import { initializeTextModelSettings, defaultTextBindingOf, readTextModelView, resolveTextBinding, textBindingOf, textRegistrationOf } from "../src/server/agent/text-model-settings.js";
 import { initializeArkVideoSettings, readArkVideoCurrent, readLegacyArkConfig, resolveArkBinding } from "../src/server/agent/ark-video-settings.js";
 import { additionalMediaCatalog, additionalMediaModelViews, readAdditionalMediaCurrent, resolveAdditionalMediaBinding, resolveMinimaxSpeechBinding } from "../src/server/agent/additional-media-settings.js";
 import { connectedMediaEnabled, connectedSpeechChoices, connectedTextModels, initializeProviderConnections, listAvailableProviderModels, readProviderConnections, saveProviderConnection } from "../src/server/agent/provider-connections.js";
 import { DEFAULT_ARK_VIDEO_PROFILE, MINIMAX_SPEECH_VOICE, flowVideoBinding, flowVideoModelView, flowVideoProfile, minimaxVideoBinding, minimaxVideoProfile, rangedVideoModelView, wanVideoBinding, wanVideoProfile } from "../src/server/agent/media-config.js";
 import { probeAccountModels, readProviderDirectory } from "../src/server/agent/provider-directory.js";
+import { findOpenAIChatModel } from "../src/server/agent/text-model.js";
+import { listActiveTextRoutes } from "../src/server/agent/text-failover.js";
 import { applyPrepareProposal } from "../src/server/agent/artifact-store.js";
 import { ProductionService } from "../src/server/agent/production-service.js";
 import { ProductionBlobs } from "../src/server/agent/production-blobs.js";
@@ -19,6 +23,7 @@ import { EventHub } from "../src/server/agent/event-log.js";
 import { validatorFor } from "../src/server/agent/validate.js";
 import { canonicalJson, digestOf } from "../src/server/agent/util.js";
 import type { ConnectionModel, ProductionIntent, ProviderConnection } from "../src/shared/agent/generated/contracts.js";
+import { reducedTextOutputBudget } from "../src/shared/agent/text-model-config.js";
 
 // 阶段一（OpenAI 收敛）的连接边界验收：单一 OpenAI 连接（O15）、保存边界单次校验、
 // 文本投影冻结、目录同步分类与 v11 存量收敛（B3）；M1 媒体后续包（§11.2）的
@@ -208,7 +213,9 @@ test("OpenAI 目录同步：文本/图片/配音分类、Sora 退役、未知型
   const result = await listAvailableProviderModels(db, config.id, listing);
   assert.equal(calls, 1);
   const byId = new Map(result.models.map(model => [model.id, model]));
-  assert.deepEqual(byId.get("gpt-6.1-sol"), { id: "gpt-6.1-sol", name: "gpt-6.1-sol", kinds: ["text"], status: "listed", contextWindowTokens: 272_000, maxOutputTokens: 128_000 });
+  const { textCapability, ...sol } = byId.get("gpt-6.1-sol")!;
+  assert.deepEqual(sol, { id: "gpt-6.1-sol", name: "gpt-6.1-sol", kinds: ["text"], status: "listed", contextWindowTokens: 272_000, maxOutputTokens: 128_000 });
+  assert.deepEqual(textCapability?.recommendation, { contextWindowTokens: 272_000, maxOutputTokens: 16_384, thinkingLevel: "default" });
   assert.deepEqual(byId.get("gpt-image-2.5-flare")!.kinds, ["image"]);
   assert.deepEqual(byId.get("gpt-realtime-2.1-mini")!.kinds, ["speech"]);
   assert.deepEqual(byId.get("sora-2")!.kinds, []);
@@ -219,6 +226,242 @@ test("OpenAI 目录同步：文本/图片/配音分类、Sora 退役、未知型
   assert.equal(validatorFor("AvailableProviderModels")(result).ok, true);
   await assert.rejects(listAvailableProviderModels(db, config.id, async () => new Response(config.apiKey!, { status: 401 })), error => error instanceof Error && error.message.includes("401") && !error.message.includes("sk-synthetic-old"));
   await assert.rejects(listAvailableProviderModels(db, config.id, async () => Response.json({ result: [] })), /格式不受支持/);
+});
+
+test("S26 本地规格与目录按同一身份解析，账户声明逐字段合并", async () => {
+  const connection = openai([]);
+  const modelId = "gpt-6-luna";
+  const identity = { protocol: connection.protocol, baseUrl: connection.baseUrl, modelId };
+  const spec = readLocalTextModelCapability(identity);
+  const listing = async (data: object, provider = connection) => (await readProviderDirectory(provider,
+    async () => Response.json({ data: [{ id: modelId, ...data }] }))).models[0]!;
+  assert.deepEqual((await listing({})).textCapability, spec);
+  assert.deepEqual(spec.recommendation, { contextWindowTokens: 272_000, maxOutputTokens: 16_384, thinkingLevel: "default" });
+  assert.ok(spec.thinking?.levels.includes("off"));
+  const partial = (await listing({ token_limits: { context_window: 20_000 } })).textCapability!;
+  assert.deepEqual(partial.contextWindow, { reference: 272_000, source: "pi_catalog", account: 20_000 });
+  assert.deepEqual(partial.maxOutput, { reference: 128_000, source: "pi_catalog", account: null });
+  assert.deepEqual(partial.recommendation, { contextWindowTokens: 20_000, maxOutputTokens: 5_000, thinkingLevel: "default" });
+  const conflict = (await listing({ context_window: 500_000, max_output_tokens: 3000 })).textCapability!;
+  assert.deepEqual(conflict.recommendation, { contextWindowTokens: 272_000, maxOutputTokens: 3000, thinkingLevel: "default" });
+  const gateway = { ...connection, baseUrl: "https://gateway.example.test/v1", protocol: "openai-chat-completions" as const };
+  const declared = (await listing({ output_modalities: ["text"], max_output_tokens: 3000 }, gateway)).textCapability!;
+  assert.deepEqual(declared.maxOutput, { reference: null, source: null, account: 3000 });
+  assert.deepEqual(declared.recommendation, { contextWindowTokens: null, maxOutputTokens: null, thinkingLevel: "default" });
+  assert.equal(declared.thinking, null);
+  const exactOff = readLocalTextModelCapability({ ...identity, modelId: "gpt-4.1" });
+  assert.deepEqual(exactOff.thinking, { levels: ["off"], defaultLevel: "off" });
+  const inferred = readLocalTextModelCapability({ protocol: "openai-chat-completions", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", modelId: "gemini-4-s26-fixture" });
+  assert.equal(inferred.contextWindow.source, "compatibility");
+  assert.equal(inferred.recommendation.contextWindowTokens, null);
+  assert.equal(inferred.thinkingSource, "compatibility");
+  const ark = arkVideo();
+  const arkId = "doubao-seed-2-1-pro-260915";
+  const arkListed = (await readProviderDirectory(ark, async () => Response.json({ data: [{ id: arkId }] }))).models[0]!;
+  assert.deepEqual(arkListed.textCapability, readLocalTextModelCapability({ protocol: "ark", baseUrl: ark.baseUrl, modelId: arkId }));
+  assert.equal(arkListed.textCapability?.contextWindow.source, "verified_spec");
+});
+
+test("S26 新配置校验可靠上限、有效地址、整数及推理，保留同连接中原样的旧值", () => {
+  const luna = text("luna", { modelId: "gpt-6-luna", isDefault: true, contextWindowTokens: 96_000, maxOutputTokens: 30_000, thinkingLevel: "off" });
+  const oldWindow = text("legacy-window", { contextWindowTokens: 500_000, baseUrl: null });
+  const oldThinking = text("legacy-level", { modelId: "gpt-5", enabled: false, thinkingLevel: "max", baseUrl: null });
+  save(openai([luna]));
+  const frozen = defaultTextBindingOf(db)!;
+  const mixed = openai([luna, oldWindow, oldThinking]);
+  db.prepare("UPDATE provider_connections SET configuration_json=json_set(configuration_json,'$.models',json(?)) WHERE id=?")
+    .run(JSON.stringify(mixed.models), mixed.id);
+  const current = () => readProviderConnections(db).connections[0]!;
+  const update = (model: ConnectionModel) => ({ ...current(), models: current().models.map(item => item.id === model.id ? model : item) });
+  save({ ...current(), name: "供应商改名", models: [...mixed.models, text("no-reasoning", { modelId: "gpt-4.1", contextWindowTokens: 64_000 })] });
+  assert.deepEqual(current().models.slice(1, 3), mixed.models.slice(1));
+  assert.deepEqual(defaultTextBindingOf(db), frozen);
+  assert.throws(() => save(update({ ...oldWindow, isDefault: true })), /上下文窗口 .*超过该型号上限/);
+  assert.throws(() => save(update({ ...oldWindow, contextWindowTokens: 500_001 })), /超过该型号上限/);
+  assert.throws(() => save(update({ ...oldThinking, enabled: true })), /不支持“max”推理档位/);
+  assert.throws(() => save(update({ ...luna, baseUrl: "https://gateway.example.test/v1" })), /只能选择默认/);
+  assert.throws(() => save(update({ ...luna, contextWindowTokens: 1.5 })), /integer|整数/);
+  assert.throws(() => save(update({ ...luna, maxOutputTokens: 0 })), />= 1|正整数/);
+  assert.throws(() => save(update({ ...luna, maxOutputTokens: 96_000 })), /小于上下文窗口/);
+  save(update({ ...luna, contextWindowTokens: 80_000, maxOutputTokens: 25_000 }));
+  assert.deepEqual(readProviderConnections(db, true).modelStatuses.find(item => item.modelEntryId === luna.id)?.textExecution,
+    { contextWindowTokens: 80_000, maxOutputTokens: 25_000, thinkingLevel: "off" });
+  assert.deepEqual(resolveTextBinding(db, frozen)?.execution, {
+    protocol: "openai-responses", baseUrl: mixed.baseUrl, modelId: luna.modelId,
+    contextWindowTokens: 96_000, maxOutputTokens: 30_000, thinkingLevel: "off",
+  });
+});
+
+for (const repair of ["修正容量", "停用异常型号"] as const) {
+  test(`S26 RC2 停用连接后可${repair}，恢复正常型号且不自动恢复默认`, () => {
+    const normal = text("normal", { modelId: "gpt-6-luna", isDefault: true, baseUrl: null });
+    const legacy = text("legacy", { contextWindowTokens: 500_000, baseUrl: null });
+    save(openai([normal]));
+    const frozen = defaultTextBindingOf(db)!;
+    db.prepare("UPDATE provider_connections SET configuration_json=json_set(configuration_json,'$.models',json(?)) WHERE id=?")
+      .run(JSON.stringify([normal, legacy]), "provider-openai");
+    const current = () => readProviderConnections(db).connections[0]!;
+    save({ ...current(), enabled: false, name: "暂停文本连接" });
+    assert.deepEqual(current().models[1], legacy);
+    assert.equal(defaultTextBindingOf(db), null);
+    assert.equal(connectedTextModels(db).length, 0);
+    const revision = readProviderConnections(db).revision;
+    assert.throws(() => save({ ...current(), enabled: true }), /500000.*272000/);
+    assert.equal(readProviderConnections(db).revision, revision);
+    assert.equal(current().enabled, false);
+
+    const repaired = repair === "修正容量" ? { ...legacy, contextWindowTokens: 272_000 } : { ...legacy, enabled: false };
+    save({ ...current(), models: [current().models[0]!, repaired] });
+    assert.equal(current().enabled, false);
+    save({ ...current(), enabled: true });
+    assert.equal(defaultTextBindingOf(db), null);
+    assert.deepEqual(current().models[1], repaired);
+    assert.deepEqual(connectedTextModels(db).map(model => model.binding.modelId),
+      repair === "修正容量" ? [legacy.modelId, normal.modelId] : [normal.modelId]);
+    assert.equal(resolveTextBinding(db, frozen)?.execution.modelId, normal.modelId);
+  });
+}
+
+test("S26 RC2 同连接按有效文本身份拒绝新增重复，保留历史重复与异址同 ID", () => {
+  const connection: ProviderConnection = {
+    ...openai([]), protocol: "openai-chat-completions", baseUrl: "https://gateway.example.test/v1",
+  };
+  const inherited = text("first", { modelId: "private-text", baseUrl: null, isDefault: true });
+  const explicit = text("explicit", { modelId: inherited.modelId, baseUrl: "https://GATEWAY.example.test:443/v1/" });
+  save({ ...connection, models: [inherited] });
+  const frozen = defaultTextBindingOf(db)!;
+  const revision = readProviderConnections(db).revision;
+  for (const models of [[inherited, explicit], [explicit, inherited]]) {
+    assert.throws(() => save({ ...connection, models }), /已登记相同接口地址和型号 ID/);
+  }
+  assert.equal(readProviderConnections(db).revision, revision);
+  assert.deepEqual(defaultTextBindingOf(db), frozen);
+  const distinct = { ...explicit, baseUrl: "https://gateway.example.test/v2" };
+  save({ ...connection, models: [inherited, distinct] });
+  assert.equal(connectedTextModels(db).length, 2);
+  assert.throws(() => save({ ...connection, models: [{ ...inherited, baseUrl: distinct.baseUrl }, distinct] }),
+    /已登记相同接口地址和型号 ID/);
+
+  const historical = { ...explicit, baseUrl: connection.baseUrl };
+  const migrated = { ...historical, id: "same-raw-address" };
+  db.prepare("UPDATE provider_connections SET configuration_json=json_set(configuration_json,'$.models',json(?)) WHERE id=?")
+    .run(JSON.stringify([inherited, historical, migrated]), connection.id);
+  save({ ...connection, name: "仅更改连接名称", models: [inherited, historical, migrated] });
+  const stored = readProviderConnections(db).connections[0]!;
+  assert.deepEqual(stored.models.map(item => [item.id, item.baseUrl]),
+    [[inherited.id, null], [historical.id, connection.baseUrl], [migrated.id, connection.baseUrl]]);
+  assert.deepEqual(defaultTextBindingOf(db), frozen);
+  assert.throws(() => save({ ...stored, models: [...stored.models, { ...explicit, id: "new-duplicate" }] }),
+    /已登记相同接口地址和型号 ID/);
+});
+
+for (const override of [false, true]) {
+  test(`S26 RC3 保留历史${override ? "型号专用" : "继承"}地址，改回官方规范地址时重新校验`, () => {
+    const official = DEFAULT_ARK_VIDEO_PROFILE.baseUrl;
+    const legacyUrl = official + "//";
+    const model = text("doubao", { modelId: "doubao-seed-2-1-pro-260915", contextWindowTokens: 500_000, isDefault: true, baseUrl: null });
+    const connection: ProviderConnection = {
+      ...arkVideo(), baseUrl: "https://ark-gateway.example.test/v1", models: [model],
+    };
+    save(connection);
+    const migrated = override ? { ...connection, models: [{ ...model, baseUrl: legacyUrl }] } : { ...connection, baseUrl: legacyUrl };
+    db.prepare("UPDATE provider_connections SET configuration_json=json_set(configuration_json,'$.baseUrl',?,'$.models',json(?)) WHERE id=?")
+      .run(migrated.baseUrl, JSON.stringify(migrated.models), migrated.id);
+    const { execution } = resolveTextBinding(db, defaultTextBindingOf(db)!)!;
+    const historic = { ...execution, protocol: "openai-completions" as const, baseUrl: legacyUrl, thinkingLevel: "off" as const };
+    const legacyBinding = textBindingOf(historic, "legacy-text-fixture");
+    db.prepare("INSERT INTO text_model_versions(configuration_revision_id,binding_json,configuration_json,api_key,created_at,binding_format) VALUES(?,?,?,frame_seal(?),?,2)")
+      .run(legacyBinding.configurationRevisionId, canonicalJson(legacyBinding), canonicalJson(historic), connection.apiKey, clock());
+    db.prepare("UPDATE text_model_entries SET current_configuration_revision_id=? WHERE id=?").run(legacyBinding.configurationRevisionId, model.id);
+    initializeProviderConnections(db, [], clock);
+    const frozen = defaultTextBindingOf(db)!;
+    assert.deepEqual(frozen, legacyBinding);
+    assert.equal(textRegistrationOf(db, frozen)?.baseUrl, legacyUrl);
+    assert.equal(textRegistrationOf(db, frozen)?.contextWindowTokens, 500_000);
+
+    const current = () => readProviderConnections(db, true);
+    assert.equal(current().modelStatuses[0]?.textCapability?.contextWindow.reference, null);
+    save({ ...current().connections[0]!, name: "保留旧地址的备注" });
+    assert.deepEqual(defaultTextBindingOf(db), frozen);
+    assert.deepEqual(listActiveTextRoutes(db).find(route => route.isDefault)?.binding, frozen);
+    assert.equal((current().connections[0]!.models[0]!.baseUrl ?? current().connections[0]!.baseUrl), legacyUrl);
+
+    const changeAddress = (contextWindowTokens: number): ProviderConnection => {
+      const stored = current().connections[0]!;
+      return { ...stored, baseUrl: override ? stored.baseUrl : official,
+        models: [{ ...stored.models[0]!, contextWindowTokens, baseUrl: override ? official : null }] };
+    };
+    const revision = current().revision;
+    assert.throws(() => save(changeAddress(500_000)), /上下文窗口 500000 超过该型号上限 256000/);
+    assert.equal(current().revision, revision);
+    assert.deepEqual(defaultTextBindingOf(db), frozen);
+
+    save(changeAddress(256_000));
+    assert.equal(current().modelStatuses[0]?.textCapability?.contextWindow.reference, 256_000);
+    const registered = textRegistrationOf(db, defaultTextBindingOf(db)!)!;
+    assert.equal(registered.baseUrl, official);
+    assert.equal(registered.contextWindowTokens, 256_000);
+    assert.equal(textRegistrationOf(db, frozen)?.baseUrl, legacyUrl);
+    assert.equal(textRegistrationOf(db, frozen)?.contextWindowTokens, 500_000);
+  });
+}
+
+test("S26 RC4 旧混合连接保留媒体地址和冻结版本，随后登记的文本型号使用规范继承地址", async () => {
+  const connection = arkVideo();
+  const official = connection.baseUrl;
+  const media = { ...connection.models[0]!, baseUrl: official };
+  const legacyMedia = mediaModel("old-video", "video", "old-private-video");
+  save({ ...connection, models: [media, legacyMedia] });
+  const legacyAddress = official + "//";
+  db.prepare("UPDATE provider_connections SET configuration_json=json_set(configuration_json,'$.baseUrl',?) WHERE id=?")
+    .run(legacyAddress, connection.id);
+  const mediaBinding = readArkVideoCurrent(db)!.version.configuration_revision_id;
+  const current = () => readProviderConnections(db, true).connections.find(item => item.id === connection.id)!;
+  const privateText = text("private-text", { modelId: "private-deployment", baseUrl: null, contextWindowTokens: 400_000 });
+  save({ ...current(), models: [...current().models, privateText] });
+  const knownText = text("known-text", { modelId: "doubao-seed-2-1-pro-260915", baseUrl: null,
+    contextWindowTokens: 256_000, thinkingLevel: "high", isDefault: true });
+  assert.throws(() => save({ ...current(), models: [...current().models, { ...knownText, contextWindowTokens: 500_000 }] }),
+    /上下文窗口 500000 超过该型号上限 256000/);
+  save({ ...current(), models: [...current().models, knownText] });
+  assert.equal(current().baseUrl, legacyAddress);
+  assert.deepEqual(current().models.slice(0, 2), [{ ...media }, { ...legacyMedia, baseUrl: null }]);
+  assert.equal(current().models.find(model => model.id === knownText.id)?.baseUrl, null);
+  assert.deepEqual(readProviderConnections(db, true).modelStatuses.find(status => status.modelEntryId === knownText.id)?.textExecution,
+    { contextWindowTokens: 256_000, maxOutputTokens: 16_384, thinkingLevel: "high" });
+  const frozen = defaultTextBindingOf(db)!;
+  assert.equal(textRegistrationOf(db, frozen)?.baseUrl, official);
+  assert.equal(textRegistrationOf(db, frozen)?.thinkingLevel, "high");
+  assert.equal(readArkVideoCurrent(db)!.version.configuration_revision_id, mediaBinding);
+  assert.deepEqual(listActiveTextRoutes(db).find(route => route.isDefault)?.binding, frozen);
+  initializeProviderConnections(db, [], clock);
+  assert.deepEqual(defaultTextBindingOf(db), frozen);
+  assert.deepEqual(listActiveTextRoutes(db).find(route => route.isDefault)?.binding, frozen);
+  assert.equal(readArkVideoCurrent(db)!.version.configuration_revision_id, mediaBinding);
+});
+
+test("S26 RC2 空上下文输出提醒与锁定 Pi 一致，容量推荐与注册值照常保留", async () => {
+  const connection: ProviderConnection = {
+    ...openai([]), protocol: "openai-chat-completions", baseUrl: "https://gateway.example.test/v1",
+  };
+  const known = findOpenAIChatModel("gpt-6.1-sol", "https://api.openai.com/v1")!;
+  const listing = await readProviderDirectory(connection, async () => Response.json({ data: [
+    { id: "small", output_modalities: ["text"], context_window: 4096, max_output_tokens: 2048 },
+    { id: "large", output_modalities: ["text"], context_window: 8192, max_output_tokens: 1024 },
+  ] }));
+  const emptyContext = normalizeContext({ messages: [] });
+  for (const [index, contextWindow, expectedBudget, expectedWarning] of [[0, 4096, 1, 1], [1, 8192, 1024, null]] as const) {
+    const entry = listing.models[index]!;
+    const recommendation = entry.textCapability?.recommendation;
+    assert.deepEqual(recommendation, { contextWindowTokens: contextWindow, maxOutputTokens: 1024, thinkingLevel: "default" });
+    assert.equal(buildBaseOptions({ ...known, contextWindow, maxTokens: 1024 }, emptyContext).maxTokens, expectedBudget);
+    assert.equal(reducedTextOutputBudget(contextWindow, 1024), expectedWarning);
+  }
+  save({ ...connection, models: listing.models.map(entry =>
+    text(entry.id, { modelId: entry.id, ...entry.textCapability!.recommendation, isDefault: entry.id === "small" })) });
+  const saved = textRegistrationOf(db, defaultTextBindingOf(db)!)!;
+  assert.equal(saved.contextWindowTokens, 4096);
+  assert.equal(saved.maxOutputTokens, 1024);
 });
 
 test("火山目录按实际任务区分文本与视频，排除向量并保留退役状态", async () => {

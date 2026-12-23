@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Frame Agent first increment",
-    "version": "0.1.68",
+    "version": "0.1.69",
     "description": "Frame Agent HTTP contract; payloads derive from one local JSON Schema authority."
   },
   "servers": [
@@ -2215,7 +2215,7 @@
     "/settings/model-connections": {
       "get": {
         "operationId": "getProviderConnections",
-        "description": "连接与多个型号的本机配置；包含 Key，响应不缓存。",
+        "description": "连接与多个型号的本机配置、只读文本能力和当前执行配置。Key 恒为 null，响应不缓存。",
         "responses": {
           "200": {
             "description": "成功",
@@ -2317,6 +2317,75 @@
             }
           }
         }
+      }
+    },
+    "/settings/model-connections/text-capability": {
+      "get": {
+        "operationId": "getTextModelCapability",
+        "description": "按精确协议、有效接口地址及型号 ID 查询本地文本能力。只读、管理员可用，不读取连接凭据、不访问供应商。",
+        "responses": {
+          "200": {
+            "description": "本地文本能力及配置建议",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/TextModelCapability"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "parameters": [
+          {
+            "name": "protocol",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "openai",
+                "openai-chat-completions",
+                "anthropic-messages",
+                "ark",
+                "minimax",
+                "wan",
+                "colab",
+                "flow-browser"
+              ]
+            }
+          },
+          {
+            "name": "baseUrl",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            }
+          },
+          {
+            "name": "modelId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          }
+        ]
       }
     },
     "/settings/model-connections/remove": {
