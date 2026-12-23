@@ -1486,15 +1486,127 @@ function mergeContiguousRanges(ranges: readonly TimeRangeMs[], gapMs = 450): Tim
   return merged;
 }
 
+const CROSS_SOURCE_SIM_W = 32;
+const CROSS_SOURCE_SIM_H = 18;
+const CROSS_SOURCE_SIM_BYTES = CROSS_SOURCE_SIM_W * CROSS_SOURCE_SIM_H * 3;
+const MAX_CROSS_SOURCE_CUT_CHECKS = 24;
+
+function isCrossSourceVisualSimilarityAdvisory(
+  d: Pick<DeliveryQcDefect, "code" | "severity" | "evidence">,
+): boolean {
+  return d.code === "jump_cut"
+    && d.severity === "warning"
+    && d.evidence.startsWith("cross_source_visual_similarity:");
+}
+
+async function decodeLowResRgbSampleFrame(
+  filePath: string,
+  timeMs: number,
+  ffmpegPath: string,
+  signal?: AbortSignal,
+): Promise<Buffer | null> {
+  return runInMediaLane("ffmpeg", async () => {
+    const execScope = createExecutionSignal(signal, 30_000);
+    const child = spawn(ffmpegPath, [
+      "-nostdin",
+      "-v", "error",
+      ...LOCAL_AV_MEDIA_FORMATS,
+      ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+      "-ss", (Math.max(0, timeMs) / 1000).toFixed(3),
+      "-i", filePath,
+      "-an",
+      "-frames:v", "1",
+      "-vf", `scale=${CROSS_SOURCE_SIM_W}:${CROSS_SOURCE_SIM_H}:flags=fast_bilinear,format=rgb24`,
+      "-f", "rawvideo",
+      "-pix_fmt", "rgb24",
+      "pipe:1",
+    ], { signal: execScope.signal, stdio: ["ignore", "pipe", "ignore"] });
+
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    const chunks: Buffer[] = [];
+    const readStdout = async () => {
+      for await (const chunk of child.stdout) chunks.push(Buffer.from(chunk));
+    };
+    try {
+      const [code] = await Promise.all([closed, readStdout()]);
+      if (signal?.aborted) throw createAbortError(signal);
+      if (code !== 0) return null;
+      const buf = Buffer.concat(chunks);
+      return buf.length >= CROSS_SOURCE_SIM_BYTES ? buf.subarray(0, CROSS_SOURCE_SIM_BYTES) : null;
+    } finally {
+      execScope.cleanup();
+    }
+  }, signal);
+}
+
+/** 仅在纵向中间 60% 主画面带（剔除上下各 >=20% 字幕与黑边带）计算亮度 NCC 与平均绝对 RGB 像素差。 */
+function computeMiddleBandSimilarity(
+  aRgb: Buffer,
+  bRgb: Buffer,
+  width = CROSS_SOURCE_SIM_W,
+  height = CROSS_SOURCE_SIM_H,
+): { ncc: number; meanAbsDiff: number } {
+  const marginY = Math.ceil(height * 0.2); // 18px -> 4px，上下各剔 22.2%，严格避开底部烧录字幕与黑边
+  const yStart = marginY;
+  const yEnd = Math.max(yStart + 1, height - marginY);
+  const count = (yEnd - yStart) * width;
+  const lumA = new Float64Array(count);
+  const lumB = new Float64Array(count);
+  let sumA = 0;
+  let sumB = 0;
+  let sumAbsRgb = 0;
+  let idx = 0;
+  for (let y = yStart; y < yEnd; y++) {
+    for (let x = 0; x < width; x++) {
+      const p = (y * width + x) * 3;
+      const rA = aRgb[p]!;
+      const gA = aRgb[p + 1]!;
+      const bA = aRgb[p + 2]!;
+      const rB = bRgb[p]!;
+      const gB = bRgb[p + 1]!;
+      const bB = bRgb[p + 2]!;
+      const yA = 0.299 * rA + 0.587 * gA + 0.114 * bA;
+      const yB = 0.299 * rB + 0.587 * gB + 0.114 * bB;
+      lumA[idx] = yA;
+      lumB[idx] = yB;
+      sumA += yA;
+      sumB += yB;
+      sumAbsRgb += (Math.abs(rA - rB) + Math.abs(gA - gB) + Math.abs(bA - bB)) / 3;
+      idx += 1;
+    }
+  }
+  const meanA = sumA / count;
+  const meanB = sumB / count;
+  let varA = 0;
+  let varB = 0;
+  let cov = 0;
+  for (let i = 0; i < count; i++) {
+    const da = lumA[i]! - meanA;
+    const db = lumB[i]! - meanB;
+    varA += da * da;
+    varB += db * db;
+    cov += da * db;
+  }
+  const meanAbsDiff = sumAbsRgb / count;
+  const denom = Math.sqrt(varA * varB);
+  // 零纹理纯色画面不按噪声算相关性；仅当具备真实亮度结构方差时计算标准皮尔逊 NCC
+  const nccVal = denom > 1e-3 ? cov / denom : (meanAbsDiff <= 6.0 ? 1.0 : 0.0);
+  return { ncc: nccVal, meanAbsDiff };
+}
+
 /**
  * 计算结构化缺陷指纹：用于判定连续局改是否有真实进展（同因无进展/振荡立即停止）。
- * 注意：subject_identity_review 属于待模型抽帧核查的“待核事项”而非固定客观缺陷，严禁计入同因指纹，
- * 避免修复错人后的新版尚未看帧就被误判为同因无进展而提前中止。
+ * 注意：subject_identity_review、lip_sync_visual_review 与跨源相似度复核提醒属于待核建议而非硬阻断客观缺陷，严禁计入同因指纹，
+ * 避免修复错人或导演核实合理镜头后被误判同因无进展而提前中止。
  */
 export function computeDeliveryQcDefectSignature(defects: readonly DeliveryQcDefect[]): string {
   const actionable = defects.filter(
     d => d.code !== "subject_identity_review"
       && d.code !== "lip_sync_visual_review"
+      && !isCrossSourceVisualSimilarityAdvisory(d)
       && (d.fixability === "free_patch" || d.fixability === "visual_review_needed"),
   );
   if (actionable.length === 0) return "";
@@ -1730,13 +1842,31 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       });
     }
 
+    const crossSourceCutsToCheck: Array<{
+      prev: DeliveryQcTimelineSegment;
+      cur: DeliveryQcTimelineSegment;
+      cutMs: number;
+      beforeMs: number;
+      afterMs: number;
+    }> = [];
+
     for (let i = 1; i < input.timelineSegments.length; i++) {
       const prev = input.timelineSegments[i - 1]!;
       const cur = input.timelineSegments[i]!;
       if (prev.kind !== "video" || cur.kind !== "video") continue;
       const sameSource = (prev.sourceBlobDigest && cur.sourceBlobDigest && prev.sourceBlobDigest === cur.sourceBlobDigest)
         || prev.inputSlot === cur.inputSlot;
-      if (!sameSource) continue;
+      if (!sameSource) {
+        if (prev.durationMs >= 500 && cur.durationMs >= 500 && crossSourceCutsToCheck.length < MAX_CROSS_SOURCE_CUT_CHECKS) {
+          const cutMs = cur.timelineStartMs;
+          const beforeMs = Math.max(prev.timelineStartMs + 80, cutMs - 120);
+          const afterMs = Math.min(cur.timelineEndMs - 80, cutMs + 120);
+          if (beforeMs < cutMs && afterMs > cutMs && afterMs < durationMs) {
+            crossSourceCutsToCheck.push({ prev, cur, cutMs, beforeMs, afterMs });
+          }
+        }
+        continue;
+      }
       const expectedContiguous = prev.sourceStartMs + prev.durationMs;
       const jumpGapMs = Math.abs(cur.sourceStartMs - expectedContiguous);
       if (jumpGapMs >= 250) {
@@ -1753,6 +1883,38 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
           evidence: `timeline_same_source_jump:slot=${cur.inputSlot},gap=${jumpGapMs}ms`,
           suggestedAction: "可在该切点附近通过 edit_video(patch) 局部插入允许清单内授权空镜遮剪或微调入点。",
         });
+      }
+    }
+
+    // 跨源相邻视频切点视觉连续性复核提醒：仅取纵向中间 60% 主画面带（剔除上下字幕与黑边），高度近似时仅发 warning 提醒人工/导演复核。
+    if (crossSourceCutsToCheck.length > 0 && input.filePath) {
+      const uniqueTimes = [...new Set(crossSourceCutsToCheck.flatMap(item => [item.beforeMs, item.afterMs]))];
+      const sampledByTime = new Map<number, Buffer | null>();
+      await Promise.all(
+        uniqueTimes.map(async tMs => {
+          const rgb = await decodeLowResRgbSampleFrame(input.filePath, tMs, ffmpegPath, input.signal);
+          sampledByTime.set(tMs, rgb);
+        }),
+      );
+      for (const item of crossSourceCutsToCheck) {
+        const beforeRgb = sampledByTime.get(item.beforeMs);
+        const afterRgb = sampledByTime.get(item.afterMs);
+        if (!beforeRgb || !afterRgb) continue;
+        const { ncc: bandNcc, meanAbsDiff } = computeMiddleBandSimilarity(beforeRgb, afterRgb);
+        if (bandNcc >= 0.86 && meanAbsDiff <= 18.0) {
+          pushDefect({
+            code: "jump_cut",
+            severity: "warning",
+            confidence: "medium",
+            fixability: "free_patch",
+            startMs: Math.max(0, item.cutMs - 250),
+            endMs: Math.min(durationMs, item.cutMs + 250),
+            shotIndex: item.cur.shotIndex,
+            message: `第 ${item.prev.shotIndex} 镜与第 ${item.cur.shotIndex} 镜跨源切点（${(item.cutMs / 1000).toFixed(2)}s）前后主画面构图/景别高度近似（ncc=${bandNcc.toFixed(3)}, diff=${meanAbsDiff.toFixed(1)}），请核对是否为无意义同景别重复或近似轴向跳剪。`,
+            evidence: `cross_source_visual_similarity:ncc=${bandNcc.toFixed(3)},diff=${meanAbsDiff.toFixed(1)}`,
+            suggestedAction: "请结合该切点帧复核视觉衔接；若属无意义重复或轴向跳剪，可通过 edit_video(patch) 插入不同景别空镜或微调镜头切换；若属合理刻意衔接可保留。",
+          });
+        }
       }
     }
 
@@ -4054,9 +4216,13 @@ function analyzeDeliveryQcVisualCoverage(params: {
     }
   }
 
-  // 3) 客观疑点中点（供初检与 fix_defects 定位缺陷；不含纯复查占位项）
+  // 3) 客观疑点中点（供初检与 fix_defects 定位缺陷；不含纯复查占位项与跨源相似度复核提醒）
   const realDefects = (objectiveDefects ?? [])
-    .filter(d => d.code !== "subject_identity_review" && d.code !== "lip_sync_visual_review")
+    .filter(
+      d => d.code !== "subject_identity_review"
+        && d.code !== "lip_sync_visual_review"
+        && !isCrossSourceVisualSimilarityAdvisory(d),
+    )
     .sort((a, b) => (a.severity === b.severity ? a.startMs - b.startMs : a.severity === "blocking" ? -1 : 1));
   for (const d of realDefects) {
     if (planned().some(t => isTimeInInterval(t, d, durationMs, false))) continue;
@@ -4082,6 +4248,20 @@ function analyzeDeliveryQcVisualCoverage(params: {
         : `时段 ${formatSpanMs(target.startMs, target.endMs)}`;
       out.remainingGapSummary.push(`身份跨镜代表点（${label}）`);
       if (!planned().some(t => isTimeInInterval(t, target, durationMs, isLast))) pushRec(target.representativeTimeMs);
+    }
+  }
+
+  // 4.5) 跨源切点视觉相似度复核提醒：在保留硬缺陷与跨镜身份首/中/尾配额前提下，将 cutMs 纳入 suggestedInspectTimesMs
+  const crossSourceSimilarityDefects = (objectiveDefects ?? [])
+    .filter(d => isCrossSourceVisualSimilarityAdvisory(d))
+    .sort((a, b) => a.startMs - b.startMs);
+  for (const d of crossSourceSimilarityDefects) {
+    const cutMs = Math.round((d.startMs + d.endMs) / 2);
+    const candidateMs = isFrameTimeAllowedByConstraints(cutMs, durationMs, constraints)
+      ? cutMs
+      : pickAllowedTimeInRange(d, durationMs, constraints, undefined, false);
+    if (candidateMs !== null && !planned().includes(candidateMs)) {
+      pushRec(candidateMs);
     }
   }
 
@@ -4207,7 +4387,9 @@ export function evaluateDeliveryQcFrameVerification(params: {
     };
   }
   const unresolvedObjective = report.actionableDefects.filter(
-    d => d.code !== "subject_identity_review" && d.code !== "lip_sync_visual_review",
+    d => d.code !== "subject_identity_review"
+      && d.code !== "lip_sync_visual_review"
+      && !isCrossSourceVisualSimilarityAdvisory(d),
   );
   if (unresolvedObjective.length > 0) {
     return {

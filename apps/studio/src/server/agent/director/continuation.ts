@@ -3010,6 +3010,59 @@ export function requireLiveContinuation(
   return row;
 }
 
+function collectDeliveryQcSameArtifactLineageRunIds(
+  db: AgentDatabase,
+  cont: Pick<ContinuationRow, "run_id" | "delivery_run_id" | "delegation_json">
+    & Partial<Pick<ContinuationRow, "owner_id" | "conversation_id" | "work_id">>,
+  delegation: ContinuationDelegationPayload,
+): Set<string> {
+  const lineageRunIds = new Set<string>();
+  const seeds = new Set<string>();
+  if (cont.delivery_run_id) seeds.add(cont.delivery_run_id);
+  if (delegation.deliveryQc?.currentRunId) seeds.add(delegation.deliveryQc.currentRunId);
+  if (delegation.localQcRootRunId) seeds.add(delegation.localQcRootRunId);
+  for (const h of delegation.deliveryQc?.runHistory ?? []) {
+    if (h.runId) seeds.add(h.runId);
+  }
+  for (const rid of delegation.deliveryQc?.checkedRunIds ?? []) {
+    if (rid) seeds.add(rid);
+  }
+  if (cont.run_id) seeds.add(cont.run_id);
+
+  for (const seedId of seeds) {
+    let curId: string | null = seedId;
+    const seen = new Set<string>();
+    for (let depth = 0; depth < 32 && curId && !seen.has(curId); depth++) {
+      seen.add(curId);
+      const row = stmt(db, `
+        SELECT id, owner_id, conversation_id, work_id, state, remix_of_run_id
+        FROM production_runs
+        WHERE id = ?
+      `).get(curId) as {
+        id: string;
+        owner_id: string;
+        conversation_id: string;
+        work_id: string;
+        state: string;
+        remix_of_run_id: string | null;
+      } | undefined;
+      if (!row) break;
+      if (
+        (cont.owner_id && row.owner_id !== cont.owner_id)
+        || (cont.conversation_id && row.conversation_id !== cont.conversation_id)
+        || (cont.work_id && row.work_id !== cont.work_id)
+      ) {
+        break;
+      }
+      if (row.state === "succeeded") {
+        lineageRunIds.add(row.id);
+      }
+      curId = row.remix_of_run_id ?? null;
+    }
+  }
+  return lineageRunIds;
+}
+
 export function resolveContinuationAllowSet(
   db: AgentDatabase,
   cont: Pick<ContinuationRow, "run_id" | "delivery_run_id" | "delegation_json">
@@ -3107,6 +3160,36 @@ export function resolveContinuationAllowSet(
             AND json_extract(r.content_json, '$.format') = 'subtitles'
         `).pluck().all(JSON.stringify([...candidateSubRevIds]), cont.owner_id, cont.conversation_id, cont.work_id) as string[];
         for (const subRevId of verifiedSubs) allowedRevisions.add(subRevId);
+      }
+    }
+    // 交付前 QC 阶段放行同一 currentArtifactId 下归属本作品且位于同交付链（runHistory / source_run_id / remix_of_run_id 祖先链）
+    // 的已成功历史成片修订，支持改前/改后同镜抽帧或故事板 A/B 对比；严禁借此放行不同 artifactId 的上游原片。
+    if (includeDeliveryRun && isDeliveryQcContinuation(cont) && delegation.deliveryQc?.currentArtifactId) {
+      const lineageRunIds = collectDeliveryQcSameArtifactLineageRunIds(db, cont, delegation);
+      if (lineageRunIds.size > 0) {
+        const sameArtRevs = stmt(db, `
+          SELECT r.id AS revision_id
+          FROM artifact_revisions r
+          JOIN artifacts a ON a.id = r.artifact_id
+          JOIN production_runs pr ON pr.id = r.run_id
+          WHERE r.artifact_id = ?
+            AND a.owner_id = ? AND a.conversation_id = ? AND a.work_id = ?
+            AND pr.owner_id = ? AND pr.conversation_id = ? AND pr.work_id = ?
+            AND pr.state = 'succeeded'
+            AND r.run_id IN (SELECT value FROM json_each(?))
+        `).pluck().all(
+          delegation.deliveryQc.currentArtifactId,
+          cont.owner_id,
+          cont.conversation_id,
+          cont.work_id,
+          cont.owner_id,
+          cont.conversation_id,
+          cont.work_id,
+          JSON.stringify([...lineageRunIds]),
+        ) as string[];
+        for (const revId of sameArtRevs) {
+          allowedRevisions.add(revId);
+        }
       }
     }
   }
@@ -3639,9 +3722,11 @@ export function assertContinuationToolAllowed(
     targetRevisionId?: string;
     patchRunId?: string;
     patchBaseRevisionId?: string;
+    selectArtifactId?: string;
+    selectRevisionId?: string;
     subtitleSource?: RevisionRef;
     activate?: boolean;
-    editAction?: "read" | "suggest" | "revise" | "direct" | "recut" | "patch";
+    editAction?: "read" | "suggest" | "revise" | "direct" | "recut" | "patch" | "select_revision";
     isLocalRenderAdmission?: boolean;
     /** 仅限 BusinessTools.editVideo(action="patch") 在 delivery_qc 内部执行已验局部补丁渲染时透传，外部/模型直接调 render_project 绝不可置 true。 */
     viaQcEditPatch?: boolean;
@@ -3918,9 +4003,25 @@ export function assertContinuationToolAllowed(
         }
         return cont;
       }
+      if (action === "select_revision") {
+        if (options?.workId && options.workId !== cont.work_id) {
+          throw new AgentToolError("TARGET_SCOPE_MISMATCH", "交付前质检版本择优严格绑定原作品，不能跨作品操作。");
+        }
+        if (
+          options?.selectArtifactId
+          && deliveryQc?.currentArtifactId
+          && options.selectArtifactId !== deliveryQc.currentArtifactId
+        ) {
+          throw new AgentToolError("TARGET_SCOPE_MISMATCH", "交付前质检仅允许在同一交付成片构件的已成功修订间择优。");
+        }
+        if (deliveryQc?.pendingPatchRunId) {
+          throw new AgentToolError("RUN_BUSY", "本轮交付前复查已有局部修复渲染在途，请等待在途渲染终结后再比较与选定版本。");
+        }
+        return cont;
+      }
       throw new AgentToolError(
         "AUTHORIZATION_REQUIRED",
-        "交付前质检阶段 edit_video 仅允许 read 或针对当前待复校成片的局部 patch，严禁 direct / recut / suggest / revise 推倒重排全片。",
+        "交付前质检阶段 edit_video 仅允许 read、针对当前待复校成片的局部 patch 或同构件修订择优 select_revision，严禁 direct / recut / suggest / revise 推倒重排全片。",
       );
     }
     if (action !== "direct") {
@@ -3984,6 +4085,104 @@ export function assertContinuationToolAllowed(
   });
 
   return cont;
+}
+
+/**
+ * 交付前 QC 阶段执行 edit_video(action="select_revision") 后的原子状态同步：
+ * 核实目标历史成片修订同构件、同交付链、已成功且持有有效本机实测 QC 报告（绝不盲切），
+ * 同步更新 delivery_run_id、currentRunId、currentRevisionId、currentRevisionNumber 与 latestReport，
+ * 同时保留该 runId 既有的 inspectedFrameTimesByRun 与 visualInspectedRunIds 真帧记录。
+ */
+export function syncDeliveryQcSelectedRevision(
+  db: AgentDatabase,
+  now: string,
+  requestId: string,
+  selected: {
+    artifactId: string;
+    revisionId: string;
+    revisionNumber: number;
+    runId: string | null;
+  },
+): void {
+  const cont = requireLiveContinuation(db, requestId);
+  if (!cont || !isDeliveryQcContinuation(cont)) {
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前请求不在活跃的交付前质检阶段，无法同步选定版本。");
+  }
+  const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
+  const qc = delegation.deliveryQc;
+  if (!qc) {
+    throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前接续缺少交付前 QC 状态，无法同步选定版本。");
+  }
+  if (qc.pendingPatchRunId) {
+    throw new AgentToolError("RUN_BUSY", "本轮交付前复查已有局部修复渲染在途，请等待在途渲染终结后再比较与选定版本。");
+  }
+  if (!qc.currentArtifactId || selected.artifactId !== qc.currentArtifactId) {
+    throw new AgentToolError("TARGET_SCOPE_MISMATCH", "交付前质检仅允许在同一交付成片构件的已成功修订间择优。");
+  }
+  if (!selected.runId) {
+    throw new AgentToolError("INVALID_INPUT", "目标修订缺少关联的成片渲染运行记录，不能在交付前质检阶段切换为交付版本。");
+  }
+
+  const lineageRunIds = collectDeliveryQcSameArtifactLineageRunIds(db, cont, delegation);
+  const runRow = stmt(db, "SELECT * FROM production_runs WHERE id = ?").get(selected.runId) as RunRow | undefined;
+  if (
+    !runRow
+    || runRow.owner_id !== cont.owner_id
+    || runRow.conversation_id !== cont.conversation_id
+    || runRow.work_id !== cont.work_id
+    || runRow.state !== "succeeded"
+    || !lineageRunIds.has(runRow.id)
+  ) {
+    throw new AgentToolError("TARGET_SCOPE_MISMATCH", "目标修订不属于当前交付质检链上的已成功成片运行，禁止跨链切换。");
+  }
+
+  const revCheck = stmt(db, `
+    SELECT id FROM artifact_revisions
+    WHERE id = ? AND artifact_id = ? AND run_id = ?
+    LIMIT 1
+  `).get(selected.revisionId, selected.artifactId, selected.runId) as { id: string } | undefined;
+  if (!revCheck) {
+    throw new AgentToolError("TARGET_SCOPE_MISMATCH", "目标修订与所属成片运行记录不匹配，禁止切换。");
+  }
+
+  const finalRes = resolveRunFinalOutput(db, runRow);
+  const receipt = finalRes.ok && finalRes.succeeded && finalRes.opSpec?.kind === "render" && finalRes.receiptVerified && finalRes.attemptOutput?.detail
+    ? parseFinishingQcReceipt(finalRes.attemptOutput.detail)
+    : null;
+  if (
+    !receipt
+    || isUnverifiedRecoveryQcReceipt(receipt)
+    || !receipt.deliveryQc
+    || receipt.deliveryQc.runId !== selected.runId
+  ) {
+    throw new AgentToolError("INVALID_INPUT", "目标历史成片修订缺少有效的本机实测 QC 报告，不能盲目切换为当前交付版本。");
+  }
+
+  const switchedToDifferentRun = selected.runId !== qc.currentRunId;
+  const targetHasObjectiveDefects = receipt.deliveryQc.actionableDefects.some(
+    d => d.code !== "subject_identity_review" && d.code !== "lip_sync_visual_review",
+  );
+  const nextMode = switchedToDifferentRun && qc.mode === "fix_defects" && !targetHasObjectiveDefects
+    ? "reverify_clean"
+    : qc.mode;
+
+  const { lastPatchedDefectRanges: _discardedPatchedRanges, ...restQc } = qc;
+  const nextQc: ContinuationDeliveryQcState = {
+    ...(switchedToDifferentRun ? restQc : qc),
+    ...(nextMode !== undefined ? { mode: nextMode } : {}),
+    currentRunId: selected.runId,
+    currentRevisionId: selected.revisionId,
+    currentRevisionNumber: selected.revisionNumber,
+    latestReport: receipt.deliveryQc,
+  };
+  const nextDelegation: ContinuationDelegationPayload = {
+    ...delegation,
+    deliveryQc: nextQc,
+  };
+  updateStoredContinuation(db, now, cont, {
+    delivery_run_id: selected.runId,
+    delegation_json: canonicalJson(nextDelegation),
+  });
 }
 
 /**
@@ -5016,15 +5215,22 @@ export function enqueueDeliveryQcOnRunTerminal(
       qc.phase = "reviewing";
       qc.mode = "reverify_clean";
       qc.nextInspectTimesMs = inspectPlan.recommendedTimesMs;
+      const parentRevForReverify = findParentDeliveryCutRevisionId(db, qc, run, ver.artifactId, ver.revisionId);
+      const parentCompareLines = parentRevForReverify && ver.artifactId
+        ? [
+            `同构件上一版父成片修订：artifactId="${ver.artifactId}"，parentRevisionId="${parentRevForReverify}"。局部返修后除核查原告警点外，可调用 read_artifact(artifactId="${ver.artifactId}", revisionId="${ver.revisionId ?? ""}", viewMode="storyboard") 通览全片各镜画面与烧录字幕语义对齐，并对被改镜头与相邻切点抽帧对比父修订（revisionId="${parentRevForReverify}"）；若新版本虽消除了轻微告警却裁丢了主体关键信息（如人物胸牌/标识/构图）或引入更差跳剪导致整体退步，应直接调用 edit_video(action="select_revision", artifactId="${ver.artifactId}", revisionId="${parentRevForReverify}", reason="...") 择优恢复更优版本，所有版本均保留不丢失。`,
+          ]
+        : [];
       const enq = enqueueQcTurnRequest(db, now, cont, delegation, qc, sourceRequest, source.sourceMessage.text, run, noticeRevisions, frameAuth, {
         noticeText: `“${run.title}”局部修复版本已渲染且本机解码校验通过，正在按原授权抽取关键帧复查确认后正式交付（保留此前可用版本，不新增付费生成）。`,
         promptHeader: `[frame-system-continuation] 交付前局部修复成片的最终有权帧复查（非用户新发言，不代表新的付费、隐私或内容认可）。`,
         extraLines: [
           `本机解码核验已无技术或可局改缺陷（runId=${run.id}，artifactId=${ver.artifactId ?? "未知"}，revisionId=${ver.revisionId ?? "未知"}）。`,
           ...planDisclosureLines,
+          ...parentCompareLines,
           `请先调用 read_artifact(artifactId="${ver.artifactId ?? ""}", revisionId="${ver.revisionId ?? ""}", frameTimesMs=${JSON.stringify(inspectPlan.recommendedTimesMs)}) 复查真实画面帧：`,
           `1) 若真实帧确认缺陷已消除且无错人/服装漂移/异常，直接向用户交付，明确说明已核对的时段与真实帧证据、保留的历史版本以及未核项目（如未听审音频、未做唇音/音素认证）；`,
-          `2) 若真实帧仍存在视觉缺陷，仅对问题段执行一次 edit_video(patch) 并在不触碰锁点/原声前提下继续复校。`,
+          `2) 若真实帧仍存在视觉缺陷，仅对问题段执行一次 edit_video(patch) 并在不触碰锁点/原声前提下继续复校；若与父修订对比整体退步，用 edit_video(action="select_revision") 选回更优父修订。`,
         ],
       });
       return {
@@ -5195,6 +5401,13 @@ export function enqueueDeliveryQcOnRunTerminal(
         `当前未获向模型外发画面帧授权（${frameAuth.reason}）：严禁假装已看画面，必须以本机解码证据与未核项披露为准。`,
       ];
 
+  const parentRevForDefect = findParentDeliveryCutRevisionId(db, qc, run, ver.artifactId, ver.revisionId);
+  const parentDefectCompareLines = parentRevForDefect && ver.artifactId
+    ? [
+        `同构件上一版父成片修订：artifactId="${ver.artifactId}"，parentRevisionId="${parentRevForDefect}"。局部返修后除核查原告警点外，可调用 read_artifact(artifactId="${ver.artifactId}", revisionId="${ver.revisionId ?? ""}", viewMode="storyboard") 通览全片各镜画面与烧录字幕语义对齐，并对被改镜头与相邻切点抽帧对比父修订（revisionId="${parentRevForDefect}"）；若新版本虽消除了轻微告警却裁丢了主体关键信息（如人物胸牌/标识/构图）或引入更差跳剪导致整体退步，应直接调用 edit_video(action="select_revision", artifactId="${ver.artifactId}", revisionId="${parentRevForDefect}", reason="...") 择优恢复更优版本，所有版本均保留不丢失。`,
+      ]
+    : [];
+
   const enq = enqueueQcTurnRequest(db, now, cont, delegation, qc, sourceRequest, source.sourceMessage.text, run, noticeRevisions, frameAuth, {
     noticeText: `“${run.title}”成片交付前自动回看检测到需核查/修复的疑点（${briefIssues}），正在按原委托自动复查并仅局部修复问题段（保留既有版本，不新增付费生成）。`,
     promptHeader: `[frame-system-continuation] 交付前基于真实解码成片的自主回看、局部修复与复校（非用户新发言，不代表新的付费、隐私或内容认可）。`,
@@ -5205,10 +5418,11 @@ export function enqueueDeliveryQcOnRunTerminal(
       ...lipAuditLines,
       ...(blockedLines.length ? ["受用户约束/已认可轨限制、禁止自动改动的项目：", ...blockedLines] : []),
       ...visualPromptLines,
+      ...parentDefectCompareLines,
       ...(unverifiedLines.length ? ["未核范围（交付汇报必须如实披露，不得宣称已全面核验或口型已认证）：", ...unverifiedLines] : []),
       `执行要求：`,
       `1) 先调 read_run(runId="${run.id}") 读取可编辑时间线 continuity.editableTimeline（必要时调 review_media 或有权 read_artifact）；`,
-      `2) 若能在既有免费本地编辑能力内修复问题段，且完全遵守原声保护、手工锁点、不改已认可字幕与允许清单边界，仅对问题段调用一次 edit_video(action="patch", runId="${run.id}", baseRevisionId="${ver.revisionId ?? ""}", ...) 生成续版（自动保留此前版本），渲染完成后系统会自动复校；`,
+      `2) 若能在既有免费本地编辑能力内修复问题段，且完全遵守原声保护、手工锁点、不改已认可字幕与允许清单边界，仅对问题段调用一次 edit_video(action="patch", runId="${run.id}", baseRevisionId="${ver.revisionId ?? ""}", ...) 生成续版（自动保留此前版本），渲染完成后系统会自动复校；若与父修订对比整体退步，直接调用 edit_video(action="select_revision") 恢复更优父修订；`,
       `3) 若受权限/证据不足、锁点/原声限制或允许清单内无可替代合格素材，严禁硬改、严禁调用 prepare_production 或新增付费，直接向用户如实报告问题时段、保留的可用版本及未核项目。`,
     ],
   });
@@ -5290,6 +5504,32 @@ function tryEnqueueQcSupplementTurn(
     ],
   });
   return true;
+}
+
+function findParentDeliveryCutRevisionId(
+  db: AgentDatabase,
+  qc: ContinuationDeliveryQcState,
+  run: RunRow,
+  currentArtifactId: string | null,
+  currentRevisionId: string | null,
+): string | null {
+  if (!currentArtifactId) return null;
+  if (run.remix_of_run_id) {
+    const parentRev = stmt(db, `
+      SELECT id FROM artifact_revisions
+      WHERE artifact_id = ? AND run_id = ? AND (? IS NULL OR id <> ?)
+      ORDER BY revision_number DESC
+      LIMIT 1
+    `).get(currentArtifactId, run.remix_of_run_id, currentRevisionId, currentRevisionId) as { id: string } | undefined;
+    if (parentRev?.id) return parentRev.id;
+  }
+  for (let i = qc.runHistory.length - 1; i >= 0; i--) {
+    const h = qc.runHistory[i]!;
+    if (h.runId !== run.id && h.artifactId === currentArtifactId && h.revisionId && h.revisionId !== currentRevisionId) {
+      return h.revisionId;
+    }
+  }
+  return null;
 }
 
 function enqueueQcTurnRequest(

@@ -312,56 +312,74 @@ def run_lip_sync(
             "detector_backend": detector.status_note,
         }
 
-    # 1) 流式索引原始单人说话源片（长源片按 corpus_center_ms 就近授权片段截取有界窗口，绝不只扫片头）
+    # 1) 先按分块有界方式流式追踪完整目标片段（本段真正要改口型的切片），跨分块锁定首位主讲人锚点
     same_file = os.path.abspath(corpus_video) == os.path.abspath(target_video)
-    c_fps_probe, _, _, est_corpus_n = VIS.probe_video_stream_meta(corpus_video)
-    corpus_start_frame = 0
-    if est_corpus_n > max_corpus_frames and corpus_center_ms is not None and corpus_center_ms > 0:
-        center_f = int(round(corpus_center_ms * max(c_fps_probe, 1.0) / 1000.0))
-        corpus_start_frame = max(0, min(est_corpus_n - max_corpus_frames, center_f - max_corpus_frames // 2))
-    corpus_stride = max(detect_stride, 3 if est_corpus_n >= 120 else detect_stride)
-    corpus_tracks, corpus_canon_all, corpus_ref_upper, c_fps, _, _ = VIS.track_face_stream(
-        corpus_video,
-        detector,
-        reference_upper_y=None,
-        detect_stride=corpus_stride,
-        start_frame=corpus_start_frame,
-        max_frames=max_corpus_frames,
-    )
-    N = len(corpus_tracks)
-    if N < 4:
+    t_fps, t_w, t_h, _ = VIS.probe_video_stream_meta(target_video)
+    chunk_sz = max(16, int(target_chunk_frames))
+    target_tracks: list[VIS.FrameTrack] = []
+    target_canon_all: list[np.ndarray | None] = []
+    target_ref_upper: np.ndarray | None = None
+    offset = 0
+    while True:
+        ch_tracks, ch_canon, ch_ref_upper, _, _, _ = VIS.track_face_stream(
+            target_video,
+            detector,
+            reference_upper_y=target_ref_upper,
+            detect_stride=detect_stride,
+            start_frame=offset,
+            max_frames=chunk_sz,
+        )
+        if not ch_tracks:
+            break
+        if target_ref_upper is None and ch_ref_upper is not None:
+            target_ref_upper = ch_ref_upper
+        for k, tr in enumerate(ch_tracks):
+            tr.frame_idx = offset + k
+        target_tracks.extend(ch_tracks)
+        target_canon_all.extend(ch_canon)
+        offset += len(ch_tracks)
+        if len(ch_tracks) < chunk_sz:
+            break
+    T = len(target_tracks)
+    if T < 4:
         return {
             "applied": False,
             "status": "fallback_original",
-            "reason_code": "CORPUS_TOO_SHORT",
-            "reason": "源视频帧数过少，无法构建同人口形库，已保留原画面。",
+            "reason_code": "TARGET_TOO_SHORT",
+            "reason": "目标视频片段过短（不足 4 帧），已保留原画面。",
         }
 
-    corpus_multi = sum(1 for tr in corpus_tracks if tr.status == "multi_face")
-    if corpus_multi > max(2, int(N * 0.15)):
-        return {
-            "applied": False,
-            "status": "fallback_original",
-            "reason_code": "CORPUS_MULTI_FACE",
-            "reason": f"源片检出多人同框（{corpus_multi}/{N} 帧），不符合单人同人口形库要求，已保留原画面。",
-            "corpus_stats": {"total_frames": N, "multi_face_frames": corpus_multi},
-        }
+    t_multi = sum(1 for tr in target_tracks if tr.status == "multi_face")
+    t_no_face = sum(1 for tr in target_tracks if tr.status == "no_face")
+    t_pose = sum(1 for tr in target_tracks if tr.status == "pose_out_of_range")
+    t_id_mis = sum(1 for tr in target_tracks if tr.status == "identity_mismatch")
 
-    valid_corpus_indices = [
+    valid_target_indices = [
         tr.frame_idx
-        for tr in corpus_tracks
-        if tr.status == "tracked" and tr.left_eye and tr.right_eye and corpus_canon_all[tr.frame_idx] is not None
+        for tr in target_tracks
+        if tr.status == "tracked" and tr.left_eye and tr.right_eye and target_canon_all[tr.frame_idx] is not None
     ]
-    if len(valid_corpus_indices) < 18 or corpus_ref_upper is None:
+    if not valid_target_indices or target_ref_upper is None:
+        if t_multi > 0:
+            code, msg = "MULTI_FACE_FALLBACK", f"目标片段检出多人同框（{t_multi}/{T} 帧），为保护旁人与非说话人已保留原画面。"
+        elif t_id_mis > 0:
+            code, msg = "IDENTITY_MISMATCH_FALLBACK", f"目标人物上半脸一致性不足（{t_id_mis}/{T} 帧），已保留原画面。"
+        elif t_pose > 0:
+            code, msg = "POSE_OUT_OF_RANGE_FALLBACK", f"目标人物侧脸/偏转角度或分辨率超出可靠口型定位范围（{t_pose}/{T} 帧），已保留原画面。"
+        else:
+            code, msg = "NO_FACE_FALLBACK", f"目标片段未检出可靠单人正面口播人脸（{t_no_face}/{T} 帧），已保留原画面。"
         return {
             "applied": False,
             "status": "fallback_original",
-            "reason_code": "CORPUS_INSUFFICIENT_FACE",
-            "reason": f"源片可用单人正脸帧不足（仅 {len(valid_corpus_indices)}/{N} 帧），已保留原画面。",
-            "corpus_stats": {"total_frames": N, "valid_frames": len(valid_corpus_indices)},
+            "reason_code": code,
+            "reason": msg,
+            "frame_stats": {
+                "total": T, "active": 0, "multi_face": t_multi, "occluded": 0,
+                "no_face": t_no_face, "pose_out_of_range": t_pose, "identity_mismatch": t_id_mis,
+            },
         }
 
-    # 1b) 若存在授权人物参考图/锚点视频，严格核验本段单人说话者确系授权本人，拦截不同人分镜（如只许甲不得修乙）
+    # 1b) 若存在授权人物参考图/锚点视频，直接对照 target_video 本段主讲人核验身份（拦截非授权他人目标段且不被复合源片跨镜误杀）
     identity_check_info: dict[str, Any] = {"checked": False}
     if identity_reference:
         ref_upper, ref_cheek, ref_status = VIS.extract_reference_upper_face(identity_reference, detector)
@@ -372,15 +390,14 @@ def run_lip_sync(
                 "reason_code": ref_status,
                 "reason": f"授权人物参考图/锚点无法核实单人正脸（{ref_status}），保守跳过并保留原画面。",
             }
-        # 取本段口形库中位标准脸的脸颊均值色彩做辅助比对
-        sample_can = corpus_canon_all[valid_corpus_indices[len(valid_corpus_indices) // 2]]
+        sample_can = target_canon_all[valid_target_indices[len(valid_target_indices) // 2]]
         assert sample_can is not None
         can64 = sample_can[::3, ::3].astype(np.float32)
-        cand_cheek = np.mean(
+        target_cheek = np.mean(
             np.concatenate([can64[32:44, 10:22].reshape(-1, 3), can64[32:44, 42:54].reshape(-1, 3)], axis=0),
             axis=0,
         ).astype(np.float32)
-        same_person, id_sim, chroma_d = VIS.check_upper_face_identity(corpus_ref_upper, cand_cheek, ref_upper, ref_cheek)
+        same_person, id_sim, chroma_d = VIS.check_upper_face_identity(target_ref_upper, target_cheek, ref_upper, ref_cheek)
         identity_check_info = {"checked": True, "matched": same_person, "upper_ncc": id_sim, "chroma_delta": chroma_d}
         if not same_person:
             return {
@@ -391,41 +408,70 @@ def run_lip_sync(
                 "identity_check": identity_check_info,
             }
 
-    # 2) 按分块有界方式流式追踪完整目标片段（覆盖 100% 帧，绝不在 960 帧静默截断后半段，同时保持峰值内存有界）
-    t_fps, t_w, t_h, est_target_n = VIS.probe_video_stream_meta(target_video)
-    chunk_sz = max(16, int(target_chunk_frames))
-    if same_file and corpus_start_frame == 0 and est_target_n <= len(corpus_tracks):
-        target_tracks = corpus_tracks
-        target_canon_all = corpus_canon_all
+    # 2) 流式索引原始单人说话源片（长源片按 corpus_center_ms 就近授权片段截取有界窗口，并绑定 target_ref_upper 筛选同人帧）
+    c_fps_probe, _, _, est_corpus_n = VIS.probe_video_stream_meta(corpus_video)
+    corpus_start_frame = 0
+    if est_corpus_n > max_corpus_frames and corpus_center_ms is not None and corpus_center_ms > 0:
+        center_f = int(round(corpus_center_ms * max(c_fps_probe, 1.0) / 1000.0))
+        corpus_start_frame = max(0, min(est_corpus_n - max_corpus_frames, center_f - max_corpus_frames // 2))
+    if same_file and corpus_start_frame == 0 and est_corpus_n <= len(target_tracks) and len(target_tracks) <= max_corpus_frames:
+        corpus_tracks = target_tracks
+        corpus_canon_all = target_canon_all
+        c_fps = t_fps
     else:
-        target_tracks = []
-        target_canon_all = []
-        offset = 0
-        while True:
-            ch_tracks, ch_canon, _, _, _, _ = VIS.track_face_stream(
-                target_video,
-                detector,
-                reference_upper_y=corpus_ref_upper,
-                detect_stride=detect_stride,
-                start_frame=offset,
-                max_frames=chunk_sz,
-            )
-            if not ch_tracks:
-                break
-            for k, tr in enumerate(ch_tracks):
-                tr.frame_idx = offset + k
-            target_tracks.extend(ch_tracks)
-            target_canon_all.extend(ch_canon)
-            offset += len(ch_tracks)
-            if len(ch_tracks) < chunk_sz:
-                break
-    T = len(target_tracks)
-    if T < 4:
+        corpus_stride = max(detect_stride, 3 if est_corpus_n >= 120 else detect_stride)
+        corpus_tracks, corpus_canon_all, _, c_fps, _, _ = VIS.track_face_stream(
+            corpus_video,
+            detector,
+            reference_upper_y=target_ref_upper,
+            detect_stride=corpus_stride,
+            start_frame=corpus_start_frame,
+            max_frames=max_corpus_frames,
+        )
+    N = len(corpus_tracks)
+    if N < 4:
         return {
             "applied": False,
             "status": "fallback_original",
-            "reason_code": "TARGET_TOO_SHORT",
-            "reason": "目标视频片段过短（不足 4 帧），已保留原画面。",
+            "reason_code": "CORPUS_TOO_SHORT",
+            "reason": "源视频帧数过少，无法构建同人口形库，已保留原画面。",
+        }
+
+    corpus_multi = sum(1 for tr in corpus_tracks if tr.status == "multi_face")
+    # 严守：任何 multi_face 帧绝不进入口形库，仅允许与 target_ref_upper 同人的 tracked 单脸帧入库
+    valid_corpus_indices = [
+        tr.frame_idx
+        for tr in corpus_tracks
+        if tr.status == "tracked" and tr.left_eye and tr.right_eye and corpus_canon_all[tr.frame_idx] is not None
+    ]
+    if same_file and corpus_multi > max(2, int(N * 0.15)):
+        return {
+            "applied": False,
+            "status": "fallback_original",
+            "reason_code": "CORPUS_MULTI_FACE",
+            "reason": f"源片检出多人同框（{corpus_multi}/{N} 帧），不符合单人同人口形库要求，已保留原画面。",
+            "corpus_stats": {"total_frames": N, "corpus_start_frame": corpus_start_frame, "multi_face_frames": corpus_multi},
+        }
+    if len(valid_corpus_indices) < 18:
+        if corpus_multi > max(2, int(N * 0.15)):
+            return {
+                "applied": False,
+                "status": "fallback_original",
+                "reason_code": "CORPUS_MULTI_FACE",
+                "reason": f"源片检出多人同框（{corpus_multi}/{N} 帧）且同人有效单脸帧不足（仅 {len(valid_corpus_indices)} 帧），已保留原画面。",
+                "corpus_stats": {
+                    "total_frames": N,
+                    "corpus_start_frame": corpus_start_frame,
+                    "multi_face_frames": corpus_multi,
+                    "valid_frames": len(valid_corpus_indices),
+                },
+            }
+        return {
+            "applied": False,
+            "status": "fallback_original",
+            "reason_code": "CORPUS_INSUFFICIENT_FACE",
+            "reason": f"源片可用单人正脸帧不足（仅 {len(valid_corpus_indices)}/{N} 帧），已保留原画面。",
+            "corpus_stats": {"total_frames": N, "corpus_start_frame": corpus_start_frame, "valid_frames": len(valid_corpus_indices)},
         }
 
     # 2b) 前景口播人物尺度校验：剔除远景空镜里的小脸旁人
@@ -438,11 +484,6 @@ def run_lip_sync(
             "reason_code": "NON_FOREGROUND_SPEAKER",
             "reason": f"源片人脸眼距偏小（中位 {float(np.median(corpus_iods)):.1f}px < {min_speaker_iod:.1f}px），疑似远景空镜旁人而非近景口播，已保留原画面。",
         }
-
-    t_multi = sum(1 for tr in target_tracks if tr.status == "multi_face")
-    t_no_face = sum(1 for tr in target_tracks if tr.status == "no_face")
-    t_pose = sum(1 for tr in target_tracks if tr.status == "pose_out_of_range")
-    t_id_mis = sum(1 for tr in target_tracks if tr.status == "identity_mismatch")
 
     # 3) 口部自标定与无遮挡同人口形库构建
     valid_corpus_u8 = [corpus_canon_all[idx] for idx in valid_corpus_indices]  # type: ignore[misc]
@@ -457,9 +498,23 @@ def run_lip_sync(
         if occ < 0.52:
             clean_indices.append(idx)
             clean_canon_u8.append(can)
-    # 立即释放未选入库的临时引用
-    if not same_file:
+    # 立即释放未选入库的临时引用（仅当未与 target_canon_all 共享同一列表时）
+    if corpus_canon_all is not target_canon_all:
         corpus_canon_all.clear()
+
+    if not same_file and corpus_multi > max(2, int(N * 0.15)) and len(clean_indices) < 18:
+        return {
+            "applied": False,
+            "status": "fallback_original",
+            "reason_code": "CORPUS_MULTI_FACE",
+            "reason": f"源片检出多人同框（{corpus_multi}/{N} 帧）且无遮挡同人单脸帧不足（仅 {len(clean_indices)} 帧），已保留原画面。",
+            "corpus_stats": {
+                "total_frames": N,
+                "corpus_start_frame": corpus_start_frame,
+                "multi_face_frames": corpus_multi,
+                "clean_frames": len(clean_indices),
+            },
+        }
 
     if len(clean_indices) < 16:
         return {

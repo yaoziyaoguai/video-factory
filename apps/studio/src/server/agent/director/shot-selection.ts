@@ -130,6 +130,10 @@ export interface SampledKeyframeReceiptEntry {
   width: number;
   height: number;
   bytes: number;
+  /** 该代表帧所属子镜头编号（1-based，多镜复合素材防错位定位）。 */
+  shotIndex?: number;
+  /** 该代表帧所属子镜头的半开区间 [startMs, endMs)。 */
+  shotWindowMs?: TimeRangeMs;
   /** 该帧真实向模型发送的 ISO 时间戳（仅真实发送过图像块时记录，严禁为旧摘要或未发送帧补造）。 */
   sentAt?: string;
   /** 该帧发送时所属的授权域标识（防跨授权复用）。 */
@@ -301,6 +305,13 @@ export interface InspectedCandidateReport {
     shotBoundariesMs: number[];
     suspectRangesMs: TimeRangeMs[];
     cleanWindowsMs: TimeRangeMs[];
+    detectedShots: Array<{
+      shotIndex: number;
+      startMs: number;
+      endMs: number;
+      durationMs: number;
+      anchorTimeMs: number | null;
+    }>;
   };
   dialogueEvidence: CandidateDialogueEvidence;
   sampledFrames: SampledKeyframeReceiptEntry[];
@@ -437,6 +448,8 @@ interface CachedKeyframePayload {
     timeMs: number;
     role: string;
     reason: string;
+    shotIndex?: number;
+    shotWindowMs?: TimeRangeMs;
     frameDigest: string;
     width: number;
     height: number;
@@ -639,7 +652,7 @@ function normalizeLoadedReceipt(item: ShotEvidenceReceipt): ShotEvidenceReceipt 
   const allowDedupOnReceipt = effectiveVisualAuthMode === "full" || effectiveVisualAuthMode === "ranges";
   const sanitizedFrames: SampledKeyframeReceiptEntry[] = Array.isArray(item.sampledFrames)
     ? item.sampledFrames.map(f => {
-        const { dedupVerifiedTimesMs: rawDedup, ...frameRest } = f;
+        const { dedupVerifiedTimesMs: rawDedup, shotIndex: rawShotIndex, shotWindowMs: rawShotWindowMs, ...frameRest } = f;
         const canKeepDedup = allowDedupOnReceipt
           && f.role !== "explicit"
           && Boolean(f.frameDigest?.trim())
@@ -648,8 +661,14 @@ function normalizeLoadedReceipt(item: ShotEvidenceReceipt): ShotEvidenceReceipt 
         const dedup = canKeepDedup
           ? sanitizeDedupVerifiedTimesMs(rawDedup, f.timeMs, dt => isFrameTimeWithinReceiptAuth(dt, authCheckView))
           : undefined;
+        const validShotIndex = typeof rawShotIndex === "number" && Number.isInteger(rawShotIndex) && rawShotIndex > 0
+          ? rawShotIndex
+          : undefined;
+        const validShotWindowMs = normalizeShotTimeRange(rawShotWindowMs);
         return {
           ...frameRest,
+          ...(validShotIndex !== undefined ? { shotIndex: validShotIndex } : {}),
+          ...(validShotWindowMs ? { shotWindowMs: validShotWindowMs } : {}),
           ...(dedup ? { dedupVerifiedTimesMs: dedup } : {}),
         };
       })
@@ -1686,7 +1705,7 @@ async function extractLowResKeyframesCached(
     ? canonicalTimesForCacheKey(options.preferredTimesMs)
     : undefined;
   const keyRaw = JSON.stringify({
-    v: 3,
+    v: 4,
     blobDigest,
     ranges: canonicalRangesForCacheKey(options.authorizedRanges),
     explicitOnly: canonicalTimesForCacheKey(options.explicitOnlyTimesMs),
@@ -1823,6 +1842,8 @@ async function extractLowResKeyframesCached(
       timeMs: meta.timeMs,
       role: meta.role,
       reason: meta.reason,
+      ...(meta.shotIndex !== undefined ? { shotIndex: meta.shotIndex } : {}),
+      ...(meta.shotWindowMs ? { shotWindowMs: { startMs: meta.shotWindowMs.startMs, endMs: meta.shotWindowMs.endMs } } : {}),
       frameDigest: sha256Hex(Buffer.from(compact.dataBase64, "base64")).slice(0, 16),
       width: compact.width,
       height: compact.height,
@@ -2692,7 +2713,9 @@ export async function inspectShotCandidates(
     }),
   );
 
-  const maxFrames = Math.max(1, Math.min(8, input.maxFramesPerCandidate ?? 4));
+  const explicitMaxFrames = input.maxFramesPerCandidate !== undefined
+    ? Math.max(1, Math.min(8, input.maxFramesPerCandidate))
+    : undefined;
   const deliveredFrameKeys = options.deliveredFrameKeys ?? new Set<string>();
   const forceRefreshApplied = Boolean(
     input.forceRefresh
@@ -3171,13 +3194,16 @@ export async function inspectShotCandidates(
           }
         }
       }
+      const candidateMaxFrames = explicitMaxFrames !== undefined
+        ? explicitMaxFrames
+        : Math.min(8, Math.max(4, scanned.shotSegments.length));
       const kfStartMs = performance.now();
       try {
         const extracted = await extractLowResKeyframesCached(blobs, cand.blob.digest, file, facts, {
           ...(suspectRangesMs.length ? { suspectRangesMs } : {}),
           ...(extraSuspectTimes.length ? { suspectTimesMs: extraSuspectTimes } : {}),
           ...(plannedPreferredTimesMs.length ? { preferredTimesMs: plannedPreferredTimesMs } : {}),
-          maxFrames,
+          maxFrames: candidateMaxFrames,
           ...(input.forceRefresh ? { forceRefresh: true } : {}),
           ...(allowBoundaryScanReuse && reusableBoundaryScan ? { reusableBoundaryScan } : {}),
           signal: batchSignal,
@@ -3459,6 +3485,7 @@ export async function inspectShotCandidates(
           shotBoundariesMs: [],
           suspectRangesMs: [],
           cleanWindowsMs: [],
+          detectedShots: [],
         },
         dialogueEvidence: {
           status: "no_speech",
@@ -3556,11 +3583,17 @@ export async function inspectShotCandidates(
           frame.timeMs,
           dt => dt < durationMs,
         );
+        const shotWindowMs = frame.shotWindowMs
+          ? { startMs: frame.shotWindowMs.startMs, endMs: frame.shotWindowMs.endMs }
+          : undefined;
+        const shotTag = frame.shotIndex !== undefined && shotWindowMs
+          ? ` shot=#${frame.shotIndex} window=${shotWindowMs.startMs}..${shotWindowMs.endMs}ms`
+          : "";
         if (canDedupEvidenceKey(frameEvidenceKey)) {
           cacheStats.turnImageDeduped += 1;
           pendingBlocks.push({
             type: "text",
-            text: `[${candidateKey} receipt=__RCPT__ t=${frame.timeMs}ms role=${frame.role} 已在本轮当前上下文展示，直接复用]`,
+            text: `[${candidateKey} receipt=__RCPT__${shotTag} t=${frame.timeMs}ms role=${frame.role} 已在本轮当前上下文展示，直接复用]`,
           });
           deliveredFrames.push({
             timeMs: frame.timeMs,
@@ -3570,6 +3603,8 @@ export async function inspectShotCandidates(
             width: frame.width,
             height: frame.height,
             bytes: frame.bytes,
+            ...(frame.shotIndex !== undefined ? { shotIndex: frame.shotIndex } : {}),
+            ...(shotWindowMs ? { shotWindowMs } : {}),
             sentAt: now,
             authScope: candAuthScope,
             ...(dedupVerifiedTimesMs ? { dedupVerifiedTimesMs } : {}),
@@ -3583,7 +3618,7 @@ export async function inspectShotCandidates(
           });
           pendingBlocks.push({
             type: "text",
-            text: `[${candidateKey} receipt=__RCPT__ source=${cand.sourceChannel} t=${frame.timeMs}ms role=${frame.role} ${frame.reason} ${frame.width}x${frame.height}]`,
+            text: `[${candidateKey} receipt=__RCPT__ source=${cand.sourceChannel}${shotTag} t=${frame.timeMs}ms role=${frame.role} ${frame.reason} ${frame.width}x${frame.height}]`,
           });
           pendingBlocks.push(imgBlock);
           deliveredFrames.push({
@@ -3594,6 +3629,8 @@ export async function inspectShotCandidates(
             width: frame.width,
             height: frame.height,
             bytes: frame.bytes,
+            ...(frame.shotIndex !== undefined ? { shotIndex: frame.shotIndex } : {}),
+            ...(shotWindowMs ? { shotWindowMs } : {}),
             sentAt: now,
             authScope: candAuthScope,
             ...(dedupVerifiedTimesMs ? { dedupVerifiedTimesMs } : {}),
@@ -3651,8 +3688,31 @@ export async function inspectShotCandidates(
         !scanned.blackIntervals.some(b => b.startMs < seg.endMs && b.endMs > seg.startMs)
         && !scanned.freezeIntervals.some(f => f.startMs < seg.endMs && f.endMs > seg.startMs),
       )
-      .slice(0, 4)
+      .slice(0, 24)
       .map(seg => ({ startMs: seg.startMs, endMs: seg.endMs }));
+
+    const rawDetectedShots = kfPayload?.plan.detectedShots?.length
+      ? kfPayload.plan.detectedShots.map(s => ({
+          shotIndex: s.shotIndex,
+          startMs: s.startMs,
+          endMs: s.endMs,
+        }))
+      : scanned.shotSegments.map((seg, segIdx) => ({
+          shotIndex: segIdx + 1,
+          startMs: seg.startMs,
+          endMs: seg.endMs,
+        }));
+    const detectedShots = rawDetectedShots.map(s => {
+      const matchedFrame = sampledFrames.find(f => f.shotIndex === s.shotIndex)
+        ?? sampledFrames.find(f => f.timeMs >= s.startMs && f.timeMs < s.endMs);
+      return {
+        shotIndex: s.shotIndex,
+        startMs: s.startMs,
+        endMs: s.endMs,
+        durationMs: Math.max(0, s.endMs - s.startMs),
+        anchorTimeMs: matchedFrame ? matchedFrame.timeMs : null,
+      };
+    });
 
     saveWorkReceipt(db, blobs, now, { ...scope, workId: input.workId }, {
       receiptId,
@@ -3721,6 +3781,7 @@ export async function inspectShotCandidates(
         shotBoundariesMs: scanned.shotSegments.map(s => s.startMs),
         suspectRangesMs,
         cleanWindowsMs,
+        detectedShots,
       },
       dialogueEvidence,
       sampledFrames,
@@ -5336,15 +5397,21 @@ export async function presentLowResContinuationMedia(
         resolutionTier: "low_512",
         cropKey: "full",
       });
+      const contShotWindowMs = frame.shotWindowMs
+        ? { startMs: frame.shotWindowMs.startMs, endMs: frame.shotWindowMs.endMs }
+        : undefined;
+      const contShotTag = frame.shotIndex !== undefined && contShotWindowMs
+        ? `shot=#${frame.shotIndex} window=${contShotWindowMs.startMs}..${contShotWindowMs.endMs}ms `
+        : "";
       if (canDedupKey(key)) {
-        blocks.push({ type: "text", text: `t=${frame.timeMs}ms（${frame.role}：已在本轮当前上下文展示，直接复用）` });
+        blocks.push({ type: "text", text: `${contShotTag}t=${frame.timeMs}ms（${frame.role}：已在本轮当前上下文展示，直接复用）` });
       } else {
         const imgBlock = { type: "image" as const, data: frame.dataBase64, mimeType: frame.mimeType };
         emittedVisualEvidence.push({
           k: key,
           d: shotImageBlockDigest(imgBlock),
         });
-        blocks.push({ type: "text", text: `t=${frame.timeMs}ms（${frame.role}：${frame.reason}）` });
+        blocks.push({ type: "text", text: `${contShotTag}t=${frame.timeMs}ms（${frame.role}：${frame.reason}）` });
         blocks.push(imgBlock);
       }
       const dedupVerifiedTimesMs = (!hasPointConstraint || Boolean(authorizedRanges?.length))
@@ -5371,6 +5438,8 @@ export async function presentLowResContinuationMedia(
         width: frame.width,
         height: frame.height,
         bytes: frame.bytes,
+        ...(frame.shotIndex !== undefined ? { shotIndex: frame.shotIndex } : {}),
+        ...(contShotWindowMs ? { shotWindowMs: contShotWindowMs } : {}),
         sentAt: now,
         authScope: videoAuthScope,
         ...(dedupVerifiedTimesMs ? { dedupVerifiedTimesMs } : {}),

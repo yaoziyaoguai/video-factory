@@ -244,8 +244,8 @@ test("2. pi-runtime beforeToolCall 统一信任注册业务工具自带 prepareA
   assert.match(toolResults.get("tc-plain-coerce")!.text, /不符合严格类型合同|Validation failed/);
 });
 
-test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查事件直出终态，steer/stop/lease_lost 均 <300ms 立即唤醒", { timeout: 45_000 }, async t => {
-  assert.equal(DEFAULT_LOCAL_RENDER_WAIT_MS, 90_000);
+test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=600_000：慢速渲染(>4500ms)首读即事件直出终态，steer/stop/lease_lost 均 <300ms 立即唤醒", { timeout: 45_000 }, async t => {
+  assert.equal(DEFAULT_LOCAL_RENDER_WAIT_MS, 600_000);
 
   const root = await mkdtemp(path.join(tmpdir(), "s25-p4-c1-wait-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -269,10 +269,10 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
     db, clock, () => OFFLINE_QUOTE_CATALOG, undefined, blobs, undefined, production, undefined, false, undefined, edits,
   );
 
-  // 注入受控包装以精确记录每次复查 read_run 的实际阻塞时长与唤醒节点
-  let onSecondReadRunEnter: (() => void) | null = null;
+  // 注入受控包装以精确记录首次 read_run 事件等待的实际阻塞时长与唤醒节点
+  let onFirstReadRunEnter: (() => void) | null = null;
   let readRunCallsInTurn = 0;
-  let lastSecondReadRunDurationMs = 0;
+  let lastWaitReadRunDurationMs = 0;
   let currentConvId = "";
   let currentWorkId = "";
   let activeRunId = "";
@@ -301,17 +301,17 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
             });
           }
           const startedAt = performance.now();
-          if (callNo === 2 && onSecondReadRunEnter) {
-            const notify = onSecondReadRunEnter;
-            onSecondReadRunEnter = null;
-            // 留极短片刻让 read_run 进入 waitForLocalRenderRunChange 订阅 hub 后再触发中断
+          if (callNo === 1 && onFirstReadRunEnter) {
+            const notify = onFirstReadRunEnter;
+            onFirstReadRunEnter = null;
+            // 留极短片刻让 read_run 进入 waitForLocalRenderRunChange 订阅 hub 后再触发中断或终态事件
             setTimeout(notify, 40);
           }
           try {
             return await tool.execute(id, params, sig, onUpd, ctx);
           } finally {
-            if (callNo === 2) {
-              lastSecondReadRunDurationMs = Math.round(performance.now() - startedAt);
+            if (callNo === 1) {
+              lastWaitReadRunDurationMs = Math.round(performance.now() - startedAt);
             }
           }
         },
@@ -334,17 +334,17 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
   service.recover();
   t.after(async () => { await edits.close(); await service.close(); host.dispose(); if (db.open) db.close(); });
 
-  // (3a) 慢速本地渲染在 4500ms（> 旧 4000ms 超时上限）完成：单次复查 read_run 直接通过 EventHub 唤醒拿到 succeeded 终态
+  // (3a) 慢速本地渲染在 4400ms（> 旧 4000ms 超时上限）完成：首次 read_run 直接通过 EventHub 唤醒拿到 succeeded 终态
   const convSlow = service.createConversation(OWNER_ID, { commandId: "cmd-slow-c", title: "慢渲染事件直出" }).conversation;
   const workSlow = createWork(db, BASE_NOW, { ownerId: OWNER_ID, conversationId: convSlow.id }, "1分钟产品片");
   currentConvId = convSlow.id;
   currentWorkId = workSlow.id;
   activeRunId = "run-slow-4500";
   readRunCallsInTurn = 0;
-  lastSecondReadRunDurationMs = 0;
-  let observedSecondReadState = "";
+  lastWaitReadRunDurationMs = 0;
+  let observedReadState = "";
 
-  onSecondReadRunEnter = () => {
+  onFirstReadRunEnter = () => {
     setTimeout(() => {
       if (!db.open) return;
       db.prepare("UPDATE production_runs SET state = 'succeeded', revision = revision + 1, updated_at = ? WHERE id = ?")
@@ -355,25 +355,24 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
 
   host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("read_run", { runId: activeRunId })]),
-    () => fauxAssistantMessage([fauxToolCall("read_run", { runId: activeRunId })]),
     ctx => {
       const lastTool = ctx.messages
         .filter((m): m is Extract<typeof m, { role: "toolResult" }> => m.role === "toolResult" && m.toolName === "read_run")
         .at(-1)!;
       const text = lastTool.content.filter((b): b is { type: "text"; text: string } => b.type === "text").map(b => b.text).join("");
-      observedSecondReadState = (JSON.parse(text) as { state?: string }).state ?? "";
-      return fauxAssistantMessage("单次复查已通过事件等待拿到 succeeded 终态，无需 bash sleep。");
+      observedReadState = (JSON.parse(text) as { state?: string }).state ?? "";
+      return fauxAssistantMessage("首次 read_run 已通过事件等待直出 succeeded 终态，无需额外轮询或 bash sleep。");
     },
   ]);
 
   const rSlow = await service.sendMessage(OWNER_ID, convSlow.id, chatInput("等待慢速本地渲染完成"));
   await waitIdle(db, convSlow.id, 15_000);
   assert.equal(getRequestRow(db, OWNER_ID, rSlow.receipt.requestId)?.state, "completed");
-  assert.equal(readRunCallsInTurn, 2, "仅需首读 + 单次事件等待复查即可拿到终态");
-  assert.equal(observedSecondReadState, "succeeded", "慢渲染在 4.5s 完成时必须由事件等待直接唤醒并返回 succeeded");
+  assert.equal(readRunCallsInTurn, 1, "本轮本地渲染首读即事件等待，单次 read_run 直出终态");
+  assert.equal(observedReadState, "succeeded", "慢渲染在 4.4s 完成时必须由事件等待直接唤醒并返回 succeeded");
   assert.ok(
-    lastSecondReadRunDurationMs >= 4_100 && lastSecondReadRunDurationMs < 7_000,
-    `第二次 read_run 应跨过旧 4s 限制并在完成瞬间唤醒，实测=${lastSecondReadRunDurationMs}ms`,
+    lastWaitReadRunDurationMs >= 4_100 && lastWaitReadRunDurationMs < 7_000,
+    `首次 read_run 应跨过旧 4s 限制并在完成瞬间唤醒，实测=${lastWaitReadRunDurationMs}ms`,
   );
 
   // (3b) 长等待期间收到 steer 插话 -> < 300ms 立即唤醒且消费插话
@@ -383,11 +382,11 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
   currentWorkId = workSteer.id;
   activeRunId = "run-wait-steer";
   readRunCallsInTurn = 0;
-  lastSecondReadRunDurationMs = 0;
+  lastWaitReadRunDurationMs = 0;
   let steerReqId = "";
   let sawSteer = false;
 
-  onSecondReadRunEnter = () => {
+  onFirstReadRunEnter = () => {
     void service.sendMessage(OWNER_ID, convSteer.id, {
       commandId: "cmd-steer-now",
       text: "先别等了，先汇报当前状态",
@@ -401,7 +400,6 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
 
   host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("read_run", { runId: activeRunId })]),
-    () => fauxAssistantMessage([fauxToolCall("read_run", { runId: activeRunId })]),
     ctx => {
       sawSteer = JSON.stringify(ctx.messages).includes("先别等了，先汇报当前状态");
       return fauxAssistantMessage("收到插话，已立刻停止等待并汇报当前仍在渲染。");
@@ -413,7 +411,7 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
   await waitIdle(db, convSteer.id);
   assert.equal(getRequestRow(db, OWNER_ID, rSteer.receipt.requestId)?.state, "completed");
   assert.equal(sawSteer, true, "steer 唤醒后 Pi 必须收到用户插话");
-  assert.ok(lastSecondReadRunDurationMs < 300, `steer 必须在 <300ms 内打断 90s 等待，实测=${lastSecondReadRunDurationMs}ms`);
+  assert.ok(lastWaitReadRunDurationMs < 300, `steer 必须在 <300ms 内打断 600s 等待，实测=${lastWaitReadRunDurationMs}ms`);
 
   // (3c) 长等待期间调用 stopRequest -> < 300ms 立即打断并进入 stopped
   const convStop = service.createConversation(OWNER_ID, { commandId: "cmd-stop-c", title: "stop即时打断" }).conversation;
@@ -422,15 +420,14 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
   currentWorkId = workStop.id;
   activeRunId = "run-wait-stop";
   readRunCallsInTurn = 0;
-  lastSecondReadRunDurationMs = 0;
+  lastWaitReadRunDurationMs = 0;
   let stopReqId = "";
 
-  onSecondReadRunEnter = () => {
+  onFirstReadRunEnter = () => {
     service.stopRequest(OWNER_ID, stopReqId, { commandId: "cmd-stop-now" });
   };
 
   host.faux!.setResponses([
-    () => fauxAssistantMessage([fauxToolCall("read_run", { runId: activeRunId })]),
     () => fauxAssistantMessage([fauxToolCall("read_run", { runId: activeRunId })]),
     () => fauxAssistantMessage("不应在 stop 后继续生成"),
   ]);
@@ -439,7 +436,7 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
   stopReqId = rStop.receipt.requestId;
   await waitIdle(db, convStop.id);
   assert.equal(getRequestRow(db, OWNER_ID, rStop.receipt.requestId)?.state, "stopped");
-  assert.ok(lastSecondReadRunDurationMs < 300, `stopRequest 必须在 <300ms 内打断 90s 等待，实测=${lastSecondReadRunDurationMs}ms`);
+  assert.ok(lastWaitReadRunDurationMs < 300, `stopRequest 必须在 <300ms 内打断 600s 等待，实测=${lastWaitReadRunDurationMs}ms`);
 
   // (3d) 长等待期间运行租约丢失（execution_epoch / lease_owner 变更）-> < 300ms 立即唤醒返回当前态
   const convLease = service.createConversation(OWNER_ID, { commandId: "cmd-lease-c", title: "lease丢失即时唤醒" }).conversation;
@@ -448,9 +445,9 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
   currentWorkId = workLease.id;
   activeRunId = "run-wait-lease";
   readRunCallsInTurn = 0;
-  lastSecondReadRunDurationMs = 0;
+  lastWaitReadRunDurationMs = 0;
 
-  onSecondReadRunEnter = () => {
+  onFirstReadRunEnter = () => {
     db.prepare("UPDATE production_runs SET lease_owner = 'worker-other', execution_epoch = execution_epoch + 1 WHERE id = ?")
       .run(activeRunId);
     hub.notifyCommitted(convLease.id);
@@ -458,14 +455,13 @@ test("3. DEFAULT_LOCAL_RENDER_WAIT_MS=90_000：慢速渲染(>4500ms)单次复查
 
   host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("read_run", { runId: activeRunId })]),
-    () => fauxAssistantMessage([fauxToolCall("read_run", { runId: activeRunId })]),
     () => fauxAssistantMessage("检测到运行租约变更，已立即唤醒。"),
   ]);
 
   const rLease = await service.sendMessage(OWNER_ID, convLease.id, chatInput("等待本地渲染并检测租约"));
   await waitIdle(db, convLease.id);
   assert.equal(getRequestRow(db, OWNER_ID, rLease.receipt.requestId)?.state, "completed");
-  assert.ok(lastSecondReadRunDurationMs < 300, `lease_lost 必须在 <300ms 内打断 90s 等待，实测=${lastSecondReadRunDurationMs}ms`);
+  assert.ok(lastWaitReadRunDurationMs < 300, `lease_lost 必须在 <300ms 内打断 600s 等待，实测=${lastWaitReadRunDurationMs}ms`);
 });
 
 test("4. 真实跨模块合流：buildAgentTools(edit_video/render_project) + PiRuntimeHost beforeToolCall 放行合法规范化并拦截未知键与类型强转", async t => {

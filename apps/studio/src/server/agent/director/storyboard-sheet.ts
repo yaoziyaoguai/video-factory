@@ -1,0 +1,547 @@
+// S25-P6-S2 跨轨共享故事板联系表实现（零 drawtext / 零外部字体依赖，Node 内存 5x7 点阵角标 + rgb24 网格拼接）
+import { spawn } from "node:child_process";
+import { AgentToolError } from "../errors.js";
+import {
+  createAbortError,
+  createExecutionSignal,
+  LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+  LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
+  LOCAL_AV_MEDIA_FORMATS,
+  runInMediaLane,
+} from "../local-media-scheduler.js";
+import { probeVideoFile } from "../media-probe.js";
+import { scanShotBoundaries } from "./cut-boundaries.js";
+
+export interface StoryboardShotItem {
+  /** 1-based 成片镜头序号 */
+  shotIndex: number;
+  /** 成片输出轴起始毫秒 */
+  outputStartMs: number;
+  /** 成片输出轴结束毫秒 */
+  outputEndMs: number;
+  /** 取样代表帧在成片中的毫秒时间点 */
+  sampleTimeMs: number;
+  /** 可选简短来源槽标签（仅如 "S1" / "S2"，不含文件名或路径） */
+  slotLabel?: string;
+}
+
+export interface RenderStoryboardSheetsOptions {
+  /** 成片视频本地物理路径 */
+  videoPath: string;
+  /** 成片视频总时长（毫秒） */
+  videoDurationMs: number;
+  /** 显式时间线镜头列表；缺省或为空时内部自动执行硬切边界扫描切分镜头 */
+  shots?: readonly StoryboardShotItem[];
+  /** 每页网格列数（默认 3） */
+  columns?: number;
+  /** 每页网格行数（默认 3，每页最多 9 镜；最多生成 3 页 = 27 镜） */
+  rows?: number;
+  /** 单格缩略图宽度（默认 426，3 列总宽 <= 1280px） */
+  tileWidth?: number;
+  signal?: AbortSignal;
+}
+
+export interface RenderedStoryboardPage {
+  /** 1-based 页码 */
+  pageIndex: number;
+  /** 总页数 */
+  totalPages: number;
+  /** 本页覆盖的成片镜头列表 */
+  coveredShots: readonly StoryboardShotItem[];
+  width: number;
+  height: number;
+  mimeType: "image/jpeg";
+  bytes: Buffer;
+}
+
+export interface RenderStoryboardSheetsResult {
+  totalShotCount: number;
+  coveredShotCount: number;
+  pages: readonly RenderedStoryboardPage[];
+  summaryText: string;
+}
+
+const MAX_STORYBOARD_PAGES = 3;
+const MAX_STORYBOARD_SHOTS = 27;
+const MAX_SHEET_WIDTH = 1280;
+const TILE_GAP_PX = 2;
+const FFMPEG_TILE_TIMEOUT_MS = 30_000;
+const FFMPEG_ENCODE_TIMEOUT_MS = 30_000;
+const DEFAULT_ASPECT_RATIO = 16 / 9;
+
+// 格间深灰分隔线与空余格深灰底色
+const GAP_RGB: readonly [number, number, number] = [28, 28, 32];
+const EMPTY_TILE_RGB: readonly [number, number, number] = [20, 20, 24];
+
+// 内置 5x7 ASCII 点阵字模（零外部字体/零 drawtext 依赖，覆盖角标所需的 # 0-9 . - s S : 空格 及常见槽位字母）
+const BITMAP_FONT_5X7: Readonly<Record<string, readonly string[]>> = {
+  " ": [".....", ".....", ".....", ".....", ".....", ".....", "....."],
+  "#": [".#.#.", ".#.#.", "#####", ".#.#.", "#####", ".#.#.", ".#.#."],
+  ".": [".....", ".....", ".....", ".....", ".....", ".##..", ".##.."],
+  "-": [".....", ".....", ".....", "#####", ".....", ".....", "....."],
+  ":": [".....", ".##..", ".##..", ".....", ".##..", ".##..", "....."],
+  "/": ["....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#...."],
+  "_": [".....", ".....", ".....", ".....", ".....", ".....", "#####"],
+  "0": [".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."],
+  "1": ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
+  "2": [".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####"],
+  "3": [".###.", "#...#", "....#", "..##.", "....#", "#...#", ".###."],
+  "4": ["...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."],
+  "5": ["#####", "#....", "####.", "....#", "....#", "#...#", ".###."],
+  "6": [".###.", "#....", "####.", "#...#", "#...#", "#...#", ".###."],
+  "7": ["#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."],
+  "8": [".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."],
+  "9": [".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.."],
+  "s": [".....", ".....", ".####", "#....", ".###.", "....#", "####."],
+  "S": [".####", "#....", "#....", ".###.", "....#", "....#", "####."],
+  "A": [".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
+  "B": ["####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."],
+  "C": [".###.", "#...#", "#....", "#....", "#....", "#...#", ".###."],
+  "D": ["####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."],
+  "E": ["#####", "#....", "#....", "####.", "#....", "#....", "#####"],
+  "F": ["#####", "#....", "#....", "####.", "#....", "#....", "#...."],
+  "G": [".###.", "#...#", "#....", "#..##", "#...#", "#...#", ".###."],
+  "H": ["#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"],
+  "I": [".###.", "..#..", "..#..", "..#..", "..#..", "..#..", ".###."],
+  "J": ["..###", "...#.", "...#.", "...#.", "#..#.", "#..#.", ".##.."],
+  "K": ["#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"],
+  "L": ["#....", "#....", "#....", "#....", "#....", "#....", "#####"],
+  "M": ["#...#", "##.##", "#.#.#", "#...#", "#...#", "#...#", "#...#"],
+  "N": ["#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#"],
+  "O": [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+  "P": ["####.", "#...#", "#...#", "####.", "#....", "#....", "#...."],
+  "Q": [".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#"],
+  "R": ["####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"],
+  "T": ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
+  "U": ["#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+  "V": ["#...#", "#...#", "#...#", "#...#", ".#.#.", ".#.#.", "..#.."],
+  "W": ["#...#", "#...#", "#...#", "#...#", "#.#.#", "##.##", "#...#"],
+  "X": ["#...#", ".#.#.", "..#..", "..#..", "..#..", ".#.#.", "#...#"],
+  "Y": ["#...#", ".#.#.", "..#..", "..#..", "..#..", "..#..", "..#.."],
+  "Z": ["#####", "....#", "...#.", "..#..", ".#...", "#....", "#####"],
+};
+
+function sanitizeSlotLabel(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9_:\-]/g, "").slice(0, 8);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function normalizeShotItem(shot: StoryboardShotItem, fallbackIndex: number, durationMs: number): StoryboardShotItem {
+  const maxSampleMs = durationMs > 1 ? durationMs - 1 : 0;
+  const outputStartMs = Math.max(0, Math.min(durationMs, Math.round(Number.isFinite(shot.outputStartMs) ? shot.outputStartMs : 0)));
+  const outputEndMs = Math.max(outputStartMs, Math.min(durationMs, Math.round(Number.isFinite(shot.outputEndMs) ? shot.outputEndMs : durationMs)));
+  const spanMs = outputEndMs - outputStartMs;
+
+  let sampleTimeMs = Number.isFinite(shot.sampleTimeMs)
+    && shot.sampleTimeMs >= outputStartMs
+    && shot.sampleTimeMs <= outputEndMs
+    && shot.sampleTimeMs < durationMs
+    ? Math.round(shot.sampleTimeMs)
+    : Math.round((outputStartMs + outputEndMs) / 2);
+
+  // 镜头跨度超过 260ms 时将抽帧点夹在 [start+120, end-120] 避开硬切过渡帧，且严格 < videoDurationMs。
+  if (spanMs > 260) {
+    const safeLo = Math.min(maxSampleMs, outputStartMs + 120);
+    const safeHi = Math.max(safeLo, Math.min(maxSampleMs, outputEndMs - 120));
+    sampleTimeMs = Math.max(safeLo, Math.min(safeHi, sampleTimeMs));
+  } else {
+    sampleTimeMs = Math.max(0, Math.min(maxSampleMs, sampleTimeMs));
+  }
+
+  const slotLabel = sanitizeSlotLabel(shot.slotLabel);
+  return {
+    shotIndex: Number.isInteger(shot.shotIndex) && shot.shotIndex > 0 ? shot.shotIndex : fallbackIndex,
+    outputStartMs,
+    outputEndMs,
+    sampleTimeMs,
+    ...(slotLabel ? { slotLabel } : {}),
+  };
+}
+
+function selectUniformShots(shots: readonly StoryboardShotItem[], maxCount: number): StoryboardShotItem[] {
+  if (shots.length <= maxCount) return [...shots];
+  if (maxCount <= 1) return [shots[0]!];
+  const out: StoryboardShotItem[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < maxCount; i++) {
+    const idx = i === 0
+      ? 0
+      : i === maxCount - 1
+        ? shots.length - 1
+        : Math.round((i * (shots.length - 1)) / (maxCount - 1));
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      out.push(shots[idx]!);
+    }
+  }
+  return out;
+}
+
+/** 在单格 rgb24 缓冲左上角叠加半透明深底条与 2x 放大 5x7 纯白点阵角标（绝不含文件名/路径/用户文本）。 */
+function drawTileBadge(tileRgb: Buffer, tileW: number, tileH: number, label: string): void {
+  const scale = 2;
+  const charW = 5 * scale;
+  const charH = 7 * scale;
+  const pitchX = charW + scale; // 12px
+  const padX = 6;
+  const padY = 4;
+  const maxChars = Math.max(1, Math.floor((tileW - padX * 2 + scale) / pitchX));
+  const text = label.slice(0, maxChars);
+  const bannerW = Math.min(tileW, padX * 2 + text.length * pitchX - scale);
+  const bannerH = Math.min(tileH, padY * 2 + charH);
+
+  // 1) 左上角深色半透明底条（原像素 RGB × 0.25）
+  for (let y = 0; y < bannerH; y++) {
+    let rowOff = y * tileW * 3;
+    for (let x = 0; x < bannerW; x++) {
+      tileRgb[rowOff] = tileRgb[rowOff]! >> 2;
+      tileRgb[rowOff + 1] = tileRgb[rowOff + 1]! >> 2;
+      tileRgb[rowOff + 2] = tileRgb[rowOff + 2]! >> 2;
+      rowOff += 3;
+    }
+  }
+
+  // 2) 2x 放大 5x7 纯白像素字模
+  for (let ci = 0; ci < text.length; ci++) {
+    const ch = text[ci]!;
+    const glyph = BITMAP_FONT_5X7[ch] ?? BITMAP_FONT_5X7[ch.toUpperCase()] ?? BITMAP_FONT_5X7[" "]!;
+    const originX = padX + ci * pitchX;
+    for (let gy = 0; gy < 7; gy++) {
+      const rowBits = glyph[gy]!;
+      for (let gx = 0; gx < 5; gx++) {
+        if (rowBits[gx] !== "#") continue;
+        for (let sy = 0; sy < scale; sy++) {
+          const py = padY + gy * scale + sy;
+          if (py < 0 || py >= tileH) continue;
+          for (let sx = 0; sx < scale; sx++) {
+            const px = originX + gx * scale + sx;
+            if (px < 0 || px >= tileW) continue;
+            const off = (py * tileW + px) * 3;
+            tileRgb[off] = 255;
+            tileRgb[off + 1] = 255;
+            tileRgb[off + 2] = 255;
+          }
+        }
+      }
+    }
+  }
+}
+
+async function decodeTileRgb24(
+  videoPath: string,
+  timeMs: number,
+  tileW: number,
+  tileH: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const expectedBytes = tileW * tileH * 3;
+  return runInMediaLane("ffmpeg", async () => {
+    const execScope = createExecutionSignal(signal, FFMPEG_TILE_TIMEOUT_MS);
+    const vf = `scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2:color=0x141418,format=rgb24`;
+    const child = spawn("ffmpeg", [
+      "-nostdin",
+      "-v", "error",
+      ...LOCAL_AV_MEDIA_FORMATS,
+      ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+      "-ss", (Math.max(0, timeMs) / 1000).toFixed(3),
+      "-i", videoPath,
+      "-an",
+      "-frames:v", "1",
+      "-vf", vf,
+      ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
+      "-f", "rawvideo",
+      "-pix_fmt", "rgb24",
+      "pipe:1",
+    ], { signal: execScope.signal, stdio: ["ignore", "pipe", "pipe"] });
+
+    let stderr = "";
+    const chunks: Buffer[] = [];
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    const readStdout = async () => {
+      for await (const chunk of child.stdout) chunks.push(Buffer.from(chunk));
+    };
+    const readStderr = async () => {
+      for await (const chunk of child.stderr) {
+        if (stderr.length < 32 * 1024) stderr += chunk.toString("utf8");
+      }
+    };
+    try {
+      const [code] = await Promise.all([closed, readStdout(), readStderr()]);
+      if (signal?.aborted) throw createAbortError(signal);
+      if (code !== 0) {
+        throw new AgentToolError("INVALID_INPUT", `故事板解码单格失败（t=${timeMs}ms, code=${code}）：${stderr.trim() || "ffmpeg error"}`);
+      }
+      const raw = Buffer.concat(chunks);
+      if (raw.length < expectedBytes) {
+        throw new AgentToolError("INVALID_INPUT", `故事板解码单格字节不足（t=${timeMs}ms，期望 ${expectedBytes}，实际 ${raw.length}）。`);
+      }
+      return raw.length === expectedBytes ? raw : Buffer.from(raw.subarray(0, expectedBytes));
+    } finally {
+      execScope.cleanup();
+    }
+  }, signal);
+}
+
+async function encodeSheetRgb24ToJpeg(
+  sheetRgb: Buffer,
+  width: number,
+  height: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  return runInMediaLane("ffmpeg", async () => {
+    const execScope = createExecutionSignal(signal, FFMPEG_ENCODE_TIMEOUT_MS);
+    const child = spawn("ffmpeg", [
+      "-nostdin",
+      "-v", "error",
+      "-f", "rawvideo",
+      "-pix_fmt", "rgb24",
+      "-s", `${width}x${height}`,
+      "-i", "pipe:0",
+      "-frames:v", "1",
+      "-c:v", "mjpeg",
+      "-q:v", "4",
+      "-f", "image2pipe",
+      "pipe:1",
+    ], { signal: execScope.signal, stdio: ["pipe", "pipe", "pipe"] });
+
+    let stderr = "";
+    const chunks: Buffer[] = [];
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    const readStdout = async () => {
+      for await (const chunk of child.stdout) chunks.push(Buffer.from(chunk));
+    };
+    const readStderr = async () => {
+      for await (const chunk of child.stderr) {
+        if (stderr.length < 32 * 1024) stderr += chunk.toString("utf8");
+      }
+    };
+    const writeStdin = new Promise<void>((resolve, reject) => {
+      child.stdin.once("error", err => {
+        // EPIPE 在进程提前退出时由 close 统一报错
+        if ((err as NodeJS.ErrnoException).code === "EPIPE") resolve();
+        else reject(err);
+      });
+      child.stdin.end(sheetRgb, () => resolve());
+    });
+    try {
+      const [code] = await Promise.all([closed, readStdout(), readStderr(), writeStdin]);
+      if (signal?.aborted) throw createAbortError(signal);
+      if (code !== 0) {
+        throw new AgentToolError("INVALID_INPUT", `故事板 JPEG 编码失败（code=${code}）：${stderr.trim() || "ffmpeg error"}`);
+      }
+      const jpeg = Buffer.concat(chunks);
+      if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+        throw new AgentToolError("INVALID_INPUT", "故事板 JPEG 编码输出为空或格式无效。");
+      }
+      return jpeg;
+    } finally {
+      execScope.cleanup();
+    }
+  }, signal);
+}
+
+function fillRgbBuffer(buf: Buffer, rgb: readonly [number, number, number]): void {
+  const [r, g, b] = rgb;
+  for (let i = 0; i < buf.length; i += 3) {
+    buf[i] = r;
+    buf[i + 1] = g;
+    buf[i + 2] = b;
+  }
+}
+
+function blitTileToSheet(
+  sheetRgb: Buffer,
+  sheetW: number,
+  tileRgb: Buffer,
+  tileW: number,
+  tileH: number,
+  destX: number,
+  destY: number,
+): void {
+  const rowBytes = tileW * 3;
+  for (let y = 0; y < tileH; y++) {
+    const srcOff = y * rowBytes;
+    const dstOff = ((destY + y) * sheetW + destX) * 3;
+    tileRgb.copy(sheetRgb, dstOff, srcOff, srcOff + rowBytes);
+  }
+}
+
+function fillRectRgb(
+  sheetRgb: Buffer,
+  sheetW: number,
+  destX: number,
+  destY: number,
+  rectW: number,
+  rectH: number,
+  rgb: readonly [number, number, number],
+): void {
+  const [r, g, b] = rgb;
+  for (let y = 0; y < rectH; y++) {
+    let off = ((destY + y) * sheetW + destX) * 3;
+    for (let x = 0; x < rectW; x++) {
+      sheetRgb[off] = r;
+      sheetRgb[off + 1] = g;
+      sheetRgb[off + 2] = b;
+      off += 3;
+    }
+  }
+}
+
+async function detectAutoShots(
+  videoPath: string,
+  durationMs: number,
+  frameRate: number | null | undefined,
+  signal?: AbortSignal,
+): Promise<StoryboardShotItem[]> {
+  if (durationMs < 200) {
+    return [normalizeShotItem({ shotIndex: 1, outputStartMs: 0, outputEndMs: durationMs, sampleTimeMs: Math.floor(durationMs / 2) }, 1, durationMs)];
+  }
+  const { analysis } = await scanShotBoundaries(videoPath, { startMs: 0, endMs: durationMs }, durationMs, {
+    isScoped: false,
+    frameRate: frameRate ?? null,
+    padOutsideScope: false,
+    maxCoarseFrames: 240,
+    ...(signal ? { signal } : {}),
+  });
+  const insideCutTimes = analysis.cuts
+    .filter(c => c.relation === "inside" && c.atMs > 0 && c.atMs < durationMs)
+    .map(c => Math.round(c.atMs))
+    .sort((a, b) => a - b);
+
+  const bounds: number[] = [0];
+  for (const cutMs of insideCutTimes) {
+    if (cutMs > bounds[bounds.length - 1]!) bounds.push(cutMs);
+  }
+  if (durationMs > bounds[bounds.length - 1]!) bounds.push(durationMs);
+  if (bounds.length < 2) {
+    return [normalizeShotItem({ shotIndex: 1, outputStartMs: 0, outputEndMs: durationMs, sampleTimeMs: Math.floor(durationMs / 2) }, 1, durationMs)];
+  }
+
+  const shots: StoryboardShotItem[] = [];
+  for (let i = 0; i < bounds.length - 1; i++) {
+    const startMs = bounds[i]!;
+    const endMs = bounds[i + 1]!;
+    shots.push(normalizeShotItem({
+      shotIndex: i + 1,
+      outputStartMs: startMs,
+      outputEndMs: endMs,
+      sampleTimeMs: Math.round((startMs + endMs) / 2),
+    }, i + 1, durationMs));
+  }
+  return shots;
+}
+
+export async function renderStoryboardContactSheets(
+  options: RenderStoryboardSheetsOptions,
+): Promise<RenderStoryboardSheetsResult> {
+  if (options.signal?.aborted) throw createAbortError(options.signal);
+  if (!options.videoPath?.trim()) {
+    throw new AgentToolError("INVALID_INPUT", "renderStoryboardContactSheets 缺少有效的视频路径。");
+  }
+  const probeFacts = await probeVideoFile(options.videoPath, undefined, options.signal).catch(() => null);
+  const durationMs = Math.max(
+    1,
+    Math.round(
+      Number.isFinite(options.videoDurationMs) && options.videoDurationMs > 0
+        ? options.videoDurationMs
+        : (probeFacts?.videoDurationMs ?? 1),
+    ),
+  );
+
+  // 1) 推导并规范化全部镜头列表
+  let normalizedShots: StoryboardShotItem[];
+  if (options.shots && options.shots.length > 0) {
+    normalizedShots = [...options.shots]
+      .map((s, origIdx) => ({ s, origIdx }))
+      .sort((a, b) => (a.s.shotIndex - b.s.shotIndex) || (a.origIdx - b.origIdx))
+      .map((entry, idx) => normalizeShotItem(entry.s, idx + 1, durationMs));
+  } else {
+    normalizedShots = await detectAutoShots(options.videoPath, durationMs, probeFacts?.frameRate, options.signal);
+  }
+
+  const totalShotCount = normalizedShots.length;
+  const columns = Math.max(1, Math.min(6, Math.round(options.columns ?? 3)));
+  const rows = Math.max(1, Math.min(6, Math.round(options.rows ?? 3)));
+  const perPage = columns * rows;
+  const maxCoveredShots = Math.min(MAX_STORYBOARD_SHOTS, perPage * MAX_STORYBOARD_PAGES);
+  const coveredShots = selectUniformShots(normalizedShots, maxCoveredShots);
+
+  // 2) 计算单格与整页偶数尺寸（确保含 2px 格间分隔线总宽严格 <= 1280px）
+  const maxTileW = Math.max(64, Math.floor((MAX_SHEET_WIDTH - (columns - 1) * TILE_GAP_PX) / columns) & ~1);
+  const requestedTileW = Math.max(64, Math.round(options.tileWidth ?? 426)) & ~1;
+  const tileW = Math.max(64, Math.min(requestedTileW, maxTileW));
+
+  const srcW = probeFacts?.displayWidth ?? probeFacts?.width ?? 0;
+  const srcH = probeFacts?.displayHeight ?? probeFacts?.height ?? 0;
+  const aspectRatio = srcW > 0 && srcH > 0 ? srcW / srcH : DEFAULT_ASPECT_RATIO;
+  const tileH = Math.max(160, Math.min(426, Math.round(tileW / aspectRatio) & ~1));
+
+  const sheetW = columns * tileW + (columns - 1) * TILE_GAP_PX;
+  const sheetH = rows * tileH + (rows - 1) * TILE_GAP_PX;
+
+  // 3) 逐格解码 rgb24 并绘制内置 5x7 纯白点阵角标（零 drawtext / 零外部字体依赖）
+  const decodedTiles = await Promise.all(
+    coveredShots.map(async shot => {
+      const tileRgb = await decodeTileRgb24(options.videoPath, shot.sampleTimeMs, tileW, tileH, options.signal);
+      const badge = `#${shot.shotIndex} ${(shot.outputStartMs / 1000).toFixed(1)}-${(shot.outputEndMs / 1000).toFixed(1)}s${shot.slotLabel ? ` ${shot.slotLabel}` : ""}`;
+      drawTileBadge(tileRgb, tileW, tileH, badge);
+      return tileRgb;
+    }),
+  );
+
+  // 4) 按页拼接 rows x columns 网格并一次编码为 image/jpeg
+  const totalPages = Math.max(1, Math.ceil(coveredShots.length / perPage));
+  const pages: RenderedStoryboardPage[] = [];
+  for (let p = 0; p < totalPages; p++) {
+    if (options.signal?.aborted) throw createAbortError(options.signal);
+    const startIdx = p * perPage;
+    const pageShots = coveredShots.slice(startIdx, startIdx + perPage);
+    const sheetRgb = Buffer.allocUnsafe(sheetW * sheetH * 3);
+    fillRgbBuffer(sheetRgb, GAP_RGB);
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < columns; c++) {
+        const cellIdx = r * columns + c;
+        const ox = c * (tileW + TILE_GAP_PX);
+        const oy = r * (tileH + TILE_GAP_PX);
+        if (cellIdx < pageShots.length) {
+          blitTileToSheet(sheetRgb, sheetW, decodedTiles[startIdx + cellIdx]!, tileW, tileH, ox, oy);
+        } else {
+          fillRectRgb(sheetRgb, sheetW, ox, oy, tileW, tileH, EMPTY_TILE_RGB);
+        }
+      }
+    }
+
+    const jpegBytes = await encodeSheetRgb24ToJpeg(sheetRgb, sheetW, sheetH, options.signal);
+    pages.push({
+      pageIndex: p + 1,
+      totalPages,
+      coveredShots: pageShots,
+      width: sheetW,
+      height: sheetH,
+      mimeType: "image/jpeg",
+      bytes: jpegBytes,
+    });
+  }
+
+  const shotListText = coveredShots
+    .map(s => `#${s.shotIndex}(${(s.outputStartMs / 1000).toFixed(1)}-${(s.outputEndMs / 1000).toFixed(1)}s${s.slotLabel ? `/${s.slotLabel}` : ""})`)
+    .join("、");
+  const summaryText = totalShotCount > coveredShots.length
+    ? `成片故事板联系表（共 ${totalShotCount} 镜，故事板均匀覆盖 ${coveredShots.length} 镜，共 ${totalPages} 页 ${columns}x${rows} 网格）：${shotListText}`
+    : `成片故事板联系表（共 ${totalShotCount} 镜，完整覆盖全部 ${coveredShots.length} 镜，共 ${totalPages} 页 ${columns}x${rows} 网格）：${shotListText}`;
+
+  return {
+    totalShotCount,
+    coveredShotCount: coveredShots.length,
+    pages,
+    summaryText,
+  };
+}

@@ -947,6 +947,7 @@ interface CurrentTurn {
   requestId: string;
   epoch: number;
   abortReason: AbortReason;
+  startedAtMs: number;
 }
 
 const TOOL_NAMES = [
@@ -1622,9 +1623,10 @@ export class ConversationRunner {
   }
 
   /**
-   * 仅对本轮自己已受理且仍未完成的本地渲染，在重复未变 read_run 时提供基于既有 EventHub 的有界短等：
-   * - 不新增轮询器（零 setInterval），仅订阅既有 hub 提交广播、回合中断/steer 唤醒与单一有界超时；
-   * - 在新进度/终态、暂停/stop、steer 或请求/渲染租约丢失时立即唤醒，交由调用方重新校验授权与最新快照。
+   * 对本轮自己已受理且仍未完成的本地渲染，在 read_run（含首读与复查）时提供基于既有 EventHub 的有界事件等待：
+   * - 不新增轮询器（零 setInterval），仅订阅既有 hub 提交广播、回合中断/steer 唤醒与按租约/总预算推进的单一定时器；
+   * - worker 正常续期 lease_until 时静默按新租约与严格递减剩余总预算续等，绝不把 60s 心跳租约当成假超时；
+   * - 在新进度/终态、暂停/stop、steer、总预算耗尽或真实租约丢失/过期时立即唤醒，交由调用方重新校验授权与最新快照。
    */
   private waitForLocalRenderRunChange(
     requestId: string,
@@ -1684,23 +1686,24 @@ export class ConversationRunner {
 
     const initialLeaseOwner = initialRow.lease_owner;
     const initialRunEpoch = initialRow.execution_epoch;
-    let boundedMs = Math.max(0, options.maxWaitMs ?? DEFAULT_LOCAL_RENDER_WAIT_MS);
+    let totalBudgetMs = Math.max(0, options.maxWaitMs ?? DEFAULT_LOCAL_RENDER_WAIT_MS);
     if (initialRow.lease_until) {
       const leaseMsLeft = Date.parse(initialRow.lease_until) - Date.parse(this.options.clock());
-      if (Number.isFinite(leaseMsLeft)) {
-        if (initialLeaseOwner !== null && leaseMsLeft <= 0) {
-          return Promise.resolve({ wokeBy: "lease_lost", waitedMs: 0 });
-        }
-        if (leaseMsLeft > 0) {
-          boundedMs = Math.min(boundedMs, leaseMsLeft);
-        }
+      if (Number.isFinite(leaseMsLeft) && initialLeaseOwner !== null && leaseMsLeft <= 0) {
+        return Promise.resolve({ wokeBy: "lease_lost", waitedMs: 0 });
       }
     }
     const turnMs = this.options.limits?.turnMs;
     if (turnMs !== undefined && turnMs > 0) {
-      boundedMs = Math.min(boundedMs, Math.max(200, Math.floor(turnMs / 4)));
+      const turnStartedAtMs = this.current.requestId === requestId ? this.current.startedAtMs : undefined;
+      if (turnStartedAtMs !== undefined) {
+        const turnRemainingMs = turnMs - Math.max(0, Date.now() - turnStartedAtMs);
+        totalBudgetMs = Math.min(totalBudgetMs, Math.max(200, turnRemainingMs - 15_000));
+      } else {
+        totalBudgetMs = Math.min(totalBudgetMs, turnMs);
+      }
     }
-    if (boundedMs <= 0) {
+    if (totalBudgetMs <= 0) {
       return Promise.resolve({ wokeBy: "timeout", waitedMs: 0 });
     }
 
@@ -1722,6 +1725,27 @@ export class ConversationRunner {
 
       const onTurnWake = (reason: "steer" | "stopped" | "lease_lost") => finish(reason);
       const onAbort = () => finish("stopped");
+
+      // 区分严格递减的总预算与 worker 租约续期检查点：绝不因续租重置总预算，也绝不把正常续租误判为超时。
+      const scheduleNextCheck = () => {
+        if (settled) return;
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        const elapsedMs = Math.max(0, Date.now() - startedAt);
+        const remainingBudgetMs = totalBudgetMs - elapsedMs;
+        if (remainingBudgetMs <= 0) {
+          finish("timeout");
+          return;
+        }
+        const row = readRunMeta();
+        let nextDelayMs = remainingBudgetMs;
+        if (row?.lease_until) {
+          const leaseMsLeft = Date.parse(row.lease_until) - Date.parse(this.options.clock());
+          if (Number.isFinite(leaseMsLeft) && leaseMsLeft > 0) {
+            nextDelayMs = Math.min(remainingBudgetMs, Math.max(50, leaseMsLeft + 150));
+          }
+        }
+        timer = setTimeout(() => evaluate("timer"), Math.min(2_147_483_647, nextDelayMs));
+      };
 
       const evaluate = (trigger: "init" | "hub" | "timer") => {
         if (settled) return;
@@ -1759,7 +1783,11 @@ export class ConversationRunner {
           return;
         }
         if (trigger === "timer") {
-          finish("timeout");
+          if (Date.now() - startedAt >= totalBudgetMs) {
+            finish("timeout");
+            return;
+          }
+          scheduleNextCheck();
         }
       };
 
@@ -1767,8 +1795,8 @@ export class ConversationRunner {
       this.runWaitWakers.add(onTurnWake);
       options.signal?.addEventListener("abort", onAbort, { once: true });
       unsubHub = this.options.hub.subscribe(this.conversationId, () => evaluate("hub"));
-      timer = setTimeout(() => evaluate("timer"), boundedMs);
       evaluate("init");
+      if (!settled) scheduleNextCheck();
     });
   }
 
@@ -2011,7 +2039,7 @@ export class ConversationRunner {
 
   private async runTurn(request: RequestRow, epoch: number, claimedAt: string, claimPerfNow = performance.now()): Promise<void> {
     const conversation = getConversation(this.options.db, request.owner_id, this.conversationId)!;
-    this.current = { requestId: request.id, epoch, abortReason: null };
+    this.current = { requestId: request.id, epoch, abortReason: null, startedAtMs: Date.now() };
     this.assistantEnd = null; this.contextSequence = 0; this.compactionFailed = false; this.streamedText = false;
     this.streamedToolCallOrDraft = false;
     this.stepStreamedText = false; this.stepToolCalls = 0;
@@ -3742,7 +3770,11 @@ export interface RunnerRecyclingOptions {
   nowMs?: () => number;
 }
 
-export const DEFAULT_LOCAL_RENDER_WAIT_MS = 90_000;
+/**
+ * 本轮本地渲染 read_run 事件等待默认最大时间窗口（10 分钟，覆盖正常本地多镜 1080p 与 CPU 口型合成）；
+ * 结合 EventHub 终态即时唤醒、worker 心跳续租静默续等与 steer/stop/lease_lost 毫秒级中断，避免空转轮询。
+ */
+export const DEFAULT_LOCAL_RENDER_WAIT_MS = 600_000;
 
 export class ConversationRunnerRegistry {
   private readonly runners = new Map<string, ConversationRunner>();

@@ -423,6 +423,305 @@ class TestFrameLipSync(unittest.TestCase):
             finally:
                 VIS.YuNetOnnxDetector = orig_cls
 
+    def test_inanimate_false_positive_filter_and_human_skin_multiface_redline(self):
+        """验证低分非肤色无机背景圆物伪框自动剔除不误触发 multi_face，同时低分真实人类肤色第二张脸 100% 保留触发 MULTI_FACE_FALLBACK。"""
+        with tempfile.TemporaryDirectory(prefix="lip-fp-") as td:
+            root = Path(td)
+            W, H, FPS = 480, 320, 24.0
+            yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+
+            # 构造同人口形库（72 帧单人说话）
+            corpus_frames = []
+            corpus_audio_segs = []
+            for i in range(72):
+                phase = i % 24
+                t0_s, t1_s = i / FPS, (i + 1) / FPS
+                if phase < 6:
+                    m_open, m_w, teeth = 0.04, 0.95, False
+                elif phase < 12:
+                    m_open, m_w, teeth = 0.55, 0.62, False
+                    corpus_audio_segs.append((t0_s, t1_s, 360.0, 940.0))
+                elif phase < 18:
+                    m_open, m_w, teeth = 0.42, 1.32, True
+                    corpus_audio_segs.append((t0_s, t1_s, 430.0, 2380.0))
+                else:
+                    m_open, m_w, teeth = 0.95, 1.05, True
+                    corpus_audio_segs.append((t0_s, t1_s, 820.0, 1450.0))
+                corpus_frames.append(_synth_face_frame(W, H, 240.0, 108.0, 66.0, m_open, m_w, show_teeth=teeth))
+            corpus_wav = root / "corpus.wav"
+            _synth_formant_wav(corpus_wav, 72 / FPS, corpus_audio_segs)
+            corpus_mp4 = root / "corpus.mp4"
+            SYNC._encode_full_mp4(str(corpus_mp4), corpus_frames, W, H, FPS, audio_path=str(corpus_wav))
+
+            wa = root / "a.wav"
+            _synth_formant_wav(wa, 2.0, [(0.30, 1.00, 350.0, 920.0), (1.15, 1.75, 360.0, 950.0)])
+            wbs_a = [{"text": "木屋", "offsetMs": 300, "durationMs": 700}, {"text": "古堡", "offsetMs": 1150, "durationMs": 600}]
+
+            # 场景 1：前景主脸 (240,108,iod=66) + 左后方金黄色金属圆盘 (56,88,iod=28, RGB=(224,192,120) -> Cb≈86.6<94, 非肤色)
+            bg_x, bg_y, bg_iod = 56.0, 88.0, 28.0
+            gold_frames = []
+            skin_second_frames = []
+            for _ in range(48):
+                base = _synth_face_frame(W, H, 240.0, 108.0, 66.0, 0.05, 0.95, False)
+                disc_mask = np.hypot((xx - bg_x) / (bg_iod * 1.15), (yy - (bg_y + bg_iod * 0.45)) / (bg_iod * 1.48)) <= 1.0
+                fg = base.copy()
+                fg[disc_mask] = np.array([224, 192, 120], dtype=np.uint8)
+                gold_frames.append(fg)
+
+                # 场景 2：同一位置、同一尺度、同样低分 (score=0.65)，但为真实人类肤色 (RGB=(200,174,156) -> Cb≈114.6, Cr≈142.5)
+                fs = base.copy()
+                fs[disc_mask] = np.array([200, 174, 156], dtype=np.uint8)
+                skin_second_frames.append(fs)
+
+            # 直接验证 YCbCr 采样确实满足 Cb<94（非肤色）与 Cb≈114, Cr≈143（人类肤色）
+            gold_can = VIS.warp_canonical(gold_frames[0], (bg_x - 0.5 * bg_iod, bg_y), (bg_x + 0.5 * bg_iod, bg_y), size=64)
+            gold_cheek = np.concatenate([gold_can[32:44, 10:22].reshape(-1, 3), gold_can[32:44, 42:54].reshape(-1, 3)], axis=0)
+            _, gold_cb, _ = VIS.rgb_to_ycbcr(gold_cheek)
+            self.assertLess(float(np.mean(gold_cb)), 94.0)
+
+            skin_can = VIS.warp_canonical(skin_second_frames[0], (bg_x - 0.5 * bg_iod, bg_y), (bg_x + 0.5 * bg_iod, bg_y), size=64)
+            skin_cheek = np.concatenate([skin_can[32:44, 10:22].reshape(-1, 3), skin_can[32:44, 42:54].reshape(-1, 3)], axis=0)
+            _, skin_cb, skin_cr = VIS.rgb_to_ycbcr(skin_cheek)
+            self.assertGreaterEqual(float(np.mean(skin_cb)), 108.0)
+            self.assertLessEqual(float(np.mean(skin_cb)), 122.0)
+            self.assertGreaterEqual(float(np.mean(skin_cr)), 138.0)
+            self.assertLessEqual(float(np.mean(skin_cr)), 148.0)
+
+            gold_mp4 = root / "target_gold_bg.mp4"
+            skin_mp4 = root / "target_skin_second.mp4"
+            gold_ref_mp4 = root / "ref_gold_bg.mp4"
+            SYNC._encode_full_mp4(str(gold_mp4), gold_frames, W, H, FPS)
+            SYNC._encode_full_mp4(str(skin_mp4), skin_second_frames, W, H, FPS)
+            SYNC._encode_full_mp4(str(gold_ref_mp4), [gold_frames[0]] * 4, W, H, FPS)
+
+            def _make_det(fx: float, fy: float, fiod: float, score: float):
+                return VIS.FaceDetection(
+                    box=(fx - fiod * 1.1, fy - fiod * 0.8, fiod * 2.2, fiod * 2.6),
+                    left_eye=(fx - 0.5 * fiod, fy),
+                    right_eye=(fx + 0.5 * fiod, fy),
+                    nose_tip=(fx, fy + 0.55 * fiod),
+                    mouth_left=(fx - 0.42 * fiod, fy + 1.06 * fiod),
+                    mouth_right=(fx + 0.42 * fiod, fy + 1.06 * fiod),
+                    iod=fiod,
+                    roll_deg=0.0,
+                    yaw_ratio=0.0,
+                    score=score,
+                    backend="yunet_onnx",
+                )
+
+            # 直接单元测试高分红线：即使是非肤色金黄圆盘，只要 score>=0.72 也 100% 保留不剔除
+            high_score_kept = VIS.filter_inanimate_false_positive_detections(
+                gold_frames[0],
+                [_make_det(240.0, 108.0, 66.0, 0.96), _make_det(bg_x, bg_y, bg_iod, 0.74)],
+            )
+            self.assertEqual(len(high_score_kept), 2)
+
+            orig_cls = VIS.YuNetOnnxDetector
+
+            class _PatchedBgDet:
+                def __init__(self, *a, **kw):
+                    self.active = True
+                    self.status_note = "active"
+                    self.model_sha256 = "synthetic_fp_test"
+
+                def detect(self, rgb, score_threshold=None):
+                    dets = [_make_det(240.0, 108.0, 66.0, 0.96)]
+                    patch = rgb[int(bg_y):int(bg_y + 20), int(bg_x - 10):int(bg_x + 10)]
+                    # 画面左后方出现圆盘或第二人脸时，模拟 YuNet 返回低分次级候选（金盘 0.64 / 肤色脸 0.65）
+                    if float(patch[..., 0].mean()) > 150.0:
+                        sec_score = 0.64 if float(patch[..., 2].mean()) < 138.0 else 0.65
+                        dets.append(_make_det(bg_x, bg_y, bg_iod, sec_score))
+                    return dets
+
+            VIS.YuNetOnnxDetector = _PatchedBgDet
+            try:
+                # 1) 参考图含左后方金黄伪框：extract_reference_upper_face 同样过滤伪框返回 OK
+                det_inst = _PatchedBgDet()
+                ref_u, ref_c, ref_st = VIS.extract_reference_upper_face(str(gold_ref_mp4), det_inst)
+                self.assertEqual(ref_st, "OK")
+                self.assertIsNotNone(ref_u)
+                self.assertIsNotNone(ref_c)
+
+                # 2) 前景主脸 + 左后方低分金黄圆物伪框 -> 自动剔除，不误触发 multi_face，顺利通过
+                r_gold = SYNC.run_lip_sync(
+                    target_video=str(gold_mp4), corpus_video=str(corpus_mp4), target_audio=str(wa),
+                    target_word_boundaries=wbs_a, detect_stride=1, skip_asr=True,
+                    identity_reference=str(gold_ref_mp4),
+                )
+                self.assertTrue(r_gold["applied"], r_gold)
+                self.assertEqual(r_gold["frame_stats"]["multi_face"], 0)
+
+                # 3) 安全红线：前景主脸 + 左后方低分真实人类肤色小脸 (score=0.65, Cb≈114, Cr≈143) -> 100% 保留触发 MULTI_FACE_FALLBACK
+                r_skin = SYNC.run_lip_sync(
+                    target_video=str(skin_mp4), corpus_video=str(corpus_mp4), target_audio=str(wa),
+                    target_word_boundaries=wbs_a, detect_stride=1, skip_asr=True,
+                )
+                self.assertFalse(r_skin["applied"], r_skin)
+                self.assertEqual(r_skin["reason_code"], "MULTI_FACE_FALLBACK")
+            finally:
+                VIS.YuNetOnnxDetector = orig_cls
+
+    def test_compound_corpus_target_direct_identity_and_blink_iod_stabilization(self):
+        """验证：复合多镜 corpus + 单人 target 直验 identity_reference 通过且不混入异人/多人帧；跨人 target 配同人 corpus 仍拦截；单帧眨眼眼距缩点稳像不误杀。"""
+        with tempfile.TemporaryDirectory(prefix="lip-compound-") as td:
+            root = Path(td)
+            W, H, FPS = 480, 320, 24.0
+
+            def _make_person_b(base_rgb: np.ndarray) -> np.ndarray:
+                pb = base_rgb.copy()
+                # 明显不同的上半脸结构与肤色（用于区分甲/乙）
+                pb[88:124, 180:300] = np.array([20, 24, 30], dtype=np.uint8)
+                pb[124:155, 195:285] = np.array([120, 92, 82], dtype=np.uint8)
+                return pb
+
+            # 1) 构造 120 帧复合多镜源片 corpus_compound.mp4：
+            #    [0..23]: 镜头外乙人物（且检测器故意给更高分 0.99）；
+            #    [24..47]: 镜头外双人 multi_face 画面（24/120=20% > 15%）；
+            #    [48..119]: 72 帧合格单人甲口播（含闭唇/圆唇/展唇/大开口与同步原声）。
+            comp_frames: list[np.ndarray] = []
+            comp_audio_segs: list[tuple[float, float, float, float]] = []
+            for i in range(24):
+                comp_frames.append(_make_person_b(_synth_face_frame(W, H, 240.0, 108.0, 66.0, 0.3, 1.0, False)))
+            for i in range(24):
+                comp_frames.append(_synth_face_frame(W, H, 240.0, 108.0, 66.0, 0.25, 1.0, False, second_face=True))
+            for k in range(72):
+                i_abs = 48 + k
+                phase = k % 24
+                t0_s, t1_s = i_abs / FPS, (i_abs + 1) / FPS
+                if phase < 6:
+                    m_open, m_w, teeth = 0.04, 0.95, False
+                elif phase < 12:
+                    m_open, m_w, teeth = 0.55, 0.62, False
+                    comp_audio_segs.append((t0_s, t1_s, 360.0, 940.0))
+                elif phase < 18:
+                    m_open, m_w, teeth = 0.42, 1.32, True
+                    comp_audio_segs.append((t0_s, t1_s, 430.0, 2380.0))
+                else:
+                    m_open, m_w, teeth = 0.95, 1.05, True
+                    comp_audio_segs.append((t0_s, t1_s, 820.0, 1450.0))
+                comp_frames.append(_synth_face_frame(W, H, 240.0, 108.0, 66.0, m_open, m_w, show_teeth=teeth))
+
+            comp_wav = root / "comp.wav"
+            _synth_formant_wav(comp_wav, len(comp_frames) / FPS, comp_audio_segs)
+            comp_mp4 = root / "corpus_compound.mp4"
+            SYNC._encode_full_mp4(str(comp_mp4), comp_frames, W, H, FPS, audio_path=str(comp_wav))
+
+            # 纯同人甲口形库（用于反例：target 为乙但 corpus 为甲时仍必须拦截 SPEAKER_IDENTITY_MISMATCH）
+            pure_a_wav = root / "pure_a.wav"
+            pure_a_segs = [(s0 - 48 / FPS, s1 - 48 / FPS, f1, f2) for (s0, s1, f1, f2) in comp_audio_segs]
+            _synth_formant_wav(pure_a_wav, 72 / FPS, pure_a_segs)
+            pure_a_mp4 = root / "corpus_pure_a.mp4"
+            SYNC._encode_full_mp4(str(pure_a_mp4), comp_frames[48:], W, H, FPS, audio_path=str(pure_a_wav))
+
+            target_a_frames = [_synth_face_frame(W, H, 240.0, 108.0, 66.0, 0.05, 0.95, False) for _ in range(48)]
+            target_a_mp4 = root / "target_a.mp4"
+            SYNC._encode_full_mp4(str(target_a_mp4), target_a_frames, W, H, FPS)
+
+            target_b_frames = [_make_person_b(f) for f in target_a_frames]
+            target_b_mp4 = root / "target_b.mp4"
+            SYNC._encode_full_mp4(str(target_b_mp4), target_b_frames, W, H, FPS)
+
+            ref_a_mp4 = root / "ref_a.mp4"
+            SYNC._encode_full_mp4(str(ref_a_mp4), [target_a_frames[0]] * 4, W, H, FPS)
+
+            wa = root / "a.wav"
+            _synth_formant_wav(wa, 2.0, [(0.30, 1.00, 350.0, 920.0), (1.15, 1.75, 360.0, 950.0)])
+            wbs_a = [{"text": "木屋", "offsetMs": 300, "durationMs": 700}, {"text": "古堡", "offsetMs": 1150, "durationMs": 600}]
+
+            orig_cls = VIS.YuNetOnnxDetector
+
+            class _PatchedCompoundDet:
+                def __init__(self, *a, **kw):
+                    self.active = True
+                    self.status_note = "active"
+                    self.model_sha256 = "synthetic_compound_test"
+
+                def detect(self, rgb, score_threshold=None):
+                    # 判定是否人物乙（眼部深黑条）以模拟乙镜头高置信分 0.99、甲镜头 0.94
+                    is_person_b = float(rgb[100:115, 220:260].mean()) < 40.0
+                    right_face_patch = rgb[100:130, 380:460]
+                    has_second = float(right_face_patch[..., 0].mean()) > 120.0
+                    faces = [(240.0, 108.0, 66.0, 0.99 if is_person_b else 0.94)]
+                    if has_second:
+                        faces.append((240.0 + 66.0 * 2.8, 116.0, 66.0 * 0.92, 0.95))
+                    return [
+                        VIS.FaceDetection(
+                            box=(fx - fiod * 1.1, fy - fiod * 0.8, fiod * 2.2, fiod * 2.6),
+                            left_eye=(fx - 0.5 * fiod, fy),
+                            right_eye=(fx + 0.5 * fiod, fy),
+                            nose_tip=(fx, fy + 0.55 * fiod),
+                            mouth_left=(fx - 0.42 * fiod, fy + 1.06 * fiod),
+                            mouth_right=(fx + 0.42 * fiod, fy + 1.06 * fiod),
+                            iod=fiod,
+                            roll_deg=0.0,
+                            yaw_ratio=0.0,
+                            score=sc,
+                            backend="yunet_onnx",
+                        )
+                        for fx, fy, fiod, sc in faces
+                    ]
+
+            VIS.YuNetOnnxDetector = _PatchedCompoundDet
+            try:
+                # 正例：复合多镜 corpus（片头高分乙 + 20% 双人镜头 + 后段单人甲）+ 合格单人甲 target -> 直验通过，且仅选入后段甲帧 (>=48)
+                r_ok = SYNC.run_lip_sync(
+                    target_video=str(target_a_mp4), corpus_video=str(comp_mp4), target_audio=str(wa),
+                    target_word_boundaries=wbs_a, detect_stride=1, skip_asr=True,
+                    identity_reference=str(ref_a_mp4),
+                )
+                self.assertTrue(r_ok["applied"], r_ok)
+                self.assertTrue(r_ok["identity_check"]["checked"])
+                self.assertTrue(r_ok["identity_check"]["matched"])
+                sel_frames = r_ok["per_frame_audit"]["selected_corpus_frame"]
+                self.assertTrue(all(idx >= 48 for idx in sel_frames), f"不应混入异人或多人镜头帧: {min(sel_frames)}")
+
+                # 反例：target 为非授权人物乙，即使 corpus 是授权人物甲 -> 仍严格拦截 SPEAKER_IDENTITY_MISMATCH
+                r_spoof = SYNC.run_lip_sync(
+                    target_video=str(target_b_mp4), corpus_video=str(pure_a_mp4), target_audio=str(wa),
+                    target_word_boundaries=wbs_a, detect_stride=1, skip_asr=True,
+                    identity_reference=str(ref_a_mp4),
+                )
+                self.assertFalse(r_spoof["applied"], r_spoof)
+                self.assertEqual(r_spoof["reason_code"], "SPEAKER_IDENTITY_MISMATCH")
+
+                # 眨眼单帧眼距缩点稳像：第 18 / 30 帧模拟单帧眨眼眼距内缩 66 -> 54px（偏差 18%），5 帧中值稳像后仍保持 tracked
+                class _BlinkIodDet:
+                    active = True
+                    status_note = "active"
+                    model_sha256 = "synthetic_blink"
+
+                    def __init__(self):
+                        self._call = 0
+
+                    def detect(self, rgb, score_threshold=None):
+                        i = self._call
+                        self._call += 1
+                        fiod = 54.0 if i in (18, 30) else 66.0
+                        fx, fy = 240.0, 108.0
+                        return [
+                            VIS.FaceDetection(
+                                box=(fx - fiod * 1.1, fy - fiod * 0.8, fiod * 2.2, fiod * 2.6),
+                                left_eye=(fx - 0.5 * fiod, fy),
+                                right_eye=(fx + 0.5 * fiod, fy),
+                                nose_tip=(fx, fy + 0.55 * fiod),
+                                mouth_left=(fx - 0.42 * fiod, fy + 1.06 * fiod),
+                                mouth_right=(fx + 0.42 * fiod, fy + 1.06 * fiod),
+                                iod=fiod,
+                                roll_deg=0.0,
+                                yaw_ratio=0.0,
+                                score=0.96,
+                                backend="yunet_onnx",
+                            )
+                        ]
+
+                tracks, _, _, _, _, _ = VIS.track_face_stream(str(target_a_mp4), _BlinkIodDet(), detect_stride=1)
+                self.assertEqual(tracks[18].status, "tracked", tracks[18])
+                self.assertEqual(tracks[30].status, "tracked", tracks[30])
+                self.assertLess(abs(tracks[18].iod - 66.0), 3.5)
+                self.assertLess(abs(tracks[30].iod - 66.0), 3.5)
+            finally:
+                VIS.YuNetOnnxDetector = orig_cls
+
 
 if __name__ == "__main__":
     unittest.main()

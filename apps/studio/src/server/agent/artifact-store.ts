@@ -1,3 +1,4 @@
+import { accessSync, constants } from "node:fs";
 import { FLOW_EXTEND_MAX_OUTPUT_MS, hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import { renderedCues } from "./subtitle-service.js";
 import { cutClock } from "./cut-clock.js";
@@ -916,7 +917,10 @@ export function insertRevision(
   binding: CreationBinding | null = null, runId: string | null = null,
 ): ArtifactRevisionRow {
   const revisionId = newAgentId("rev");
-  const revisionNumber = artifact.head_revision_number + 1;
+  const maxRow = db.prepare(
+    "SELECT COALESCE(MAX(revision_number), 0) AS max_rev FROM artifact_revisions WHERE artifact_id = ?",
+  ).get(artifact.id) as { max_rev: number };
+  const revisionNumber = Math.max(artifact.head_revision_number, maxRow.max_rev) + 1;
   const content = item.content;
   db.prepare(
     `INSERT INTO artifact_revisions(id, artifact_id, revision_number, base_revision_id, request_id, run_id, origin_kind, digest, content_json, creation_binding_json, created_at)
@@ -932,6 +936,232 @@ export function insertRevision(
   const row = getRevisionRow(db, artifact.id, revisionId);
   if (!row) throw new AgentError("TEMPORARILY_UNAVAILABLE", "修订写入失败。");
   return row;
+}
+
+export interface SelectArtifactHeadRevisionInput {
+  artifactId: string;
+  revisionId: string;
+  workId?: string;
+  reason?: string;
+}
+
+export interface SelectArtifactHeadRevisionResult {
+  artifactId: string;
+  selectedRevisionId: string;
+  selectedRevisionNumber: number;
+  previousRevisionId: string | null;
+  runId: string | null;
+  workId: string | null;
+  preservedRevisionIds: string[];
+}
+
+/**
+ * 零重渲版本择优：将视频构件的当前头指针与关联未认可作品审阅草稿原子切回同构件任一已成功历史修订，
+ * 绝不删除任何历史修订或物理媒体文件，且严守已认可（work_review_confirmations）权威。
+ */
+export function selectArtifactHeadRevision(
+  db: AgentDatabase,
+  blobs: ProductionBlobs,
+  now: string,
+  scope: { ownerId: string; conversationId: string },
+  input: SelectArtifactHeadRevisionInput,
+): SelectArtifactHeadRevisionResult {
+  const apply = db.transaction((): SelectArtifactHeadRevisionResult => {
+    const artifact = getArtifactRow(db, scope.ownerId, input.artifactId);
+    if (!artifact || artifact.conversation_id !== scope.conversationId) {
+      throw new AgentError("NOT_FOUND", "没有找到目标视频产物或不属于当前会话。");
+    }
+    if (artifact.kind !== "video") {
+      throw new AgentError("INVALID_INPUT", "仅支持对视频产物切换选定修订版本。");
+    }
+    if (input.workId !== undefined && artifact.work_id !== input.workId) {
+      throw new AgentError("TARGET_SCOPE_MISMATCH", "目标视频产物不属于指定作品，不能跨作品切换修订。");
+    }
+
+    const targetRev = getRevisionRow(db, artifact.id, input.revisionId);
+    if (!targetRev) {
+      throw new AgentError("NOT_FOUND", "没有找到目标视频修订。");
+    }
+
+    let parsedContent: unknown;
+    try {
+      parsedContent = JSON.parse(targetRev.content_json);
+    } catch {
+      throw new AgentError("INVALID_INPUT", "目标修订内容记录损坏，无法切换为当前版本。");
+    }
+    if (!parsedContent || typeof parsedContent !== "object" || Array.isArray(parsedContent)) {
+      throw new AgentError("INVALID_INPUT", "目标修订内容格式无效，无法切换为当前版本。");
+    }
+    const content = parsedContent as { format?: unknown; mimeType?: unknown; blobId?: unknown };
+    if (
+      content.format !== "media"
+      || typeof content.mimeType !== "string"
+      || !content.mimeType.startsWith("video/")
+      || typeof content.blobId !== "string"
+      || content.blobId.length === 0
+    ) {
+      throw new AgentError("INVALID_INPUT", "目标修订不是有效的视频媒体修订，不能选为当前成片版本。");
+    }
+
+    const blob = blobs.get(scope.ownerId, content.blobId);
+    if (blob.conversation_id !== scope.conversationId) {
+      throw new AgentError("NOT_FOUND", "目标视频修订关联的媒体文件不属于当前会话。");
+    }
+    try {
+      accessSync(blobs.filePath(blob.digest), constants.R_OK);
+    } catch {
+      throw new AgentError("NOT_FOUND", "目标视频修订对应的物理媒体文件不可读，无法切换为当前版本。");
+    }
+
+    if (targetRev.run_id !== null) {
+      const runRow = db.prepare(
+        "SELECT owner_id, conversation_id, work_id, state FROM production_runs WHERE id = ?",
+      ).get(targetRev.run_id) as {
+        owner_id: string;
+        conversation_id: string;
+        work_id: string;
+        state: string;
+      } | undefined;
+      if (
+        !runRow
+        || runRow.owner_id !== scope.ownerId
+        || runRow.conversation_id !== scope.conversationId
+        || (artifact.work_id !== null && runRow.work_id !== artifact.work_id)
+        || runRow.state !== "succeeded"
+      ) {
+        throw new AgentError("INVALID_INPUT", "目标视频修订关联的制作运行未成功完成或不属于当前会话，不能选为当前版本。");
+      }
+    }
+
+    // 严守用户正式认可权威：任一指向本构件其他修订的认可记录均立即拦截，禁止未获新指令回退或覆盖已认可版本。
+    const confirmationRows = artifact.work_id !== null
+      ? (db.prepare(
+          `SELECT item_id, subject_json
+           FROM work_review_confirmations
+           WHERE owner_id = ? AND conversation_id = ?
+             AND (work_id = ? OR subject_scope = 'standalone_artifact')`,
+        ).all(scope.ownerId, scope.conversationId, artifact.work_id) as Array<{ item_id: string | null; subject_json: string }>)
+      : (db.prepare(
+          `SELECT item_id, subject_json
+           FROM work_review_confirmations
+           WHERE owner_id = ? AND conversation_id = ? AND subject_scope = 'standalone_artifact'`,
+        ).all(scope.ownerId, scope.conversationId) as Array<{ item_id: string | null; subject_json: string }>);
+
+    const lockedItemIds = new Set<string>();
+    for (const conf of confirmationRows) {
+      let subject: unknown;
+      try {
+        subject = JSON.parse(conf.subject_json);
+      } catch {
+        continue;
+      }
+      if (!subject || typeof subject !== "object" || Array.isArray(subject)) continue;
+      const rec = subject as { kind?: unknown; artifactId?: unknown; revisionId?: unknown };
+      if (rec.kind !== "artifact_revision" || rec.artifactId !== artifact.id) continue;
+      if (conf.item_id) lockedItemIds.add(conf.item_id);
+      if (rec.revisionId !== targetRev.id) {
+        throw new AgentError(
+          "AUTHORIZATION_REQUIRED",
+          "用户已正式认可当前版本，未获用户新指令前不能回退或覆盖已认可版本。",
+        );
+      }
+    }
+
+    const work = artifact.work_id ? getWorkRow(db, scope.ownerId, artifact.work_id) : undefined;
+    const workState = work ? parseCreationState(work) : null;
+    if (workState) {
+      for (const group of workState.groups) {
+        for (const item of group.items) {
+          if (
+            item.approved?.kind === "artifact_revision"
+            && item.approved.artifactId === artifact.id
+            && item.approved.revisionId !== targetRev.id
+          ) {
+            throw new AgentError(
+              "AUTHORIZATION_REQUIRED",
+              "用户已正式认可当前版本，未获用户新指令前不能回退或覆盖已认可版本。",
+            );
+          }
+        }
+      }
+    }
+
+    const previousRevisionId = artifact.head_revision_id;
+    const preservedRevisionIds = db.prepare(
+      "SELECT id FROM artifact_revisions WHERE artifact_id = ? ORDER BY revision_number ASC",
+    ).pluck().all(artifact.id) as string[];
+
+    if (artifact.head_revision_id !== targetRev.id || artifact.head_revision_number !== targetRev.revision_number) {
+      db.prepare(
+        "UPDATE artifacts SET head_revision_id = ?, head_revision_number = ?, updated_at = ? WHERE id = ?",
+      ).run(targetRev.id, targetRev.revision_number, now, artifact.id);
+    }
+
+    if (work && workState) {
+      let workChanged = false;
+      const nextDraftSource: ContentSource = {
+        kind: "artifact_revision",
+        artifactId: artifact.id,
+        revisionId: targetRev.id,
+        digest: targetRev.digest,
+      };
+      for (const group of workState.groups) {
+        let groupChanged = false;
+        for (const item of group.items) {
+          if (
+            item.draft?.kind === "artifact_revision"
+            && item.draft.artifactId === artifact.id
+            && item.approved === null
+            && !lockedItemIds.has(item.id)
+          ) {
+            if (item.draft.revisionId !== targetRev.id || item.draft.digest !== targetRev.digest) {
+              item.draft = nextDraftSource;
+              groupChanged = true;
+            }
+          }
+        }
+        if (groupChanged) {
+          group.revision += 1;
+          workChanged = true;
+        }
+      }
+      if (workChanged) {
+        const nextWorkRev = work.revision + 1;
+        db.prepare(
+          "UPDATE works SET creation_state_json = ?, revision = ?, updated_at = ? WHERE id = ?",
+        ).run(canonicalJson(workState), nextWorkRev, now, work.id);
+        insertEvent(db, now, {
+          conversationId: scope.conversationId,
+          ownerId: scope.ownerId,
+          kind: "work.changed",
+          entityId: work.id,
+          entityVersion: nextWorkRev,
+        });
+      }
+    }
+
+    // events 表契约与 CHECK 约束使用 artifact.delivered 广播构件头刷新；notification="quiet" 避免重复弹新产出提醒。
+    insertEvent(db, now, {
+      conversationId: scope.conversationId,
+      ownerId: scope.ownerId,
+      kind: "artifact.delivered",
+      entityId: artifact.id,
+      entityVersion: targetRev.revision_number,
+      notification: "quiet",
+    });
+
+    return {
+      artifactId: artifact.id,
+      selectedRevisionId: targetRev.id,
+      selectedRevisionNumber: targetRev.revision_number,
+      previousRevisionId,
+      runId: targetRev.run_id,
+      workId: artifact.work_id,
+      preservedRevisionIds,
+    };
+  });
+
+  return apply();
 }
 
 // 输入修订被超过后，旧一代 ready 提案转 stale（同事务、升版、发事件）。

@@ -397,38 +397,30 @@ it("read_run 真实空转治理：本轮本地渲染重复未变事件短等减�
       return runId;
     };
 
-    // 1) 同轮自己受理的本地渲染：首读立即返回 running，重复未变进入事件短等并在真实状态推进到 succeeded 时立即唤醒，
-    //    直接拿到终态完整 JSON，无需 4 次空转，上游模型调用仅 3 次（首查 -> 复查即拿终态 -> 终答）。
+    // 1) 同轮自己受理的本地渲染：首读即进入受控事件等待，在真实状态推进到 succeeded 时立即唤醒，
+    //    单次 read_run 直接拿到终态完整 JSON 与 continuity，上游模型调用仅 2 次（首查直出终态 -> 终答）。
     let runId1 = "";
     let upstreamCalls1 = 0;
+    let firstReadStartedAt = 0;
     let firstReadElapsedMs = 0;
-    let secondReadStartedAt = 0;
-    let secondReadElapsedMs = 0;
     const results1: string[] = [];
     app.faux!.setResponses([
       () => {
         upstreamCalls1 += 1;
         const activeReq = app.service.snapshot("local-owner", conversation.id).activeRequestId!;
         runId1 = seedInTurnLocalRun(activeReq);
-        firstReadElapsedMs = Date.now();
-        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runId1 }, { id: "ev-rr-1" })]);
-      },
-      ctx => {
-        upstreamCalls1 += 1;
-        firstReadElapsedMs = Date.now() - firstReadElapsedMs;
-        results1.push(lastToolResult(ctx));
-        secondReadStartedAt = Date.now();
+        firstReadStartedAt = Date.now();
         setTimeout(() => {
           if (!app.database.open) return;
           app.database.prepare("UPDATE production_runs SET state='succeeded', revision=3 WHERE id=?").run(runId1);
           app.database.prepare("UPDATE production_operations SET state='succeeded' WHERE run_id=?").run(runId1);
           app.service.hub().notifyCommitted(conversation.id);
         }, 60);
-        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runId1 }, { id: "ev-rr-2" })]);
+        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runId1 }, { id: "ev-rr-1" })]);
       },
       ctx => {
         upstreamCalls1 += 1;
-        secondReadElapsedMs = Date.now() - secondReadStartedAt;
+        firstReadElapsedMs = Date.now() - firstReadStartedAt;
         results1.push(lastToolResult(ctx));
         return fauxAssistantMessage("本地渲染已终态完成。");
       },
@@ -436,14 +428,12 @@ it("read_run 真实空转治理：本轮本地渲染重复未变事件短等减�
     await app.service.sendMessage("local-owner", conversation.id, input("盯着本轮本地渲染直到变化"));
     await waitIdle(app, conversation.id);
 
-    assert.equal(upstreamCalls1, 3, "事件短等应在第二次 read_run 直接拿回终态，不空转多轮上游模型请求");
-    assert.equal(results1.length, 2);
-    assert.ok(firstReadElapsedMs < 500, `首读必须立即返回，实际 ${firstReadElapsedMs}ms`);
-    assert.ok(results1[0]!.includes('"state":"running"') && results1[0]!.includes('"continuity"'), "首读须立即返回完整 running");
-    assert.ok(results1[1]!.includes('"state":"succeeded"') && results1[1]!.includes('"revision":3') && results1[1]!.includes('"continuity"'), "复查须在事件唤醒后直接返回完整 succeeded 终态");
-    assert.ok(secondReadElapsedMs >= 45 && secondReadElapsedMs < 1500, `复查应事件短等并立即唤醒，实际 ${secondReadElapsedMs}ms`);
+    assert.equal(upstreamCalls1, 2, "本轮本地渲染首读即事件等待，单次 read_run 直出终态，仅 2 次上游模型请求");
+    assert.equal(results1.length, 1);
+    assert.ok(results1[0]!.includes('"state":"succeeded"') && results1[0]!.includes('"revision":3') && results1[0]!.includes('"continuity"'), "首读须在事件唤醒后直接返回完整 succeeded 终态");
+    assert.ok(firstReadElapsedMs >= 45 && firstReadElapsedMs < 1500, `首读应事件等待并在完成瞬间唤醒，实际 ${firstReadElapsedMs}ms`);
 
-    // 2) steer 立即唤醒：等待中收到同轮 steer 必须立刻唤醒，不误称完成，并让 Pi 紧接着处理 steer
+    // 2) steer 立即唤醒：首读等待中收到同轮 steer 必须立刻唤醒，首读未变返回完整快照（不误称完成），并让 Pi 紧接着处理 steer
     let runIdSteer = "";
     let steerWakeElapsedMs = 0;
     const steerResults: string[] = [];
@@ -452,11 +442,6 @@ it("read_run 真实空转治理：本轮本地渲染重复未变事件短等减�
       () => {
         const activeReq = app.service.snapshot("local-owner", conversation.id).activeRequestId!;
         runIdSteer = seedInTurnLocalRun(activeReq);
-        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runIdSteer }, { id: "st-rr-1" })]);
-      },
-      ctx => {
-        steerResults.push(lastToolResult(ctx));
-        const activeReq = app.service.snapshot("local-owner", conversation.id).activeRequestId!;
         steerWakeElapsedMs = Date.now();
         setTimeout(() => {
           void app.service.sendMessage("local-owner", conversation.id, {
@@ -464,7 +449,7 @@ it("read_run 真实空转治理：本轮本地渲染重复未变事件短等减�
             mode: "steer", steerRequestId: activeReq,
           });
         }, 50);
-        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runIdSteer }, { id: "st-rr-2" })]);
+        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runIdSteer }, { id: "st-rr-1" })]);
       },
       ctx => {
         steerWakeElapsedMs = Date.now() - steerWakeElapsedMs;
@@ -477,9 +462,10 @@ it("read_run 真实空转治理：本轮本地渲染重复未变事件短等减�
     await waitIdle(app, conversation.id);
     assert.ok(steerWakeElapsedMs < 1200, `steer 必须立即唤醒等待，实际 ${steerWakeElapsedMs}ms`);
     assert.ok(sawSteerText, "steer 唤醒后 Pi 必须紧接着收到用户插话");
-    assert.ok(steerResults[1]!.includes('"unchangedInTurn":true') && /未完成|仍在处理/.test(steerResults[1]!), "steer 唤醒不得误称已完成");
+    assert.ok(steerResults[0]!.includes('"state":"running"') && steerResults[0]!.includes('"continuity"'), "首读被 steer 提前唤醒未变时必须返回完整快照");
+    assert.equal(steerResults[0]!.includes('"unchangedInTurn":true'), false, "首读未变严禁返回缺字段压缩短文本");
 
-    // 3) lease 丢失立即唤醒：worker 释放/过期租约且仍 running 时必须立刻唤醒、重验授权，且绝不误称完成
+    // 3) lease 丢失立即唤醒：首读等待中租约过期立即唤醒返回完整快照；紧接着第二次复查立即唤醒返回 unchangedInTurn 与未完成告警，绝不误称完成
     let runIdLease = "";
     let leaseWakeElapsedMs = 0;
     const leaseResults: string[] = [];
@@ -487,20 +473,20 @@ it("read_run 真实空转治理：本轮本地渲染重复未变事件短等减�
       () => {
         const activeReq = app.service.snapshot("local-owner", conversation.id).activeRequestId!;
         runIdLease = seedInTurnLocalRun(activeReq);
-        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runIdLease }, { id: "ls-rr-1" })]);
-      },
-      ctx => {
-        leaseResults.push(lastToolResult(ctx));
         leaseWakeElapsedMs = Date.now();
         setTimeout(() => {
           if (!app.database.open) return;
           app.database.prepare("UPDATE production_runs SET lease_owner=NULL, lease_until='2020-01-01T00:00:00.000Z' WHERE id=?").run(runIdLease);
           app.service.hub().notifyCommitted(conversation.id);
         }, 50);
-        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runIdLease }, { id: "ls-rr-2" })]);
+        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runIdLease }, { id: "ls-rr-1" })]);
       },
       ctx => {
         leaseWakeElapsedMs = Date.now() - leaseWakeElapsedMs;
+        leaseResults.push(lastToolResult(ctx));
+        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runIdLease }, { id: "ls-rr-2" })]);
+      },
+      ctx => {
         leaseResults.push(lastToolResult(ctx));
         return fauxAssistantMessage("租约变动，后台状态未终结，不能称已完成。");
       },
@@ -508,7 +494,8 @@ it("read_run 真实空转治理：本轮本地渲染重复未变事件短等减�
     await app.service.sendMessage("local-owner", conversation.id, input("检查租约丢失唤醒"));
     await waitIdle(app, conversation.id);
     assert.ok(leaseWakeElapsedMs < 1200, `lease 丢失必须立即唤醒，实际 ${leaseWakeElapsedMs}ms`);
-    assert.ok(leaseResults[1]!.includes('"unchangedInTurn":true') && /严禁宣称已完成|未完成/.test(leaseResults[1]!), "lease 丢失绝不能误称完成");
+    assert.ok(leaseResults[0]!.includes('"state":"running"') && leaseResults[0]!.includes('"continuity"'), "首读因租约丢失提前唤醒未变须返回完整快照");
+    assert.ok(leaseResults[1]!.includes('"unchangedInTurn":true') && /严禁宣称已完成|未完成/.test(leaseResults[1]!), "第二次复查租约丢失须返回 unchangedInTurn 且绝不能误称完成");
 
     // 4) 暂停/停止（stopRequest）立即唤醒并终止请求，不把旧结果继续推进给模型
     let runIdStop = "";
@@ -519,15 +506,12 @@ it("read_run 真实空转治理：本轮本地渲染重复未变事件短等减�
       () => {
         stopRequestId = app.service.snapshot("local-owner", conversation.id).activeRequestId!;
         runIdStop = seedInTurnLocalRun(stopRequestId);
-        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runIdStop }, { id: "sp-rr-1" })]);
-      },
-      () => {
         stopElapsedMs = Date.now();
         setTimeout(() => {
           if (!app.database.open) return;
           app.service.stopRequest("local-owner", stopRequestId, { commandId: cmd() });
         }, 50);
-        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runIdStop }, { id: "sp-rr-2" })]);
+        return fauxAssistantMessage([fauxToolCall("read_run", { runId: runIdStop }, { id: "sp-rr-1" })]);
       },
       () => {
         calledAfterStop = true;

@@ -5690,6 +5690,14 @@
           "minItems": 1,
           "maxItems": 8,
           "uniqueItems": true
+        },
+        "viewMode": {
+          "type": "string",
+          "enum": [
+            "frames",
+            "storyboard"
+          ],
+          "description": "视频查看模式：frames 按毫秒时间点抽高清帧（默认）；storyboard 生成带镜头号与时码角标的 3x3 全片成片故事板网格总览（仅限获完整画面授权的视频，不替代微距/口型逐帧高清核查）。"
         }
       },
       "required": [
@@ -16616,6 +16624,35 @@
             "expectedRevision",
             "order",
             "locked"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "select_revision"
+            },
+            "workId": {
+              "$ref": "#/$defs/Id"
+            },
+            "artifactId": {
+              "$ref": "#/$defs/Id"
+            },
+            "revisionId": {
+              "$ref": "#/$defs/Id"
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            }
+          },
+          "required": [
+            "action",
+            "artifactId",
+            "revisionId"
           ],
           "additionalProperties": false
         }

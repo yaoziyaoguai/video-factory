@@ -445,6 +445,51 @@ class YuNetOnnxDetector:
         return dets
 
 
+def filter_inanimate_false_positive_detections(
+    rgb: np.ndarray,
+    dets: list[FaceDetection],
+) -> list[FaceDetection]:
+    """
+    剔除前景高分主脸旁远景低分非肤色无机圆物（如黄色金属雕塑/圆灯）伪框，
+    同时 100% 保留任何人类肤色域次级人脸（哪怕 score=0.65）或 score>=0.72 检测框以严守 multi_face 安全边界。
+    """
+    if len(dets) <= 1:
+        return list(dets)
+    ordered = sorted(dets, key=lambda d: d.score, reverse=True)
+    d0 = ordered[0]
+    if d0.score < 0.85 or d0.iod < 20.0:
+        return ordered
+
+    d0_mx = 0.5 * (d0.left_eye[0] + d0.right_eye[0])
+    d0_my = 0.5 * (d0.left_eye[1] + d0.right_eye[1])
+    kept: list[FaceDetection] = [d0]
+    for d in ordered[1:]:
+        # 硬红线：只有同时满足低置信度、明显更小、空间分离且双颊非人类肤色全部 4 项才剔除，否则一律保留触发 multi_face
+        if d.score >= 0.72:
+            kept.append(d)
+            continue
+        if d.iod >= 0.72 * d0.iod:
+            kept.append(d)
+            continue
+        d_mx = 0.5 * (d.left_eye[0] + d.right_eye[0])
+        d_my = 0.5 * (d.left_eye[1] + d.right_eye[1])
+        if float(np.hypot(d_mx - d0_mx, d_my - d0_my)) <= 2.2 * d0.iod:
+            kept.append(d)
+            continue
+        can = warp_canonical(rgb, d.left_eye, d.right_eye, size=64)
+        cheek = np.concatenate(
+            [can[32:44, 10:22].reshape(-1, 3), can[32:44, 42:54].reshape(-1, 3)],
+            axis=0,
+        )
+        _, cb, cr = rgb_to_ycbcr(cheek)
+        mean_cb = float(np.mean(cb))
+        mean_cr = float(np.mean(cr))
+        in_skin_envelope = (96.0 <= mean_cb <= 136.0) and (130.0 <= mean_cr <= 176.0)
+        if in_skin_envelope:
+            kept.append(d)
+    return kept
+
+
 def extract_reference_upper_face(
     ref_path: str,
     detector: YuNetOnnxDetector,
@@ -457,7 +502,7 @@ def extract_reference_upper_face(
         return None, None, "DETECTOR_UNAVAILABLE"
     try:
         for idx, rgb in iter_video_frames(ref_path, max_frames=24):
-            ds = detector.detect(rgb)
+            ds = filter_inanimate_false_positive_detections(rgb, detector.detect(rgb))
             if len(ds) >= 2:
                 return None, None, "IDENTITY_REF_MULTI_FACE"
             if len(ds) == 1:
@@ -503,7 +548,7 @@ def _refine_upper_face_translation(
     init_re: tuple[float, float],
     search_px: float = 2.5,
 ) -> tuple[tuple[float, float], tuple[float, float], float]:
-    """在 64x64 刚性上半脸（双眼+鼻梁）做极速亚像素平移稳像，消除 YuNet 量化微抖。"""
+    """在 64x64 刚性上半脸（双眼+鼻梁）做极速亚像素平移与轻量尺度稳像，消除 YuNet 量化微抖与眨眼缩放漂移。"""
     def eval_pose(le: tuple[float, float], re: tuple[float, float]) -> float:
         canon = warp_canonical(rgb, le, re, size=64)
         cy = 0.299 * canon[..., 0] + 0.587 * canon[..., 1] + 0.114 * canon[..., 2]
@@ -521,6 +566,21 @@ def _refine_upper_face_translation(
                 if sc > best_sc + 0.002:
                     best_sc = sc
                     le, re = le + d, re + d
+    # 围绕两眼中点做轻量尺度微调，仅当显著提升上半脸相关性（+0.004）时采用
+    mid = 0.5 * (le + re)
+    half_vec = 0.5 * (re - le)
+    base_sc = best_sc
+    best_le, best_re = le, re
+    for scale_mul in (0.96, 1.0, 1.04):
+        if scale_mul == 1.0:
+            continue
+        cand_le = mid - half_vec * scale_mul
+        cand_re = mid + half_vec * scale_mul
+        sc = eval_pose((float(cand_le[0]), float(cand_le[1])), (float(cand_re[0]), float(cand_re[1])))
+        if sc > best_sc and sc > base_sc + 0.004:
+            best_sc = sc
+            best_le, best_re = cand_le, cand_re
+    le, re = best_le, best_re
     return (float(le[0]), float(le[1])), (float(re[0]), float(re[1])), float(best_sc)
 
 
@@ -558,16 +618,23 @@ def track_face_stream(
         last_idx = idx
         is_key = (idx % stride == 0)
         if is_key:
-            ds = detector.detect(rgb)
+            ds = filter_inanimate_false_positive_detections(rgb, detector.detect(rgb))
             dets_by_frame[idx] = ds
             if len(ds) == 1:
                 d0 = ds[0]
-                if d0.iod >= 20.0 and abs(d0.roll_deg) <= 22.0 and d0.yaw_ratio <= 0.45 and d0.score > best_anchor_score:
-                    best_anchor_score = d0.score
+                if d0.iod >= 20.0 and abs(d0.roll_deg) <= 22.0 and d0.yaw_ratio <= 0.45:
                     ac = warp_canonical(rgb, d0.left_eye, d0.right_eye, size=64)
-                    anchor_upper_y = (
+                    cand_upper = (
                         0.299 * ac[12:38, 10:54, 0] + 0.587 * ac[12:38, 10:54, 1] + 0.114 * ac[12:38, 10:54, 2]
                     ).astype(np.float32)
+                    rank = (
+                        0.7 * ncc(cand_upper, reference_upper_y) + 0.3 * d0.score
+                        if reference_upper_y is not None
+                        else d0.score
+                    )
+                    if rank > best_anchor_score:
+                        best_anchor_score = rank
+                        anchor_upper_y = cand_upper
             last_rgb_is_key = True
         else:
             last_rgb_is_key = False
@@ -578,13 +645,21 @@ def track_face_stream(
         return [], [], reference_upper_y, fps, w, h
 
     if not last_rgb_is_key and last_idx >= 0 and last_idx not in dets_by_frame:
-        ds = detector.detect(tail_rgb)  # type: ignore[possibly-undefined]
+        ds = filter_inanimate_false_positive_detections(tail_rgb, detector.detect(tail_rgb))  # type: ignore[possibly-undefined]
         dets_by_frame[last_idx] = ds
-        if len(ds) == 1 and ds[0].score > best_anchor_score and ds[0].iod >= 20.0 and abs(ds[0].roll_deg) <= 22.0 and ds[0].yaw_ratio <= 0.45:
+        if len(ds) == 1 and ds[0].iod >= 20.0 and abs(ds[0].roll_deg) <= 22.0 and ds[0].yaw_ratio <= 0.45:
             ac = warp_canonical(tail_rgb, ds[0].left_eye, ds[0].right_eye, size=64)  # type: ignore[possibly-undefined]
-            anchor_upper_y = (
+            cand_upper = (
                 0.299 * ac[12:38, 10:54, 0] + 0.587 * ac[12:38, 10:54, 1] + 0.114 * ac[12:38, 10:54, 2]
             ).astype(np.float32)
+            rank = (
+                0.7 * ncc(cand_upper, reference_upper_y) + 0.3 * ds[0].score
+                if reference_upper_y is not None
+                else ds[0].score
+            )
+            if rank > best_anchor_score:
+                best_anchor_score = rank
+                anchor_upper_y = cand_upper
 
     if anchor_upper_y is None:
         any_multi = any(len(ds) >= 2 for ds in dets_by_frame.values())
@@ -635,6 +710,47 @@ def track_face_stream(
                 frame_face_counts[i] = 1
                 raw_dets[i] = dn[0]
 
+    # 眨眼单帧眼距（iod）5 帧时序中值稳像：在进入第二遍 warp_canonical 与 NCC 判定前修正单帧眨眼缩点，不破坏平滑推拉镜头
+    orig_dets = list(raw_dets)
+    for i in range(total_frames):
+        d = orig_dets[i]
+        if frame_face_counts[i] != 1 or d is None or d.iod <= 1e-3:
+            continue
+        mid_i_x = 0.5 * (d.left_eye[0] + d.right_eye[0])
+        mid_i_y = 0.5 * (d.left_eye[1] + d.right_eye[1])
+        nbr_iods: list[float] = []
+        for j in range(max(0, i - 2), min(total_frames, i + 3)):
+            dj = orig_dets[j]
+            if frame_face_counts[j] != 1 or dj is None or dj.iod <= 1e-3:
+                continue
+            mid_j_x = 0.5 * (dj.left_eye[0] + dj.right_eye[0])
+            mid_j_y = 0.5 * (dj.left_eye[1] + dj.right_eye[1])
+            if float(np.hypot(mid_j_x - mid_i_x, mid_j_y - mid_i_y)) < 0.25 * d.iod:
+                nbr_iods.append(dj.iod)
+        if len(nbr_iods) >= 3:
+            med_iod = float(np.median(nbr_iods))
+            rel_dev = abs(d.iod - med_iod) / max(med_iod, 1e-3)
+            if 0.06 < rel_dev < 0.28:
+                le_arr = np.array(d.left_eye, dtype=np.float64)
+                re_arr = np.array(d.right_eye, dtype=np.float64)
+                mid = 0.5 * (le_arr + re_arr)
+                u = (re_arr - le_arr) / max(d.iod, 1e-3)
+                le_init = mid - 0.5 * med_iod * u
+                re_init = mid + 0.5 * med_iod * u
+                raw_dets[i] = FaceDetection(
+                    box=d.box,
+                    left_eye=(float(le_init[0]), float(le_init[1])),
+                    right_eye=(float(re_init[0]), float(re_init[1])),
+                    nose_tip=d.nose_tip,
+                    mouth_left=d.mouth_left,
+                    mouth_right=d.mouth_right,
+                    iod=med_iod,
+                    roll_deg=d.roll_deg,
+                    yaw_ratio=d.yaw_ratio,
+                    score=d.score,
+                    backend=d.backend,
+                )
+
     # 第二遍流式扫描（仍仅驻留单帧原图）：亚像素刚性上半脸稳像 + 仅保留 192x192 uint8 标准脸裁片
     coords = np.zeros((total_frames, 4), dtype=np.float64)
     valid_pose = np.zeros(total_frames, dtype=bool)
@@ -644,7 +760,7 @@ def track_face_stream(
 
     for i, rgb in iter_video_frames(video_path, start_frame=start_frame, max_frames=total_frames):
         if i in need_mid_check:
-            ds_mid = detector.detect(rgb)
+            ds_mid = filter_inanimate_false_positive_detections(rgb, detector.detect(rgb))
             frame_face_counts[i] = len(ds_mid)
             if len(ds_mid) == 1:
                 raw_dets[i] = ds_mid[0]

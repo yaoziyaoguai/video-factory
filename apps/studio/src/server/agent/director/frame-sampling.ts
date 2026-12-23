@@ -294,10 +294,18 @@ export interface PlannedShotSelectionFrame {
   role: ShotSelectionFrameRole;
   reason: string;
   shotIndex?: number;
+  shotWindowMs?: TimeRangeMs;
   luma: number;
   visualDeltaFromPrev?: number;
   /** 同连续镜头内经 FFmpeg 实际解码与像素一致比对、且中间无硬切/突变而被本保留帧去重吸收的时刻（升序去重）。 */
   dedupVerifiedTimesMs?: number[];
+}
+
+export interface DetectedShotPlanEntry {
+  shotIndex: number;
+  startMs: number;
+  endMs: number;
+  anchorTimeMs: number;
 }
 
 export interface EdgeVisualSummary {
@@ -315,6 +323,7 @@ export interface ShotSelectionFramePlan {
   frames: PlannedShotSelectionFrame[];
   clampedRanges: TimeRangeMs[];
   detectedShotCount: number;
+  detectedShots?: DetectedShotPlanEntry[];
   suspectCount: number;
   deduplicatedCount: number;
   scannedFrameCount: number;
@@ -390,14 +399,17 @@ export async function planShotSelectionFrames(
 
   const sourceRanges: readonly TimeRangeMs[] = options.authorizedRanges?.length
     ? options.authorizedRanges
-    : [{ startMs: 0, endMs: lastFrameMs }];
+    : [{ startMs: 0, endMs: facts.videoDurationMs }];
 
   const clampedRanges: TimeRangeMs[] = [];
+  const clampedWindowEnds: number[] = [];
   for (const r of sourceRanges) {
     if (r.startMs >= facts.videoDurationMs) continue;
     const startMs = Math.max(0, Math.min(r.startMs, lastFrameMs));
     const endMs = Math.max(startMs, Math.min(r.endMs, lastFrameMs));
+    const windowEndMs = Math.max(endMs, Math.min(r.endMs, facts.videoDurationMs));
     clampedRanges.push({ startMs, endMs });
+    clampedWindowEnds.push(windowEndMs);
   }
   if (clampedRanges.length === 0) {
     throw new AgentError(
@@ -412,6 +424,7 @@ export async function planShotSelectionFrames(
     reason: string;
     priority: number;
     shotIndex?: number;
+    shotWindowMs?: TimeRangeMs;
     frame: DecodedScanFrame | null;
     preserveContrast?: boolean;
     plannedRepresentative?: boolean;
@@ -420,6 +433,7 @@ export async function planShotSelectionFrames(
   const allDecoded: DecodedScanFrame[] = [];
   const allSpikes: Array<{ frame: DecodedScanFrame; score: number }> = [];
   const allCutTimesMs: number[] = [];
+  const detectedShots: DetectedShotPlanEntry[] = [];
   const candidates: CandidatePoint[] = [];
   let detectedShotCount = 0;
   let internalCutCount = 0;
@@ -458,17 +472,28 @@ export async function planShotSelectionFrames(
     && !options.explicitTimesMs?.length
     && clampedRanges.length === 1,
   );
-  for (const range of clampedRanges) {
+  for (let rIdx = 0; rIdx < clampedRanges.length; rIdx++) {
+    const range = clampedRanges[rIdx]!;
+    const rangeWindowEndMs = clampedWindowEnds[rIdx] ?? range.endMs;
     if (options.signal?.aborted) throw createAbortError(options.signal);
     const spanMs = range.endMs - range.startMs;
     if (spanMs < 200) {
       detectedShotCount += 1;
+      const anchorTimeMs = Math.round((range.startMs + range.endMs) / 2);
+      const shotWindowMs: TimeRangeMs = { startMs: range.startMs, endMs: rangeWindowEndMs };
+      detectedShots.push({
+        shotIndex: detectedShotCount,
+        startMs: shotWindowMs.startMs,
+        endMs: shotWindowMs.endMs,
+        anchorTimeMs,
+      });
       candidates.push({
-        timeMs: Math.round((range.startMs + range.endMs) / 2),
+        timeMs: anchorTimeMs,
         role: "shot_anchor",
         reason: "短片段代表帧",
         priority: 80,
         shotIndex: detectedShotCount,
+        shotWindowMs,
         frame: null,
       });
       continue;
@@ -507,6 +532,11 @@ export async function planShotSelectionFrames(
       const shotStartMs = s === 0 ? range.startMs : Math.max(range.startMs, Math.min(range.endMs, insideCuts[s - 1]!.atMs));
       const rawEndMs = s < insideCuts.length ? insideCuts[s]!.beforeMs : range.endMs;
       const shotEndMs = Math.max(shotStartMs, Math.min(range.endMs, rawEndMs));
+      // 半开子镜头区间 [shotStartMs, shotWindowEndMs)：切点 cut.atMs 归新镜头，cut.beforeMs 归前镜头。
+      const shotWindowEndMs = s < insideCuts.length
+        ? Math.max(shotStartMs, Math.min(rangeWindowEndMs, insideCuts[s]!.atMs))
+        : rangeWindowEndMs;
+      const shotWindowMs: TimeRangeMs = { startMs: shotStartMs, endMs: shotWindowEndMs };
       const segFrames = inRange.filter(f => f.timeMs >= shotStartMs && f.timeMs <= shotEndMs);
       if (segFrames.length > 0) {
         const midIdx = Math.floor(segFrames.length / 2);
@@ -515,12 +545,19 @@ export async function planShotSelectionFrames(
           const brighter = segFrames.reduce((best, cur) => (grayMeanLuma(cur.luma) > grayMeanLuma(best.luma) ? cur : best), anchor);
           anchor = brighter;
         }
+        detectedShots.push({
+          shotIndex: detectedShotCount,
+          startMs: shotWindowMs.startMs,
+          endMs: shotWindowMs.endMs,
+          anchorTimeMs: anchor.timeMs,
+        });
         candidates.push({
           timeMs: anchor.timeMs,
           role: "shot_anchor",
           reason: `镜头 #${detectedShotCount} 代表帧`,
           priority: 85,
           shotIndex: detectedShotCount,
+          shotWindowMs,
           frame: anchor,
         });
         const first = segFrames[0]!;
@@ -538,6 +575,7 @@ export async function planShotSelectionFrames(
               reason: `镜头 #${detectedShotCount} 均匀扫描锚点`,
               priority: 45,
               shotIndex: detectedShotCount,
+              shotWindowMs,
               frame: uniformFrame,
             });
           }
@@ -548,6 +586,7 @@ export async function planShotSelectionFrames(
           reason: `镜头 #${detectedShotCount} 入点边界`,
           priority: 40,
           shotIndex: detectedShotCount,
+          shotWindowMs,
           frame: first,
         });
         candidates.push({
@@ -556,15 +595,24 @@ export async function planShotSelectionFrames(
           reason: `镜头 #${detectedShotCount} 出点边界`,
           priority: 38,
           shotIndex: detectedShotCount,
+          shotWindowMs,
           frame: last,
         });
       } else {
+        const anchorTimeMs = Math.round((shotStartMs + shotEndMs) / 2);
+        detectedShots.push({
+          shotIndex: detectedShotCount,
+          startMs: shotWindowMs.startMs,
+          endMs: shotWindowMs.endMs,
+          anchorTimeMs,
+        });
         candidates.push({
-          timeMs: Math.round((shotStartMs + shotEndMs) / 2),
+          timeMs: anchorTimeMs,
           role: "shot_anchor",
           reason: `镜头 #${detectedShotCount} 中点帧`,
           priority: 80,
           shotIndex: detectedShotCount,
+          shotWindowMs,
           frame: null,
         });
       }
@@ -658,10 +706,47 @@ export async function planShotSelectionFrames(
     }
   }
 
-  // 为尚未绑定扫描帧的候选补齐最近扫描帧引用。
+  const resolveShotForTime = (timeMs: number): DetectedShotPlanEntry | undefined => {
+    if (detectedShots.length === 0) return undefined;
+    // 优先半开区间 [startMs, endMs)：边界处 cut.atMs 归新镜头，cut.beforeMs 归前镜头。
+    for (const shot of detectedShots) {
+      if (timeMs >= shot.startMs && timeMs < shot.endMs) {
+        return shot;
+      }
+    }
+    // 末帧落在区间右端点时倒序闭区间匹配，避免右边界误落回前镜头。
+    for (let i = detectedShots.length - 1; i >= 0; i--) {
+      const shot = detectedShots[i]!;
+      if (timeMs >= shot.startMs && timeMs <= shot.endMs) {
+        return shot;
+      }
+    }
+    let best = detectedShots[0]!;
+    let bestDist = timeMs < best.startMs ? best.startMs - timeMs : Math.max(0, timeMs - best.endMs);
+    for (let i = 1; i < detectedShots.length; i++) {
+      const cur = detectedShots[i]!;
+      const dist = timeMs < cur.startMs ? cur.startMs - timeMs : Math.max(0, timeMs - cur.endMs);
+      if (dist <= bestDist) {
+        best = cur;
+        bestDist = dist;
+      }
+    }
+    return best;
+  };
+
+  // 为尚未绑定扫描帧或子镜头元数据的所有候选（含 suspect / explicit / plannedRepresentative）补齐归属。
   for (const cand of candidates) {
     if (!cand.frame && allDecoded.length > 0) {
       cand.frame = nearestDecodedFrame(allDecoded, cand.timeMs);
+    }
+    if (cand.shotIndex === undefined || !cand.shotWindowMs) {
+      const shot = cand.shotIndex !== undefined
+        ? detectedShots.find(s => s.shotIndex === cand.shotIndex)
+        : resolveShotForTime(cand.timeMs);
+      if (shot) {
+        cand.shotIndex = shot.shotIndex;
+        cand.shotWindowMs = { startMs: shot.startMs, endMs: shot.endMs };
+      }
     }
   }
 
@@ -712,7 +797,7 @@ export async function planShotSelectionFrames(
 
       if (matchedSameShot) {
         deduplicatedCount += 1;
-        if (cand.timeMs !== matchedSameShot.point.timeMs) {
+        if (matchedSameShot.point.role !== "explicit" && cand.timeMs !== matchedSameShot.point.timeMs) {
           matchedSameShot.dedupVerifiedTimesMs.add(cand.timeMs);
         }
         continue;
@@ -754,13 +839,18 @@ export async function planShotSelectionFrames(
   if (kept.length === 0) {
     const firstRange = clampedRanges[0]!;
     const fallbackFrame = allDecoded[0] ?? null;
+    const fallbackTimeMs = fallbackFrame ? fallbackFrame.timeMs : firstRange.startMs;
+    const fallbackShot = resolveShotForTime(fallbackTimeMs);
     kept.push({
       point: {
-        timeMs: fallbackFrame ? fallbackFrame.timeMs : firstRange.startMs,
+        timeMs: fallbackTimeMs,
         role: "shot_anchor",
         reason: "兜底代表帧",
         priority: 1,
-        shotIndex: 1,
+        shotIndex: fallbackShot?.shotIndex ?? 1,
+        shotWindowMs: fallbackShot
+          ? { startMs: fallbackShot.startMs, endMs: fallbackShot.endMs }
+          : { startMs: firstRange.startMs, endMs: clampedWindowEnds[0] ?? firstRange.endMs },
         frame: fallbackFrame,
       },
       frame: fallbackFrame,
@@ -782,6 +872,9 @@ export async function planShotSelectionFrames(
       role: entry.point.role,
       reason: entry.point.reason,
       ...(entry.point.shotIndex !== undefined ? { shotIndex: entry.point.shotIndex } : {}),
+      ...(entry.point.shotWindowMs
+        ? { shotWindowMs: { startMs: entry.point.shotWindowMs.startMs, endMs: entry.point.shotWindowMs.endMs } }
+        : {}),
       luma: entry.frame ? Number(grayMeanLuma(entry.frame.luma).toFixed(1)) : 0,
       ...(deltaFromPrev !== undefined ? { visualDeltaFromPrev: deltaFromPrev } : {}),
       ...(dedupVerifiedTimesMs?.length ? { dedupVerifiedTimesMs } : {}),
@@ -808,6 +901,7 @@ export async function planShotSelectionFrames(
     frames: plannedFrames,
     clampedRanges,
     detectedShotCount: Math.max(1, detectedShotCount),
+    ...(detectedShots.length > 0 ? { detectedShots } : {}),
     suspectCount: plannedFrames.filter(f => f.role === "suspect").length,
     deduplicatedCount,
     scannedFrameCount: allDecoded.length,

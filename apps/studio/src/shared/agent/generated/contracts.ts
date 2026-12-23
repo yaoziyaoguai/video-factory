@@ -1621,6 +1621,13 @@ export type ToolEditVideo =
        * @maxItems 10000
        */
       locked: Id[];
+    }
+  | {
+      action: "select_revision";
+      workId?: Id;
+      artifactId: Id;
+      revisionId: Id;
+      reason?: string;
     };
 /**
  * 归一化移动贴片；image_patch 须引用本会话图片 source。
@@ -4501,6 +4508,10 @@ export interface ToolReadArtifact {
    * @maxItems 8
    */
   frameTimesMs?: [number, ...number[]];
+  /**
+   * 视频查看模式：frames 按毫秒时间点抽高清帧（默认）；storyboard 生成带镜头号与时码角标的 3x3 全片成片故事板网格总览（仅限获完整画面授权的视频，不替代微距/口型逐帧高清核查）。
+   */
+  viewMode?: "frames" | "storyboard";
 }
 /**
  * 仅宿主到执行器；operation.model 为唯一账户/配置绑定，render 为 null。resolvedProject 为宿主核对后的冻结文件清单，执行器按 blob 读取；禁止任意脚本文本、工作区绝对路径或宿主配置。

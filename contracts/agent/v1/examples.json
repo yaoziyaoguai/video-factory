@@ -10480,6 +10480,26 @@
     }
   },
   {
+    "name": "video read supports storyboard viewMode",
+    "schema": "ToolReadArtifact",
+    "valid": true,
+    "value": {
+      "artifactId": "video_1",
+      "revisionId": "video_v1",
+      "viewMode": "storyboard"
+    }
+  },
+  {
+    "name": "video read rejects unknown viewMode",
+    "schema": "ToolReadArtifact",
+    "valid": false,
+    "value": {
+      "artifactId": "video_1",
+      "revisionId": "video_v1",
+      "viewMode": "contact_sheet"
+    }
+  },
+  {
     "name": "video frame inspection does not accept negative times",
     "schema": "ToolReadArtifact",
     "valid": false,
@@ -13417,6 +13437,27 @@
         }
       ],
       "audioProtection": "copy_if_compatible"
+    }
+  },
+  {
+    "name": "edit_video select_revision selects an existing succeeded video revision without re-rendering",
+    "schema": "ToolEditVideo",
+    "valid": true,
+    "value": {
+      "action": "select_revision",
+      "workId": "work_1",
+      "artifactId": "video_1",
+      "revisionId": "video_v3",
+      "reason": "新补丁裁切主体细节，选回综合质量更优的 v3"
+    }
+  },
+  {
+    "name": "edit_video select_revision rejects missing revisionId",
+    "schema": "ToolEditVideo",
+    "valid": false,
+    "value": {
+      "action": "select_revision",
+      "artifactId": "video_1"
     }
   },
   {
