@@ -1698,7 +1698,7 @@ export class ProductionWorker {
         if (finalEnqueued) this.pendingContinuationWakeups.add(finalEnqueued.conversationId);
         // 若交付前 QC 已入队复查请求（enqueueQcTurnRequest 已写入带 run/artifact 引用的 system_notice），避免重复刷屏；
         // 若复校通过/同因停止/受约束停止，写入明确披露；否则保持原有完成通知。
-        if (!deliveryQcOutcome.enqueued) {
+        if (!deliveryQcOutcome.enqueued && !deliveryQcOutcome.suppressCompletion) {
           const noticeText = deliveryQcOutcome.deliveryNotice
             ?? (memoryGuardReceipt
               ? `“${run.title}”未完成：${memoryGuardReceipt.userMessage}`

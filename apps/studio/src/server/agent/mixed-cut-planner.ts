@@ -24,7 +24,7 @@ import type { ProductionBlobs } from "./production-blobs.js";
 import type { RenderFileProbe } from "./artifact-store.js";
 import { getArtifactRow, getRevisionRow, rowToArtifactRevision } from "./artifact-store.js";
 import { requireWork } from "./creative-work.js";
-import { parseLipSyncConfig, projectLipSync } from "./lip-contract.js";
+import { parseLipSyncConfig } from "./lip-contract.js";
 import { cutClock } from "./cut-clock.js";
 import {
   aggregateExplicitCutConstraints,
@@ -99,7 +99,7 @@ import { validateMusicTiming } from "./music-timeline.js";
  * 原则：
  * 1) 全程本机按需信号测量（20ms 音频 RMS 包络 + 32×18 本地像素跳变检测），绝不向模型外发任何画面像素或未授权转写原文；
  * 2) 仅基于源音与配音词界/包络计算有证据的入点、timeAnchors 与淡入淡出，明确披露 lipSyncCertified=false（不声称音素同步）；
- * 3) 自动精修（render_project）仅限明确委托精剪/旁白口播成片改片或 activeContinuation，不干扰普通拼接、有声原音、片尾 logo/图卡/叠加尾镜与用户显式切点；
+ * 3) 只读建议不改变提交的时间线，render_project 仅按已有策略校验、绑定字幕；
  * 4) 同源硬跳剪遮剪仅采用 Pi 显式选定的授权 cutawayInputs，绝不把任意无声输入槽盲目当成语义相关 B-roll；
  * 5) 严禁改动已认可或用户手改的字幕轨、严禁裁切或加速配音、严禁凭空造片；plan_mixed_cut 输出送 render_project 时严格无状态幂等。
  */
@@ -3202,7 +3202,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       && (
         bulkTextPatches.isBulkEmulation
         || !ctx.enforceBulkTextPatchGuard
-        || (ctx.allowSegmentOptimization && requestsSubsByTurn)
+        || requestsSubsByTurn
       );
     let canProjectOriginalSub = true;
     if (shouldBindApproved && workSubFromOriginalAudio) {
@@ -3266,7 +3266,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       allowedByFreeze
       && (
         !ctx.enforceBulkTextPatchGuard
-        || (ctx.allowSegmentOptimization && requestsSubsByTurn)
+        || requestsSubsByTurn
         || causallyCreatedDraftSubtitle
       );
     let canProjectOriginalDraft = true;
@@ -3920,13 +3920,7 @@ export async function planMixedCut(
   };
 }
 
-/**
- * 接入用户实际 render_project(mixed_concat) 正式路径的受控优化与护栏：
- * - 普通拼接、局部 patch/recut（有 parent）、无旁白或全有声原音拼接、用户显式切点/负向约束（保留切点/不要自动/不要字幕）、以及已由 plan_mixed_cut 产出的推荐结果均不重复修剪、不额外解音；
- * - 仅当已核实的真实用户原话明确委托精剪/口播成片改片（且无显式切点与负向禁令），并存在独立配音 + 静音口播镜头时，才按需对齐口播入点/timeAnchors 与吸收无声无叠加短尾镜；
- * - 绝不把续剪系统提示词当成用户原话重算授权，也绝不盲选 inputs 里无关无声素材做跳剪遮剪（语义空镜由 Pi 经 plan_mixed_cut.cutawayInputs 指定）；
- * - 始终轻量化拦截/替换批量底部模拟字幕 text_patch（零额外音频解码）。
- */
+/** 精剪建议只由 plan_mixed_cut 生成。提交时保留导演选择，仍校验来源、锁点和字幕轨。 */
 export async function refineMixedConcatForRender(
   db: AgentDatabase,
   blobs: ProductionBlobs,
@@ -3986,21 +3980,11 @@ export async function refineMixedConcatForRender(
     const opFps = params.fps ?? 24;
     const opWidth = params.width ?? 1920;
     const opHeight = params.height ?? 1080;
-    const totalDurationMs = params.segments.reduce((sum, s) => sum + s.durationMs, 0);
-
     const probeOfSlot = (slot: number): RenderFileProbe | undefined => {
       if (futureVideoSlots.has(slot)) return undefined;
       const blobId = resolveRefBlobIdForPlanner(op.inputs[slot], options.mediaIndex, db);
       return blobId ? probes.get(blobId) : undefined;
     };
-    const isProbedSilentVideo = (slot: number): boolean => {
-      const p = probeOfSlot(slot);
-      return Boolean(p && p.ok && p.kind === "video" && !p.hasAudio);
-    };
-    const isEffectivelySilentVideo = (seg: MixedSegment): boolean =>
-      seg.kind === "video"
-      && !futureVideoSlots.has(seg.inputSlot)
-      && (seg.originalGain === 0 || (seg.originalGain === undefined && isProbedSilentVideo(seg.inputSlot)));
     const isAudibleOriginalVideo = (seg: MixedSegment): boolean => {
       if (seg.kind !== "video" || (seg.originalGain ?? 1) <= 0 || futureVideoSlots.has(seg.inputSlot)) return false;
       const p = probeOfSlot(seg.inputSlot);
@@ -4008,80 +3992,14 @@ export async function refineMixedConcatForRender(
     };
 
     const hasAudibleNarration = Boolean(params.narration && params.narration.gain > 0);
-    const hasMutedVideoForDub = params.segments.some(
-      s => s.kind === "video" && !futureVideoSlots.has(s.inputSlot) && s.originalGain === 0,
-    );
     const audibleOriginalCount = params.segments.filter(isAudibleOriginalVideo).length;
-    const lastSeg = params.segments[params.segments.length - 1];
-    const prevSeg = params.segments.length >= 2 ? params.segments[params.segments.length - 2] : undefined;
-    const hasShortSilentTailCandidate = Boolean(
-      lastSeg
-      && prevSeg
-      && totalDurationMs >= SHORT_TAIL_MIN_FILM_MS
-      && lastSeg.durationMs < SHORT_TAIL_MAX_MS
-      && prevSeg.durationMs >= SHORT_TAIL_MIN_PREV_MS
-      && isEffectivelySilentVideo(lastSeg)
-      && !hasTailAnchoredOverlay(totalDurationMs - lastSeg.durationMs, params.visualPatches, params.dataCards),
-    );
-    const hasCrossfadeCandidate =
-      !params.audioMix
-      && audibleOriginalCount >= 2;
     const hasSubtitleBindCandidate =
       !params.subtitles
       && requestsSubsByTurn
       && (hasAudibleNarration || audibleOriginalCount > 0);
-    const hasZeroStartSilentBrollCandidate = params.segments.some(s => {
-      if (s.kind !== "video" || futureVideoSlots.has(s.inputSlot)) return false;
-      if (s.startMs !== 0 || s.pictureSource || s.timeAnchors) return false;
-      if (s.originalGain !== undefined && s.originalGain > 0) return false;
-      const p = probeOfSlot(s.inputSlot);
-      return p ? (p.ok && p.kind === "video" && !p.hasAudio) : s.originalGain === 0;
-    });
-    // 编译严格无状态幂等，直接消费冻结的 cutConstraints，不重复重判禁自动调窗
-    const autoPolishAuthorized =
-      wantsNarratedAutoPolish(options.requestText, cutConstraints)
-      && !cutConstraints.hasExplicitCutPoints;
-    const allowSegmentOptimization =
-      autoPolishAuthorized
-      && (
-        (hasAudibleNarration && hasMutedVideoForDub)
-        || hasShortSilentTailCandidate
-        || hasCrossfadeCandidate
-        || hasSubtitleBindCandidate
-      );
-    const allowSilentBrollWindowing = autoPolishAuthorized && hasZeroStartSilentBrollCandidate;
-
-    // 零成本快路径：同时检查段级精修、批量底部 text_patch 与可自动编剪/避让的配乐
     const bottomCandidateCount = (hasAudibleNarration || audibleOriginalCount > 0) && params.visualPatches
       ? params.visualPatches.filter(isSubtitleLikeBottomTextPatch).length
       : 0;
-    const allowMusicOptimization = (() => {
-      const m = params.music;
-      if (!m || m.gain <= 0) return false;
-      const musicProbe = probeOfSlot(m.inputSlot);
-      const probedMusicMs = musicProbe && musicProbe.ok && musicProbe.kind === "audio" ? musicProbe.durationMs : null;
-      const remainingTimelineMs = Math.max(0, totalDurationMs - m.timelineStartMs);
-      const canArrangeMusic =
-        !m.windows
-        && !m.repeat
-        && m.sourceStartMs === 0
-        && !userForbidsMusicArrangement(options.requestText)
-        && !hasUserExplicitMusicSelection(options.requestText)
-        && Math.abs(m.playDurationMs - remainingTimelineMs) <= 250
-        && m.sourceDurationMs >= m.playDurationMs - 250
-        && (probedMusicMs === null || probedMusicMs > m.playDurationMs + 1000);
-
-      const hasAudibleOriginalCandidate = audibleOriginalCount > 0;
-      const canDuckMusic =
-        !userForbidsMusicDucking(options.requestText)
-        && (
-          (hasAudibleNarration && !m.duckUnderNarration)
-          || (hasAudibleOriginalCandidate && params.audioMix?.duckMusicUnderOriginal === undefined)
-        );
-      return canArrangeMusic || canDuckMusic;
-    })();
-    // 纯结构化因果待审头版字幕自动绑定候选：仅当草稿渲染未绑字幕、未禁字幕且存在同轮请求或触发续剪配音运行刚产出的未手改待审头版字幕草稿时进入精修绑定，
-    // 即使显式锁切点（allowSegmentOptimization === false）也绝不改切点、仅无损绑定字幕轨。
     const hasCausalSubtitleBindCandidate = (() => {
       if (
         input.purpose !== "draft"
@@ -4127,9 +4045,8 @@ export async function refineMixedConcatForRender(
       return false;
     })();
     if (
-      !allowSegmentOptimization
-      && !allowSilentBrollWindowing
-      && !allowMusicOptimization
+      !hasSubtitleBindCandidate
+      && !params.subtitles
       && !hasCausalSubtitleBindCandidate
       && bottomCandidateCount < BULK_SUBTITLE_TEXT_PATCH_MIN_COUNT
     ) {
@@ -4166,9 +4083,9 @@ export async function refineMixedConcatForRender(
       height: opHeight,
       ...(params.fitMode ? { fitMode: params.fitMode } : {}),
       probes,
-      allowSegmentOptimization,
-      allowSilentBrollWindowing,
-      allowMusicOptimization,
+      allowSegmentOptimization: false,
+      allowSilentBrollWindowing: false,
+      allowMusicOptimization: false,
       enforceBulkTextPatchGuard: true,
       ...(options.allowedSubtitleRevisionIds ? { allowedSubtitleRevisionIds: options.allowedSubtitleRevisionIds } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
@@ -4179,57 +4096,15 @@ export async function refineMixedConcatForRender(
       continue;
     }
     anyChanged = true;
-    const compacted = compactMixedInputsAndRemap({
-      inputs: optimized.inputs,
-      segments: optimized.segments,
-      narration: optimized.narration,
-      music: optimized.music ?? params.music,
-      visualPatches: optimized.visualPatches,
-    });
-    const {
-      narration: _oldNarration,
-      music: _oldMusic,
-      audioMix: _oldMix,
-      subtitles: _oldSubtitles,
-      visualPatches: _oldPatches,
-      ...restParams
-    } = params;
-    const lipSync = projectLipSync(params, optimized.segmentIds);
-    const nextOp: ToolRenderProject["operations"][number] = {
+    const { visualPatches: _patches, ...retained } = params;
+    nextOps.push({
       ...op,
-      inputs: compacted.inputs,
       parameters: {
-        ...restParams,
-        ...(lipSync !== undefined ? { lipSync } : {}),
-        segmentIds: optimized.segmentIds as [string, ...string[]],
-        segments: compacted.segments,
-        ...(compacted.narration ? { narration: compacted.narration } : {}),
-        ...(compacted.music ? { music: compacted.music } : {}),
-        ...(optimized.audioMix ? { audioMix: optimized.audioMix } : {}),
+        ...retained,
         ...(optimized.subtitles ? { subtitles: optimized.subtitles } : {}),
-        ...(compacted.visualPatches ? { visualPatches: compacted.visualPatches } : {}),
+        ...(optimized.visualPatches ? { visualPatches: optimized.visualPatches } : {}),
       },
-    };
-    // 优化后再次复核真正源步的明确源入出点未被偏移
-    validateExplicitCutConstraintsForRenderOp(cutConstraints, nextOp, input.operations);
-    nextOps.push(nextOp);
+    });
   }
-
-  if (!anyChanged) return input;
-  // 若短尾吸收释放了不再被任何操作引用的 artifact_revision，同步清理 inputSources 避免触发 hasUnusedRevisions 拒单
-  const remainingRevKeys = new Set<string>();
-  for (const op of nextOps) {
-    for (const ref of op.inputs) {
-      if (ref.kind === "artifact_revision") remainingRevKeys.add(`${ref.artifactId}:${ref.revisionId}`);
-    }
-    if (op.parameters.assembly === "mixed_concat" && op.parameters.subtitles) {
-      for (const t of [op.parameters.subtitles.track, ...(op.parameters.subtitles.otherTracks ?? [])]) {
-        remainingRevKeys.add(`${t.artifactId}:${t.revisionId}`);
-      }
-    }
-  }
-  const nextInputSources = input.inputSources.filter(src =>
-    src.kind !== "artifact_revision" || remainingRevKeys.has(`${src.artifactId}:${src.revisionId}`),
-  );
-  return { ...input, inputSources: nextInputSources, operations: nextOps as ToolRenderProject["operations"] };
+  return anyChanged ? { ...input, operations: nextOps as ToolRenderProject["operations"] } : input;
 }

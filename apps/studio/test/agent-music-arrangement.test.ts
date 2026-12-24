@@ -565,7 +565,10 @@ test("端到端自动混剪提交 + 真实渲染 + 授予/拒绝门禁 + 原声/
     assert.ok(planned.recommendedParameters.music?.windows && planned.recommendedParameters.music.windows.length >= 2);
     assert.equal(planned.recommendedParameters.audioMix?.duckMusicUnderOriginal, true, "检测到原片真实对白应自动启用对白避让");
 
-    const refined = await refineMixedConcatForRender(db, blobs, scope, baseIntent, probes, {
+    const submitted = structuredClone(baseIntent);
+    assert.deepEqual(await refineMixedConcatForRender(db, blobs, scope, baseIntent, probes), submitted, "不擅改配乐和混音");
+    submitted.operations[0]!.parameters = { ...planned.recommendedParameters, segmentIds: planned.recommendedParameters.segmentIds as [string, ...string[]] };
+    const refined = await refineMixedConcatForRender(db, blobs, scope, submitted, probes, {
       requestText: "把原片和完整主题曲混剪成 12 秒成片，保原声",
     });
     const refinedOp = refined.operations[0]!;

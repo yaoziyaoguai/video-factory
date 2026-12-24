@@ -55,7 +55,7 @@ import {
   type DeliveryQcConstraints,
   type DeliveryQcReport,
 } from "../src/server/agent/qc/delivery-qc.js";
-import { inspectAuthorizedQcArtifactAndRecord } from "../src/server/agent/qc/frame-inspection.js";
+import { inspectAuthorizedQcArtifactAndRecord, recordReceivedQcFrames } from "../src/server/agent/qc/frame-inspection.js";
 import { finalVideoTarget } from "./helpers/creative-work-fixture.js";
 
 const exec = promisify(execFile);
@@ -504,8 +504,8 @@ test("端到端真实链路：损坏初剪自动唤醒 Pi 有权抽帧、拒绝�
       v1RevisionId = ac.deliveryQc.currentRevisionId;
       assert.ok(ac.deliveryQc.latestReport.actionableDefects.some(d => d.code === "black_frame"), "v1 解码回看必须定位到黑帧缺陷");
       return fauxAssistantMessage([
-        // 合法有权抽取当前待复校成片 v1 的真实帧
-        fauxToolCall("read_artifact", { artifactId: v1ArtifactId, revisionId: v1RevisionId, frameTimesMs: [1000, 5800] }),
+        // 同一批的两个独立读取应同时保留接收凭据。
+        ...[1000, 5800].map(t => fauxToolCall("read_artifact", { artifactId: v1ArtifactId, revisionId: v1RevisionId, frameTimesMs: [t] })),
         // 故意尝试越权读取无关作品素材（必须被拒）
         fauxToolCall("read_artifact", { artifactId: unrelatedArtifactId, revisionId: unrelatedRevisionId }),
         // 故意尝试重复发起付费生成（必须被拒）
@@ -513,9 +513,11 @@ test("端到端真实链路：损坏初剪自动唤醒 Pi 有权抽帧、拒绝�
       ]);
     },
     ctx => {
-      const results = ctx.messages.filter(m => m.role === "toolResult").slice(-3);
-      v1FrameBlockCount = results[0]!.content.filter(b => b.type === "image").length;
-      for (const errRes of results.slice(1)) {
+      const results = ctx.messages.filter(m => m.role === "toolResult").slice(-4);
+      const counts = results.slice(0, 2).map(m => m.content.filter(b => b.type === "image").length);
+      assert.deepEqual(counts, [1, 1]);
+      v1FrameBlockCount = counts[0]! + counts[1]!;
+      for (const errRes of results.slice(2)) {
         if (errRes.isError) {
           rejectedErrors.push(errRes.content.map(b => (b.type === "text" ? b.text : "")).join(""));
         }
@@ -696,11 +698,13 @@ test("inspectAuthorizedQcArtifactAndRecord 严格守卫普通续剪、禁外发�
     await waitIdle(runtime, caseConv.id);
     const cont = getContinuationForRun(runtime.database, run.id)!;
     const del = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
-    // 复原为 running 态供直接单元测试 helper 各种参数边界
+    // 接续与对应请求必须同时处于执行中，已结束请求的迟到回执不可写入。
+    runtime.database.prepare("UPDATE requests SET state='running' WHERE id=?").run(capturedQcReqId);
     del.deliveryQc!.active = true;
     del.deliveryQc!.phase = "reviewing";
     runtime.database.prepare("UPDATE director_continuations SET state='running', delegation_json=? WHERE id=?")
       .run(JSON.stringify(del), cont.id);
+    runtime.database.prepare("UPDATE requests SET state='running', delivery_closed=0 WHERE id=?").run(capturedQcReqId);
     return {
       cont,
       qcReqId: capturedQcReqId,
@@ -746,6 +750,10 @@ test("inspectAuthorizedQcArtifactAndRecord 严格守卫普通续剪、禁外发�
   assert.ok(okPoint?.framesSent);
   assert.equal(okPoint?.privateEditMedia, true);
   assert.deepEqual(okPoint?.inspectedTimesMs, [2000]);
+  assert.deepEqual(okPoint.preparedFrameTimesMs, [2000]);
+  const prepared = JSON.parse(getContinuationForRun(runtime.database, allowCase.cont.run_id!)!.delegation_json) as ContinuationDelegationPayload;
+  assert.equal(prepared.deliveryQc!.inspectedFrameTimesByRun?.[allowCase.cutRunId], undefined);
+  recordReceivedQcFrames(runtime.database, clock(), allowCase.qcReqId, [{ revisionId: okPoint.revisionId, timeMs: 2000 }]);
   const afterAllowQc = (JSON.parse(getContinuationForRun(runtime.database, allowCase.cont.run_id!)!.delegation_json) as ContinuationDelegationPayload).deliveryQc!;
   assert.deepEqual(afterAllowQc.inspectedFrameTimesByRun?.[allowCase.cutRunId], [2000]);
   await assert.rejects(
@@ -1960,7 +1968,8 @@ test("W3 联合帧核验与有界补采回归：多镜身份/稀疏尾镜/<40ms�
     const det = JSON.parse(attemptOutput(runtime.database, attProg.id)!.detail!) as { localQcContinuation: Record<string, unknown> };
     det.localQcContinuation = { ...det.localQcContinuation, state: "running" };
     runtime.database.prepare("UPDATE production_attempt_outputs SET detail = ? WHERE attempt_id = ?").run(JSON.stringify(det), attProg.id);
-    recordContinuationQcFramesInspected(runtime.database, clock(), findDeliveryQcContinuationForRun(runtime.database, progCase.runId)!, progCase.runId, [addTime]);
+    runtime.database.prepare("UPDATE requests SET state='running' WHERE id=?").run(afterStep.continuation_request_id);
+    recordContinuationQcFramesInspected(runtime.database, clock(), afterStep, progCase.runId, [addTime]);
   }
   finishContinuationTurn(runtime.database, clock(), findDeliveryQcContinuationForRun(runtime.database, progCase.runId)!.continuation_request_id!, "completed");
   const finalStepQc = (JSON.parse(findDeliveryQcContinuationForRun(runtime.database, progCase.runId)!.delegation_json) as ContinuationDelegationPayload).deliveryQc!;

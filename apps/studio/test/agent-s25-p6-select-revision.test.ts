@@ -652,6 +652,7 @@ describe("S25-P6-S2-A1: 契约、insertRevision 唯一索引修复与 select_rev
         attemptedPatchFingerprints: [],
         visualInspectedRunIds: ["run-qc-v3"],
         inspectedFrameTimesByRun: { "run-qc-v3": [1000, 2500] },
+        receivedRevisionByRun: { "run-qc-v3": v3.revisionId },
         lastPatchedDefectRanges: [{ startMs: 1200, endMs: 1800 }],
         runHistory: [
           {

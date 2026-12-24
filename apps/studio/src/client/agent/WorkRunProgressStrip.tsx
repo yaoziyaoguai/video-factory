@@ -172,6 +172,9 @@ export function WorkRunProgressStrip({
     && status.latestVideoTarget,
   );
   const previewFinalTarget = status.requestRenderedVideoTarget ?? (settledFinalOverview ? status.latestVideoTarget : null);
+  const selectedEarlier = previewFinalTarget && status.primaryRun?.state === "succeeded"
+    && status.primaryRun.outputRevisions.some(ref => ref.artifactId === previewFinalTarget.artifactId
+      && ref.revisionId !== previewFinalTarget.revisionId);
   const previewFinalRev = previewFinalTarget
     ? revisions[`${previewFinalTarget.artifactId}:${previewFinalTarget.revisionId}`]
     : undefined;
@@ -243,7 +246,7 @@ export function WorkRunProgressStrip({
                 revisionId: previewFinalTarget.revisionId,
               })}
             >
-              <Play aria-hidden="true" />查看最新成片{previewFinalTarget.revisionNumber ? ` v${previewFinalTarget.revisionNumber}` : ""}
+              <Play aria-hidden="true" />{selectedEarlier ? "查看当前成片" : "查看最新成片"}{previewFinalTarget.revisionNumber ? ` v${previewFinalTarget.revisionNumber}` : ""}
             </button>
           ) : null}
           {previewFinalTarget?.blobId ? (

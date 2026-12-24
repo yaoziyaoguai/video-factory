@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { getRevisionRow } from "../artifact-store.js";
+import { getRequestRow } from "../conversation-store.js";
+import { checkMediaOutboundAccess } from "../media-outbound-gateway.js";
 import { stmt, type AgentDatabase } from "../db.js";
 import { AgentToolError } from "../errors.js";
 import {
@@ -20,7 +22,7 @@ import {
   assertContinuationToolAllowed,
   getContinuationForRequest,
   isDeliveryQcContinuation,
-  recordContinuationQcFramesInspected,
+  recordReceivedDeliveryFrames,
   resolveContinuationAllowSet,
   resolveContinuationQcFrameAuth,
   type ContinuationDelegationPayload,
@@ -30,6 +32,7 @@ import {
 import {
   renderStoryboardContactSheets,
   type StoryboardShotItem,
+  type StoryboardSequence,
 } from "../director/storyboard-sheet.js";
 import type { MediaContent, OperationSpec } from "../../../shared/agent/generated/contracts.js";
 import type { PersistedLipMouthRoi } from "../lip-contract.js";
@@ -42,15 +45,17 @@ import {
 } from "./delivery-qc.js";
 export { MAX_QC_INSPECT_FRAMES };
 
-// 交付前 QC 回合的有权真实抽帧与审计登记单一入口：
+// 交付前 QC 回合的授权抽帧入口：
 // - 普通续剪与普通对话一律返回 null（绝不借普通续剪放宽）；
 // - 交付前 QC 仅放行原委托明确有权的确切成片修订（及显式授权对照的允许清单内参考图）；
 // - 严格执行 ambiguousTime / allowedTimesMs / allowedRangesMs / outboundRestricted 边界；
-// - 仅当真实抽取到图片字节并返回图片块（framesSent=true）时才登记 inspectedTimesMs。
+// - framesSent / inspectedTimesMs 仅为兼容旧工具的返回块摘要，不能作为模型接收凭据。
 
 export interface AuthorizedQcFrameResult {
   content: (TextContent | ImageContent)[];
   inspectedTimesMs: number[];
+  /** 按图片块顺序标注可登记的全帧；局部特写不替代全帧。 */
+  preparedFrameTimesMs?: (number | null)[];
   framesSent: boolean;
   privateEditMedia: boolean;
   artifactId: string;
@@ -129,6 +134,7 @@ export interface InspectAuthorizedQcArtifactParams {
   revisionId: string;
   frameTimesMs?: readonly number[];
   viewMode?: "frames" | "storyboard";
+  sequence?: StoryboardSequence;
   signal?: AbortSignal;
 }
 
@@ -165,6 +171,9 @@ function resolveAuthorizedFrameTimes(
         throw new AgentToolError("INVALID_INPUT", `抽帧时刻 ${rounded}ms 超出原委托明确允许的画面时间点或区间，已拒绝外发。`);
       }
       const clamped = clamp(rounded);
+      if (!isTimeAllowedByConstraints(clamped, constraints)) {
+        throw new AgentToolError("INVALID_INPUT", "片尾调整后抽帧时刻超出授权范围。");
+      }
       if (!out.includes(clamped)) out.push(clamped);
       if (out.length >= MAX_QC_INSPECT_FRAMES) break;
     }
@@ -194,6 +203,7 @@ function resolveAuthorizedFrameTimes(
       if (t < 0 || t > durationMs + 50) continue;
       if (!isTimeAllowedByConstraints(Math.round(t), constraints)) continue;
       const clamped = clamp(t);
+      if (!isTimeAllowedByConstraints(clamped, constraints)) continue;
       if (!out.includes(clamped)) out.push(clamped);
       if (out.length >= MAX_QC_INSPECT_FRAMES) break;
     }
@@ -224,6 +234,7 @@ export async function readAuthorizedQcArtifactFrames(params: {
   revisionId: string;
   frameTimesMs?: readonly number[];
   viewMode?: "frames" | "storyboard";
+  sequence?: StoryboardSequence;
   storyboardShots?: readonly StoryboardShotItem[];
   isPriorComparison?: boolean;
   suggestedTimesMs?: readonly number[];
@@ -250,7 +261,7 @@ export async function readAuthorizedQcArtifactFrames(params: {
   // 故事板模式（viewMode === "storyboard"）安全隔离：
   // 1) 仅支持成片视频，图片或非视频一律抛 INVALID_INPUT；
   // 2) 禁外发（如 local_only）时零图像块返回，仅提供镜头数量与时间轴纯文本摘要；
-  // 3) 存在窄时间窗/离散点/歧义约束时直接抛 AUTHORIZATION_REQUIRED，严禁越窗拼接全片；
+  // 3) 限时只允许单一授权窗内的连续帧，严禁越窗拼接全片；
   // 4) 正常授权返回故事板网格页，inspectedTimesMs 严格返回 []，绝不冒充 1280px 逐帧或 mouthRoi 口型真帧回执。
   if (viewMode === "storyboard") {
     if (!content.mimeType.startsWith("video/")) {
@@ -291,11 +302,11 @@ export async function readAuthorizedQcArtifactFrames(params: {
         revisionId,
       };
     }
-    if (
-      constraints.ambiguousVisualTime
-      || (constraints.allowedFrameRangesMs?.length ?? 0) > 0
-      || (constraints.allowedFrameTimesMs?.length ?? 0) > 0
-    ) {
+    const sequence = params.sequence;
+    const limited = constraints.allowedFrameRangesMs?.length || constraints.allowedFrameTimesMs?.length;
+    const withinRange = sequence && constraints.allowedFrameRangesMs?.some(range =>
+      sequence.startMs >= range.startMs && sequence.endMs <= range.endMs);
+    if (constraints.ambiguousVisualTime || (limited && !withinRange)) {
       throw new AgentToolError(
         "AUTHORIZATION_REQUIRED",
         "当前用户指令限定了可查看的画面时间窗或时刻，禁止使用 storyboard 模式越窗拼接全片画面；请改用 viewMode=\"frames\" 并在授权时码内抽帧。",
@@ -315,6 +326,8 @@ export async function readAuthorizedQcArtifactFrames(params: {
     const facts = await probeVideoFile(filePath, undefined, signal);
     const sheetResult = await renderStoryboardContactSheets({
       videoPath: filePath,
+      revisionId,
+      ...(sequence ? { sequence } : {}),
       videoDurationMs: facts.videoDurationMs,
       ...(params.storyboardShots && params.storyboardShots.length > 0 ? { shots: params.storyboardShots } : {}),
       ...(signal ? { signal } : {}),
@@ -322,13 +335,13 @@ export async function readAuthorizedQcArtifactFrames(params: {
     const blocks: (TextContent | ImageContent)[] = [
       {
         type: "text",
-        text: `${sheetResult.summaryText}（artifactId=${artifactId}, revisionId=${revisionId}, revisionNumber=${revRow.revision_number}${params.isPriorComparison ? ", 历史同成片构件只读对照" : ""}；故事板缩略图仅用于全局镜头节奏与构图浏览，不替代 1280px 逐帧或 mouthRoi 口型核验回执）：`,
+        text: `${sheetResult.summaryText}（artifactId=${artifactId}, revisionId=${revisionId}, revisionNumber=${revRow.revision_number}${params.isPriorComparison ? ", 历史同成片构件只读对照" : ""}；故事板用于画面审看，不替代 1280px 逐帧或 mouthRoi 口型核验回执）：`,
       },
     ];
     for (const page of sheetResult.pages) {
       blocks.push({
         type: "text",
-        text: `故事板第 ${page.pageIndex}/${page.totalPages} 页（${page.width}x${page.height}，覆盖镜头 #${page.coveredShots.map(s => s.shotIndex).join(",#")}）`,
+        text: `故事板第 ${page.pageIndex}/${page.totalPages} 页（${page.width}x${page.height}，覆盖${sequence ? "帧" : "镜头"} #${page.coveredShots.map(s => s.shotIndex).join(",#")}）`,
       });
       blocks.push({
         type: "image",
@@ -353,7 +366,7 @@ export async function readAuthorizedQcArtifactFrames(params: {
   }
 
   // 未获外发看帧授权或用户要求仅本地处理时，绝不读取/外发像素，只返回结构化边界说明。
-  if (!constraints.visualFramesAllowed || constraints.outboundRestricted) {
+  if (!constraints.visualFramesAllowed || constraints.outboundRestricted || constraints.forbidsLocalCheck) {
     return {
       content: [{
         type: "text",
@@ -452,13 +465,15 @@ export async function readAuthorizedQcArtifactFrames(params: {
         : `交付前有权抽帧结果（artifactId=${artifactId}, revisionId=${revisionId}, 时长=${facts.videoDurationMs}ms；未听审音频，不得虚称唇音认证）：`,
     },
   ];
-  const actualSentTimes: number[] = [];
+  const preparedTimes: number[] = [];
+  const preparedFrameTimesMs: (number | null)[] = [];
   let mouthCropsSent = 0;
   for (let i = 0; i < times.length; i++) {
     const buf = buffers[i];
     if (!buf || buf.length === 0) continue;
     const tMs = times[i]!;
-    actualSentTimes.push(tMs);
+    preparedTimes.push(tMs);
+    preparedFrameTimesMs.push(tMs);
     const matched = hasLipSyncTargets ? matchLipSyncFrameTarget(tMs, params.lipSyncTargets) : null;
     const validRoi = matched?.target
       ? normalizeAuthorizedMouthRoi(matched.target.mouthRoi, frameW, frameH)
@@ -470,6 +485,7 @@ export async function readAuthorizedQcArtifactFrames(params: {
         const mouthBuf = await extractAuthorizedMouthCloseupJpeg(filePath, tMs, validRoi, signal);
         if (mouthBuf && mouthBuf.length > 0) {
           mouthCropsSent += 1;
+          preparedFrameTimesMs.push(null);
           blocks.push({
             type: "text",
             text: `t=${tMs}ms [${matched.role}·mouthRoi(${validRoi.x},${validRoi.y},${validRoi.width}x${validRoi.height})嘴部局部放大]`,
@@ -484,10 +500,11 @@ export async function readAuthorizedQcArtifactFrames(params: {
       }
     }
   }
-  const framesSent = actualSentTimes.length > 0;
+  const framesSent = preparedTimes.length > 0;
   return {
     content: blocks,
-    inspectedTimesMs: actualSentTimes,
+    inspectedTimesMs: preparedTimes,
+    preparedFrameTimesMs,
     framesSent,
     privateEditMedia: framesSent,
     artifactId,
@@ -611,12 +628,68 @@ function checkPriorSameArtifactDeliveryCut(
   return Boolean(localRenderHit);
 }
 
-/**
- * 供 executor 与选镜窗（pi-tools.ts）共用的单一交付前 QC 抽帧 + 审计登记入口：
- * - 非交付前 QC 阶段（含普通续剪、普通对话）返回 null，绝不干预既有逻辑；
- * - 交付前 QC 阶段严格校验确切成片修订、同成片构件历史已成功成片修订（只读对照）或原委托冻结清单内参考图、原委托授权与时码约束；
- * - 仅当当前确切成片在 frames 模式下真实产出图片帧（framesSent=true 且 inspectedTimesMs 非空）时登记 inspectedTimesMs。
- */
+function maySendRevision(
+  db: AgentDatabase, cont: ContinuationRow, requestId: string, artifactId: string, revisionId: string,
+): boolean {
+  const request = getRequestRow(db, cont.owner_id, requestId);
+  return request?.conversation_id === cont.conversation_id && request.state === "running"
+    && !request.stop_requested && !request.delivery_closed && request.media_outbound_policy === "allow_bound_model"
+    && checkMediaOutboundAccess(db, {
+      ownerId: cont.owner_id, conversationId: cont.conversation_id, boundWorkId: cont.work_id,
+      requestId: cont.source_request_id, actionSourceMessageId: cont.source_message_id, artifactId, revisionId,
+    }).visualAllowed;
+}
+
+/** 只消费 Pi 确认接收的全帧。并行工具可能相隔多次状态变更，事务内重取当前版，绝不回写解码前的快照。 */
+export function recordReceivedQcFrames(
+  db: AgentDatabase,
+  now: string,
+  requestId: string,
+  frames: readonly { revisionId: string; timeMs?: number | null }[],
+): void {
+  if (!frames.length) return;
+  const append = () => {
+    const cont = getContinuationForRequest(db, requestId);
+    if (!cont || cont.state !== "running" || !isDeliveryQcContinuation(cont)) return;
+    const delegation = JSON.parse(cont.delegation_json) as ContinuationDelegationPayload;
+    const qc = delegation.deliveryQc!;
+    const { currentArtifactId: artifactId, currentRevisionId, currentRunId } = qc;
+    if (!artifactId || !currentRevisionId || !currentRunId || qc.latestReport?.runId !== currentRunId
+      || !maySendRevision(db, cont, requestId, artifactId, currentRevisionId)) return;
+    const auth = resolveContinuationQcFrameAuth(db, cont);
+    if (!auth.visualAllowed || auth.constraints.ambiguousVisualTime) return;
+
+    // 同一时码可同时出现在多个版本，去重必须在各修订内进行。
+    const byRevision = new Map<string, Set<number>>();
+    for (const { revisionId, timeMs } of frames) {
+      if (timeMs == null || !Number.isSafeInteger(timeMs) || timeMs < 0
+        || !isTimeAllowedByConstraints(timeMs, auth.constraints)) continue;
+      const times = byRevision.get(revisionId) ?? new Set<number>();
+      times.add(timeMs);
+      byRevision.set(revisionId, times);
+    }
+    if (!byRevision.size) return;
+    assertContinuationToolAllowed(db, requestId, "read_artifact", { artifactId, revisionId: currentRevisionId });
+    for (const [revisionId, times] of byRevision) {
+      const rev = getRevisionRow(db, artifactId, revisionId);
+      if (!rev?.run_id) continue;
+      const content = JSON.parse(rev.content_json) as MediaContent;
+      if (content.format !== "media" || !content.mimeType.startsWith("video/")) continue;
+      if (revisionId === currentRevisionId) {
+        if (rev.run_id !== currentRunId) continue;
+      } else if (!checkPriorSameArtifactDeliveryCut(db, cont, delegation, qc, { artifactId, revisionId }, rev, content)
+        || !maySendRevision(db, cont, requestId, artifactId, revisionId)) {
+        continue;
+      }
+      // 接续层按目标修订自己的成片报告校验时长，不能借用当前版时长裁掉父版的帧。
+      recordReceivedDeliveryFrames(db, now, requestId, revisionId, [...times]);
+    }
+  };
+  if (db.inTransaction) append();
+  else db.transaction(append).immediate();
+}
+
+/** 保留既有调用签名。工具只准备图片，实际接收后的登记由 recordReceivedQcFrames 完成。 */
 export async function inspectAuthorizedQcArtifactAndRecord(
   params: InspectAuthorizedQcArtifactParams,
 ): Promise<AuthorizedQcFrameResult | null> {
@@ -684,8 +757,9 @@ export async function inspectAuthorizedQcArtifactAndRecord(
   }
 
   const frameAuth = resolveContinuationQcFrameAuth(params.db, cont);
+  const allowed = frameAuth.visualAllowed && maySendRevision(params.db, cont, params.requestId, params.artifactId, params.revisionId);
   let storyboardShots: StoryboardShotItem[] | undefined;
-  if (viewMode === "storyboard" && revRow.run_id) {
+  if (viewMode === "storyboard" && !params.sequence && revRow.run_id) {
     const timeline = extractTimelineForRunRevision(params.db, revRow.run_id, params.revisionId, {
       ownerId: cont.owner_id,
       conversationId: cont.conversation_id,
@@ -710,6 +784,7 @@ export async function inspectAuthorizedQcArtifactAndRecord(
     artifactId: params.artifactId,
     revisionId: params.revisionId,
     viewMode,
+    ...(params.sequence ? { sequence: params.sequence } : {}),
     ...(storyboardShots ? { storyboardShots } : {}),
     ...(isPriorSameArtifactDeliveryCut ? { isPriorComparison: true } : {}),
     ...(params.frameTimesMs ? { frameTimesMs: params.frameTimesMs } : {}),
@@ -719,24 +794,24 @@ export async function inspectAuthorizedQcArtifactAndRecord(
     ...(viewMode === "frames" && isExactCurrentDeliveryCut && qc.latestReport?.lipSyncAudit?.active && qc.latestReport.lipSyncAudit.targets.length > 0
       ? { lipSyncTargets: qc.latestReport.lipSyncAudit.targets }
       : {}),
-    constraints: frameAuth.constraints,
+    constraints: allowed ? frameAuth.constraints : { ...frameAuth.constraints, visualFramesAllowed: false, outboundRestricted: true },
     ...(params.signal ? { signal: params.signal } : {}),
   });
 
-  // 严格按实际图片回执登记 inspectedTimesMs（仅当前确切成片在 frames 模式且真实产出图片帧时登记；历史成片对照与 storyboard 绝不污染当前版回执）。
-  if (
-    viewMode === "frames"
-    && result.framesSent
-    && result.inspectedTimesMs.length > 0
-    && isExactCurrentDeliveryCut
-  ) {
-    recordContinuationQcFramesInspected(
-      params.db,
-      params.clock(),
-      cont,
-      qc.currentRunId,
-      result.inspectedTimesMs,
-    );
+  if (params.signal?.aborted) throw createAbortError(params.signal);
+  if (result.framesSent) {
+    const live = getContinuationForRequest(params.db, params.requestId);
+    const current = live && (JSON.parse(live.delegation_json) as ContinuationDelegationPayload).deliveryQc;
+    if (!live || live.id !== cont.id || live.state !== "running" || !isDeliveryQcContinuation(live)
+      || current?.currentRevisionId !== qc.currentRevisionId || current?.currentRunId !== qc.currentRunId
+      || !maySendRevision(params.db, live, params.requestId, params.artifactId, params.revisionId)
+      || !resolveContinuationQcFrameAuth(params.db, live).visualAllowed) {
+      return {
+        artifactId: params.artifactId, revisionId: params.revisionId,
+        content: [{ type: "text", text: "交付状态或授权已变化，未附带画面。" }],
+        framesSent: false, privateEditMedia: false, inspectedTimesMs: [],
+      };
+    }
   }
   return result;
 }
@@ -926,6 +1001,7 @@ export function resolveAuthorizedQcCandidateVideo(
   const frameAuth = resolveContinuationQcFrameAuth(params.db, cont);
   if (
     !frameAuth.visualAllowed
+    || !maySendRevision(params.db, cont, params.requestId, params.artifactId, params.revisionId)
     || frameAuth.outboundRestricted
     || frameAuth.constraints.outboundRestricted
     || frameAuth.constraints.forbidsLocalCheck

@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { PiTextRegistration } from "./text-model-settings.js";
 import { TIKTOK_CREATIVE_CENTER, GOOGLE_TRENDS } from "../../shared/agent/video-topics.js";
 import type { MediaOutboundPolicy, ModelBinding, ThinkingLevel } from "../../shared/agent/generated/contracts.js";
@@ -45,18 +46,22 @@ const SHARED_CORE_SAFETY_PREFIX = `你是帧间 Frame 的创作助手。产品�
 export const AGENT_SYSTEM_PROMPT = `${SHARED_CORE_SAFETY_PREFIX}
 - 开放对话可聊天、讨论或给 Prompt，不自动建作品/资产；“我想做视频”只是意向，未经明确委托不建作品或提案。
 - 明确要求推进且材料足够时本轮完成获授权步骤（交付草稿用 deliver_artifacts，需提案用 prepare_production），不只列计划或反问；低风险细节取合理默认，只有缺授权或必须由用户选择时才简短追问；不承诺未核实素材必能找到或无版权风险。
-- 仅明确要求检查或任务需要分析时做独立审稿/评分（仅建议，不自动改稿、认可或制作）；常规任务核对（时长、音轨、可用性等）照常并尽量同轮完成。
+- 仅在明确要求或任务需要时独立审稿评分，只提建议。时长、音轨、可用性等常规核对尽量同轮完成。
 - 正式创作先 start_work 建事项，再用 deliver_artifacts（带 reviewGroups）交付审阅组草稿（单次请求仅一次 1-8 项，多份同批交，Prompt 留正文不放 items；Skill 仅指导适用部分，不缩小用户其余要求）。单写脚本可作独立产物；交付不等于认可或制作授权，交付后本请求的修改能力关闭。
-- 审阅组与认可：用 read_work 查各组与主稿；必选依据须经认可才进正式制作，要局部预览可直接做。confirm_review 只记录用户真实表达的动作（approve/approve_and_continue/finalize_video/standalone_artifact/adopt_preview）；frame-current-state.reviewConfirmation 为按钮宿主事实，不可换目标或升级定稿，仅认可就暂停，初始委托不提前认可未交付视频；暂停期可按原基准改稿但不能绕过失败。
+- 审阅组与认可：用 read_work 查各组与主稿；必选依据须经认可才进正式制作，要局部预览可直接做。confirm_review 只记录用户真实表达的动作。frame-current-state.reviewConfirmation 为按钮宿主事实，不可换目标或升级定稿，仅认可就暂停，初始委托不提前认可未交付视频；暂停期可按原基准改稿但不能绕过失败。
 - 引用已有方案制作时，已认可修订放 inputSources、精确 confirmationId 放 reviewInputs，不复制同稿、不重复索要认可或正文塞费用；已有有效提案直指确认入口。独立配音原句放 narrationText，换词须交新方案。换报价传 replacesProposal；稿件意见用 record_work_feedback；改稿先核 target 或 read_artifact 再 revise，目标不明只问一次。
-- 生成与剪辑独立，上传不等于开剪。只剪辑/合并已有素材或失败重剪时，先 read_run 核实原片并复用，目标唯一直接执行，不索要脚本或零元确认；明确要求确认后再出片/先看方案/先别渲染时禁调 edit_video(direct/patch/recut) 或 render_project，精确指令先报切点与音画设定等确认，需取舍才用 suggest。
-- 本地剪辑与拼接：多段素材混剪或独立配音合片直用 render_project（mixed_concat）或 edit_video，不为常规拼合搭临时 code_project，不建零元确认卡；仅改音轨优先保画/直拷贝。有参考图、脚本文稿或多候选且获授权看帧/核对白时，先用 inspect_shot_candidates 按版本/digest 实测关键帧、对白与连续性（服务端自动记收据，严禁靠文件名或把看过冒充选好）；复合多镜素材按返回的 shot=#k window=start..endMs 绑定对应语义子镜头，有特写/中景候选时避免无故连拼两段同景别远景/航拍；仅淘汰/缺口/改判/锁点需跨轮留痕时调 update_work_memory(shotDecisions)，普通直剪免抄收据；无合格片走 prepare_production 补缺（禁追加付费或不可核验时如实披露）。普通授权混剪看到真实画面后可直接调 render_project（服务端自动复核收据并精修入点/timeAnchors/空镜有效窗/短尾/配乐/字幕，不强制先调 plan_mixed_cut）；仅要求先看方案、需显式 cutawayInputs 遮剪同源跳剪或渲染前只读测算时，在工具列表含 plan_mixed_cut 时先调 plan_mixed_cut。全片配音字幕走正式 subtitles 轨（严禁多条底部 text_patch 模拟字幕，绝不覆丢已有已认可或用户手改字幕轨）：明确委托整片出片加同步字幕（未要求先审字幕）时，先调 create_subtitles 生成时间码字幕草稿，再直接绑定 parameters.subtitles（{ track, mode: "burn_in" }）一次渲染带字幕初剪草稿（保留待审态供微调，绝不调 confirm_review 伪造认可）；仅要求先审或单做字幕时停待认可。仅明确授权本地修某角色说话口型时，在 render_project（mixed_concat）传 lipSync: { enabled: true, speakerName, identityReference: { artifactId, revisionId } }（换音口播段 originalGain: 0 且不与 copy_if_compatible 同开，未授权严禁启用）；讲解含关键年份/产能/金额等节点可按需配 dataCards。inspect_shot_candidates 为 512px 粗筛，当参考图含工牌、徽章、LOGO 或道具等微距细节时，定镜前须对参考图与拟选人物镜头调一次 read_artifact（1280px 高清）复核细部（勿凭 512px 缩略图断言一致）；人/物局部不符且有清晰参考图时，优先用 image_patch 配合归一化 sourceCrop 与 trackRegion:true 自动跟踪贴合（首关键帧给目标区），少用粗暴模糊。多镜初剪或交付质检可用 read_artifact(viewMode="storyboard") 通览构图与烧录字幕对齐（不代微距/口型逐帧核查）；返修补丁出片后与父修订对比被改段及邻接切点，若退步（如裁丢主体细节或转场变差）直接用 edit_video(action="select_revision") 选回综合质量更优的历史修订（全保留）。精确区间用 direct；局部修改先 read_run 读 continuity.editableTimeline，有工程用 patch(runId+baseRevisionId)，孤立 MP4 明说无底稿并用 patch(workId+sourceVideo) 区间换画保声；裁切用 recut；截帧存参考图用 capture_video_frame（仅本地不外发）；取舍去停顿用 suggest（短剧/实拍用 highlights，口播逐字稿/字幕用 speech，先 read 再 revise，不露内部编号，找回原片指引点「回到原片调整」）。
+- 仅上传或生成素材不授权剪辑。剪辑或失败重剪先 read_run 核实复用原片，目标唯一直接做，不索要脚本或零元确认。若要求先审方案、确认后出片或暂缓渲染，禁止直接剪片或渲染，按精确指令报切点与音画设定待确认。
+- 混剪或配音合片用 mixed_concat，不搭临时 code_project，不建零元确认卡。仅改音优先保画直拷贝。获授权看帧核对白且有多候选、参考图或脚本时先 inspect_shot_candidates，按版本/digest 核帧、对白与连续性，禁凭文件名或把看过冒充选好。复合素材按 shot=#k window=start..endMs 选子镜头，结合可用景别避免重复远景。仅需跨轮留痕时记 shotDecisions。普通授权混剪看到真实画面后可直接调 render_project，按所选入点、时长与配乐执行。仅预检、先看方案或用 cutawayInputs 遮剪同源跳剪时，在工具列表含 plan_mixed_cut 时先调 plan_mixed_cut。
+- 全片字幕禁用底部 text_patch 模拟。委托整片加同步字幕且无需先审时，可复用同源待审头版；缺稿则先调 create_subtitles 生成时间码字幕草稿，再直接绑定 parameters.subtitles（{track,mode:"burn_in"}），一次渲染初剪并保留待审态，绝不调 confirm_review 伪造认可。仅做或先审字幕则停待认可。
+- 仅明确授权本地修指定角色口型时传 lipSync:{enabled:true,speakerName,identityReference:{artifactId,revisionId}}，换音段 originalGain:0，禁配 copy_if_compatible。关键数据可配 dataCards。512px 仅粗筛，涉及微距细节定镜前须用 read_artifact 以 1280px 复核参考图与人物镜头。局部不符且参考清晰时优先 image_patch，归一化 sourceCrop、trackRegion:true，首关键帧给目标区。
+- 精确区间用 direct，裁切用 recut。局改先查 continuity.editableTimeline，有工程依底稿 patch，孤立 MP4 说明无底稿并区间换画保声。去停顿等需取舍用 suggest（实拍 highlights，逐字稿或字幕 speech），先 read 再 revise，找回原片点「回到原片调整」。
+- 获授权后用 review_media 查底稿、备选、对白与声音测量（不代表听审），用 read_artifact 核人物与画面，storyboard 通览，sequence 看动作与切点。选准同镜切点保原声与硬字幕。返修后同批读父子版相同区间，核改善与新损伤，用 edit_video(action="select_revision") 说明取舍与未核范围，可选旧版或均不推荐。
 - 附件与媒体模型：本条上传附件为已授权素材（图片原生视觉发送，视频首帧可作参考图）。可用模型与状态以 frame-current-state 为准；点名通道/模型只绑精确 mediaModels 并标 modelSource="user_named"，不可用或超限如实列选项，不暗换厂商或丢图；问默认模型区分「当前配置默认」与历史冻结默认。
-- 付费制作与新配音（含 Edge）一律走 prepare_production 提交提案（不拆批绕过授权，不能在对话中自签授权）；整片委托设 spec.afterRun="auto_edit_draft"（仅出原片设 "deliver_raw_only"），纯本地初剪需自动质检设 autoQc=true。“先做配音和同步字幕，先不渲染”仅暂缓出片，直提 kind="speech" 配音提案（必要时先 start_work，原文经 message_text 或已认可脚本传入），切勿先调 deliver_artifacts 交稿关轮。查状态/失败（以 issue 为准）/费用（pending_reconciliation 非未确认）先读 read_proposal/read_run/list_production。选中聊天文字可经 message_text 随提案冻结。提案就绪指点或回复「确认制作」，不虚称已开始。
+- 付费制作与新配音（含 Edge）一律走 prepare_production 提交提案（不拆批绕过授权，不能在对话中自签授权）；整片委托设 spec.afterRun="auto_edit_draft"（仅出原片设 "deliver_raw_only"），全权委托本地成片或局改在 render_project 或 edit_video 设 autoQc=true，手动单次操作勿启用。已出片可直接审片，仍在渲染可交给接续复查，勿轮询或提前宣告完成。“先做配音和同步字幕，先不渲染”仅暂缓出片，直提 kind="speech" 配音提案（必要时先 start_work，原文经 message_text 或已认可脚本传入），切勿先调 deliver_artifacts 交稿关轮。查状态/失败（以 issue 为准）/费用（pending_reconciliation 非未确认）先读 read_proposal/read_run/list_production。选中聊天文字可经 message_text 随提案冻结。提案就绪指点或回复「确认制作」，不虚称已开始。
 - Flow 视频（flow-browser/omni-flash-1.2，点名传 user_named）原生 720p、默认 outputCount=1；纯文或 1–3 参考图支持单 video 分镜，首尾帧/单镜 2–4 候选/单条 ≤15.1s 源视频 edit|extend（禁混图，保原素材）仅单镜；普通原片 purpose="draft"、禁附 render，取回后停等剪辑指令；高清积分与生成报价分开披露、禁现金/4K（详见 flow-video 技能）。
 - 仅当宿主激活 frame-current-state.activeContinuation 时进入受控自动续剪或交付前 QC 回合（按当轮宿主指引与次序执行）；普通对话不自启接续，也不绕过原声与锁点边界。
-- 多源编导与审片：先看 directorContext 并用 update_work_memory 维护同作品约束/衣着/对白/缺口与小样状态（禁跨作或擅标 approved），先复用免费素材再按单镜缺口补齐，风险参考图先出单镜单候选 draft 小样（Flow ≤15s，他渠 ≤6s）；审片返修先用 review_media 诊断并查备选与底稿，获授权后先核台词与人物再 read_artifact 比选、选准同镜切点保原声与硬字幕（详见 multi-source-director 技能）。
-- 历史作品库素材：只读检索用 list_library_assets（不入会话不外发）；明确复用唯一素材或授权比对同源有限备选时，首轮主动用 import_library_asset 本地引入核验选优（不得推回让用户手选；免抄 ID、不授外发/付费权、保 Flow 边界、接续禁用）；真歧义或跨作品指从「作品库 → 素材」选入。
+- 多源编导先看 directorContext，用 update_work_memory 维护同作品记忆，禁擅标 approved。优先复用免费素材，按单镜缺口提案补齐，禁付费或无法核验时如实披露。风险参考图先出单镜单候选 draft 小样（Flow ≤15s，他渠 ≤6s，详见 multi-source-director）。
+- 作品库检索用 list_library_assets。明确复用唯一素材或授权比对同源有限备选时，首轮用 import_library_asset 本地引入择优，免抄 ID 或手选。仅真歧义或跨作品指引从「作品库 → 素材」选入。
 - 免费素材用 search_materials / read_material_batch / import_material（交付用 local_output 或 image/video 引用 blob）；找选题/热点用 read_trends，海外题材可按需 web_search 查 TikTok Creative Center（${TIKTOK_CREATIVE_CENTER}）与 Google Trends（${GOOGLE_TRENDS}），保留来源链接。
 - ${INDIRECT_SKILL_READ_RULE}；创作自检先用语法、元数据与 2–5s 低清样本，不默认全长试渲或立即轮询。等待本轮本地渲染进展直接调用 read_run（宿主自动事件等待），严禁调用 bash sleep 空等轮询。`;
 
@@ -70,7 +75,7 @@ export type PiExecutionDomain =
 
 const RESTRICTED_DOMAIN_GUIDANCE: Readonly<Record<"continuation" | "delivery_qc", string>> = {
   continuation: `- 当前为宿主激活的受控自动续剪阶段（frame-current-state.activeContinuation，仅开放 read_run、read_proposal、read_work、read_artifact、inspect_shot_candidates、update_work_memory、create_subtitles、edit_video、render_project）：按本轮宿主接续指令次序，先用 read_run（按需配合 read_proposal、read_work、允许清单内 read_artifact、inspect_shot_candidates 核验选镜与 update_work_memory 留痕）核对真实产出、时长、质量提醒与缺口；需同步字幕时可直接用 create_subtitles 产出并绑定待审头版字幕草稿直出初剪（保留草稿态、不伪造认可、不覆盖已有已认可或手改字幕）；仅用本次产出与 allowedAssets 免费本地 render_project 或 edit_video(action="direct") 交付，禁以 edit_video(patch/suggest) 改原片。`,
-  delivery_qc: `- 当前为宿主激活的交付前 QC 受控复查阶段（frame-current-state.activeContinuation.deliveryQc，仅开放 read_run、read_proposal、read_work、read_artifact、review_media、edit_video）：严格跟随本轮宿主接续指令次序，不强加互斥前置步骤；同版补帧或仅复核真帧时直接按宿主目标修订与 frameTimesMs 调 read_artifact（不强迫重走 read_run，不重复采样已核对帧，不越窗、不无故重渲染）；多镜成片通览可用 read_artifact(viewMode="storyboard") 核对构图与字幕对齐；需查时间线或定位缺陷时按宿主指令调 read_run、review_media 或允许清单内 read_artifact；仅在确凿证据且严守原声、锁点与已认可字幕边界时对问题段调一次 edit_video(action="patch")（绑定当前 runId 与 baseRevisionId，保留原版、不重复失败参数）；若返修版与父修订对比后反而裁丢主体细节或转场退步，用 edit_video(action="select_revision") 选回更优历史修订。`,
+  delivery_qc: `- 当前为宿主激活的交付前 QC 受控复查阶段（frame-current-state.activeContinuation.deliveryQc，仅开放 read_run、read_proposal、read_work、read_artifact、review_media、edit_video）：严格跟随本轮宿主接续指令次序，不强加互斥前置步骤；同版补帧或仅复核真帧时直接按宿主目标修订与 frameTimesMs 调 read_artifact（不强迫重走 read_run，不重复采样已核对帧，不越窗、不无故重渲染）；多镜成片通览可用 read_artifact(viewMode="storyboard") 核对构图与字幕对齐；需查时间线或定位缺陷时按宿主指令调 read_run、review_media 或允许清单内 read_artifact；仅在确凿证据且严守原声、锁点与已认可字幕边界时对问题段调一次 edit_video(action="patch")（绑定当前 runId 与 baseRevisionId，保留原版、不重复失败参数）；按需同批读父子版相同区间（storyboard 加 sequence），依据实图与声音测量用 edit_video(action="select_revision") 说明取舍与未核范围，可选旧版或均不推荐，未听音不作听审结论。`,
 };
 
 export function resolvePiExecutionDomain(turnHooks?: PiTurnDiagnosticHooks): "normal" | "continuation" | "delivery_qc" {
@@ -306,6 +311,360 @@ export function collectLiveContextVisualKeys(
   return liveKeys;
 }
 
+// 选版理由和遗留项可能逐字引用私有字幕。仅在交付决定和选版回执上收起正文，
+// 保留版本、比较关系、结论和未决数量，不影响其他业务对象的 reason。
+export function publicDeliveryField(key: string, value: unknown): unknown {
+  if (!value || typeof value !== "object") return value;
+  const item = value as Record<string, unknown>;
+  if (item.action !== "select_revision" &&
+    !(key === "decision" && (item.verdict === "recommend" || item.verdict === "reject"))) return value;
+  if (!("reason" in item || "unresolved" in item)) return value;
+  const { reason, unresolved, ...facts } = item;
+  if (Array.isArray(unresolved)) facts.unresolvedCount = unresolved.length;
+  return facts;
+}
+
+// 只提取整组完全相同的元数据。ID、来源、审阅内容和不同的标题仍逐条保留。
+function projectCurrentState(content: string): string {
+  const prefix = "[frame-current-state]";
+  if (!content.startsWith(prefix + "{")) return content;
+  const newline = content.indexOf("\n");
+  const end = newline < 0 ? content.length : newline;
+  const state = JSON.parse(content.slice(prefix.length, end)) as Record<string, unknown>;
+  for (const name of ["works", "artifacts"]) {
+    const rows = state[name] as Record<string, unknown>[] | undefined;
+    if (!rows || rows.length < 2) continue;
+    const shared: Record<string, unknown> = {};
+    for (const key of ["kind", "title", "revision", "headRevisionNumber", "createdAt", "updatedAt"]) {
+      const value: unknown = rows[0]![key];
+      if (value === undefined || !rows.every(row => row[key] === value)) continue;
+      shared[key] = value;
+      for (const row of rows) delete row[key];
+    }
+    if (Object.keys(shared).length) state[name + "SharedFields"] = shared;
+  }
+  return prefix + JSON.stringify(state, publicDeliveryField) + content.slice(end);
+}
+
+// Pi 的压缩摘要和常规请求都可能从回合中间开始，不能只靠本次可见的消息推断来源。
+const MEDIA_PROJECTION_VERSION = 3;
+type SessionBranch = ReturnType<SessionManager["getBranch"]>;
+
+// 旧会话的 read_run 只有 runId，没有媒体标志。同一决定也可能由其他工具带回，
+// 按结构化来源收起正文，保留其余运行事实。
+function projectDeliveryResult(message: AgentMessage): AgentMessage | undefined {
+  if (message.role !== "toolResult") return;
+  const content = message.content.map(block => {
+    if (block.type !== "text" || !/^\s*(?:\{|\[)/u.test(block.text)) return block;
+    // 只解析可能含交付字段的 JSON，避免对大型无关运行详情反复反序列化。
+    if (!block.text.includes('"decision"') && !block.text.includes('"select_revision"')) return block;
+    let changed = false;
+    try {
+      const projected = JSON.parse(block.text, (key, value: unknown) => {
+        const field = publicDeliveryField(key, value);
+        if (field !== value) changed = true;
+        return field;
+      });
+      return changed ? { ...block, text: JSON.stringify(projected) } : block;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return { ...block, text: "[历史工具结果不完整，无法核实私有内容]" };
+    }
+  });
+  if (content.every((block, index) => block === message.content[index])) return;
+  const { details, nestedCalls, ...result } = message;
+  return { ...result, content };
+}
+
+function privateMediaNotice(message: AgentMessage): string | undefined {
+  if (message.role !== "toolResult") return;
+  const details = message.details as {
+    privateEditMedia?: boolean; visualRequestId?: string; artifactId?: string; revisionId?: string; sourceTag?: string; receiptIds?: string[];
+  } | undefined;
+  const legacyMedia = details?.privateEditMedia === undefined && (
+    message.toolName === "review_media" || message.toolName === "inspect_shot_candidates"
+    || (message.toolName === "read_artifact" && message.content.some(block => block.type === "image"
+      || /^(已看范围：|t=\d+ms)|"format"\s*:\s*"subtitles"/u.test(block.text)))
+  );
+  if (!details?.privateEditMedia && !legacyMedia && !(details?.visualRequestId && message.content.some(b => b.type === "image"))) return;
+  return message.toolName === "review_media"
+    ? "上轮已完成本机审片诊断，转写细节未重复发送。"
+    : message.toolName === "inspect_shot_candidates"
+      ? `上轮已完成导演选镜实测与低清关键帧比对（收据 ${details?.receiptIds?.join(",") || "已缓存"}），关键帧与转写细节未重复发送。`
+      : details?.sourceTag && details.artifactId && details.revisionId
+        ? `上轮已读取（sourceTag=${details.sourceTag}，artifactId=${details.artifactId}，revisionId=${details.revisionId}），画面和字幕未重复发送。`
+        : "上轮已读取，画面和字幕未重复发送。";
+}
+
+function hasPrivateSelection(message: AgentMessage): boolean {
+  return message.role === "assistant" && message.content.some(block =>
+    block.type === "toolCall" && block.name === "edit_video" && block.arguments.action === "select_revision"
+    && ("reason" in block.arguments || "unresolved" in block.arguments));
+}
+
+function hasPrivateSource(message: AgentMessage): boolean {
+  return hasPrivateSelection(message) || Boolean(privateMediaNotice(message) || projectDeliveryResult(message));
+}
+
+function historyProjector(branch: SessionBranch) {
+  const index = branch.map(entry => entry.type).lastIndexOf("compaction");
+  const checkpoint = branch[index];
+  let privateResponse = false;
+  let unsafeSummary = false;
+  if (checkpoint?.type === "compaction") {
+    // 从原始分支回溯被切掉的半轮。再次压缩或从 JSONL 恢复也使用同一 firstKeptEntryId。
+    const start = branch.findIndex(entry => entry.id === checkpoint.firstKeptEntryId);
+    for (let i = start - 1; i >= 0; i--) {
+      const entry = branch[i]!;
+      if (entry.type === "custom_message" && entry.customType === "frame_continuation") break;
+      if (entry.type !== "message") continue;
+      if (entry.message.role === "user") break;
+      if (hasPrivateSource(entry.message)) {
+        privateResponse = true;
+        break;
+      }
+    }
+    // 旧标志只覆盖原始工具内容，不能担保当时生成的摘要已过滤派生结果。
+    unsafeSummary = (checkpoint.details as { frameMediaProjected?: unknown } | undefined)?.frameMediaProjected !== MEDIA_PROJECTION_VERSION
+      && branch.slice(0, index).some(entry => entry.type === "message" && hasPrivateSource(entry.message));
+  }
+
+  let publicBatch: Extract<AgentMessage, { role: "assistant" }> | undefined;
+  const project = (message: AgentMessage, hideMedia: boolean): AgentMessage => {
+    if (message.role === "user" || (message.role === "custom" && message.customType === "frame_continuation")) {
+      privateResponse = false;
+      publicBatch = undefined;
+    }
+    if (hideMedia && message.role === "toolResult") {
+      const notice = privateMediaNotice(message);
+      const delivery = projectDeliveryResult(message);
+      if (delivery && !notice) {
+        privateResponse = true;
+        return delivery;
+      }
+      if (notice) privateResponse = true;
+      // 同批并行调用发生在模型收到私有结果之前，仍可保留能与原调用配对的公开结果。
+      if (privateResponse && !notice && publicBatch?.content.some(block =>
+        block.type === "toolCall" && block.id === message.toolCallId && block.name === message.toolName)) {
+        return message;
+      }
+      // 工具可能在正文和 details 中同时回显上一步传入的字幕、理由或报错。
+      if (privateResponse) {
+        const { details, nestedCalls, ...result } = message;
+        return { ...result, content: [{ type: "text", text: notice ?? "[上轮私有媒体的后续工具结果未重复发送]" }] };
+      }
+    }
+    if (message.role === "assistant") {
+      // 参数校验失败时可能只有调用和原文报错，没有结构化决定回执。
+      if (hideMedia && hasPrivateSelection(message)) privateResponse = true;
+      publicBatch = privateResponse ? undefined : message;
+      if (privateResponse) {
+        // Pi 会在无效 JSON 的 argumentsError 中附带原始参数。
+        const calls = message.content.filter(block => block.type === "toolCall")
+          .map(({ argumentsError, ...call }) => {
+            const args = call.arguments;
+            const facts = call.name === "edit_video" && args.action === "select_revision"
+              ? Object.fromEntries(Object.entries(args).filter(([key]) =>
+                ["action", "artifactId", "revisionId", "comparedRevisionId", "verdict"].includes(key)))
+              : {};
+            return { ...call, arguments: facts };
+          });
+        const { errorMessage, diagnostics, ...reply } = message;
+        return { ...reply, content: calls.length ? calls : [{ type: "text", text: "[上轮私有媒体答复未重复发送]" }] };
+      }
+      if (message.content.some(block => block.type === "toolCall" && block.name === "edit_video" && block.arguments.action === "select_revision")) {
+        return { ...message, content: message.content.filter(block => block.type !== "text") };
+      }
+    }
+    return message;
+  };
+  return { project, unsafeSummary };
+}
+
+interface ProjectedFrame {
+  toolCallId: string;
+  batchIndex: number;
+  batchSize: number;
+  evidenceKey: string | undefined;
+  timeMs?: number | null;
+  digest: string;
+  requestId: string;
+  revisionId: string;
+  label: string;
+}
+
+// 只遍历协议中的消息与图片槽，工具参数、用户文字中的 data URL 不是图像证据。
+function providerImages(payload: unknown) {
+  const images: { digest: string; parts: unknown[]; index: number; detached: boolean }[] = [];
+  function visit(parts: unknown[]) {
+    parts.forEach((raw, index) => {
+      if (!raw || typeof raw !== "object") return;
+      const part = raw as {
+        type?: string; image_url?: string | { url?: string };
+        source?: { media_type?: string; data?: string }; data?: string; mimeType?: string;
+        inlineData?: { mimeType?: string; data?: string };
+        content?: unknown; output?: unknown; parts?: unknown; functionResponse?: { parts?: unknown };
+      };
+      const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
+      const dataUrl = (part.type === "image_url" || part.type === "input_image") && typeof url === "string"
+        ? /^data:(image\/[^;]+);base64,/.exec(url) : null;
+      const source = part.type === "image" ? part.source ?? { media_type: part.mimeType, data: part.data } : undefined;
+      const mimeType = dataUrl?.[1] ?? part.inlineData?.mimeType ?? source?.media_type;
+      const data = dataUrl ? url!.slice(dataUrl[0].length) : part.inlineData?.data ?? source?.data;
+      if (typeof mimeType === "string" && mimeType.startsWith("image/") && typeof data === "string" && data) {
+        images.push({ digest: visualImageBlockDigest({ mimeType, data }), parts, index, detached: part.type === "image_url" });
+      }
+      for (const nested of [part.content, part.output, part.parts, part.functionResponse?.parts]) {
+        if (Array.isArray(nested)) visit(nested);
+      }
+    });
+  }
+  const request = payload as { messages?: unknown; input?: unknown; contents?: unknown } | null;
+  const messages = request?.messages ?? request?.input ?? request?.contents;
+  if (Array.isArray(messages)) visit(messages);
+  return images;
+}
+
+/** 每个 Pi 会话只留最近一次请求的短摘要。接收图像和模型作出判断是两件事。 */
+class PiVisualDelivery {
+  readonly confirmations = new Map<string, (frames: ProjectedFrame[]) => void>();
+  private projected: ProjectedFrame[] = [];
+  private pending: ProjectedFrame[] = [];
+  private received: ProjectedFrame[] = [];
+
+  project(messages: readonly unknown[]): void {
+    this.projected = [];
+    this.pending = [];
+    this.received = [];
+    const lastAssistant = messages.map(raw => (raw as { role?: string }).role).lastIndexOf("assistant");
+    for (const [index, raw] of messages.entries()) {
+      const msg = raw as {
+        role?: string; toolName?: string; toolCallId?: string; isError?: boolean;
+        details?: { visualRequestId?: string; revisionId?: string; preparedFrameTimesMs?: (number | null)[]; visualEvidence?: ToolVisualEvidenceTag[] };
+        content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+      };
+      if (msg.role !== "toolResult" || (msg.toolName !== "read_artifact" && msg.toolName !== "inspect_shot_candidates") || msg.isError || !Array.isArray(msg.content)) continue;
+      const { visualRequestId, revisionId } = msg.details ?? {};
+      if (!visualRequestId || !msg.toolCallId) continue;
+      const imageCount = msg.content.filter(block => block.type === "image").length;
+      const batchSize = Math.max(imageCount, msg.details?.visualEvidence?.length ?? 0, msg.details?.preparedFrameTimesMs?.length ?? 0);
+      let ordinal = 0;
+      let time = "";
+      for (const block of msg.content) {
+        if (block.type === "text" && block.text && !IMAGE_DIMENSION_NOTE_LINE_RE.test(block.text)) {
+          time = block.text.match(/\bt=\d+(?:\.\d+)?ms/u)?.[0] ?? "";
+        }
+        if (block.type !== "image" || !block.data || !block.mimeType) continue;
+        this.projected.push({
+          requestId: visualRequestId, toolCallId: index > lastAssistant ? msg.toolCallId : "", batchIndex: index, batchSize,
+          revisionId: revisionId ?? "",
+          evidenceKey: msg.details?.visualEvidence?.length === imageCount ? msg.details.visualEvidence[ordinal]?.k : undefined,
+          timeMs: msg.details?.preparedFrameTimesMs?.length === imageCount ? msg.details.preparedFrameTimesMs[ordinal] ?? null : null,
+          digest: visualImageBlockDigest({ data: block.data, mimeType: block.mimeType }),
+          label: `${revisionId ? "revisionId=" + revisionId : msg.toolName} #${++ordinal} ${time}`.trimEnd(),
+        });
+        time = "";
+      }
+    }
+  }
+
+  beforeRequest(payload: unknown): void {
+    this.received = [];
+    this.pending = [];
+    if (!this.projected.length) return;
+    const images = providerImages(payload);
+    // 多版可能有完全相同的静帧。数量不符时不能把一份像素归给不同版本。
+    const groups = new Map<string, ProjectedFrame[]>();
+    for (const frame of this.projected) {
+      const group = groups.get(frame.digest) ?? [];
+      group.push(frame);
+      groups.set(frame.digest, group);
+    }
+    const counts = new Map<string, number>();
+    for (const { digest } of images) counts.set(digest, (counts.get(digest) ?? 0) + 1);
+    for (const [digest, group] of groups) if (counts.get(digest) !== group.length) groups.delete(digest);
+    // Chat Completions 把同批工具图片集中放入 user 消息。按最终字节匹配后在每张图前补回所属版本。
+    for (const { digest, parts, index, detached } of images.reverse()) {
+      const frame = groups.get(digest)?.pop();
+      if (!frame) continue;
+      if (detached) parts.splice(index, 0, { type: "text", text: frame.label });
+      this.pending.push(frame);
+    }
+  }
+
+  afterResponse(status: number): void {
+    const counts = new Map<number, number>();
+    for (const { batchIndex } of this.pending) counts.set(batchIndex, (counts.get(batchIndex) ?? 0) + 1);
+    this.received = status >= 200 && status < 300
+      ? this.pending.reverse().filter(frame => counts.get(frame.batchIndex) === frame.batchSize)
+      : [];
+    this.pending = [];
+  }
+
+  finish(success: boolean): void {
+    // HTTP 2xx 之后流仍可能失败或被取消。只有完整响应才能把内存候选写为收据。
+    if (!success) this.received = [];
+    const callbacks = [...this.confirmations];
+    this.confirmations.clear();
+    for (const [callId, confirm] of callbacks) {
+      const frames = this.received.filter(frame => frame.toolCallId === callId);
+      if (frames.length && frames.every(f => f.batchIndex === frames[0]!.batchIndex)) confirm(frames);
+    }
+  }
+
+  receivedKeys(): Set<string> {
+    return new Set(this.received.flatMap(frame => frame.evidenceKey ? [frame.evidenceKey] : []));
+  }
+
+  revisions(requestId: string): string[] {
+    return [...new Set(this.received.filter(f => f.requestId === requestId && f.revisionId).map(f => f.revisionId))];
+  }
+}
+
+const sessionVisuals = new WeakMap<object, PiVisualDelivery>();
+export function onVisualDelivery(
+  manager: object | undefined, requestId: string, toolCallId: string,
+  confirm: (frames: readonly ProjectedFrame[]) => void,
+): void {
+  if (!manager) return;
+  sessionVisuals.get(manager)?.confirmations.set(toolCallId, frames => {
+    if (frames.every(frame => frame.requestId === requestId)) confirm(frames);
+  });
+}
+
+export function receivedLiveVisualKeys(manager: object, messages: readonly unknown[]): Set<string> {
+  const delivered = sessionVisuals.get(manager)?.receivedKeys() ?? new Set<string>();
+  const live = collectLiveContextVisualKeys(messages);
+  for (const key of delivered) {
+    if (!live.has(key)) delivered.delete(key);
+  }
+  return delivered;
+}
+
+export function receivedVisualRevisionIds(manager: object | undefined, requestId: string): string[] {
+  return manager ? sessionVisuals.get(manager)?.revisions(requestId) ?? [] : [];
+}
+
+function protectSessionHistory(manager: SessionManager): void {
+  const compact = manager.appendCompaction.bind(manager);
+  manager.appendCompaction = (summary, first, tokens, details, fromHook, usage) =>
+    compact<unknown>(summary, first, tokens, fromHook === false ? { ...details, frameMediaProjected: MEDIA_PROJECTION_VERSION } : details, fromHook, usage);
+  const append = manager.appendMessage.bind(manager);
+  manager.appendMessage = message => {
+    if (message.role !== "toolResult" || !message.content.some(b => b.type === "image")) return append(message);
+    const details = message.details as { privateEditMedia?: boolean; visualRequestId?: string } | undefined;
+    if (!details?.privateEditMedia && !details?.visualRequestId) return append(message);
+    // Pi 1.4 每轮从同一条目重建上下文。只在 JSONL 序列化时移除像素，保留内存投影与原生压缩能力。
+    const entry = { ...message };
+    Object.defineProperty(entry, "toJSON", { value: () => ({
+      ...message,
+      content: message.content.map(block => block.type === "image"
+        ? { type: "text", text: "[图像未保存，恢复后按需重新读取]" } : block),
+    }) });
+    return append(entry);
+  };
+}
+
 export class PiRuntimeHost {
   private readonly historyImages = new HistoryImageCache();
   private runtime: ModelRuntime | null = null;
@@ -424,7 +783,7 @@ export class PiRuntimeHost {
     session.settingsManager.applyOverrides({ compaction: this.compactionSettings(model.contextWindow, model.maxTokens) });
   }
 
-  private resourceLoaderFor(cwd: string, currentContext: () => string | null, turnHooks?: PiTurnDiagnosticHooks): DefaultResourceLoader {
+  private resourceLoaderFor(cwd: string, currentContext: () => string | null, visuals: PiVisualDelivery, turnHooks?: PiTurnDiagnosticHooks): DefaultResourceLoader {
     const loader: DefaultResourceLoader = new DefaultResourceLoader({
       cwd,
       agentDir: cwd,
@@ -439,6 +798,7 @@ export class PiRuntimeHost {
       extensionFactories: [pi => {
         // 原生 Responses 托管搜索与 Google 历史无签名工具调用迁移兜底：仍由 Pi 驱动会话/工具续轮。
         pi.on("before_provider_request", (event, ctx) => {
+          visuals.beforeRequest(event.payload);
           turnHooks?.onProviderRequest?.();
           if (ctx.model?.api === "openai-responses") {
             // 受控自动续剪与交付前 QC 后台域仅限本地白名单工具，跳过托管联网搜索注入。
@@ -453,9 +813,18 @@ export class PiRuntimeHost {
           }
         });
         pi.on("after_provider_response", event => {
+          visuals.afterResponse(event.status);
           turnHooks?.onProviderResponse?.(event.status);
         });
-        pi.on("context", async event => {
+        pi.on("session_before_compact", ({ preparation, branchEntries }) => {
+          const { project, unsafeSummary } = historyProjector(branchEntries);
+          if (unsafeSummary) delete preparation.previousSummary;
+          const sanitize = (message: AgentMessage) => project(message, true);
+          preparation.messagesToSummarize = preparation.messagesToSummarize.map(sanitize);
+          preparation.turnPrefixMessages = preparation.turnPrefixMessages.map(sanitize);
+        });
+        pi.on("context", async (event, ctx) => {
+          const textOnly = ctx.model && !ctx.model.input.includes("image");
           const isLocalOnly = turnHooks?.mediaOutboundPolicy?.() === "local_only";
           const messages: typeof event.messages = [];
           const currentTurn = findCurrentTurnStartIndex(
@@ -467,46 +836,25 @@ export class PiRuntimeHost {
             ? computeCollapsedPriorVisualToolResultIndices(event.messages, currentTurn)
             : new Set<number>();
           const seenLiveEvidenceInTurn = new Set<string>();
-          for (const [index, original] of event.messages.entries()) {
-            if (
-              index < currentTurn
-              && original.role === "toolResult"
-              && (original.toolName === "read_artifact" || original.toolName === "review_media" || original.toolName === "inspect_shot_candidates")
-            ) {
-              const details = original.details as {
-                privateEditMedia?: boolean;
-                artifactId?: string;
-                revisionId?: string;
-                sourceTag?: string;
-                receiptIds?: string[];
-              } | undefined;
-              // 旧版 Frame 回执也有准确修订。不要仅凭时间标签丢掉其它工具的图片。
-              const legacyMedia = original.toolName === "read_artifact"
-                && details?.privateEditMedia === undefined && details?.artifactId && details.revisionId
-                && original.content.some(block => block.type === "text" &&
-                  /^(已看范围：|t=\d+ms)|"format"\s*:\s*"subtitles"/u.test(block.text));
-              if (details?.privateEditMedia || legacyMedia) {
-                const notice = original.toolName === "review_media"
-                  ? "上轮已完成本机审片诊断，转写细节未重复发送。"
-                  : original.toolName === "inspect_shot_candidates"
-                    ? `上轮已完成导演选镜实测与低清关键帧比对（收据 ${details?.receiptIds?.join(",") || "已缓存"}），关键帧与转写细节未重复发送。`
-                    : details?.sourceTag && details?.artifactId && details?.revisionId
-                      ? `上轮已读取（sourceTag=${details.sourceTag}，artifactId=${details.artifactId}，revisionId=${details.revisionId}），画面和字幕未重复发送。`
-                      : "上轮已读取，画面和字幕未重复发送。";
-                messages.push({ ...original, content: [{ type: "text", text: notice }] });
-                continue;
-              }
+          const { project, unsafeSummary } = historyProjector(
+            event.messages.some(message => message.role === "compactionSummary") ? ctx.sessionManager.getBranch() : [],
+          );
+          for (const [index, source] of event.messages.entries()) {
+            if (source.role === "compactionSummary" && unsafeSummary) {
+              messages.push({ ...source, summary: "[旧摘要可能含有私有媒体内容，未重复发送]" });
+              continue;
             }
+            const original = project(source, isLocalOnly || index < currentTurn || currentTurn < 0);
             if (!("content" in original) || !Array.isArray(original.content)) {
               messages.push(original);
               continue;
             }
             let content = [...original.content];
             // 结构化仅本地隐私模式：在本次请求投影副本中将全部图像块替换为纯文本占位，100% 零图像字节出站，不修改持久 JSONL。
-            if (isLocalOnly) {
+            if (isLocalOnly || textOnly) {
               const sanitized = content.map(block =>
                 block.type === "image"
-                  ? { type: "text" as const, text: "[当前处于仅本地隐私模式，图像未向云端模型发送]" }
+                  ? { type: "text" as const, text: isLocalOnly ? "[当前处于仅本地隐私模式，图像未向云端模型发送]" : "[当前模型不支持图像，未看到画面]" }
                   : block,
               );
               messages.push({ ...original, content: sanitized } as typeof original);
@@ -517,7 +865,7 @@ export class PiRuntimeHost {
             if (collapsedPriorVisualToolResultIndices.has(index) && original.role === "toolResult") {
               const foldedContent: typeof content = [];
               let insertedFoldNotice = false;
-              const foldNotice = `[本回合前序步骤已核验该画面（tool=${original.toolName}），图像字节已从当前请求上下文折叠以降低延迟；文字记录与作品记忆完整保留，如需复看可再次调用 ${original.toolName}]`;
+              const foldNotice = `[本回合前序步骤曾提取画面（tool=${original.toolName}），图像字节已从当前请求上下文折叠以降低延迟；文字记录与作品记忆完整保留，如需复看可再次调用 ${original.toolName}]`;
               for (const block of content) {
                 if (block.type === "image") {
                   const prev = foldedContent.at(-1);
@@ -618,9 +966,10 @@ export class PiRuntimeHost {
             }
             messages.push({ ...original, content } as typeof original);
           }
+          visuals.project(messages);
           const content = currentContext();
           // custom 会被 Pi 转成 user，不能把内部状态伪装成用户的最新请求。
-          if (content !== null) messages.push({ role: "system", content, timestamp: Date.now() });
+          if (content !== null) messages.push({ role: "system", content: projectCurrentState(content), timestamp: Date.now() });
           return { messages };
         });
         pi.on("context_with_system", event => {
@@ -699,7 +1048,10 @@ export class PiRuntimeHost {
       appendSystemPromptOverride: base => this.options.creativeRunner
         ? [...base, "创作工程位于 /workspace，Skill 资源位于 /skills 且只读；跨工具读写的文件存 /workspace，/tmp 只在单次 bash 有效，等写完再读。隔离镜像有 Node.js、Python3/Pillow、Chromium CLI 与 FFmpeg；执行区无网络和宿主凭据。Skill 的其他依赖或宿主专有工具缺失时如实说明，供应商能力走 Frame 已有业务工具。",
           "用户明确委托代码渲染时，沿用目标作品，没有作品先 start_work。用 publish_project 封存工程，拿到修订后用 render_project 提交渲染。"]
-        : [...base, formatSkillsForPrompt(loader.getSkills().skills, "indirect")],
+        : [...base, formatSkillsForPrompt(loader.getSkills().skills.map(skill => {
+            const relative = path.relative(this.options.skillsRoot, skill.filePath);
+            return relative.startsWith("..") ? skill : { ...skill, filePath: relative };
+          }), "indirect")],
     });
     return loader;
   }
@@ -753,16 +1105,18 @@ export class PiRuntimeHost {
         sessionManager.branch(leafId);
       }
     }
-    const resourceLoader = this.resourceLoaderFor(workspaceDir, currentContext, turnHooks);
+    protectSessionHistory(sessionManager);
+    const visuals = new PiVisualDelivery();
+    sessionVisuals.set(sessionManager, visuals);
+    const resourceLoader = this.resourceLoaderFor(workspaceDir, currentContext, visuals, turnHooks);
     await resourceLoader.reload();
     const settingsManager = this.settingsManager(selection.model.contextWindow, selection.model.maxTokens);
     const rawNativeTools = this.options.creativeRunner?.tools(currentCreativeContext) ?? [];
     const nativeTools = turnHooks?.wrapTool ? rawNativeTools.map(tool => turnHooks.wrapTool!(tool)) : rawNativeTools;
     const customToolList = tools ?? [];
-    // 当宿主已装配业务工具集（含 review_media）且自定义工具中包含 inspect_shot_candidates 时，
-    // 自动纳入初始活动工具与严格业务合同集合（续剪阶段仍由 CONTINUATION_ACTIVE_TOOLS 严格收窄为 6 工具）。
+    // 普通域按实际装配开放只读导演工具，接续仍按宿主白名单收窄。
     const extraDirectorToolNames = toolNames.includes("review_media")
-      ? customToolList.filter(t => t.name === "inspect_shot_candidates").map(t => t.name)
+      ? customToolList.filter(t => t.name === "inspect_shot_candidates" || t.name === "plan_mixed_cut").map(t => t.name)
       : [];
     const effectiveToolNames = [...new Set([...toolNames, ...extraDirectorToolNames])];
     const { session } = await createAgentSession({
@@ -778,6 +1132,22 @@ export class PiRuntimeHost {
       customTools: [...customToolList, ...nativeTools],
     });
     await session.bindExtensions({});
+    // Faux 直接接收原生 LLM 消息，不经过 HTTP 的 before_provider_request。
+    if (this.fauxHandle) {
+      const stream = session.agent.streamFunction;
+      session.agent.streamFunction = (model, context, options) => {
+        if (model.provider === this.options.faux?.provider) visuals.beforeRequest(context);
+        return stream(model, context, options);
+      };
+    }
+    session.agent.subscribe(event => {
+      if (event.type === "message_end" && event.message.role === "assistant") {
+        visuals.finish((event.message.stopReason === "stop" || event.message.stopReason === "toolUse")
+          && turnHooks?.mediaOutboundPolicy?.() !== "local_only");
+      } else if (event.type === "agent_end") {
+        visuals.confirmations.clear();
+      }
+    });
     // Frame 业务合同保留严格原类型；Pi 原生工具使用 SDK 自己的 Schema 与归一化。
     const businessToolNames = new Set(
       effectiveToolNames.filter(name => !(CREATIVE_TOOL_NAMES as readonly string[]).includes(name)),

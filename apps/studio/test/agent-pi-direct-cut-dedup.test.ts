@@ -31,7 +31,7 @@ import { createWork, parseCreationState, recordReviewConfirmation, requireWork }
 import { readWorkDirectorMemoryRow } from "../src/server/agent/director/work-memory.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
-import { probeImageFile, probeVideoFile } from "../src/server/agent/media-probe.js";
+import { probeImageFile, probeVideoFile, stereoWav } from "../src/server/agent/media-probe.js";
 import {
   AGENT_SYSTEM_PROMPT,
   collectLiveContextVisualKeys,
@@ -181,7 +181,7 @@ function lastToolResult(ctx: TranscriptContext, toolName?: string) {
   return list.at(-1);
 }
 
-test("S22-2 1. 离线真实 SDK 编排对比：普通授权混剪可见画面后直剪 render_project，省往返与机械抄收据且服务端自动验真精修出真片", { timeout: 120_000 }, async (t: TestContext) => {
+test("S22-2 1. 离线真实 SDK 编排对比：普通授权混剪可见画面后直剪 render_project，省往返与机械抄收据且服务端按选定时间线出真片", { timeout: 120_000 }, async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "frame-s22-direct-cut-"));
   let runtime: AgentRuntime | null = null;
   t.after(async () => {
@@ -290,7 +290,7 @@ test("S22-2 1. 离线真实 SDK 编排对比：普通授权混剪可见画面后
         segmentIds: ["talk-1", "tail-short"],
         segments: [
           { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4600, originalGain: 0 },
-          { kind: "video", inputSlot: 1, startMs: 0, durationMs: 600, originalGain: 0 },
+          { kind: "video", inputSlot: 1, startMs: 1200, durationMs: 600, originalGain: 0 },
         ] as MixedConcatSegments,
         narration: { inputSlot: 2, timelineStartMs: 0, gain: 1 },
         subtitles: {
@@ -452,7 +452,7 @@ test("S22-2 1. 离线真实 SDK 编排对比：普通授权混剪可见画面后
         inputs: [fullLegacy.rightArt.ref, fullLegacy.brollArt.ref, fullLegacy.dubArt.ref],
         segments: [
           { kind: "video", inputSlot: 0, startMs: 0, durationMs: 4600, originalGain: 0 },
-          { kind: "video", inputSlot: 1, startMs: 0, durationMs: 600, originalGain: 0 },
+          { kind: "video", inputSlot: 1, startMs: 1200, durationMs: 600, originalGain: 0 },
         ],
         narration: { inputSlot: 2, timelineStartMs: 0, gain: 1 },
         fps: 24, width: 640, height: 360,
@@ -555,16 +555,24 @@ test("S22-2 1. 离线真实 SDK 编排对比：普通授权混剪可见画面后
   assert.ok(directImagesSeen >= 4, "直剪前已真实接收参考图与 3 条候选低清关键帧");
   assert.match(directGuidanceNote, /可直接调 render_project/, "选镜返回指引应同步收敛");
 
-  // 核实服务端 refineMixedConcatForRender 真实完成自动口播对齐 + 600ms 短尾吸收 + 已认可字幕自动绑定 + 真实 MP4 输出
+  // 对照规划建议和直接提交，真实出片必须保留导演选择。
   const frozenDirect = snapshotFor(
     runtime.database,
     runtime.database.prepare("SELECT * FROM production_runs WHERE id=?").get(directRunId) as never,
   ).spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
-  assert.equal(frozenDirect.segments.length, 1, "服务端应自动吸收 600ms 无声补齐短尾");
-  assert.equal(frozenDirect.segments[0]!.durationMs, 5200);
-  const seg0 = frozenDirect.segments[0]!;
+  const submitted = makeDirectRenderPayload(direct).operations[0]!.parameters;
+  assert.equal(submitted.assembly, "mixed_concat");
+  assert.deepEqual(frozenDirect.segments, submitted.segments);
+  assert.deepEqual(frozenDirect.segmentIds, submitted.segmentIds);
+  assert.deepEqual(frozenDirect.narration, submitted.narration);
+  const advised = snapshotFor(runtime.database,
+    runtime.database.prepare("SELECT * FROM production_runs WHERE id=?").get(fullLegacyRenderRunId) as never,
+  ).spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
+  assert.equal(advised.segments.length, 1, "采纳建议后应吸收 600ms 短尾");
+  assert.equal(advised.segments[0]!.durationMs, 5200);
+  const seg0 = advised.segments[0]!;
   assert.equal(seg0.kind, "video");
-  assert.ok(seg0.startMs >= 300 || (seg0.timeAnchors && seg0.timeAnchors.length >= 2), "服务端应自动对齐口播入点或锚点");
+  assert.ok(seg0.startMs >= 300 || (seg0.timeAnchors && seg0.timeAnchors.length >= 2));
   assert.deepEqual(frozenDirect.subtitles?.track, direct.subReceipt.artifact, "服务端应自动绑定已认可字幕轨");
 
   const outBlobId = (runtime.database.prepare(
@@ -657,10 +665,26 @@ test("S22-2 2. 反例门禁守卫：看过不冒充选好（拒选与双向改�
 
   // 2a) 只读核验 inspect_shot_candidates 与只读 plan_mixed_cut 给方案放行
   let previewInspectOk = false;
+  // 用已登记的静音轨走普通 Pi 参数校验，核对精确选区、零值及明确关闭的避让选项。
+  const audio = runtime.production!.blobs.persist(owner, convId, stereoWav(Buffer.alloc(48_000 * 4 * 3)), "audio/wav", 3000);
+  const music = {
+    inputSlot: 1, sourceStartMs: 320, sourceDurationMs: 2200, timelineStartMs: 0, playDurationMs: 2200,
+    repeat: false, gain: 0.25, fadeInMs: 0, fadeOutMs: 150, duckUnderNarration: false,
+  };
+  const audioMix = { preset: "balanced", duckMusicUnderOriginal: false, cutCrossfadeMs: 0 };
+  let previewPlanResult: ReturnType<typeof lastToolResult>;
   runtime.host.faux!.setResponses([
     () => fauxAssistantMessage([fauxToolCall("inspect_shot_candidates", asJsonArgs({ workId: work.id, candidates: [clipOk.ref], maxFramesPerCandidate: 1 }))]),
     ctx => {
       previewInspectOk = Boolean(lastToolResult(ctx, "inspect_shot_candidates") && !lastToolResult(ctx, "inspect_shot_candidates")!.isError);
+      return fauxAssistantMessage(fauxToolCall("plan_mixed_cut", asJsonArgs({
+        workId: work.id, inputs: [clipOk.ref, { kind: "blob", blobId: audio.id, digest: audio.digest }],
+        segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 2200, originalGain: 1 }],
+        music, audioMix,
+      })));
+    },
+    ctx => {
+      previewPlanResult = lastToolResult(ctx, "plan_mixed_cut");
       return fauxAssistantMessage("已核验真实画面并给出只读切点方案，等待确认后再渲染。");
     },
   ]);
@@ -671,6 +695,13 @@ test("S22-2 2. 反例门禁守卫：看过不冒充选好（拒选与双向改�
   });
   await waitTurnIdle(runtime, owner, convId);
   assert.equal(previewInspectOk, true, "只看方案时只读 inspect_shot_candidates 必须正常放行");
+  assert.ok(previewPlanResult && !previewPlanResult.isError, JSON.stringify(previewPlanResult?.content));
+  const planText = previewPlanResult.content[0];
+  assert.ok(planText?.type === "text");
+  const { recommendedParameters } = JSON.parse(planText.text);
+  assert.deepEqual(recommendedParameters.music, music);
+  assert.deepEqual(recommendedParameters.audioMix, audioMix);
+  assert.equal(runtime.database.prepare("SELECT 1 FROM production_runs WHERE conversation_id=?").get(convId), undefined);
 
   // 同步验证在暴露 plan_mixed_cut 的工具层，只看方案时 plan_mixed_cut 正常只读放行
   const previewMsgId = newAgentId("msg");
@@ -869,6 +900,7 @@ test("S22-2 3. Pi 实时上下文画面去重：同请求省取图/传图、同�
   let step3ForceImages = -1;
   let step4HdImages = -1;
   let step4HdWidth = 0;
+  let captured: { type: "image"; data: string; mimeType: string } | undefined;
   let step5IncrementalImages = -1;
   let step5Text = "";
   let step6ParallelRenderedImages = -1;
@@ -910,6 +942,7 @@ test("S22-2 3. Pi 实时上下文画面去重：同请求省取图/传图、同�
       step4HdImages = imgs.length;
       if (imgs[0]) {
         // 先暂存到同步判断外部，借助临时文件或尺寸文本验证分辨率 > 512
+        captured = imgs[0];
         step4HdWidth = Buffer.from(imgs[0].data, "base64").length;
       }
       // 增量补帧 [1000, 2000]：1000ms 复用上下文，只抽发 2000ms
@@ -964,13 +997,20 @@ test("S22-2 3. Pi 实时上下文画面去重：同请求省取图/传图、同�
   assert.equal(step6ParallelRenderedImages, 1, "同批并行重复 read_artifact([500]) 在上下文投影层去重为 1 张图");
   assert.equal(step7AfterDraftChangeImages, 3, "换稿（新增参考图 2）后基线变化，旧去重失效并重发全部真图（2 参考图 + 1 视频帧）");
 
-  // 3b) 验证 step4 高清图真实分辨率（从落盘 JSONL 找 step4 的 read_artifact toolResult 验证宽=1280 且无隐私路径落盘）
+  // 3b) 模型上下文中的高清图保留原分辨率，JSONL 仅留证据摘要。
   const sessionRoot = path.join(dataDir, "pi-sessions", convId);
   const sessionFile = (await readdir(sessionRoot, { recursive: true })).find(f => f.endsWith(".jsonl"))!;
   const sessionPath = path.join(sessionRoot, sessionFile);
   const rawJsonl = await readFile(sessionPath, "utf8");
   assert.equal(rawJsonl.includes(path.join(dir, "hd.mp4")), false, "持久 JSONL 绝不得泄露源文件路径");
-  const sm = SessionManager.open(sessionPath);
+  const disk = SessionManager.open(sessionPath);
+  assert.ok(captured);
+  assert.equal(rawJsonl.includes(captured.data), false);
+  assert.equal(collectLiveContextVisualKeys(disk.buildSessionProjection().messages).size, 0);
+  const sm = SessionManager.inMemory(dir, undefined, [disk.getHeader()!, ...disk.getEntries()]);
+  const hdRead = sm.getEntries().find(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "read_artifact");
+  assert.ok(hdRead);
+  sm.appendContextEdit(hdRead.id, { content: [captured] });
   const projBefore = sm.buildSessionProjection();
   const liveBefore = collectLiveContextVisualKeys(projBefore.messages);
   assert.ok(liveBefore.size > 0, "当前活跃会话上下文应含真实存活的画面证据键");
@@ -998,7 +1038,7 @@ test("S22-2 3. Pi 实时上下文画面去重：同请求省取图/传图、同�
       && e.sourceEntry.message.toolCallId === hdToolResult.toolCallId,
   );
   assert.ok(hdEntry, "应定位到高清 read_artifact 的会话树条目");
-  const smTrim = SessionManager.open(sessionPath);
+  const smTrim = SessionManager.inMemory(dir, undefined, [sm.getHeader()!, ...sm.getEntries()]);
   const hdKey = detailsWithVis.visualEvidence[0]!.k;
   assert.equal(collectLiveContextVisualKeys(smTrim.buildSessionProjection().messages).has(hdKey), true);
   smTrim.appendContextEdit(hdEntry.sourceEntry.id, {
@@ -1010,7 +1050,7 @@ test("S22-2 3. Pi 实时上下文画面去重：同请求省取图/传图、同�
     "context_edit 裁剪图片后该证据键绝不可再被视作存活去重",
   );
 
-  const smCompact = SessionManager.open(sessionPath);
+  const smCompact = sm;
   assert.ok(collectLiveContextVisualKeys(smCompact.buildSessionProjection().messages).size > 0);
   smCompact.appendCompaction("历史消息已摘要压缩", null, 12_000);
   assert.equal(

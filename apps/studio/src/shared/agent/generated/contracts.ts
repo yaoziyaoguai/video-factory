@@ -1627,6 +1627,12 @@ export type ToolEditVideo =
       workId?: Id;
       artifactId: Id;
       revisionId: Id;
+      verdict?: "recommend" | "reject";
+      comparedRevisionId?: Id;
+      /**
+       * @maxItems 12
+       */
+      unresolved?: string[];
       reason?: string;
     };
 /**
@@ -4513,6 +4519,16 @@ export interface ToolReadArtifact {
    * @maxItems 8
    */
   frameTimesMs?: [number, ...number[]];
+  sequence?: {
+    startMs: number;
+    endMs: number;
+    crop?: {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    };
+  };
   /**
    * 视频查看模式：frames 按毫秒时间点抽高清帧（默认）；storyboard 生成带镜头号与时码角标的 3x3 全片成片故事板网格总览（仅限获完整画面授权的视频，不替代微距/口型逐帧高清核查）。
    */
@@ -5352,7 +5368,7 @@ export interface LocalCreationSpec {
     outputSlot: Id;
   };
   /**
-   * 纯本地完整初剪在无付费提案时显式开启交付前物理质检（Path B delivery_qc）；默认缺省/false 不触发额外后台 QC 回合。
+   * 全权委托本地成片或局改时显式开启交付复查。手动操作缺省或 false 不触发后台复查。
    */
   autoQc?: boolean;
 }

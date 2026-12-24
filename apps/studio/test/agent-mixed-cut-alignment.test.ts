@@ -686,7 +686,9 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
     const hotCanonical = canonicalRenderOf(hotRes.run.id);
     const evictedCanonical = canonicalRenderOf(evictedRes.run.id);
     const rebuiltCanonical = canonicalRenderOf(rebuiltRunId);
-    assert.deepEqual(hotCanonical, coldCanonical, "热态与冷态无锁规划渲染结果必须零漂移");
+    assert.deepEqual(coldCanonical.segments, idemSegments, "直剪不采用未提交的规划建议");
+    assert.deepEqual(coldCanonical.narration, idemNarration);
+    assert.deepEqual(hotCanonical.segments, hotPlannedParams.segments, "显式采纳后与建议一致");
     assert.deepEqual(evictedCanonical, hotCanonical, "135 项唯一规划后（原 128 淘汰边界外）与热态必须零漂移");
     assert.deepEqual(rebuiltCanonical, hotCanonical, "真实重建 runtime/BusinessTools 实例后与热态必须零漂移");
   });
@@ -1516,11 +1518,14 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
     });
     const origFrozen = snapshotFor(db, db.prepare("SELECT * FROM production_runs WHERE id=?").get(origRes.run.id) as never)
       .spec.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>;
-    assert.equal(origFrozen.segments.length, 2, "有原声时仍须吸收无声 <1s 补齐短尾");
+    assert.equal(origFrozen.segments.length, 3, "保留有原声成片中的补齐短尾");
     assert.equal(origFrozen.segments[0]!.kind === "video" ? origFrozen.segments[0]!.startMs : -1, 0, "有原声首段不得重定时或移动入点");
     assert.equal(origFrozen.segments[0]!.kind === "video" ? origFrozen.segments[0]!.timeAnchors : null, undefined, "有原声段不得注入 timeAnchors");
-    assert.equal(origFrozen.segments[1]!.durationMs, 5800, "前段应吸收 600ms 无声短尾保持总长 10800ms");
-    assert.equal(origFrozen.audioMix?.cutCrossfadeMs, 18, "多段有声拼接应补 18ms 防爆音交叉淡化");
+    assert.deepEqual(origFrozen.segments.map(s => s.durationMs), [5000, 5200, 600]);
+    assert.equal(origFrozen.audioMix?.cutCrossfadeMs, undefined, "提交时不额外改变混音");
+    const advised = await tools.planMixedCut(origTurn.ctx, { workId: workA.id, inputs: [refA, refB, refBroll], segments: origFrozen.segments });
+    assert.equal(advised.recommendedParameters.audioMix?.cutCrossfadeMs, 18);
+    assert.equal(advised.recommendedParameters.segments[1]!.durationMs, 5800);
     assert.deepEqual(origFrozen.subtitles?.track, origSubReceipt.artifact, "有原声成片要求字幕时应复用本作品已认可原声字幕轨");
     markRunFinished(origRes.run.id);
 
@@ -1585,7 +1590,10 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
     assert.equal(lockSeg0.kind === "video" ? lockSeg0.startMs : -1, 0, "作品记忆物理锁定的首镜不得改入点");
     assert.equal(lockSeg0.kind === "video" ? lockSeg0.timeAnchors : null, undefined, "作品记忆物理锁定的首镜不得重定时");
     assert.equal(lockFrozen.narration?.timelineStartMs, 0, "首镜物理锁定时不得偏移首段配音起播");
-    assert.equal(lockFrozen.segments.length, 2, "未锁定的后段与无声短尾仍应获准优化并吸收短尾");
+    assert.deepEqual(lockFrozen.segments.map(s => s.durationMs), [4200, 6000, 600]);
+    const lockPlan = await tools.planMixedCut(lockTurn.ctx, { workId: workA.id, inputs: [refA, refB, refBroll, refDub], segments: lockFrozen.segments, narration: { inputSlot: 3, timelineStartMs: 0, gain: 1 } });
+    assert.equal(lockPlan.recommendedParameters.segments.length, 2);
+    assert.deepEqual(lockPlan.recommendedParameters.segments[0], lockSeg0);
     assert.deepEqual(lockFrozen.subtitles?.track, subReceipt.artifact);
     markRunFinished(lockRes.run.id);
 

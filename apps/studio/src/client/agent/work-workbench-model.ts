@@ -1001,8 +1001,11 @@ export function rankWorkVideoDeliveries(params: {
       const mimeType = archived ? null : (revMedia?.mimeType ?? opMediaFallback?.mimeType ?? null);
       const eligible = !archived && !nonPlayableLoaded && !failedProducingRun;
 
-      const revisionTimestampMs = parseIsoTimestampMs(rev?.createdAt)
-        ?? (headMatchesSource ? parseIsoTimestampMs(head?.updatedAt) : null);
+      // 选回父版会移动 head 而不重写修订。加载旧修订正文后仍以当前选定时间排序。
+      const headTime = headMatchesSource ? parseIsoTimestampMs(head?.updatedAt) : null;
+      const revisionTimestampMs = sourceKind === "current" && headTime !== null
+        ? headTime
+        : parseIsoTimestampMs(rev?.createdAt) ?? headTime;
       const succeededRunTimestampMs = bestSucceededRun ? succeededRunTimestampOf(bestSucceededRun) : null;
 
       ranked.push({
@@ -1320,7 +1323,7 @@ export function summarizeWorkStageStatus(params: {
       ? `${requestProgress.label}未完成，正在处理`
       : "本轮渲染未完成 · 正在整理说明";
   } else if (requestRenderedVideoTarget) {
-    stepTone = "ready";
+    stepTone = "active";
     stepLabel = requestProgress?.phase === "tool_running" && requestProgress.label
       ? `成片可播放 · 正在${requestProgress.label}`
       : "成片可播放 · 正在整理回复";
@@ -1387,7 +1390,7 @@ export function summarizeWorkStageStatus(params: {
                     ? "原片已保留 · 原自动剪合已停止"
                     : "原片已保留 · 自动剪合已取消"
                 : "原片已就绪"
-      : "制作已完成";
+      : hasSucceededRenderRun ? "渲染已结束" : "制作已完成";
   } else if (autoEdit === "planned" && proposal?.state === "ready") {
     stepTone = "warning";
     stepLabel = "提案待确认 · 确认后自动接续剪合";

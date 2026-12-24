@@ -990,6 +990,7 @@ test("readAuthorizedQcArtifactFrames 仅在获授权且存在口型目标时附�
   assert.equal(allowedRes.framesSent, true);
   assert.deepEqual(allowedRes.inspectedTimesMs, [1100, 2400]);
   assert.equal(allowedRes.mouthCropsSent, 2);
+  assert.deepEqual(allowedRes.preparedFrameTimesMs, [1100, null, 2400, null]);
   const allowedText = allowedRes.content.filter(b => b.type === "text").map(b => b.text).join("\n");
   assert.ok(allowedText.includes("口型核查·发声帧/seg#0"));
   assert.ok(allowedText.includes("口型核查·相邻停顿帧/seg#0"));

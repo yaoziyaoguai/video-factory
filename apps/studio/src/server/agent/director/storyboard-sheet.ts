@@ -1,4 +1,5 @@
 // S25-P6-S2 跨轨共享故事板联系表实现（零 drawtext / 零外部字体依赖，Node 内存 5x7 点阵角标 + rgb24 网格拼接）
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { AgentToolError } from "../errors.js";
 import {
@@ -25,7 +26,15 @@ export interface StoryboardShotItem {
   slotLabel?: string;
 }
 
+export interface StoryboardSequence {
+  startMs: number;
+  endMs: number;
+  crop?: { x: number; y: number; width: number; height: number };
+}
+
 export interface RenderStoryboardSheetsOptions {
+  revisionId?: string;
+  sequence?: StoryboardSequence;
   /** 成片视频本地物理路径 */
   videoPath: string;
   /** 成片视频总时长（毫秒） */
@@ -61,6 +70,7 @@ export interface RenderStoryboardSheetsResult {
   summaryText: string;
 }
 
+const SEQUENCE_LIMIT = 9;
 const MAX_STORYBOARD_PAGES = 3;
 const MAX_STORYBOARD_SHOTS = 27;
 const MAX_SHEET_WIDTH = 1280;
@@ -180,29 +190,14 @@ function selectUniformShots(shots: readonly StoryboardShotItem[], maxCount: numb
 
 /** 在单格 rgb24 缓冲左上角叠加半透明深底条与 2x 放大 5x7 纯白点阵角标（绝不含文件名/路径/用户文本）。 */
 function drawTileBadge(tileRgb: Buffer, tileW: number, tileH: number, label: string): void {
-  const scale = 2;
+  const scale = label.length * 12 + 10 <= tileW ? 2 : 1;
   const charW = 5 * scale;
   const charH = 7 * scale;
-  const pitchX = charW + scale; // 12px
+  const pitchX = charW + scale;
   const padX = 6;
   const padY = 4;
   const maxChars = Math.max(1, Math.floor((tileW - padX * 2 + scale) / pitchX));
   const text = label.slice(0, maxChars);
-  const bannerW = Math.min(tileW, padX * 2 + text.length * pitchX - scale);
-  const bannerH = Math.min(tileH, padY * 2 + charH);
-
-  // 1) 左上角深色半透明底条（原像素 RGB × 0.25）
-  for (let y = 0; y < bannerH; y++) {
-    let rowOff = y * tileW * 3;
-    for (let x = 0; x < bannerW; x++) {
-      tileRgb[rowOff] = tileRgb[rowOff]! >> 2;
-      tileRgb[rowOff + 1] = tileRgb[rowOff + 1]! >> 2;
-      tileRgb[rowOff + 2] = tileRgb[rowOff + 2]! >> 2;
-      rowOff += 3;
-    }
-  }
-
-  // 2) 2x 放大 5x7 纯白像素字模
   for (let ci = 0; ci < text.length; ci++) {
     const ch = text[ci]!;
     const glyph = BITMAP_FONT_5X7[ch] ?? BITMAP_FONT_5X7[ch.toUpperCase()] ?? BITMAP_FONT_5X7[" "]!;
@@ -228,26 +223,37 @@ function drawTileBadge(tileRgb: Buffer, tileW: number, tileH: number, label: str
   }
 }
 
-async function decodeTileRgb24(
+async function decodeTiles(
   videoPath: string,
   timeMs: number,
   tileW: number,
   tileH: number,
+  sequence: StoryboardSequence | undefined,
+  displayScale: string | undefined,
   signal?: AbortSignal,
-): Promise<Buffer> {
+) {
   const expectedBytes = tileW * tileH * 3;
   return runInMediaLane("ffmpeg", async () => {
     const execScope = createExecutionSignal(signal, FFMPEG_TILE_TIMEOUT_MS);
-    const vf = `scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2:color=0x141418,format=rgb24`;
+    const crop = sequence?.crop;
+    const limit = sequence ? SEQUENCE_LIMIT + 1 : 1;
+    const vf = [
+      "settb=AVTB",
+      `trim=start_pts=${timeMs * 1000}${sequence ? ":end_pts=" + sequence.endMs * 1000 : ""}`,
+      `trim=end_frame=${limit}`,
+      ...(displayScale ? [displayScale, "setsar=1"] : []),
+      ...(crop ? [`crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}:exact=1`] : []),
+      `scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2:color=0x141418,format=rgb24`, "showinfo=checksum=0",
+    ].join(",");
     const child = spawn("ffmpeg", [
       "-nostdin",
-      "-v", "error",
+      "-v", "info", "-hide_banner", "-nostats", "-copyts", "-start_at_zero",
       ...LOCAL_AV_MEDIA_FORMATS,
       ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
       "-ss", (Math.max(0, timeMs) / 1000).toFixed(3),
       "-i", videoPath,
       "-an",
-      "-frames:v", "1",
+      "-frames:v", String(limit), "-fps_mode", "passthrough",
       "-vf", vf,
       ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
       "-f", "rawvideo",
@@ -272,14 +278,19 @@ async function decodeTileRgb24(
     try {
       const [code] = await Promise.all([closed, readStdout(), readStderr()]);
       if (signal?.aborted) throw createAbortError(signal);
+      if (execScope.timedOut()) throw execScope.signal.reason;
       if (code !== 0) {
-        throw new AgentToolError("INVALID_INPUT", `故事板解码单格失败（t=${timeMs}ms, code=${code}）：${stderr.trim() || "ffmpeg error"}`);
+        throw new AgentToolError("INVALID_INPUT", `故事板解码失败（t=${timeMs}ms, code=${code}）。`);
       }
       const raw = Buffer.concat(chunks);
-      if (raw.length < expectedBytes) {
-        throw new AgentToolError("INVALID_INPUT", `故事板解码单格字节不足（t=${timeMs}ms，期望 ${expectedBytes}，实际 ${raw.length}）。`);
+      // showinfo 读取滤镜的微秒时基，禁止用请求的 seek 时间或名义帧率代替实际 PTS。
+      const times = Array.from(stderr.matchAll(/\[Parsed_showinfo_\d+ @ [^\]]+\]\s+n:\s*\d+\s+pts:\s*(-?\d+)/g),
+        match => Number(match[1]) / 1000);
+      if (!times.length || raw.length !== times.length * expectedBytes
+        || times.some((ms, i) => ms < timeMs || (sequence && ms >= sequence.endMs) || (i && ms <= times[i - 1]!))) {
+        throw new AgentToolError("INVALID_INPUT", `故事板区间无可用帧或无法核对实际帧时间（t=${timeMs}ms）。`);
       }
-      return raw.length === expectedBytes ? raw : Buffer.from(raw.subarray(0, expectedBytes));
+      return times.map((ms, i) => ({ ms, rgb: raw.subarray(i * expectedBytes, (i + 1) * expectedBytes) }));
     } finally {
       execScope.cleanup();
     }
@@ -445,7 +456,7 @@ export async function renderStoryboardContactSheets(
   if (!options.videoPath?.trim()) {
     throw new AgentToolError("INVALID_INPUT", "renderStoryboardContactSheets 缺少有效的视频路径。");
   }
-  const probeFacts = await probeVideoFile(options.videoPath, undefined, options.signal).catch(() => null);
+  const probeFacts = await probeVideoFile(options.videoPath, undefined, options.signal);
   const durationMs = Math.max(
     1,
     Math.round(
@@ -455,9 +466,23 @@ export async function renderStoryboardContactSheets(
     ),
   );
 
+  const { sequence, revisionId } = options;
+  const crop = sequence?.crop;
+  if (sequence && (!Number.isSafeInteger(sequence.startMs) || !Number.isSafeInteger(sequence.endMs)
+    || sequence.startMs < 0 || sequence.startMs >= sequence.endMs || sequence.endMs > durationMs)) {
+    throw new AgentToolError("INVALID_INPUT", "连续取帧区间无效或超出视频时长。");
+  }
+  if (crop && (![crop.x, crop.y, crop.width, crop.height].every(Number.isSafeInteger)
+    || crop.x < 0 || crop.y < 0 || crop.width < 2 || crop.height < 2
+    || crop.x + crop.width > (probeFacts?.displayWidth ?? probeFacts?.width ?? 0)
+    || crop.y + crop.height > (probeFacts?.displayHeight ?? probeFacts?.height ?? 0))) {
+    throw new AgentToolError("INVALID_INPUT", "裁区无效或超出画面。");
+  }
   // 1) 推导并规范化全部镜头列表
   let normalizedShots: StoryboardShotItem[];
-  if (options.shots && options.shots.length > 0) {
+  if (sequence) {
+    normalizedShots = [];
+  } else if (options.shots && options.shots.length > 0) {
     normalizedShots = [...options.shots]
       .map((s, origIdx) => ({ s, origIdx }))
       .sort((a, b) => (a.s.shotIndex - b.s.shotIndex) || (a.origIdx - b.origIdx))
@@ -466,9 +491,8 @@ export async function renderStoryboardContactSheets(
     normalizedShots = await detectAutoShots(options.videoPath, durationMs, probeFacts?.frameRate, options.signal);
   }
 
-  const totalShotCount = normalizedShots.length;
-  const columns = Math.max(1, Math.min(6, Math.round(options.columns ?? 3)));
-  const rows = Math.max(1, Math.min(6, Math.round(options.rows ?? 3)));
+  const columns = sequence ? 3 : Math.max(1, Math.min(6, Math.round(options.columns ?? 3)));
+  const rows = sequence ? 3 : Math.max(1, Math.min(6, Math.round(options.rows ?? 3)));
   const perPage = columns * rows;
   const maxCoveredShots = Math.min(MAX_STORYBOARD_SHOTS, perPage * MAX_STORYBOARD_PAGES);
   const coveredShots = selectUniformShots(normalizedShots, maxCoveredShots);
@@ -476,25 +500,42 @@ export async function renderStoryboardContactSheets(
   // 2) 计算单格与整页偶数尺寸（确保含 2px 格间分隔线总宽严格 <= 1280px）
   const maxTileW = Math.max(64, Math.floor((MAX_SHEET_WIDTH - (columns - 1) * TILE_GAP_PX) / columns) & ~1);
   const requestedTileW = Math.max(64, Math.round(options.tileWidth ?? 426)) & ~1;
-  const tileW = Math.max(64, Math.min(requestedTileW, maxTileW));
+  const tileW = Math.max(revisionId ? 210 : 64, Math.min(requestedTileW, maxTileW));
 
-  const srcW = probeFacts?.displayWidth ?? probeFacts?.width ?? 0;
-  const srcH = probeFacts?.displayHeight ?? probeFacts?.height ?? 0;
+  const srcW = crop?.width ?? probeFacts?.displayWidth ?? probeFacts?.width ?? 0;
+  const srcH = crop?.height ?? probeFacts?.displayHeight ?? probeFacts?.height ?? 0;
   const aspectRatio = srcW > 0 && srcH > 0 ? srcW / srcH : DEFAULT_ASPECT_RATIO;
-  const tileH = Math.max(160, Math.min(426, Math.round(tileW / aspectRatio) & ~1));
+  const imageH = Math.max(160, Math.min(426, Math.round(tileW / aspectRatio) & ~1));
+  const badgeH = crop ? 44 : 22;
+  const tileH = imageH + badgeH;
 
   const sheetW = columns * tileW + (columns - 1) * TILE_GAP_PX;
   const sheetH = rows * tileH + (rows - 1) * TILE_GAP_PX;
 
-  // 3) 逐格解码 rgb24 并绘制内置 5x7 纯白点阵角标（零 drawtext / 零外部字体依赖）
-  const decodedTiles = await Promise.all(
-    coveredShots.map(async shot => {
-      const tileRgb = await decodeTileRgb24(options.videoPath, shot.sampleTimeMs, tileW, tileH, options.signal);
-      const badge = `#${shot.shotIndex} ${(shot.outputStartMs / 1000).toFixed(1)}-${(shot.outputEndMs / 1000).toFixed(1)}s${shot.slotLabel ? ` ${shot.slotLabel}` : ""}`;
-      drawTileBadge(tileRgb, tileW, tileH, badge);
-      return tileRgb;
-    }),
-  );
+  const version = revisionId ? "V" + createHash("sha256").update(revisionId).digest("hex").slice(0, 10).toUpperCase() : "";
+  const cropLabel = crop ? `C ${crop.x}:${crop.y}:${crop.width}:${crop.height}` : "";
+  const displayScale = crop && probeFacts?.displayWidth && probeFacts.displayHeight
+    ? `scale=${Math.round(probeFacts.displayWidth)}:${Math.round(probeFacts.displayHeight)}` : undefined;
+  const frames = sequence
+    ? await decodeTiles(options.videoPath, sequence.startMs, tileW, imageH, sequence, displayScale, options.signal)
+    : await Promise.all(coveredShots.map(async shot =>
+      (await decodeTiles(options.videoPath, shot.sampleTimeMs, tileW, imageH, undefined, undefined, options.signal))[0]!));
+  const next = sequence ? frames[SEQUENCE_LIMIT] : undefined;
+  if (sequence) {
+    frames.slice(0, SEQUENCE_LIMIT).forEach(({ ms }, index) => coveredShots.push({
+      shotIndex: index + 1, outputStartMs: ms, outputEndMs: frames[index + 1]?.ms ?? sequence.endMs, sampleTimeMs: ms,
+    }));
+  }
+  const totalShotCount = sequence ? coveredShots.length : normalizedShots.length;
+  const decodedTiles = coveredShots.map((shot, i) => {
+    const { ms, rgb } = frames[i]!;
+    shot.sampleTimeMs = ms;
+    const tile = Buffer.alloc(tileW * tileH * 3);
+    drawTileBadge(tile, tileW, 22, `${version} ${(ms / 1000).toFixed(6)}s #${shot.shotIndex}`.trim());
+    if (crop) drawTileBadge(tile.subarray(tileW * 22 * 3), tileW, 22, cropLabel);
+    rgb.copy(tile, tileW * badgeH * 3);
+    return tile;
+  });
 
   // 4) 按页拼接 rows x columns 网格并一次编码为 image/jpeg
   const totalPages = Math.max(1, Math.ceil(coveredShots.length / perPage));
@@ -534,7 +575,7 @@ export async function renderStoryboardContactSheets(
   const shotListText = coveredShots
     .map(s => `#${s.shotIndex}(${(s.outputStartMs / 1000).toFixed(1)}-${(s.outputEndMs / 1000).toFixed(1)}s${s.slotLabel ? `/${s.slotLabel}` : ""})`)
     .join("、");
-  const summaryText = totalShotCount > coveredShots.length
+  const overview = totalShotCount > coveredShots.length
     ? `成片故事板联系表（共 ${totalShotCount} 镜，故事板均匀覆盖 ${coveredShots.length} 镜，共 ${totalPages} 页 ${columns}x${rows} 网格）：${shotListText}`
     : `成片故事板联系表（共 ${totalShotCount} 镜，完整覆盖全部 ${coveredShots.length} 镜，共 ${totalPages} 页 ${columns}x${rows} 网格）：${shotListText}`;
 
@@ -542,6 +583,10 @@ export async function renderStoryboardContactSheets(
     totalShotCount,
     coveredShotCount: coveredShots.length,
     pages,
-    summaryText,
+    summaryText: [
+      revisionId ? `${version}=revisionId ${revisionId}` : "",
+      sequence ? `连续实帧 [${sequence.startMs},${sequence.endMs})ms ${cropLabel}${next ? "，已截断，下帧 " + next.ms + "ms" : ""}` : overview,
+      `按格实际 PTS(ms)：${coveredShots.map(s => s.sampleTimeMs).join(",")}`,
+    ].filter(Boolean).join("；"),
   };
 }

@@ -43,7 +43,9 @@ export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, 
   const [stopping, setStopping] = useState(false);
   const [visible, setVisible] = useState(() => document.visibilityState !== "hidden");
   const terminalRequestIds = resolveTerminalRequestIds(messages);
-  const active = messages.find(message => message.role === "user" && message.requestId === activeRequestId);
+  // 接续请求的入口是带运行引用的系统通知，也应消费同一请求的执行进度。
+  const active = activeRequestId ? messages.find(message => message.requestId === activeRequestId
+    && (message.role === "user" || (message.role === "system_notice" && message.references.runIds.length > 0))) : undefined;
   const queued = messages.filter(message =>
     message.role === "user"
     && message.state === "queued"
@@ -108,6 +110,7 @@ export function TaskProgress({ editStatus, editEntries, onOpenEdit, submission, 
     : current ? current.phase === "tool_completed" ? `${scope}${current.label}已完成，正在处理下一步`
       : current.phase === "tool_failed" ? `${scope}${current.label}未完成，正在处理结果`
       : formatActiveProgressLabel(current.label, scope)
+    : active?.role === "system_notice" ? "正在接续制作"
     : activeRequestId ? "正在处理请求"
     : singleUnknownVideo ? `正在核对第 ${singleUnknownVideo.index}/${singleUnknownVideo.total} 镜（结果未确认）`
     : unknownRuns.length === 1 && runs.length === 1 ? "正在核对原任务"

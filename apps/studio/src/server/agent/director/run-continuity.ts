@@ -24,6 +24,7 @@ import {
   runRow,
   snapshotFor,
 } from "../production-store.js";
+import { readDeliveryReview } from "./continuation.js";
 import { frozenEdit } from "../remix.js";
 import {
   findFinalOutputOperationSpec,
@@ -207,6 +208,7 @@ export type ContinuityEditableTimeline =
     };
 
 export interface RunContinuityDetail {
+  deliveryReview?: NonNullable<ReturnType<typeof readDeliveryReview>>;
   candidatePlan: { count: number; shotSeconds: number } | null;
   authorization: WorkAuthorizationSummary | null;
   operationOutputs: ContinuityOperationOutput[];
@@ -699,7 +701,9 @@ export function readRunContinuityDetail(
     };
   }
 
+  const deliveryReview = row.state === "succeeded" ? readDeliveryReview(db, runId) : null;
   return {
+    ...(deliveryReview ? { deliveryReview } : {}),
     candidatePlan: "scope" in snapshot.spec ? isSingleShotCandidatePlan(snapshot.spec) : null,
     authorization,
     operationOutputs,

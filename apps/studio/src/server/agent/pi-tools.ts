@@ -19,6 +19,8 @@ import {
 import { isTimeInVisualAuthBounds } from "./director/shot-evidence-scope.js";
 import {
   auditMixedCutSelection,
+  confirmShotReceipts,
+  type ShotReadContext,
   hashVisualEvidenceKey,
   inspectShotCandidates as runInspectShotCandidates,
   isExplicitVisualReinspectText,
@@ -35,8 +37,11 @@ import {
   type ShotToolContentBlock,
 } from "./director/shot-selection.js";
 import {
-  collectLiveContextVisualKeys,
+  receivedLiveVisualKeys,
+  receivedVisualRevisionIds,
+  onVisualDelivery,
   findCurrentTurnStartIndex,
+  publicDeliveryField,
   visualImageBlockDigest,
   type ToolVisualEvidenceTag,
 } from "./pi-runtime.js";
@@ -143,10 +148,12 @@ import {
   getContinuationForRequest,
   isDeliveryQcContinuation,
   recordContinuationDeliveryRun,
+  recordLocalDeliveryPatch,
+  recordReceivedDeliveryFrames,
   recordContinuationQcPatchAttempt,
   resolveContinuationAllowSet,
   resolveContinuationQcFrameAuth,
-  syncDeliveryQcSelectedRevision,
+  recordDeliveryDecision,
   type ActiveContinuationContext,
   type ContinuationDelegationPayload,
   type ContinuationRow,
@@ -160,7 +167,7 @@ import {
   validateQcPatchRequest,
   type TimeRangeMs,
 } from "./qc/delivery-qc.js";
-import { inspectAuthorizedQcArtifactAndRecord, resolveAuthorizedQcCandidateVideo, type AuthorizedQcFrameResult } from "./qc/frame-inspection.js";
+import { recordReceivedQcFrames, inspectAuthorizedQcArtifactAndRecord, resolveAuthorizedQcCandidateVideo, type AuthorizedQcFrameResult } from "./qc/frame-inspection.js";
 import {
   assertPostBindDirectorGuards,
   assertPreExpandDirectorGuards,
@@ -338,10 +345,21 @@ interface RequestImportedCandidate {
   mediaKind: LocalLibraryReuseResult["mediaKind"];
 }
 
+function assertStoryboardScope(
+  sequence: ToolReadArtifact["sequence"],
+  ranges: readonly TimeRangeMs[],
+  points: readonly number[],
+  ambiguous?: boolean,
+): void {
+  if (!ambiguous && !points.length && (!ranges.length || (sequence &&
+    ranges.some(range => sequence.startMs >= range.startMs && sequence.endMs <= range.endMs)))) return;
+  throw new AgentToolError("AUTHORIZATION_REQUIRED", "不能生成全片故事板总览或越窗读取；请在授权区间内指定 sequence，点授权用 frameTimesMs。");
+}
+
 export class BusinessTools implements PiBusinessTools {
   /** 本请求经 import_library_asset 真实成功的跨会话 library_import 有限候选集（生命周期严格绑定 actor+conversation+request）。 */
   private readonly requestImportedCandidates = new Map<string, Map<string, RequestImportedCandidate>>();
-  /** 同请求已向模型发送过的低清关键帧/参考图摘要集合，避免同轮重复传图浪费 token。 */
+  /** 同请求已准备的低清关键帧/参考图摘要集合，避免同轮重复传图浪费 token。 */
   private readonly turnDeliveredFrames = new Map<string, Set<string>>();
 
   constructor(
@@ -526,8 +544,8 @@ export class BusinessTools implements PiBusinessTools {
         const hasPointConstraint = contAuth.allowedTimesMs.length > 0;
         const hasRangeConstraint = contAuth.allowedRangesMs.length > 0;
         if (input.viewMode === "storyboard") {
-          if (contAuth.visualAuthorized && (contAuth.ambiguousTime || hasPointConstraint || hasRangeConstraint)) {
-            throw new AgentToolError("AUTHORIZATION_REQUIRED", "源委托限定了查看时间区间或时刻，不能生成全片故事板总览；请改用默认 viewMode=\"frames\" 查看授权区间内的帧。");
+          if (contAuth.visualAuthorized) {
+            assertStoryboardScope(input.sequence, contAuth.allowedRangesMs, contAuth.allowedTimesMs, contAuth.ambiguousTime);
           }
           return value;
         }
@@ -651,6 +669,21 @@ export class BusinessTools implements PiBusinessTools {
     return readRunContinuityDetail(this.db, this.blobs, context.actorId, runId);
   }
 
+  /** 初读、等待后重读和事件比对共用同一份出站视图，不改落库决定和工作台回执。 */
+  readRunText(context: RequestContext, run: Run, continuity: RunContinuityDetail): string {
+    const snapshot = { ...run, continuity };
+    if (continuity.deliveryReview?.decision) {
+      const gate = this.resolveBusinessTurnMediaGate(context, {
+        activeContinuation: getContinuationForRequest(this.db, context.requestId) ?? null,
+        workId: run.workId,
+      });
+      if (gate.transcriptOutboundRestricted || gate.visualOutboundRestricted || gate.stopOrCancel) {
+        return JSON.stringify(snapshot, publicDeliveryField);
+      }
+    }
+    return JSON.stringify(snapshot);
+  }
+
   /** 判断指定运行是否属于当前请求本轮自己受理的免费本地渲染（proposal_id IS NULL 且 source_request_id 匹配）。 */
   isOwnInTurnLocalRenderRun(context: RequestContext, runId: string): boolean {
     const row = getScopedRunRow(this.db, context.actorId, context.conversationId, runId);
@@ -663,7 +696,7 @@ export class BusinessTools implements PiBusinessTools {
     if (!row) return null;
     const run = toRun(this.db, row);
     const continuity = readRunContinuityDetail(this.db, this.blobs, context.actorId, run.id);
-    return JSON.stringify({ ...run, continuity });
+    return this.readRunText(context, run, continuity);
   }
 
   async captureVideoFrame(context: RequestContext, input: CaptureVideoFrameInput, signal?: AbortSignal): Promise<CaptureVideoFrameResult> {
@@ -1625,7 +1658,7 @@ export class BusinessTools implements PiBusinessTools {
     });
   }
 
-  async editVideo(context: RequestContext, input: ToolEditVideo) {
+  async editVideo(context: RequestContext, input: ToolEditVideo, receivedRevisionIds: readonly string[] = []) {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本次请求已经交付。");
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "edit_video", {
@@ -1655,27 +1688,28 @@ export class BusinessTools implements PiBusinessTools {
       }
       const applySelection = this.db.transaction(() => {
         const now = this.clock();
+        // 主请求与复查共用一次事务。切换失败必须连同推荐一起回滚，均不推荐时不动头指针。
+        const decision = recordDeliveryDecision(this.db, now, context.requestId, input, receivedRevisionIds);
+        if (!decision && (input.verdict || input.comparedRevisionId || input.unresolved)) {
+          throw new AgentToolError("INVALID_INPUT", "当前没有可记录交付决定的复查，未切换版本。");
+        }
+        if (decision?.verdict === "reject") {
+          return { action: "select_revision" as const, artifactId: input.artifactId, runId: null, decision };
+        }
         const selected = selectArtifactHeadRevision(this.db, this.blobs!, now, scope, {
           artifactId: input.artifactId,
           revisionId: input.revisionId,
           ...(input.workId ? { workId: input.workId } : {}),
           ...(input.reason ? { reason: input.reason } : {}),
         });
-        if (activeContinuation && isDeliveryQcContinuation(activeContinuation)) {
-          syncDeliveryQcSelectedRevision(this.db, now, context.requestId, {
-            artifactId: selected.artifactId,
-            revisionId: selected.selectedRevisionId,
-            revisionNumber: selected.selectedRevisionNumber,
-            runId: selected.runId,
-          });
-        }
         return {
           action: "select_revision" as const,
           ...selected,
+          ...(decision ? { decision } : {}),
           ...(input.reason ? { reason: input.reason } : {}),
         };
       });
-      return applySelection();
+      return applySelection.immediate();
     }
     if (!this.edits || !this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "尚未接入素材剪辑。");
     const summary = (job: EditJob, latestJob?: EditJob) => {
@@ -2292,7 +2326,7 @@ export class BusinessTools implements PiBusinessTools {
               ...(signal ? { signal } : {}),
             },
           );
-    // 选镜核验统一在 refine 之后对最终交付 project 无条件执行，避免误拦会被吸收/改写的毛坯段，同时不放宽真实入片窗内实发帧及淘汰/锁点校验。
+    // 核验最终入片窗、淘汰与锁点，不能凭规划建议跳过核验。
     verifyShotSelectionBeforeRender(this.db, this.blobs, context, project, {
       ...(refineUserText !== undefined ? { userText: refineUserText } : {}),
       cutConstraints: renderInstCtx.cutConstraints,
@@ -2369,6 +2403,8 @@ export class BusinessTools implements PiBusinessTools {
     );
     if (activeContinuation) {
       recordContinuationDeliveryRun(this.db, this.clock(), activeContinuation.id, receipt.run.id);
+    } else if (parent) {
+      recordLocalDeliveryPatch(this.db, this.clock(), context.requestId, parent, receipt.run.id);
     }
     return receipt;
   }
@@ -2538,13 +2574,27 @@ export class BusinessTools implements PiBusinessTools {
     return msg && msg.conversation_id === context.conversationId && msg.role === "user" ? msg.text : "";
   }
 
-  /** 将 read_artifact 真实返回（或经当前 Pi 上下文核实复用的）视频关键帧或参考图登记为版本化取帧收据，供选镜与渲染前校验复用。 */
+  confirmVisualRead(context: ShotReadContext, frames: readonly { revisionId: string; timeMs?: number | null }[], qc: boolean) {
+    if (!this.blobs) return;
+    const request = this.requireRequest(context);
+    if (request.state !== "running" || request.execution_epoch !== context.executionEpoch
+      || request.stop_requested || request.delivery_closed) return;
+    const now = this.clock();
+    const exact = frames.flatMap(({ revisionId, timeMs }) => timeMs == null ? [] : [{ revisionId, timeMs }]);
+    if (exact.length) {
+      if (qc) recordReceivedQcFrames(this.db, now, context.requestId, exact);
+      else recordReceivedDeliveryFrames(this.db, now, context.requestId, exact[0]!.revisionId, exact.map(frame => frame.timeMs));
+    }
+    confirmShotReceipts(this.db, this.blobs, now, context);
+  }
+
+  /** 只为本次真实抽取的帧准备收据。上下文复用沿用原始收据，不生成替代摘要。 */
   recordReadArtifactVisualReceipt(
     context: RequestContext,
     revision: ArtifactRevision,
     blocks: readonly ToolContentBlock[],
+    timesMs: readonly number[],
     visualAuth?: { ranges: TimeRangeMs[]; timesMs?: number[]; allowComparisonContext: boolean },
-    reusedFrames?: readonly SampledKeyframeReceiptEntry[],
     authScope?: string,
   ): string | null {
     if (!this.blobs || revision.content.format !== "media") return null;
@@ -2574,15 +2624,11 @@ export class BusinessTools implements PiBusinessTools {
 
     const blob = this.blobs.get(context.actorId, revision.content.blobId);
     const sampled: SampledKeyframeReceiptEntry[] = [];
-    let pendingTimeMs = 0;
     for (const block of blocks) {
-      if (block.type === "text") {
-        const match = /^t=(\d+)ms/.exec(block.text);
-        if (match) pendingTimeMs = Number(match[1]!);
-      } else if (block.type === "image") {
+      if (block.type === "image") {
         const raw = Buffer.from(block.data, "base64");
         sampled.push({
-          timeMs: isImage ? 0 : pendingTimeMs,
+          timeMs: isImage ? 0 : timesMs[sampled.length]!,
           role: isImage ? "reference" : "read_artifact",
           reason: isImage ? "read_artifact 看图" : "read_artifact 取帧",
           frameDigest: createHash("sha256").update(raw).digest("hex").slice(0, 16),
@@ -2591,14 +2637,6 @@ export class BusinessTools implements PiBusinessTools {
           bytes: raw.length,
         });
       }
-    }
-    if (reusedFrames?.length) {
-      for (const reused of reusedFrames) {
-        if (!sampled.some(item => item.timeMs === reused.timeMs)) {
-          sampled.push(reused);
-        }
-      }
-      sampled.sort((a, b) => a.timeMs - b.timeMs);
     }
     if (sampled.length === 0) return null;
     const authorizedRangesMs = visualAuth && visualAuth.ranges.length > 0 ? visualAuth.ranges : null;
@@ -2635,6 +2673,7 @@ export class BusinessTools implements PiBusinessTools {
       revisionId: input.revisionId,
       ...(input.frameTimesMs ? { frameTimesMs: input.frameTimesMs } : {}),
       ...(input.viewMode ? { viewMode: input.viewMode } : {}),
+      ...(input.sequence ? { sequence: input.sequence } : {}),
       ...(signal ? { signal } : {}),
     } as Parameters<typeof inspectAuthorizedQcArtifactAndRecord>[0]);
   }
@@ -2650,6 +2689,7 @@ export class BusinessTools implements PiBusinessTools {
     revision: ArtifactRevision,
     options: {
       isContinuation: boolean;
+      sequence?: ToolReadArtifact["sequence"];
       visualAuthBounds?: { ranges: TimeRangeMs[]; timesMs?: number[]; allowComparisonContext: boolean; ambiguousVisualTime?: boolean };
       sessionId?: string | null;
       liveContextVisualKeys?: ReadonlySet<string> | null;
@@ -2699,24 +2739,10 @@ export class BusinessTools implements PiBusinessTools {
           sentImages: false,
         };
       }
-      if (contAuth.ambiguousTime || contAuth.allowedRangesMs.length > 0 || contAuth.allowedTimesMs.length > 0) {
-        throw new AgentToolError(
-          "AUTHORIZATION_REQUIRED",
-          "当前用户指令限定了查看时间区间或时刻，不能生成全片故事板总览；请改用默认 viewMode=\"frames\" 查看授权区间内的帧。",
-        );
-      }
-    } else if (
-      options.visualAuthBounds
-      && (
-        options.visualAuthBounds.ambiguousVisualTime
-        || options.visualAuthBounds.ranges.length > 0
-        || (options.visualAuthBounds.timesMs?.length ?? 0) > 0
-      )
-    ) {
-      throw new AgentToolError(
-        "AUTHORIZATION_REQUIRED",
-        "当前用户指令限定了查看时间区间或时刻，不能生成全片故事板总览；请改用默认 viewMode=\"frames\" 查看授权区间内的帧。",
-      );
+      assertStoryboardScope(options.sequence, contAuth.allowedRangesMs, contAuth.allowedTimesMs, contAuth.ambiguousTime);
+    } else if (options.visualAuthBounds) {
+      const bounds = options.visualAuthBounds;
+      assertStoryboardScope(options.sequence, bounds.ranges, bounds.timesMs ?? [], bounds.ambiguousVisualTime);
     }
 
     const blob = this.blobs.get(context.actorId, content.blobId);
@@ -2726,7 +2752,7 @@ export class BusinessTools implements PiBusinessTools {
       : (await probeVideoFile(file, undefined, options.signal)).videoDurationMs;
 
     let shots: StoryboardShotItem[] | undefined;
-    if (revision.runId) {
+    if (!options.sequence && revision.runId) {
       try {
         const timeline = extractTimelineForRunRevision(this.db, revision.runId, revision.revisionId, {
           ownerId: context.actorId,
@@ -2747,17 +2773,20 @@ export class BusinessTools implements PiBusinessTools {
       }
     }
 
-    const sheet = await renderStoryboardContactSheets({
+    const sheetOptions = {
+      revisionId: revision.revisionId,
+      ...(options.sequence ? { sequence: options.sequence } : {}),
       videoPath: file,
       videoDurationMs: durationMs,
       ...(shots ? { shots } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
-    });
+    };
+    const sheet = await renderStoryboardContactSheets(sheetOptions);
 
     const authScope = JSON.stringify(["read_artifact:storyboard", options.isContinuation ? "continuation" : "normal"]);
     const blocks: ToolContentBlock[] = [{
       type: "text",
-      text: `${sheet.summaryText}（故事板网格总览仅供通览镜头构图与字幕对齐，不替代 1280px 微距/口型逐帧核查。）`,
+      text: options.sequence ? sheet.summaryText : `${sheet.summaryText}（故事板网格总览仅供通览镜头构图与字幕对齐，不替代 1280px 微距/口型逐帧核查。）`,
     }];
     const emittedVisualEvidence: ToolVisualEvidenceTag[] = [];
     let sentImages = false;
@@ -2778,7 +2807,7 @@ export class BusinessTools implements PiBusinessTools {
         baselineFingerprint: null,
         timeMs: page.pageIndex,
         resolutionTier: "storyboard_grid" as Parameters<typeof hashVisualEvidenceKey>[0]["resolutionTier"],
-        cropKey: "storyboard_3x3",
+        cropKey: options.sequence ? JSON.stringify(options.sequence) : "storyboard_3x3",
       });
       if (!options.forceRefresh && options.liveContextVisualKeys?.has(key)) {
         blocks.push({
@@ -3374,9 +3403,9 @@ interface PresentMediaDedupContext {
 }
 
 interface PresentMediaResult {
+  timesMs: number[];
   blocks: ToolContentBlock[];
   emittedVisualEvidence: ToolVisualEvidenceTag[];
-  reusedFrames: SampledKeyframeReceiptEntry[];
 }
 
 // read_artifact 的媒体呈现：图片返回真实图像块；仅本轮用户明确要求查看时读取视频帧或字幕，粗剪请直接用 edit_video。视频按 frameTimesMs 抽帧并带时间标注，
@@ -3395,7 +3424,7 @@ async function presentMedia(
   const blob = blobs.get(ownerId, content.blobId);
   const file = blobs.filePath(blob.digest);
   const emittedVisualEvidence: ToolVisualEvidenceTag[] = [];
-  const reusedFrames: SampledKeyframeReceiptEntry[] = [];
+  const timesMs: number[] = [];
   const evidenceKeyFor = (timeMs: number): string | null => {
     if (!dedup) return null;
     return hashVisualEvidenceKey({
@@ -3418,10 +3447,11 @@ async function presentMedia(
   };
   const canDedup = (key: string | null): boolean =>
     Boolean(key && dedup && !dedup.forceRefresh && dedup.liveContextVisualKeys?.has(key));
-  const trackEmitted = (blocks: readonly ToolContentBlock[], key: string | null): void => {
+  const trackEmitted = (blocks: readonly ToolContentBlock[], key: string | null, timeMs?: number): void => {
     if (!key) return;
     for (const block of blocks) {
       if (block.type === "image") {
+        if (timeMs !== undefined) timesMs.push(timeMs);
         emittedVisualEvidence.push({ k: key, d: visualImageBlockDigest(block) });
       }
     }
@@ -3430,25 +3460,16 @@ async function presentMedia(
   if (content.mimeType.startsWith("image/")) {
     const key = evidenceKeyFor(0);
     if (canDedup(key)) {
-      reusedFrames.push({
-        timeMs: 0,
-        role: "reference",
-        reason: "read_artifact 复用当前上下文图片",
-        frameDigest: blob.digest.slice(0, 16),
-        width: 0,
-        height: 0,
-        bytes: 0,
-      });
       return {
         blocks: [{ type: "text", text: `图片（rev=${dedup!.revisionId} digest=${blob.digest.slice(0, 12)}）已在本请求当前上下文展示（同版本同分辨率），直接复用。` }],
         emittedVisualEvidence,
-        reusedFrames,
+        timesMs,
       };
     }
     const { bytes, mimeType } = await readModelImage(file, content.mimeType, blob.size_bytes, signal);
     const blocks = await resizedImageBlocks(bytes, mimeType);
     trackEmitted(blocks, key);
-    return { blocks, emittedVisualEvidence, reusedFrames };
+    return { blocks, emittedVisualEvidence, timesMs };
   }
   if (content.mimeType === "video/mp4" || content.mimeType === "video/webm" || content.mimeType === "video/quicktime") {
     const explicit = frameTimesMs?.length ? frameTimesMs : undefined;
@@ -3496,31 +3517,22 @@ async function presentMedia(
       const comparisonCount = planned.frames.filter(f => f.role === "comparison_context").length;
       const blocks: ToolContentBlock[] = [{
         type: "text",
-        text: `已看范围：授权区间 ${rangeSummary} 自动抽取 ${times.length} 个代表帧（区间内覆盖 ${planned.detectedShotCount} 个镜头${comparisonCount > 0 ? `，含 ${comparisonCount} 帧受限相邻对照上下文` : ""}；总时长 ${duration}ms）。`,
+        text: `采样范围：授权区间 ${rangeSummary} 自动抽取 ${times.length} 个代表帧（区间内覆盖 ${planned.detectedShotCount} 个镜头${comparisonCount > 0 ? `，含 ${comparisonCount} 帧受限相邻对照上下文` : ""}；总时长 ${duration}ms）。`,
       }];
       for (let index = 0; index < times.length; index++) {
         const meta = planned.frames[index]!;
         const tag = meta.role === "comparison_context" ? "（对照上下文帧）" : "（区间代表帧）";
         const frame = frameByIndex.get(index);
         if (!frame) {
-          reusedFrames.push({
-            timeMs: times[index]!,
-            role: "read_artifact",
-            reason: "read_artifact 复用当前上下文帧",
-            frameDigest: createHash("sha256").update(`${blob.digest}:${times[index]}`).digest("hex").slice(0, 16),
-            width: 0,
-            height: 0,
-            bytes: 0,
-          });
           blocks.push({ type: "text", text: `t=${times[index]}ms${tag}（已在本请求当前上下文展示同版本同分辨率画面，直接复用）` });
           continue;
         }
         blocks.push({ type: "text", text: `t=${times[index]}ms${tag}` });
         const imgBlocks = await resizedImageBlocks(frame, "image/png", facts);
-        trackEmitted(imgBlocks, keys[index]!);
+        trackEmitted(imgBlocks, keys[index]!, times[index]!);
         blocks.push(...imgBlocks);
       }
-      return { blocks, emittedVisualEvidence, reusedFrames };
+      return { blocks, emittedVisualEvidence, timesMs };
     }
 
     const times = (explicit ?? [Math.round(facts.videoDurationMs * 0.1), Math.round(facts.videoDurationMs * 0.5),
@@ -3529,29 +3541,20 @@ async function presentMedia(
       .map(clampToLastFrame);
     const { keys, frameByIndex } = await extractMissingFrames(times);
     const blocks: ToolContentBlock[] = explicit ? [] : [{
-      type: "text", text: `已看范围：头/中/尾 3 个代表帧（总时长 ${duration}ms）；要核对具体画面时用 frameTimesMs 指定毫秒时间点。`,
+      type: "text", text: `采样范围：头/中/尾 3 个代表帧（总时长 ${duration}ms）；要核对具体画面时用 frameTimesMs 指定毫秒时间点。`,
     }];
     for (let index = 0; index < times.length; index++) {
       const frame = frameByIndex.get(index);
       if (!frame) {
-        reusedFrames.push({
-          timeMs: times[index]!,
-          role: "read_artifact",
-          reason: "read_artifact 复用当前上下文帧",
-          frameDigest: createHash("sha256").update(`${blob.digest}:${times[index]}`).digest("hex").slice(0, 16),
-          width: 0,
-          height: 0,
-          bytes: 0,
-        });
         blocks.push({ type: "text", text: `t=${times[index]}ms${explicit ? "" : "（代表帧）"}（已在本请求当前上下文展示同版本同分辨率画面，直接复用）` });
         continue;
       }
       blocks.push({ type: "text", text: `t=${times[index]}ms${explicit ? "" : "（代表帧）"}` });
       const imgBlocks = await resizedImageBlocks(frame, "image/png", facts);
-      trackEmitted(imgBlocks, keys[index]!);
+      trackEmitted(imgBlocks, keys[index]!, times[index]!);
       blocks.push(...imgBlocks);
     }
-    return { blocks, emittedVisualEvidence, reusedFrames };
+    return { blocks, emittedVisualEvidence, timesMs };
   }
   return null;
 }
@@ -3695,25 +3698,33 @@ export function buildAgentTools(
   } => {
     const sm = extCtx?.sessionManager;
     if (!sm) return { sessionId: null, liveContextVisualKeys: null };
-    try {
-      const projection = sm.buildSessionProjection();
-      return {
-        sessionId: sm.getSessionId(),
-        liveContextVisualKeys: collectLiveContextVisualKeys(projection.messages),
-      };
-    } catch {
-      return { sessionId: sm.getSessionId(), liveContextVisualKeys: null };
+    return {
+      sessionId: sm.getSessionId(),
+      liveContextVisualKeys: receivedLiveVisualKeys(sm, sm.buildSessionProjection().messages),
+    };
+  };
+
+  const visualContext = (toolCallId: string, extCtx?: ExtensionToolContext): ShotReadContext => {
+    const context: ShotReadContext = { ...requireContext(holder, toolCallId), pendingShotReceipts: [] };
+    const qc = isDeliveryQcContinuation(holder.current?.continuation);
+    if (tools instanceof BusinessTools) {
+      onVisualDelivery(extCtx?.sessionManager, context.requestId, toolCallId,
+        frames => tools.confirmVisualRead(context, frames, qc));
     }
+    return context;
   };
 
   const readArtifact: ToolDefinition = {
     name: "read_artifact",
     label: "读取产物修订",
-    description: "读取当前会话指定修订：文本/工程直读，图片返原图，视频默认按授权或 frameTimesMs（≤8帧）抽帧（自动记收据与去重），或传 viewMode=\"storyboard\" 生成 3x3 故事板总览（仅完整画面授权，不代微距/口型逐帧核查）；音频只返事实。改前先读，严守作品目标与外发授权。",
+    description: "限本会话授权修订，文本直读，图片返图。视频按 frameTimesMs 抽高清帧（≤8），viewMode=\"storyboard\" 通览或附 sequence 读授权区间 [startMs,endMs) 开头的连续实帧（最多9帧，crop 用显示像素）。音频只返事实。",
     parameters: schemaOf("ToolReadArtifact"),
     async execute(toolCallId, args, signal, _onUpdate, extCtx) {
-      const context = requireContext(holder, toolCallId);
+      const context = visualContext(toolCallId, extCtx);
       const input = args as ToolReadArtifact;
+      if (input.sequence && (input.viewMode !== "storyboard" || input.frameTimesMs || input.sequence.endMs <= input.sequence.startMs)) {
+        throw new AgentToolError("INVALID_INPUT", "连续帧需 viewMode=storyboard 和非空 sequence 半开区间，不与 frameTimesMs 混用。");
+      }
       const isContinuation = Boolean(holder.current?.continuation);
       const isDeliveryQc = isDeliveryQcContinuation(holder.current?.continuation);
       // 交付前 QC 阶段：先严格筛选获双授权且显式给源时刻的备选原片视频（viewMode="storyboard" 时直走成片故事板路径）；
@@ -3730,6 +3741,7 @@ export function buildAgentTools(
           return {
             content: qcCandidate.blocks,
             details: {
+              visualRequestId: context.requestId,
               privateEditMedia: true,
               artifactId: qcCandidate.artifactId,
               revisionId: qcCandidate.revisionId,
@@ -3744,10 +3756,12 @@ export function buildAgentTools(
           return {
             content: qcFrame.content,
             details: {
+              visualRequestId: context.requestId,
               privateEditMedia: qcFrame.privateEditMedia,
               artifactId: qcFrame.artifactId,
               revisionId: qcFrame.revisionId,
               inspectedTimesMs: qcFrame.inspectedTimesMs,
+              preparedFrameTimesMs: qcFrame.preparedFrameTimesMs,
             },
           };
         }
@@ -3762,6 +3776,7 @@ export function buildAgentTools(
           : undefined;
         const forceReinspect = isExplicitVisualReinspectText(tools.readActionSourceMessageText(context));
         const sb = await tools.presentStoryboardArtifactMedia(context, revision, {
+          ...(input.sequence ? { sequence: input.sequence } : {}),
           isContinuation,
           ...(visualAuthBounds ? { visualAuthBounds } : {}),
           sessionId: livePi.sessionId,
@@ -3772,6 +3787,7 @@ export function buildAgentTools(
         return {
           content: sb.blocks,
           details: {
+            visualRequestId: context.requestId,
             privateEditMedia: sb.sentImages,
             artifactId: revision.artifactId,
             revisionId: revision.revisionId,
@@ -3790,6 +3806,7 @@ export function buildAgentTools(
           return {
             content: contMedia.blocks,
             details: {
+              visualRequestId: context.requestId,
               privateEditMedia: true,
               artifactId: revision.artifactId,
               revisionId: revision.revisionId,
@@ -3837,15 +3854,17 @@ export function buildAgentTools(
               context,
               revision,
               mediaPresentation.blocks,
+              mediaPresentation.timesMs,
               visualAuthBounds,
-              mediaPresentation.reusedFrames,
               readAuthScope,
             )
           : null;
         return {
           content: mediaPresentation.blocks,
           details: {
+            visualRequestId: context.requestId,
             privateEditMedia: isPrivateMedia,
+            ...(revision.runId ? { preparedFrameTimesMs: mediaPresentation.timesMs } : {}),
             artifactId: revision.artifactId,
             revisionId: revision.revisionId,
             ...(receiptId ? { receiptId } : {}),
@@ -3873,7 +3892,7 @@ export function buildAgentTools(
   const deliverArtifacts: ToolDefinition = {
     name: "deliver_artifacts",
     label: "交付本轮草稿",
-    description: "交付 1-8 项草稿/修订到工作台（不等于确认，完成后停等）。revise 须先 read_artifact；视频用 reviewGroups 绑定事项与组，按需附 inputSources/reviewInputs/sections/local_output；采用原文用 confirm_review；勿用本工具替代校对字幕，先做配音请直走 prepare_production(kind=speech)。",
+    description: "向工作台交付草稿或修订。revise 前读 read_artifact，视频用 reviewGroups 绑定事项与组。采用原文走 confirm_review，勿用本工具替代校对字幕。",
     parameters: schemaOf("ToolDelivery"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -3888,7 +3907,7 @@ export function buildAgentTools(
   const prepareProduction: ToolDefinition = {
     name: "prepare_production",
     label: "准备制作提案",
-    description: "创建待确认制作提案（付费生成或新配音；纯本地合成走 render_project）。outputSlot 为字符串槽 ID（如 \"video\"/\"audio\"，非数字）。先做配音和同步字幕、先不渲染时直提 kind=speech；模型取自 mediaModels，点名传 user_named；Flow 禁附 render；最终视频带 workId/outputTarget 与已认可 reviewInputs。",
+    description: "提交待确认提案。outputSlot 为字符串槽 ID（如 \"video\"/\"audio\"，非数字）。最终视频带 workId/outputTarget 与已认可 reviewInputs，Flow 禁附 render。",
     parameters: schemaOf("ToolPrepareProposal"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -3917,18 +3936,25 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "剪辑已有素材（先 read_run 核准，Flow 原片须另获指令或续剪许可，勿擅改锁点）：返修剪辑稿优先 patch(runId+baseRevisionId)，孤立 MP4 传 workId+sourceVideo；返修退步调 select_revision 零重渲选回更优历史修订（不删历史、不覆已认可版）；endMs 左闭右开取 nextShotFirstFrameMs（勿用 targetLastFrameMs）；timeAnchors 用段内相对毫秒；有文字/商标勿 flipHorizontal；audioProtection 仅护音频直拷贝（视频全画面转码）；另支持 direct/recut/suggest。",
+    description: "剪辑已有素材，勿擅改锁点。Flow 原片须另获指令或续剪许可。局改用 patch(runId+baseRevisionId)，孤立 MP4 用 workId+sourceVideo。select_revision 说明 reason 与遗留 unresolved，比较填另一版 comparedRevisionId。verdict=recommend 选优版，reject 拒全部（填当前版，不切换），保留历史与认可版。区间左闭右开，endMs 取 nextShotFirstFrameMs，勿用 targetLastFrameMs。timeAnchors 用段内相对毫秒，有文字/商标勿 flipHorizontal。audioProtection 仅护音频直拷贝，视频全画面转码。",
     parameters: schemaOf("ToolEditVideo"),
     prepareArguments: prepareEditVideoArguments,
-    async execute(toolCallId, args) {
-      const result = await tools.editVideo(requireContext(holder, toolCallId), args as ToolEditVideo);
-      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+    async execute(toolCallId, args, _signal, _onUpdate, extCtx) {
+      const context = requireContext(holder, toolCallId);
+      const result = tools instanceof BusinessTools
+        ? await tools.editVideo(context, args as ToolEditVideo, receivedVisualRevisionIds(extCtx?.sessionManager, context.requestId))
+        : await tools.editVideo(context, args as ToolEditVideo);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }], details: result,
+        ...((args as ToolEditVideo).action === "select_revision" && result && typeof result === "object"
+          && "decision" in result && result.decision ? { terminate: true } : {}),
+      };
     },
   };
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "提交免费本地渲染（code_project 或原生拼接，不建提案/不扣费）。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。新建单操作 draft mixed_concat 时，target 写 operations[0].target，外层 inputSources 可省略或传 [] 自动派生。配音换声或口型段设 originalGain:0，明示保留或混音设正值。获授权本地修口型可传 lipSync（换音段 originalGain:0 且禁配 copy_if_compatible）；数据节点可配 dataCards。普通授权混剪可见真实画面后可直接调用本工具（自动精修时间线/配乐/已认可字幕或同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕，draft 勿覆原片）。",
+    description: "免费本地渲染，draft 勿覆原片。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。新建单操作 draft mixed_concat 写 operations[0].target，可省 inputSources 或传 []。换声或授权 lipSync 段设 originalGain:0（禁配 copy_if_compatible），明示保留或混音设正值。可加 dataCards。整片同步字幕无需先审时，初剪用 parameters.subtitles 直接绑定同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕。",
     parameters: schemaOf("ToolRenderProject"),
     prepareArguments: prepareRenderProjectArguments,
     async execute(toolCallId, args, signal) {
@@ -4040,14 +4066,15 @@ export function buildAgentTools(
   const readRun: ToolDefinition = {
     name: "read_run",
     label: "读取制作运行",
-    description: "读取制作运行的状态、issue、输入输出、费用、实测宽高时长与可编辑时间线（continuity）。汇报或续改前先读；未完成运行同轮无需重复轮询。",
+    description: "汇报或续改前查运行状态、issue、输入输出、费用、实测尺寸时长和可编辑时间线（continuity）。",
     parameters: schemaOf("ToolReadRun"),
     async execute(toolCallId, args, signal, _onUpdate, extCtx) {
       // 每次依法执行请求、续剪与会话范围校验，不在鉴权前短路。
       const context = requireContext(holder, toolCallId);
       const run = await tools.readRun(context, args as ToolReadRun);
       const continuity = tools instanceof BusinessTools ? tools.readRunContinuity(context, run.id) : undefined;
-      const fullText = JSON.stringify(continuity ? { ...run, continuity } : run);
+      const fullText = tools instanceof BusinessTools && continuity
+        ? tools.readRunText(context, run, continuity) : JSON.stringify(run);
 
       const inDeliveryQc = isDeliveryQcContinuation(holder.current?.continuation);
       const isOwnLocalIncomplete =
@@ -4128,7 +4155,7 @@ export function buildAgentTools(
         }
         const latestRun = await tools.readRun(postContext, args as ToolReadRun);
         const latestContinuity = tools.readRunContinuity(postContext, latestRun.id);
-        const latestFullText = JSON.stringify({ ...latestRun, continuity: latestContinuity });
+        const latestFullText = tools.readRunText(postContext, latestRun, latestContinuity);
         if (latestFullText !== fullText) {
           if (!live.available) {
             if (!INCOMPLETE_READ_RUN_STATES.has(latestRun.state) || latestRun.issue !== null) {
@@ -4186,7 +4213,7 @@ export function buildAgentTools(
   const listLibraryAssets: ToolDefinition = {
     name: "list_library_assets",
     label: "查找作品库素材",
-    description: "只读检索当前账号作品库素材元数据（无像素字节，不入会话不授外发/付费权）；明确复用且唯一命中改用 import_library_asset。",
+    description: "只查账号作品库元数据，不引入会话或外发。",
     parameters: schemaOf("ToolListLibraryAssets"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4201,7 +4228,7 @@ export function buildAgentTools(
   const importLibraryAsset: ToolDefinition = {
     name: "import_library_asset",
     label: "本地复用作品库素材",
-    description: "本轮明确复用唯一素材或授权比对同源有限备选时，本地以 library_import 引入（免抄 ID，可幂等，不授外发/付费权，保留 Flow 边界；接续禁用；真歧义/跨作品拒绝）。",
+    description: "幂等引入 library_import，不授外发或付费权，保留 Flow 边界。禁接续、跨作品或歧义引入。",
     parameters: compactSchemaDefs(Type.Unsafe<LocalLibraryReuseInput>({
       type: "object",
       additionalProperties: false,
@@ -4278,7 +4305,7 @@ export function buildAgentTools(
   const startWork: ToolDefinition = {
     name: "start_work",
     label: "开始视频创作",
-    description: "明确要做视频时建事项（可附 adoptContent 采用独立脚本或消息原文；adoptContent.kind=\"message_text\" 只可逐字采用一整条消息原文，含任务要求的局部脚本勿采用）。",
+    description: "建视频事项。adoptContent 可采用独立脚本，message_text 仅逐字采用一整条消息，勿取夹带任务要求的局部脚本。",
     parameters: schemaOf("ToolStartWork"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4316,7 +4343,7 @@ export function buildAgentTools(
   const confirmReview: ToolDefinition = {
     name: "confirm_review",
     label: "记录审阅认可",
-    description: "记录用户本轮明确认可（approve/approve_and_continue/finalize_video/standalone_artifact/adopt_preview），不受理制作不代决定。",
+    description: "仅记录用户本轮明确的认可动作，不代决定或受理制作。",
     parameters: schemaOf("ToolConfirmReview"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4457,7 +4484,7 @@ export function buildAgentTools(
   const createSubtitles: ToolDefinition = {
     name: "create_subtitles",
     label: "生成字幕",
-    description: "从配音或原声视频生成时间码字幕稿（自动读原消息单句原文，勿用 deliver_artifacts 替代校对字幕）。① 仅做/先审字幕时停待校对，以工作台当前审阅状态为准：点「校对字幕」修改并「认可 vN」，不要点名旧版或催促重复认可；处理中无需重复提交，空闲续做可点「用这版字幕继续制作」或对话中明确要求出片（勿编造「确认并继续」）。② 明确委托整片剪辑渲染并要求加同步字幕（未要求先审）时，生成后直接将返回项绑至 render_project parameters.subtitles 一次出带字幕草稿（保留待审态，禁调 confirm_review 伪造认可）。",
+    description: "配音或原声生成时间码字幕，自动读原消息单句原文，勿用 deliver_artifacts 替代校对字幕。仅做或先审时停等，以工作台当前审阅状态为准，点「校对字幕」修改并「认可 vN」，不要点名旧版或催促重复认可。处理中无需重复提交，空闲可点「用这版字幕继续制作」或对话中明确要求出片，勿编造「确认并继续」。明确委托整片剪辑渲染并要求加同步字幕且无需先审时直绑 parameters.subtitles，禁调 confirm_review 代认。",
     parameters: schemaOf("ToolCreateSubtitles"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -4484,7 +4511,7 @@ export function buildAgentTools(
   const updateWorkMemory: ToolDefinition = {
     name: "update_work_memory",
     label: "更新作品创作记忆",
-    description: "按 workId 维护创作约束/衣着/对白/镜头来源与小样状态，以及需跨轮留痕的真实淘汰/补镜缺口/改判/锁点（shotDecisions，默认 merge，禁跨作品）；普通授权直剪服务端已自动记录取帧收据，无需为抄收据机械调用。",
+    description: "合并本作品约束、衣着、对白、镜头来源及小样状态。shotDecisions 记录淘汰、缺口、改判或锁点，无需为抄收据机械调用。",
     parameters: compactSchemaDefs(Type.Object({
       workId: Type.String({ minLength: 1, maxLength: 64 }),
       mode: Type.Optional(stringEnum(["merge", "replace"])),
@@ -4585,7 +4612,7 @@ export function buildAgentTools(
   const reviewMedia: ToolDefinition = {
     name: "review_media",
     label: "本机审片诊断",
-    description: "本机 FFmpeg 诊断黑帧/冻结/静音/重复画面/声画动作风险并列底稿与备选；仅本轮授权核对对白/字幕时开 includeAsr 返分句与词界锚点（不外发帧、不冒称听音/认证唇音）。",
+    description: "本机诊断画面、动作、声音，查处理收据、尾部混音电平、底稿与备选。仅本轮获对白或字幕授权时开 includeAsr 返分句与词界，不外发帧。",
     parameters: compactSchemaDefs(Type.Object({
       artifactId: Type.String({ minLength: 1, maxLength: 64 }),
       revisionId: Type.String({ minLength: 1, maxLength: 64 }),
@@ -4620,7 +4647,7 @@ export function buildAgentTools(
     ? {
       name: "plan_mixed_cut",
       label: "规划混剪口型与节奏",
-      description: "只读测算源音/配音对齐、cutawayInputs 遮剪同源跳剪、短尾与空镜有效窗及已认可字幕偏移（不造片、不改字幕轨）。普通授权混剪可见真实画面后可直接调 render_project；仅需先看方案、显式 cutawayInputs 遮剪或预检替代方案时调用。",
+      description: "只读建议源音/配音对齐、配乐缩编与对白避让、cutawayInputs 遮剪、短尾、空镜窗及字幕偏移。普通授权混剪可见真实画面后可直接调 render_project。",
       parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
         inputs: Type.Array(
@@ -4689,6 +4716,8 @@ export function buildAgentTools(
           { minItems: 1, maxItems: 24 },
         ),
         segmentIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { minItems: 1, maxItems: 24 })),
+        music: Type.Optional(schemaOf("MixedConcatMusic")),
+        audioMix: Type.Optional(schemaOf("MixedConcatAudioMix")),
         narration: Type.Optional(Type.Object({
           inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
           timelineStartMs: Type.Integer({ minimum: 0, maximum: 120_000 }),
@@ -4761,7 +4790,7 @@ export function buildAgentTools(
     ? {
       name: "inspect_shot_candidates",
       label: "导演选镜实测取帧",
-      description: "按参考图、脚本与候选素材实测去重低清关键帧与对白连续性并自动登记取帧收据（分批返回 candidatePagination，同上下文同帧自动去重，forceRefresh:true 强制重看）。普通授权混剪看清后可直接调 render_project，禁凭文件名或把看过冒充选好。",
+      description: "按参考图、脚本与候选核对低清关键帧和对白，自动记录取帧收据。candidatePagination 分批，同上下文去重，forceRefresh:true 重看。",
       parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
         candidates: Type.Optional(Type.Array(shotSelectionInputRefSchema(), { minItems: 1, maxItems: 12 })),
@@ -4786,11 +4815,12 @@ export function buildAgentTools(
         forceRefresh: Type.Optional(Type.Boolean()),
       }, { additionalProperties: false }), false),
       async execute(toolCallId, args, signal, _onUpdate, extCtx) {
-        const context = requireContext(holder, toolCallId);
+        const context = visualContext(toolCallId, extCtx);
         const livePi = resolveLivePiSessionVisuals(extCtx);
+        const input = args as InspectShotCandidatesInput;
         const { result, blocks, privateEditMedia, emittedVisualEvidence, forceRefreshApplied } = await tools.inspectShotCandidates(
           context,
-          args as InspectShotCandidatesInput,
+          extCtx?.model && !extCtx.model.input.includes("image") ? { ...input, includeVisualFrames: false } : input,
           signal,
           {
             sessionId: livePi.sessionId,
@@ -4801,6 +4831,7 @@ export function buildAgentTools(
           content: blocks,
           details: {
             workId: result.workId,
+            visualRequestId: context.requestId,
             privateEditMedia,
             candidateCount: result.candidates.length,
             totalCandidates: result.candidatePagination.totalCandidates,
@@ -4905,6 +4936,8 @@ export function inlineSchema(
       for (const [key, value] of Object.entries(record)) {
         // const 和同型枚举已经精确限定标量类型，联合内联无需再付一份 type 的提示词成本。
         if (key==="type" && typeof value==="string" && (typeof record.const===value || (Array.isArray(record.enum) && record.enum.length>0 && record.enum.every(v=>typeof v===value)))) continue;
+        // JSON Schema 长度/数量下限默认为 0。
+        if ((key === "minLength" || key === "minItems") && value === 0) continue;
         if (key === "description" && typeof value === "string") {
           if (options.stripDescriptions || (isRoot && options.stripRootDescription)) continue;
           const identity = JSON.stringify([field, value]);

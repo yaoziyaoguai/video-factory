@@ -23,7 +23,7 @@ import {
   startContinuationTurn,
   type ContinuationDelegationPayload,
 } from "../src/server/agent/director/continuation.js";
-import { readWorkDirectorMemoryRow } from "../src/server/agent/director/work-memory.js";
+import { readWorkDirectorMemoryRow, type DirectorWorkMemory } from "../src/server/agent/director/work-memory.js";
 import { EditService } from "../src/server/agent/edit-service.js";
 import { EventHub } from "../src/server/agent/event-log.js";
 import { FauxMediaPort } from "../src/server/agent/faux-media.js";
@@ -1221,7 +1221,7 @@ test("4. 越权分权拦截 + 反解锁 lockCut + 延后恢复动态复核（新
   let contChecksDone = false;
   let contChecksErr = "";
 
-  // 普通续剪回合中直接走 BusinessTools 验证：1) 先给 shot1 写 lockCut: true，随后试图解锁/replace 清空/跨作品写/伪造审批全被硬拦；2) 越界 candidate 调 inspect_shot_candidates 被硬拦；3) 提交 v1
+  // 续剪先经 Pi 核对收据，再直调 BusinessTools 验证锁段、作品边界与审批权限，最后提交 v1。
   runtime.host.faux!.setResponses([
     () => {
       const pick = (opId: string) => {
@@ -1248,20 +1248,33 @@ test("4. 越权分权拦截 + 反解锁 lockCut + 延后恢复动态复核（新
         })),
       ]);
     },
+    // Faux 响应返回后 Pi 才确认本批图像送达。通过 read_work 读回收据后再验锁点。
+    () => fauxAssistantMessage([fauxToolCall("read_work", { workId: workAId })]),
     async ctx => {
       try {
         const activeReqRow = runtime.database.prepare(
           "SELECT id, message_id, execution_epoch FROM requests WHERE conversation_id = ? AND state = 'running' ORDER BY queue_seq DESC LIMIT 1",
         ).get(conv.id) as { id: string; message_id: string; execution_epoch: number };
         const reqCtx = makeReqCtx(ownerId, conv.id, activeReqRow.id, activeReqRow.message_id, activeReqRow.execution_epoch);
-        const inspRes = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
+        const results = ctx.messages.filter(m => m.role === "toolResult");
+        const inspRes = results.at(-2)!;
+        assert.equal(inspRes.toolName, "inspect_shot_candidates");
         assert.equal(inspRes.isError, false, `Test4 inspect_shot_candidates 失败: ${JSON.stringify(inspRes.content)}`);
+        assert.ok(inspRes.content.some(block => block.type === "image"), "普通续剪必须收到候选画面");
         const inspText = (inspRes.content.find(b => b.type === "text") as { text: string }).text;
         const inspJson = JSON.parse(inspText.slice(inspText.indexOf("{"))) as {
           candidates: Array<{ ref: { artifactId?: string; revisionId?: string; digest: string }; receiptId: string; sampledFrames: Array<{ timeMs: number }> }>;
         };
         const c1 = inspJson.candidates.find(c => c.ref.revisionId === shot1Out.revisionId)!;
         const c1Times = c1.sampledFrames.map(f => f.timeMs);
+        const workRes = results.at(-1)!;
+        assert.equal(workRes.toolName, "read_work");
+        assert.equal(workRes.isError, false);
+        const work = JSON.parse((workRes.content[0] as { text: string }).text) as { directorMemory: { memory: DirectorWorkMemory } };
+        const receipt = work.directorMemory.memory.evidenceReceipts?.find(r => r.receiptId === c1.receiptId);
+        assert.equal(receipt?.revisionId, shot1Out.revisionId);
+        assert.ok(receipt?.visualSentToModel && c1Times.length > 0);
+        assert.ok(c1Times.every(timeMs => receipt.frames?.some(frame => frame.timeMs === timeMs && frame.sentAt)));
 
         // 正常落库带收据的选镜取舍（不擅自加 lockCut），同时验证试图经 update_work_memory 擅自新增 lockCut 被拦截
         await expectToolErrCode(() => directTools.updateWorkMemory(reqCtx, {

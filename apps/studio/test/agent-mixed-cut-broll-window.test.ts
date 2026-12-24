@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -938,7 +938,7 @@ test("real planning & render linkage: silent B-roll non-zero windows, weak evide
     const refinedSeg0 = refinedAuto.operations[0]!.parameters.assembly === "mixed_concat"
       ? refinedAuto.operations[0]!.parameters.segments[0]!
       : null;
-    assert.ok(refinedSeg0 && refinedSeg0.kind === "video" && refinedSeg0.startMs >= 1000);
+    assert.ok(refinedSeg0 && refinedSeg0.kind === "video" && refinedSeg0.startMs === 0, "直接提交保留明确的零入点");
 
     // 通过真实 BusinessTools.planMixedCut -> renderProject -> LocalRenderPort 端到端衔接验证幂等与真实 MP4 输出
     const messageId = newAgentId("msg");
@@ -1084,7 +1084,10 @@ test("real planning & render linkage: silent B-roll non-zero windows, weak evide
     });
     const refinedSegs = (refinedOrigBroll.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>).segments;
     assert.equal(refinedSegs[0]!.kind === "video" ? refinedSegs[0]!.startMs : -1, 0, "有原声段保持 0 起点不误移");
-    assert.ok(refinedSegs[1]!.kind === "video" && refinedSegs[1]!.startMs >= 1000, "省略 originalGain 的已证实无音轨空镜必须正常滑窗避黑");
+    assert.ok(refinedSegs[1]!.kind === "video" && refinedSegs[1]!.startMs === 0);
+    const suggestion = await planMixedCut(db, blobs, scope, { workId: mixedWithOrigInput.workId, inputs: mixedWithOrigInput.operations[0]!.inputs, segments: refinedSegs });
+    const suggestedTail = suggestion.recommendedParameters.segments[1]!;
+    assert.ok(suggestedTail.kind === "video" && suggestedTail.startMs >= 1000, "省略 originalGain 的已证实无音轨空镜必须正常滑窗避黑");
   } finally {
     await runtime.close();
     await rm(dir, { recursive: true, force: true });
@@ -1211,7 +1214,9 @@ test("A11 point-only visual auth: 首剪/重复/冷读单点保原切点，合�
     ).run(convId, ownerId, now, now);
     const work = createWork(db, now, { ownerId, conversationId: convId }, "A11空镜作品");
     const blobs = new ProductionBlobs(db, blobDir, () => now);
-    const saved = blobs.persist(ownerId, convId, Buffer.from("synthetic-silent-broll-a11-clip"), "video/mp4", 8000);
+    const clip = path.join(dir, "broll.mp4");
+    await synthVideo(clip, "color=c=black:s=320x180:r=24:d=1[a];testsrc2=s=320x180:r=24:d=7[b];[a][b]concat=n=2:v=1:a=0[v]");
+    const saved = blobs.persist(ownerId, convId, await readFile(clip), "video/mp4", 8000);
     const artId = newAgentId("art");
     db.prepare(
       `INSERT INTO artifacts(id, conversation_id, owner_id, title, kind, work_id, head_revision_id, head_revision_number, created_seq, created_at, updated_at)
@@ -1280,14 +1285,14 @@ test("A11 point-only visual auth: 首剪/重复/冷读单点保原切点，合�
 
     const runStartMs = async (targetDb: typeof db): Promise<number> => {
       const targetBlobs = new ProductionBlobs(targetDb, blobDir, () => now);
-      const refined = await refineMixedConcatForRender(
-        targetDb,
-        targetBlobs,
-        { ownerId, conversationId: convId },
-        buildProject(),
-        probes,
-        { requestText: "自动精剪成完整成片" },
-      );
+      const project = buildProject();
+      const op = project.operations[0]!;
+      assert.equal(op.parameters.assembly, "mixed_concat");
+      const plan = await planMixedCut(targetDb, targetBlobs, { ownerId, conversationId: convId }, {
+        workId: project.workId, inputs: op.inputs, segments: op.parameters.segments,
+      });
+      op.parameters.segments = plan.recommendedParameters.segments;
+      const refined = await refineMixedConcatForRender(targetDb, targetBlobs, { ownerId, conversationId: convId }, project, probes);
       const seg = (refined.operations[0]!.parameters as Extract<RenderParameters, { assembly: "mixed_concat" }>).segments[0]!;
       return seg.kind === "video" ? seg.startMs : -1;
     };

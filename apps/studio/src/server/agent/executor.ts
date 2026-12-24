@@ -36,6 +36,7 @@ import {
   listActiveContinuationsForConversation,
   markInterruptedContinuation,
   readContinuationAllowedAssets,
+  readDeliveryReview,
   recheckContinuationsAfterRequestTerminal,
   requireLiveContinuation,
   resolveContinuationQcFrameAuth,
@@ -199,6 +200,7 @@ const NON_SUBSTANTIVE_ARG_KEYS = new Set([
 // 纯只读查询工具（含原生创作 read）：重复读到完全相同的状态摘要不算产生新进展，不能让同因失败计数无限清零；
 // 一旦读到新状态（结果摘要变化）或执行写入类工具成功，即视为真实进展并清零失败计数。
 const PURE_READ_TOOL_NAMES = new Set<string>([
+  "plan_mixed_cut",
   "read",
   "read_run",
   "read_proposal",
@@ -948,10 +950,13 @@ interface CurrentTurn {
   epoch: number;
   abortReason: AbortReason;
   startedAtMs: number;
+  deliveryDecision?: boolean;
+  selectionResults?: Array<{ terminate?: boolean }>;
+  holdDeliveryText?: boolean;
 }
 
 const TOOL_NAMES = [
-  "read_artifact", "deliver_artifacts", "prepare_production", "publish_project", "render_project", "edit_video",
+  "read_artifact", "deliver_artifacts", "prepare_production", "publish_project", "render_project", "edit_video", "plan_mixed_cut",
   "read_proposal", "read_run", "list_production", "list_library_assets", "import_library_asset",
   "search_materials", "read_material_batch", "read_trends", "import_material", "dub_free", "create_subtitles",
   "start_work", "read_work", "confirm_review", "record_work_feedback", "update_work_memory", "capture_video_frame", "review_media", "inspect_shot_candidates", "read_skill_file",
@@ -960,7 +965,7 @@ const TOOL_NAMES = [
 const TOOL_PROGRESS_LABELS: Record<string, string> = {
   search_materials: "搜索素材", read_material_batch: "核对素材", import_material: "导入素材",
   read_trends: "读取选题参考", read_artifact: "查看作品内容", deliver_artifacts: "交付新版本",
-  edit_video: "处理剪辑请求", publish_project: "保存制作工程", render_project: "提交视频渲染", prepare_production: "准备制作提案",
+  edit_video: "处理剪辑请求", plan_mixed_cut: "测算混剪方案", publish_project: "保存制作工程", render_project: "提交视频渲染", prepare_production: "准备制作提案",
   read_run: "检查制作进展", list_production: "检查制作记录", list_library_assets: "查找作品库素材", import_library_asset: "本地复用作品库素材", read_proposal: "核对制作提案",
   dub_free: "生成配音", create_subtitles: "识别音轨并生成字幕",
   start_work: "准备作品", read_work: "核对作品版本",
@@ -1204,6 +1209,9 @@ export class ConversationRunner {
           }
           // 交付前 QC 的 review_media 与 edit_video(patch) 均统一收口到 BusinessTools 标准工具链
           // （保留 activeContinuation / turnMediaGate / transcribe 与准入事务复核），此处不再重复旁路拦截。
+          if (tool.name === "edit_video" && asRecord(args[1])?.action === "select_revision" && this.hasPendingSteer()) {
+            throw new AgentToolError("STALE_REVISION", "有新消息待处理，请先核对最新委托再选版。");
+          }
           const result = await tool.execute(...args);
           const resultError = extractToolResultErrorMessage(result);
           if (resultError !== null) {
@@ -1262,7 +1270,15 @@ export class ConversationRunner {
             this.options.hub.notifyCommitted(this.conversationId);
           }
           let terminateResult: typeof result | null = null;
-          if (
+          if (kind === "business" && tool.name === "edit_video" && this.current?.requestId === current.requestId) {
+            const edit = asRecord(result.details);
+            if (edit?.action === "select_revision" && edit.decision && this.freshRequest(current.requestId)?.delivery_closed) {
+              current.deliveryDecision = true;
+              terminateResult = { ...result, terminate: true };
+            } else if (typeof edit?.runId === "string" && edit.state) {
+              this.localRenderRunIdsInTurn.push(edit.runId);
+            }
+          } else if (
             kind === "business"
             && tool.name === "create_subtitles"
             && this.current?.requestId === current.requestId
@@ -1386,6 +1402,8 @@ export class ConversationRunner {
       if (index !== -1) {
         const [entry] = this.pendingSteerSources.splice(index, 1);
         const messageId = entry!.accept();
+        current.deliveryDecision = false;
+        this.assistantEnd = null;
         this.fastFinishCandidate = null;
         this.holder.current.actionSourceMessageId = messageId;
         // 新消息带明确作品时按它重新明确：本回合先前的激活让位（§11.6 S7）；
@@ -1406,6 +1424,10 @@ export class ConversationRunner {
       this.reportModelProgress("等待模型响应");
     }
     if (event.type === "message_start" && event.message.role === "assistant") {
+      // 工具参数在消息结束时才完整。待审期间先留住前言，避免将同条选版回复的相反结论流给用户。
+      current.holdDeliveryText = isDeliveryQcContinuation(this.holder.current?.continuation)
+        || this.localRenderRunIdsInTurn.some(id => readDeliveryReview(this.options.db, id)?.state === "waiting_for_run");
+      delete current.selectionResults;
       this.fastFinishCandidate = null;
       this.renderBatchFastFinishRejected = false;
       this.replaceDelta = true;
@@ -1468,6 +1490,14 @@ export class ConversationRunner {
       }
     }
     if (event.type === "tool_execution_end" && event.toolCallId) {
+      // Pi 在批次所有 tool_execution_end 之后统一检查每份结果的 terminate。
+      // 已结束的并行读取也必须一起收口；SDK 原生仍会处理已排队的用户消息。
+      if (current.selectionResults && this.lastAssistantToolCallIds.has(event.toolCallId)) {
+        current.selectionResults.push(event.result as { terminate?: boolean });
+        if (current.deliveryDecision) {
+          for (const result of current.selectionResults) result.terminate = true;
+        }
+      }
       this.downloadProgressStates.delete(event.toolCallId);
       if (event.isError === true) {
         this.fastFinishCandidate = null;
@@ -1517,21 +1547,7 @@ export class ConversationRunner {
       if (rawDelta.length === 0) return;
       this.streamedText = true;
       this.stepStreamedText = true;
-      const chunks = splitUtf16Safe(rawDelta, 16_000);
-      let seq = this.deltaSequences.get(requestId) ?? 0;
-      for (const chunk of chunks) {
-        this.nativeTiming?.recordDelta(chunk.length);
-        this.options.hub.emitDelta(this.conversationId, {
-          requestId,
-          messageId: `msg-${requestId.slice(4)}`,
-          sequence: seq,
-          text: chunk,
-          ...(this.replaceDelta ? { replace: true } : {}),
-        });
-        this.replaceDelta = false;
-        seq += 1;
-      }
-      this.deltaSequences.set(requestId, seq);
+      if (!current.holdDeliveryText) this.emitAssistantText(requestId, rawDelta);
     }
     if (event.type === "message_end" && event.message.role === "assistant") {
       const toolCalls = event.message.content.filter(block => block.type === "toolCall");
@@ -1539,9 +1555,15 @@ export class ConversationRunner {
       this.lastAssistantToolCallNames = toolCalls.map(block => block.name);
       this.lastAssistantToolCallIds = new Set(toolCalls.map(block => block.id));
       const text = event.message.content.filter(block => block.type === "text").map(block => block.text).join("");
-      // durationMs/timestamp 是 pi-ai 在消息体上原生携带的单次请求时长（单调钟）；缺失就不猜。
+      const selecting = toolCalls.some(call => {
+        const args = asRecord(call.arguments);
+        return call.name === "edit_video" && args?.action === "select_revision"
+          && (current.holdDeliveryText || args.verdict !== undefined || args.comparedRevisionId !== undefined);
+      });
+      if (selecting) current.selectionResults = [];
+      else if (current.holdDeliveryText && text && !current.abortReason) this.emitAssistantText(requestId, text);
       const timing = event.message as { durationMs?: unknown };
-      this.assistantEnd = { text: text.trim() ? text : this.assistantEnd?.text ?? "",
+      this.assistantEnd = { text: selecting ? "" : text.trim() ? text : this.assistantEnd?.text ?? "",
         stopReason: event.message.stopReason,
         ...(event.message.errorMessage !== undefined ? { errorMessage: event.message.errorMessage } : {}),
         ...(typeof timing.durationMs === "number" ? { durationMs: timing.durationMs } : {}) };
@@ -1561,6 +1583,24 @@ export class ConversationRunner {
         if (event.result) this.options.crashPoint?.("after-auto-compaction");
       }
     }
+  }
+
+  private emitAssistantText(requestId: string, rawDelta: string): void {
+    const chunks = splitUtf16Safe(rawDelta, 16_000);
+    let seq = this.deltaSequences.get(requestId) ?? 0;
+    for (const chunk of chunks) {
+      this.nativeTiming?.recordDelta(chunk.length);
+      this.options.hub.emitDelta(this.conversationId, {
+        requestId,
+        messageId: `msg-${requestId.slice(4)}`,
+        sequence: seq,
+        text: chunk,
+        ...(this.replaceDelta ? { replace: true } : {}),
+      });
+      this.replaceDelta = false;
+      seq += 1;
+    }
+    this.deltaSequences.set(requestId, seq);
   }
 
   private draftStream: ArtifactDraftStream | null = null;
@@ -1976,7 +2016,10 @@ export class ConversationRunner {
           ownerId: request.owner_id,
           conversationId: this.conversationId,
           requestId: request.id,
-        }, this.localRenderRunIdsInTurn)
+        }, this.localRenderRunIdsInTurn).map(run => {
+          const deliveryReview = run.state === "succeeded" ? readDeliveryReview(this.options.db, run.runId) : null;
+          return deliveryReview ? { ...run, deliveryReview } : run;
+        })
       : [];
     const context = {
       conversationId: this.conversationId,
@@ -2891,8 +2934,9 @@ export class ConversationRunner {
               { ownerId: request.owner_id, conversationId: this.conversationId },
               fastFinish.runId,
             );
-            assistantText = liveRenderStatus
-              ? formatRenderDeliveryReply(liveRenderStatus)
+            assistantText = liveRenderStatus?.state === "succeeded" && readDeliveryReview(this.options.db, fastFinish.runId)
+              ? `「${liveRenderStatus.title}」已渲染，审片结论待确认。`
+              : liveRenderStatus ? formatRenderDeliveryReply(liveRenderStatus)
               : "已提交本地渲染任务；实时进度与成片结果请以当前作品工作台状态卡为准。";
             this.appendDeterministicAssistantHistory(session, selection, assistantText);
           } else if (preOutputRetryTimedOut) {
@@ -2953,6 +2997,7 @@ export class ConversationRunner {
       this.fastFinishCandidate = null;
       this.renderBatchFastFinishRejected = false;
       this.completedRenderIncompatibleCallIds.clear();
+      const deliveryDecision = Boolean(this.current?.deliveryDecision);
       const completedTurnLocalRenderRunIds = [...this.localRenderRunIdsInTurn];
       this.localRenderRunIdsInTurn.length = 0;
       this.priorWriteToolFailedInTurn = false;
@@ -2991,6 +3036,7 @@ export class ConversationRunner {
         },
         completedTurnLocalRenderRunIds,
         silentContinuationStopped,
+        deliveryDecision,
       );
       if (!finalizedAt) {
         this.options.hub.clearDeltas(this.conversationId, request.id);
@@ -3109,6 +3155,7 @@ export class ConversationRunner {
       runMeta.id,
     );
     if (!verifiedStatus || verifiedStatus.workId !== runMeta.work_id || verifiedStatus.purpose !== "production") return null;
+    if (verifiedStatus.state === "succeeded" && readDeliveryReview(this.options.db, runMeta.id)) return null;
     return {
       kind: "render",
       runId: runMeta.id,
@@ -3202,6 +3249,7 @@ export class ConversationRunner {
     },
     turnLocalRenderRunIds: readonly string[] = [],
     silentContinuationStopped = false,
+    deliveryDecision = false,
   ): string | undefined {
     if (!this.options.db.open) return undefined;
     const now = this.options.clock();
@@ -3211,11 +3259,12 @@ export class ConversationRunner {
       const completionReason = outcome === "completed"
         ? abortReason === "timeout" || abortReason === "tool_limit" ? abortReason : "finished"
         : undefined;
-      saveAssistantMessage(this.options.db, now, request, assistantText, outcome);
+      saveAssistantMessage(this.options.db, now, fresh, assistantText, outcome, deliveryDecision);
       markRequestTerminal(this.options.db, now, request, outcome, completionReason);
       finalizeRequestMessages(this.options.db, now, request, outcome);
       finishContinuationTurn(this.options.db, now, request.id, outcome, abortReason ?? undefined);
-      recheckContinuationsAfterRequestTerminal(this.options.db, now, this.conversationId, request.owner_id, request.id);
+      recheckContinuationsAfterRequestTerminal(this.options.db, now, this.conversationId, request.owner_id, request.id,
+        this.session?.model?.input.includes("image"));
       const baseNotice = silentContinuationStopped && outcome === "stopped"
         ? null
         : failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason, responseStatus, toolLoopContext) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);

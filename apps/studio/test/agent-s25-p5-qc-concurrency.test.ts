@@ -18,6 +18,7 @@ import {
   evaluateContinuationBaseFreshness,
   findDeliveryQcContinuationForRun,
   recheckContinuationsAfterRequestTerminal,
+  recordReceivedDeliveryFrames,
   type ContinuationDelegationPayload,
   type ContinuationRow,
 } from "../src/server/agent/director/continuation.js";
@@ -262,8 +263,10 @@ function seedLocalRenderRun(
       artRow,
       artRow.head_revision_id,
       { title: params.title, kind: "video", content: mediaContent },
-      params.runId,
+      null,
       "production_output",
+      null,
+      params.runId,
     );
     revisionId = rev.id;
     db.prepare("INSERT OR IGNORE INTO revision_blob_links(revision_id, blob_id) VALUES (?, ?)").run(rev.id, blob.id);
@@ -526,7 +529,7 @@ test("场景 2：主回合在含可操作跳剪缺陷的 v1 完成后未自行�
   assert.equal(countQcNoticesAndRequests(runtime, conv.id, source.requestId).extraRequests.length, 1);
 });
 
-test("场景 3：多跳 remix_of_run_id (v1->v2->v3) 归并、覆盖/取消 queued 请求原子止损与 director_work_memory.evidenceReceipts 已核验帧复用", async (t: TestContext) => {
+test("场景 3：多跳 remix_of_run_id (v1->v2->v3) 归并、覆盖/取消 queued 请求原子止损与同版已接收帧复用", async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "frame-s25-p5-b1-s3-"));
   let tick = Date.parse("2026-12-23T10:20:00.000Z");
   const clock = () => { tick += 1000; return new Date(tick).toISOString(); };
@@ -603,29 +606,14 @@ test("场景 3：多跳 remix_of_run_id (v1->v2->v3) 归并、覆盖/取消 queu
   const contForV3 = findDeliveryQcContinuationForRun(runtime.database, v3.runRow.id);
   assert.ok(contForV3 && contForV3.id === `lqc_${v1.runRow.id}`, "第 3 跳 v3 必须仍归并命中同一根记录 lqc_v1");
 
-  // 在 director_work_memory 写入 v3 已看帧（避免 v3 在 reverify_clean 再次入队抽帧），验证 v3 直接完成并把遗留 queued reqQc2 原子置 stopped
-  syncShotEvidenceReceipt(runtime.database, clock(), { ownerId: owner, conversationId: convA.id, workId: workA.id }, {
-    receiptId: "rcpt-v3-verified",
-    artifactId: v3.artifactId,
-    revisionId: v3.revisionId,
-    blobId: "blob-v3",
-    blobDigest: v3.blobDigest,
-    mediaKind: "video",
-    sampledTimesMs: [600, 2000, 3800],
-    frameDigests: ["fd-600", "fd-2000", "fd-3800"],
-    frames: [
-      { timeMs: 600, frameDigest: "fd-600", sentAt: clock() },
-      { timeMs: 2000, frameDigest: "fd-2000", sentAt: clock() },
-      { timeMs: 3800, frameDigest: "fd-3800", sentAt: clock() },
-    ],
-    visualAuthMode: "full",
-    visualSentToModel: true,
-    transcriptExposed: false,
-    dialogueStatus: "skipped",
-    referenceDigests: [],
-    scriptDigest: null,
-    inspectedAt: clock(),
-  });
+  // 模拟重启前已经收到 v3 三帧的持久交付记录。单独的工作记忆没有本次模型请求的接收凭据。
+  const persisted = JSON.parse(contForV3.delegation_json) as ContinuationDelegationPayload;
+  persisted.deliveryQc!.receivedRevisionByRun = { [v3.runRow.id]: v3.revisionId };
+  persisted.deliveryQc!.inspectedFrameTimesByRun = { [v3.runRow.id]: [600, 2000, 3800] };
+  persisted.deliveryQc!.visualInspectedRunIds = [v3.runRow.id];
+  runtime.database.prepare(`UPDATE production_attempt_outputs
+    SET detail = json_set(detail, '$.localQcContinuation.delegation_json', ?) WHERE attempt_id = ?`)
+    .run(canonicalJson(persisted), v1.attemptId);
   const out3 = enqueueDeliveryQcOnRunTerminal(runtime.database, clock(), v3.runRow, [v3.outputRef]);
   assert.equal(out3.enqueued, null, `v3 已有实发帧核验且 0 缺陷，应直接完成不额外入队; stored=${JSON.stringify(readStoredLocalQc(runtime, v1.attemptId))}`);
 
@@ -732,7 +720,10 @@ test("场景 3：多跳 remix_of_run_id (v1->v2->v3) 归并、覆盖/取消 queu
     inspectedAt: clock(),
   });
 
-  // 主回合结束 -> 恢复复核合并 director_work_memory.evidenceReceipts 后直接达成 verified_with_frames，零重复抽帧入队！
+  const before = JSON.parse(readStoredLocalQc(runtime, vf1.attemptId)!.delegation_json) as ContinuationDelegationPayload;
+  assert.equal(before.deliveryQc?.inspectedFrameTimesByRun?.[vf1.runRow.id], undefined);
+  recordReceivedDeliveryFrames(runtime.database, clock(), srcFrame.requestId, vf1.revisionId, [1500]);
+  // 本次模型已确认收到，主回合结束后无需再抽帧。
   runtime.database.prepare("UPDATE requests SET state = 'completed', updated_at = ? WHERE id = ?")
     .run(clock(), srcFrame.requestId);
   const frameResumed = recheckContinuationsAfterRequestTerminal(runtime.database, clock(), convFrame.id, owner, srcFrame.requestId);

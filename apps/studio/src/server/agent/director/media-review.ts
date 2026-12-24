@@ -30,6 +30,9 @@ import {
   type SignalInterval,
   type VideoFileFacts,
 } from "../media-probe.js";
+import { isUnverifiedRecoveryQcReceipt, parseFinishingQcReceipt } from "../finishing-qc.js";
+import { resolveRunFinalOutput, runRow } from "../production-store.js";
+import type { EffectVerification } from "../qc/effect-verification.js";
 import type { ProductionBlobs } from "../production-blobs.js";
 import { scopedRevision, transcribeSource } from "../subtitle-service.js";
 import type { SpeechTiming } from "../subtitle-track.js";
@@ -206,6 +209,12 @@ export interface ReviewWordAnchor {
   endMs: number;
 }
 
+interface AudioEnvelope {
+  startMs: number;
+  bucketMs: number;
+  mixRms: number[];
+}
+
 export interface ReviewMediaResult {
   artifactId: string;
   revisionId: string;
@@ -224,6 +233,8 @@ export interface ReviewMediaResult {
     audioCodec: string | null;
   };
   signals: {
+    audioEnvelope?: AudioEnvelope;
+    effectVerification?: EffectVerification;
     blackIntervals: SignalInterval[];
     silenceIntervals: SignalInterval[];
     freezeIntervals: SignalInterval[];
@@ -354,7 +365,7 @@ async function scanAudioRmsBuckets(
   scope: TimeRangeMs,
   signal?: AbortSignal,
 ): Promise<number[]> {
-  const spanSec = Math.max(0.25, (scope.endMs - scope.startMs) / 1000);
+  const spanSec = (scope.endMs - scope.startMs) / 1000;
   return runInMediaLane("ffmpeg", async () => {
     const execScope = createExecutionSignal(signal, REVIEW_FFMPEG_TIMEOUT_MS);
     const child = spawn("ffmpeg", [
@@ -397,7 +408,7 @@ async function scanAudioRmsBuckets(
         }
         if (offset > 0) pending = pending.subarray(offset);
       }
-      if (pending.length >= AUDIO_BUCKET_BYTES / 2) pushBucket(pending, 0, Math.floor(pending.length / 2));
+      if (pending.length >= 2) pushBucket(pending, 0, Math.floor(pending.length / 2));
     };
     try {
       const [code] = await Promise.all([closed, readAudio()]);
@@ -415,6 +426,7 @@ async function scanAudioRmsBuckets(
 }
 
 interface VisualMotionScan {
+  audioEnvelope?: AudioEnvelope;
   shotSegments: Array<{ startMs: number; endMs: number; meanMotion: number; midLuma: number; signature: Buffer }>;
   repeatedPairs: Array<{ first: TimeRangeMs; second: TimeRangeMs; similarityDiff: number }>;
   audioOnFrozen: SignalInterval[];
@@ -470,6 +482,13 @@ async function scanVisualAndAvRisks(
     ? await scanAudioRmsBuckets(file, scope, options.signal)
     : [];
 
+  // 复用同一遍解码，保留所查区间末尾最多 8 秒混音电平，不推断音源或听感。
+  const first = Math.max(0, rmsBuckets.length - 32);
+  const audioEnvelope = rmsBuckets.length ? {
+    startMs: scope.startMs + first * AUDIO_BUCKET_MS,
+    bucketMs: AUDIO_BUCKET_MS,
+    mixRms: rmsBuckets.slice(first).map(v => Number(v.toPrecision(4))),
+  } : undefined;
   const allFrames = boundaryScan.frames;
   const inScopeAll = allFrames.filter(f => f.timeMs >= scope.startMs && f.timeMs <= scope.endMs);
   const sampled = boundaryScan.analysis.precision === "exact_frame"
@@ -484,6 +503,7 @@ async function scanVisualAndAvRisks(
       audioOnFrozen: [],
       silentActiveMotion: [],
       shotBoundaryAnalysis: boundaryScan.analysis,
+      ...(audioEnvelope ? { audioEnvelope } : {}),
     };
   }
 
@@ -590,6 +610,7 @@ async function scanVisualAndAvRisks(
     audioOnFrozen,
     silentActiveMotion,
     shotBoundaryAnalysis: boundaryScan.analysis,
+    ...(audioEnvelope ? { audioEnvelope } : {}),
     ...(reusableBoundaryScan ? { reusableBoundaryScan } : {}),
   };
 }
@@ -1124,6 +1145,7 @@ function listExistingCandidateAnchors(
 }
 
 export interface CachedLocalMediaSignals {
+  audioEnvelope?: AudioEnvelope;
   blackIntervals: SignalInterval[];
   freezeIntervals: SignalInterval[];
   silenceIntervals: SignalInterval[];
@@ -1207,7 +1229,7 @@ export async function scanLocalMediaSignalsCached(
     signal?: AbortSignal;
   },
 ): Promise<{ signals: CachedLocalMediaSignals; cacheHit: boolean; reusableBoundaryScan?: ReusableBoundaryScan }> {
-  const key = `${blobDigest}:${options.isVideo ? 1 : 0}:${options.hasAudio ? 1 : 0}:${options.scope.startMs}-${options.scope.endMs}:${options.isScoped ? 1 : 0}`;
+  const key = `v2:${blobDigest}:${options.isVideo ? 1 : 0}:${options.hasAudio ? 1 : 0}:${options.scope.startMs}-${options.scope.endMs}:${options.isScoped ? 1 : 0}`;
   const diskPath = options.diskCacheDir ? signalDiskCachePath(options.diskCacheDir, key) : null;
   if (!options.forceRefresh) {
     const hit = localSignalCache.get(key);
@@ -1252,6 +1274,7 @@ export async function scanLocalMediaSignalsCached(
     blackIntervals,
     freezeIntervals,
     silenceIntervals,
+    ...(visualScan.audioEnvelope ? { audioEnvelope: visualScan.audioEnvelope } : {}),
     shotSegments: visualScan.shotSegments.map(seg => ({
       startMs: seg.startMs,
       endMs: seg.endMs,
@@ -1540,6 +1563,7 @@ export async function runLocalMediaReview(
       : "该媒体为独立文件（无 Frame 原始分镜底稿），无法还原底稿；如需区间换画保原声请使用 edit_video(action=\"patch\", workId, sourceVideo, pictureReplacements)。",
   };
   const candidateAnchors: ReviewCandidateAnchor[] = [];
+  let effectVerification: EffectVerification | undefined;
 
   if (sourceRow.run_id) {
     let continuity: ReturnType<typeof readRunContinuityDetail> | null = null;
@@ -1558,6 +1582,20 @@ export async function runLocalMediaReview(
       }
     }
     if (continuity) {
+      if (isVideo && !isScoped && !turnGate.visualOutboundRestricted && !outboundAccess.localOnly && outboundAccess.visualAllowed) {
+        const run = runRow(db, sourceRow.run_id);
+        const final = resolveRunFinalOutput(db, run);
+        if (run.state === "succeeded" && run.conversation_id === scope.conversationId
+          && final.ok && final.succeeded && final.opSpec?.kind === "render" && final.receiptVerified
+          && final.outputRevision?.revisionId === sourceRow.id && final.outputBlobDigest === blob.digest
+          && final.attemptOutput?.detail) {
+          const qc = parseFinishingQcReceipt(final.attemptOutput.detail);
+          if (qc?.ok && !isUnverifiedRecoveryQcReceipt(qc) && qc.effectVerification
+            && qc.effectVerification.totalFrames === videoFacts?.frameCount) {
+            effectVerification = qc.effectVerification;
+          }
+        }
+      }
       if (continuity.editableTimeline.available) {
         const overlapping = continuity.editableTimeline.shots.filter(
           shot => shot.timelineEndMs > scopeRangeMs.startMs && shot.timelineStartMs < scopeRangeMs.endMs,
@@ -1749,6 +1787,9 @@ export async function runLocalMediaReview(
         audioCodec,
       },
       signals: {
+        ...(effectVerification ? { effectVerification } : {}),
+        ...(scanned.audioEnvelope && !turnGate.transcriptOutboundRestricted && outboundAccess.transcriptAllowed && !videoFacts?.audioLeadMs && !videoFacts?.videoOffsetMs
+          ? { audioEnvelope: scanned.audioEnvelope } : {}),
         blackIntervals,
         silenceIntervals,
         freezeIntervals,
@@ -1776,7 +1817,7 @@ export async function runLocalMediaReview(
         audioAuditedByModel: false,
         lipSyncCertified: false,
         transcriptExposed,
-        note: "本结果来自本机 FFmpeg 信号检测与受控文本/词界比对；模型未直接听取实际音频读音，也未认证口型与发音精确同步。人物装束、发型、画面错字与口型观感须在获授权后经 read_artifact 真实看帧核实；读音、数字与多音字须提示用户回听原音频确认。",
+        note: "技术覆盖为半开帧区间，缺证据即未核。结合授权实帧和字幕或词界判断身份、动作、构图、遮挡与旁白匹配。mixRms 仅为区间末段混音电平，可结合静音与词尾检查收尾，不能区分人声与配乐。模型未直接听取实际音频读音，也未认证口型与发音精确同步。",
       },
     },
     privateEditMedia: transcriptExposed,

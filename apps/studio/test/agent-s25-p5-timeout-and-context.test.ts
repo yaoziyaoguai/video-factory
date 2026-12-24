@@ -314,7 +314,7 @@ test("1. 同回合多步视觉上下文有界折叠：保留用户图、最新�
       `${expected.tag} 紧贴被折叠图像的纯尺寸行必须已移除`,
     );
     const foldNotices = texts.filter(line =>
-      line === `[本回合前序步骤已核验该画面（tool=${expected.toolName}），图像字节已从当前请求上下文折叠以降低延迟；文字记录与作品记忆完整保留，如需复看可再次调用 ${expected.toolName}]`,
+      line === `[本回合前序步骤曾提取画面（tool=${expected.toolName}），图像字节已从当前请求上下文折叠以降低延迟；文字记录与作品记忆完整保留，如需复看可再次调用 ${expected.toolName}]`,
     );
     assert.equal(foldNotices.length, 1, `${expected.tag} 每条 toolResult 必须且仅插入 1 条折叠说明`);
   }

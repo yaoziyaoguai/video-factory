@@ -790,13 +790,34 @@ function loadWorkReceipts(
   return out;
 }
 
+// 工具调用只准备收据。Pi 确认完整图像批次后才写入内存、磁盘缓存和作品记忆。
+export type ShotReadContext = RequestContext & { pendingShotReceipts?: ShotEvidenceReceipt[] };
+
+export function confirmShotReceipts(
+  db: AgentDatabase, blobs: ProductionBlobs, now: string, context: ShotReadContext,
+): void {
+  for (const receipt of context.pendingShotReceipts ?? []) {
+    saveWorkReceipt(db, blobs, now, {
+      ownerId: context.actorId, conversationId: context.conversationId, workId: receipt.workId,
+    }, {
+      ...receipt, inspectedAt: now,
+      sampledFrames: receipt.sampledFrames.map(frame => frame.sentAt ? { ...frame, sentAt: now } : frame),
+    });
+  }
+}
+
 function saveWorkReceipt(
   db: AgentDatabase,
   blobs: ProductionBlobs,
   now: string,
   scope: { ownerId: string; conversationId: string; workId: string },
   receipt: ShotEvidenceReceipt,
+  pending?: ShotEvidenceReceipt[],
 ): void {
+  if (pending && receipt.visualSentToModel) {
+    pending.push(receipt);
+    return;
+  }
   // 严守逐帧实发：持久层绝不按整份 visualSentToModel 替缺 sentAt 的帧补造发送时间。
   const persistedFramesRaw: DirectorShotEvidenceFrameEntry[] = receipt.sampledFrames
     .filter(f => Boolean(f.frameDigest?.trim()))
@@ -2142,7 +2163,7 @@ export function recordVisualReadReceipt(
   db: AgentDatabase,
   blobs: ProductionBlobs,
   now: string,
-  context: RequestContext,
+  context: ShotReadContext,
   params: {
     workId: string;
     artifactId: string;
@@ -2293,7 +2314,7 @@ export function recordVisualReadReceipt(
       durationMs: params.durationMs,
     },
   };
-  saveWorkReceipt(db, blobs, now, { ...scope, workId: params.workId }, receipt);
+  saveWorkReceipt(db, blobs, now, { ...scope, workId: params.workId }, receipt, context.pendingShotReceipts);
   return receipt;
 }
 
@@ -2499,7 +2520,7 @@ export async function inspectShotCandidates(
   db: AgentDatabase,
   blobs: ProductionBlobs,
   now: string,
-  context: RequestContext,
+  context: ShotReadContext,
   input: InspectShotCandidatesInput,
   options: {
     userText: string;
@@ -2867,7 +2888,7 @@ export async function inspectShotCandidates(
         hasAudio: false,
         durationMs: null,
       },
-    });
+    }, context.pendingShotReceipts);
     refReports.push({
       referenceKey: ref.referenceKey,
       characterName: ref.characterName,
@@ -3463,7 +3484,7 @@ export async function inspectShotCandidates(
           hasAudio: false,
           durationMs: null,
         },
-      });
+      }, context.pendingShotReceipts);
       candidateReports.push({
         candidateKey,
         ref: cand.ref,
@@ -3746,7 +3767,7 @@ export async function inspectShotCandidates(
         hasAudio: facts.hasAudio,
         durationMs,
       },
-    });
+    }, context.pendingShotReceipts);
 
     edgeVisualsByKey.set(candidateKey, {
       ...(edgeVisuals ? { edge: edgeVisuals } : {}),
@@ -3915,7 +3936,7 @@ export async function inspectShotCandidates(
       note: hasMore
         ? `已检出本批部分候选存在旧台词或异常；${receiptDesc}。本作品共 ${totalCandidates} 条候选，当前已覆盖至第 ${coveredThrough} 条、尚余 ${remainingCount} 条，请按需传 candidateOffset=${nextOffset} 续取下一批后再择优替换；仅需跨轮留痕淘汰/补镜/改判时再用 update_work_memory(shotDecisions)。`
         : anyVisualSent
-          ? "已检出部分候选存在旧台词或画面异常；服务端已自动记录取帧收据，请结合附带的低清关键帧与参考图自主判断并优先选用合格候选（勿把看过冒充选好）。普通授权直剪可直接调 render_project（服务端自动复核收据并完成受控混剪优化，无需机械抄收据或先搬 plan_mixed_cut）；仅在做真实淘汰/补镜/改判需跨轮留痕时再调 update_work_memory(shotDecisions)。"
+          ? "已检出部分候选存在旧台词或画面异常；服务端已自动记录取帧收据，请结合附带的低清关键帧与参考图自主判断并优先选用合格候选（勿把看过冒充选好）。普通授权直剪可直接调 render_project（按所选镜头和时窗执行，无需机械抄收据或先搬 plan_mixed_cut）；仅在做真实淘汰/补镜/改判需跨轮留痕时再调 update_work_memory(shotDecisions)。"
           : `已检出部分候选存在旧台词或本地信号异常；${receiptDesc}，请勿将仅转写或本地信号描述为已看画面，需目视核验人物/服装/口型时请先获视觉授权后再查看画面。`,
     };
   } else {
@@ -3949,7 +3970,7 @@ export async function inspectShotCandidates(
       ? "transcript_and_media_signals_only"
       : "media_signals_only";
   const verificationBoundaryNote = anyVisualSent
-    ? "本实测结果仅基于真实解码低清关键帧（去重与疑点加密）、本地 FFmpeg 信号与受控词界文本比对；模型未听取实际音频读音，也未凭文件名或模型自称认定角色/台词一致。凡列在 unverifiableGaps 中的项须向用户如实披露。"
+    ? "visualSent 仅标记本次附带或复用的低清帧。只对实际可见的画面作判断，FFmpeg 信号与词界不代表听审，须披露 unverifiableGaps。"
     : anyTranscriptExposed
       ? "本实测结果仅基于受控对白转写文本与本地 FFmpeg 信号，未抽取或向模型发送任何画面帧（绝不可描述为已看帧）；模型未听取实际音频读音，也未凭文件名或自称认定角色/画面一致。凡列在 unverifiableGaps 中的项须向用户如实披露。"
       : "本实测结果仅基于本地 FFmpeg 信号扫描，未发送任何画面帧，也未暴露对白转写；凡列在 unverifiableGaps 中的项须向用户如实披露。";
@@ -4000,7 +4021,7 @@ export async function inspectShotCandidates(
     },
   };
   const blocks: ShotToolContentBlock[] = [
-    { type: "text", text: JSON.stringify(modelResult) },
+    { type: "text", text: JSON.stringify(modelResult, (key, value) => key === "sentAt" ? undefined : value) },
     ...mediaBlocks,
   ];
   return {

@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { it } from "node:test";
 import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
+import { visualImageBlockDigest } from "../src/server/agent/pi-runtime.js";
 import { createWork } from "../src/server/agent/creative-work.js";
 import { readWorkDirectorMemoryRow } from "../src/server/agent/director/work-memory.js";
 import { probeImageFile, probeVideoFile } from "../src/server/agent/media-probe.js";
@@ -19,7 +20,7 @@ import type { ProductionBlobs } from "../src/server/agent/production-blobs.js";
 import type { MediaOutboundPolicy } from "../src/shared/agent/generated/contracts.js";
 
 // G3-1 真实媒体输入：read_artifact 给模型的是真实媒体而不是"我看到了"的口头声明——
-// 图片回真实图像块；视频未给时间点时回头/中/尾三个代表帧并写明已看范围；
+// 图片回真实图像块；视频未给时间点时回头/中/尾三个代表帧并写明采样范围；
 // 给了 frameTimesMs 只抽对应时间画面。音频不装听感，只回可证实事实。
 // 验证看模型实际输入（toolResult 内容块），媒体用真实 ffmpeg 产物。
 // 断言一律在回合结束后针对捕获的内容块进行：Faux response 回调里抛错会被运行时
@@ -118,7 +119,7 @@ async function readArtifact(
   return captured;
 }
 
-it("G3-1 read_artifact：图片回真实图像，视频无时间点回三个代表帧并写明已看范围，指定时间只抽对应画面", { timeout: 180_000 }, async () => {
+it("G3-1 read_artifact：图片回真实图像，视频无时间点回三个代表帧并写明采样范围，指定时间只抽对应画面", { timeout: 180_000 }, async () => {
   const directory = (await mkdtemp(path.join(tmpdir(), "frame-g31-media-")));
   try {
     await run("ffmpeg", ["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x2e806e:s=160x90:d=1",
@@ -163,22 +164,21 @@ it("G3-1 read_artifact：图片回真实图像，视频无时间点回三个代�
         assert.deepEqual([largeImageFacts.width, largeImageFacts.height], [1280, 640], "大图实际字节是缩放后尺寸");
         assert.ok(images[0]!.data!.length <= 256 * 1024, "模型输入的单图 base64 不超过 256KiB");
 
-        // 单独核对 hook 之前保存的真实工具输出，避免发送投影掩盖 read_artifact 的旧策略。
+        // 单独核对 hook 之前的工具输出摘要，避免发送投影掩盖 read_artifact 的旧策略。
         const sessionRoot = path.join(runtimeDirectory, "pi-sessions", conversationId);
         const sessionFile = (await readdir(sessionRoot, { recursive: true })).find(file => file.endsWith(".jsonl"))!;
         const rawResult = SessionManager.open(path.join(sessionRoot, sessionFile)).buildSessionContext().messages
           .filter(message => message.role === "toolResult" && message.toolName === "read_artifact").at(-1)!;
         assert.equal(rawResult.role, "toolResult");
         if (rawResult.role !== "toolResult") throw new Error("缺少原始 read_artifact 结果");
-        const rawImage = rawResult.content.find(block => block.type === "image")!;
-        assert.ok(rawImage.data.length <= 256 * 1024, "工具原始输出也使用同一 base64 预算");
-        assert.equal(rawImage.data, images[0]!.data, "发送投影保留已经合规的图片字节");
-        await writeFile(largeImagePath, Buffer.from(rawImage.data, "base64"));
-        const rawImageFacts = await probeImageFile(largeImagePath);
-        assert.deepEqual([rawImageFacts.width, rawImageFacts.height], [1280, 640], "hook 之前工具原始输出已经是小图");
+        assert.equal(rawResult.content.some(block => block.type === "image"), false);
+        const rawTags = (rawResult.details as { visualEvidence: { d: string }[] }).visualEvidence;
+        assert.deepEqual(rawTags.map(tag => tag.d), [visualImageBlockDigest({
+          mimeType: images[0]!.mimeType!, data: images[0]!.data!,
+        })], "工具原始图摘要必须匹配已验证的 1280×640 预算内图像，不能靠投影二次缩放");
       }
 
-      // 视频未给时间点：头/中/尾三个代表帧，写明已看范围与总时长，不声称看过完整视频。
+      // 视频未给时间点：头/中/尾三个代表帧，写明采样范围与总时长，不声称看过完整视频。
       // 尾代表帧取视频轨最后一帧：固定 0.9×时长会落在最后一帧之后，整个读取会报错。
       const intervalMs = Math.round(1000 / clipFacts.frameRate!);
       const lastFrameMs = clipFacts.videoDurationMs - intervalMs;
@@ -188,7 +188,7 @@ it("G3-1 read_artifact：图片回真实图像，视频无时间点回三个代�
         const texts = textsOf(frames.parts);
         const images = imagesOf(frames.parts);
         assert.equal(frames.isError, false, describeParts(frames));
-        assert.match(texts[0]!, /^已看范围：头\/中\/尾 3 个代表帧（总时长 \d+ms）；要核对具体画面时用 frameTimesMs 指定毫秒时间点。$/, describeParts(frames));
+        assert.match(texts[0]!, /^采样范围：头\/中\/尾 3 个代表帧（总时长 \d+ms）；要核对具体画面时用 frameTimesMs 指定毫秒时间点。$/, describeParts(frames));
         const labels = texts.flatMap(text => {
           const match = /^t=(\d+)ms（代表帧）$/.exec(text);
           return match ? [match[1]!] : [];
@@ -206,14 +206,14 @@ it("G3-1 read_artifact：图片回真实图像，视频无时间点回三个代�
         }
       }
 
-      // 指定时间点：只抽对应画面，不再带代表帧标注与已看范围说明。
+      // 指定时间点：只抽对应画面，不再带代表帧标注与采样范围说明。
       const explicit = await readArtifact(runtime, conversationId, { artifactId: videoRef.artifactId, revisionId: videoRef.revisionId, frameTimesMs: [1000] });
       {
         const texts = textsOf(explicit.parts);
         const images = imagesOf(explicit.parts);
         assert.equal(explicit.isError, false, describeParts(explicit));
         assert.deepEqual(texts.filter(text => text.startsWith("t=")), ["t=1000ms"], "只带指定时间点标注");
-        assert.equal(texts.some(text => text.includes("（代表帧）") || text.startsWith("已看范围")), false, "指定帧不冒充代表帧范围");
+        assert.equal(texts.some(text => text.includes("（代表帧）") || text.startsWith("采样范围")), false, "指定帧不冒充代表帧范围");
         assert.equal(texts.filter(text => /original 2400x1200, displayed at 1280x640/.test(text)).length, 1, describeParts(explicit));
         assert.equal(images.length, 1, "只抽一帧");
         assert.ok((images[0]!.data?.length ?? 0) > 0);

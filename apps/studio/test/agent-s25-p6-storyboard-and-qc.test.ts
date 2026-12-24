@@ -9,14 +9,17 @@ import type { MediaContent } from "../src/shared/agent/generated/contracts.js";
 import { getArtifactRow, insertRevision } from "../src/server/agent/artifact-store.js";
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
 import {
+  claimNextRequest,
   emptyReferences,
+  finalizeRequestMessages,
   insertMessage,
   insertQueuedRequest,
+  markRequestTerminal,
   nextQueueSeq,
   nextSeq,
 } from "../src/server/agent/conversation-store.js";
 import { createWork } from "../src/server/agent/creative-work.js";
-import type { ContinuationDelegationPayload } from "../src/server/agent/director/continuation.js";
+import { startContinuationTurn, type ContinuationDelegationPayload } from "../src/server/agent/director/continuation.js";
 import {
   renderStoryboardContactSheets,
   type StoryboardShotItem,
@@ -33,11 +36,13 @@ import { mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
 import { probeVideoFile } from "../src/server/agent/media-probe.js";
 import {
   inspectDecodedFinalCut,
+  resolveDeliveryQcConstraints,
   type DeliveryQcConstraints,
   type DeliveryQcTimelineSegment,
 } from "../src/server/agent/qc/delivery-qc.js";
 import {
   inspectAuthorizedQcArtifactAndRecord,
+  recordReceivedQcFrames,
   readAuthorizedQcArtifactFrames,
   resolveAuthorizedQcCandidateVideo,
 } from "../src/server/agent/qc/frame-inspection.js";
@@ -423,21 +428,20 @@ test("S25-P6-S2-B1 [3/3]: delivery_qc 精确只读放行同成片构件历史成
   const pngBlob = blobs.persist(owner, conv.id, pngBytes, "image/png", null);
 
   // 辅助函数：构造消息、请求、快照、运行、操作及修订
-  const seedMsgAndReq = (text: string, policy: "allow_bound_model" | "local_only" = "allow_bound_model") => {
+  const seedMsgAndReq = (text: string, role: "user" | "system_notice") => {
     const reqId = newAgentId("req");
     const msgId = newAgentId("msg");
     const seq = nextSeq(db, "messages", conv.id);
     insertMessage(db, now, {
       id: msgId, ownerId: owner, conversationId: conv.id, requestId: reqId,
-      role: "user", kind: "chat", state: "completed", text,
-      references: emptyReferences(), target: null, mediaOutboundPolicy: policy, createdSeq: seq,
+      role, kind: role === "user" ? "chat" : "notice", state: "queued", text,
+      references: emptyReferences(), target: null, mediaOutboundPolicy: "allow_bound_model", createdSeq: seq,
     });
     insertQueuedRequest(db, now, {
       id: reqId, ownerId: owner, conversationId: conv.id, commandId: newAgentId("cmd"),
       messageId: msgId, text, target: null, skillId: null, modelId: null,
-      mediaOutboundPolicy: policy, queueSeq: nextQueueSeq(db, conv.id),
+      mediaOutboundPolicy: "allow_bound_model", queueSeq: nextQueueSeq(db, conv.id),
     });
-    db.prepare("UPDATE requests SET state='running', execution_epoch=1 WHERE id=?").run(reqId);
     return { reqId, msgId, seq };
   };
 
@@ -567,11 +571,39 @@ test("S25-P6-S2-B1 [3/3]: delivery_qc 精确只读放行同成片构件历史成
      VALUES (?, ?, ?, 'prop-dig', '{}', 'accepted', '0元', ?, ?, ?, ?)`,
   ).run(propId, conv.id, owner, "2027-01-01T00:00:00.000Z", nextSeq(db, "proposals", conv.id), now, now);
 
-  const srcTurn = seedMsgAndReq("请剪辑成片并做好交付前视觉质检", "allow_bound_model");
-  const qcTurn = seedMsgAndReq("自动交付前 QC 回合", "allow_bound_model");
+  const sourceText = "请剪辑成片并做好交付前视觉质检";
+  const srcTurn = seedMsgAndReq(sourceText, "user");
+  const source = claimNextRequest(db, now, conv.id);
+  assert.ok(source);
+  assert.equal(source.row.id, srcTurn.reqId);
+  markRequestTerminal(db, now, source.row, "completed");
+  finalizeRequestMessages(db, now, source.row, "completed");
+  const qcTurn = seedMsgAndReq("自动交付前 QC 回合", "system_notice");
   const contId = newAgentId("cont");
+  // 两版复用同一文件，终剪报告和产物收据分别绑定各自的运行。
+  const facts = await probeVideoFile(videoPath);
+  const tech = await inspectFinalCut(videoPath, {
+    width: 640, height: 360, fps: 24, expectedDurationMs: 6000, expectAudio: true, expectAudibleAudio: true,
+  });
+  const constraints = resolveDeliveryQcConstraints(db, {
+    ownerId: owner, conversationId: conv.id, workId: work.id,
+  }, sourceText, { requestId: srcTurn.reqId, actionSourceMessageId: srcTurn.msgId });
+  const inspectVersion = async (runId: string) => {
+    const report = await inspectDecodedFinalCut({
+      filePath: videoPath, runId, facts, constraints,
+      blackIntervals: [], silenceIntervals: [], allSilent: false, expectAudio: true,
+    });
+    const detail = mergeDeliveryQcIntoReceipt(parseFinishingQcReceipt(serializeFinishingQcReceipt(tech))!, report);
+    const attemptId = newAgentId("att");
+    db.prepare(`INSERT INTO production_attempts(id, run_id, operation_id, ordinal, request_identity, phase, state, reserve_minor)
+                VALUES (?, ?, 'mix-op', 1, ?, 'observed', 'succeeded', 0)`).run(attemptId, runId, attemptId);
+    db.prepare(`INSERT INTO production_attempt_outputs(attempt_id, blob_id, digest, exit_code, exit_kind, detail, created_at, updated_at)
+                VALUES (?, ?, ?, 0, 'completed', ?, ?, ?)`).run(attemptId, videoBlob.id, videoBlob.digest, detail, now, now);
+    return report;
+  };
+  await inspectVersion(runV2);
   const delegation: ContinuationDelegationPayload = {
-    originalText: "请剪辑成片并做好交付前视觉质检",
+    originalText: sourceText,
     targetDurationSeconds: 6,
     proposalTitle: "测试提案",
     proposalPurpose: "draft",
@@ -584,6 +616,7 @@ test("S25-P6-S2-B1 [3/3]: delivery_qc 精确只读放行同成片构件历史成
       mode: "visual_review",
       round: 2,
       currentRunId: runV3,
+      latestReport: await inspectVersion(runV3),
       currentArtifactId: cutArtId,
       currentRevisionId: v3Rev.id,
       currentRevisionNumber: v3Rev.revision_number,
@@ -608,7 +641,7 @@ test("S25-P6-S2-B1 [3/3]: delivery_qc 精确只读放行同成片构件历史成
   };
   db.prepare(
     `INSERT INTO director_continuations(id, owner_id, conversation_id, work_id, source_request_id, source_message_id, source_message_seq, proposal_id, run_id, continuation_request_id, delivery_run_id, state, attempt_count, max_attempts, delegation_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 1, 3, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'enqueued', 1, 3, ?, ?, ?)`,
   ).run(
     contId, owner, conv.id, work.id, srcTurn.reqId, srcTurn.msgId, srcTurn.seq,
     propId, rawRunId, qcTurn.reqId, runV3, JSON.stringify(delegation), now, now,
@@ -617,6 +650,13 @@ test("S25-P6-S2-B1 [3/3]: delivery_qc 精确只读放行同成片构件历史成
   const readQcState = () => (
     JSON.parse((db.prepare("SELECT delegation_json FROM director_continuations WHERE id=?").get(contId) as { delegation_json: string }).delegation_json) as ContinuationDelegationPayload
   ).deliveryQc!;
+
+  const receive = (timeMs: number, revisionId = v3Rev.id) =>
+    recordReceivedQcFrames(db, now, qcTurn.reqId, [{ revisionId, timeMs }]);
+  receive(1000);
+  assert.equal(readQcState().inspectedFrameTimesByRun, undefined);
+  assert.equal(claimNextRequest(db, now, conv.id)?.row.id, qcTurn.reqId);
+  assert.equal(startContinuationTurn(db, now, qcTurn.reqId)?.state, "running");
 
   // (1) resolveAuthorizedQcCandidateVideo 对同成片构件历史修订 v1/v2 必须返回 null（不提前误抛，交由 inspectAuthorizedQcArtifactAndRecord 处理）
   assert.equal(
@@ -698,8 +738,47 @@ test("S25-P6-S2-B1 [3/3]: delivery_qc 精确只读放行同成片构件历史成
     (err: unknown) => err instanceof AgentToolError && err.code === "INVALID_INPUT",
   );
 
+  assert.deepEqual(v1Frames.preparedFrameTimesMs, [1500]);
+  assert.deepEqual(v2Frames.preparedFrameTimesMs, [2000]);
+  assert.equal(v1Storyboard.preparedFrameTimesMs, undefined);
+  assert.equal(v3Storyboard?.preparedFrameTimesMs, undefined);
+  const prepare = (timeMs: number) => inspectAuthorizedQcArtifactAndRecord({
+    db, blobs, clock, requestId: qcTurn.reqId, artifactId: cutArtId, revisionId: v3Rev.id, frameTimesMs: [timeMs],
+  });
+  const pair = await Promise.all([1500, 2500].map(prepare));
+  assert.deepEqual(pair.map(r => r?.preparedFrameTimesMs), [[1500], [2500]]);
+  assert.equal(readQcState().inspectedFrameTimesByRun?.[runV3], undefined);
+  db.prepare("UPDATE requests SET stop_requested=1 WHERE id=?").run(qcTurn.reqId);
+  receive(1000);
+  db.prepare("UPDATE requests SET stop_requested=0 WHERE id=?").run(qcTurn.reqId);
+  receive(1500, v1Rev.id); // 可只读对照，但缺少匹配收据。
+  receive(1500, vFailedRev.id);
+  receive(1500, rawRev.id);
+  receive(7000);
+  assert.equal(readQcState().inspectedFrameTimesByRun, undefined);
+  receive(2000, v2Rev.id);
+  assert.deepEqual(readQcState().inspectedFrameTimesByRun, { [runV2]: [2000] });
+  assert.equal(readQcState().latestReport?.verificationBoundary.framesSentToModel, false);
+  assert.equal(readQcState().inspectedFrameTimesByRun?.[runV3], undefined);
+  receive(2500);
+  receive(1500);
+  receive(2500);
+  assert.deepEqual(readQcState().inspectedFrameTimesByRun, { [runV2]: [2000], [runV3]: [1500, 2500] });
+  assert.deepEqual(readQcState().latestReport?.verificationBoundary.inspectedFrameTimesMs, [1500, 2500]);
+
+  const sameTime = await prepare(2000);
+  assert.deepEqual(sameTime?.preparedFrameTimesMs, [2000]);
+  recordReceivedQcFrames(db, now, qcTurn.reqId, [
+    { revisionId: v2Rev.id, timeMs: 2000 }, { revisionId: v3Rev.id, timeMs: 2000 },
+  ]);
+  const received = { [runV2]: [2000], [runV3]: [1500, 2000, 2500] };
+  assert.deepEqual(readQcState().inspectedFrameTimesByRun, received);
+
   // (6) local_only 下 viewMode="storyboard" 必须 0 图像块、framesSent=false，仅返回镜头数量与时间轴纯文本摘要
   db.prepare("UPDATE conversations SET media_outbound_policy = 'local_only' WHERE id = ?").run(conv.id);
+  receive(3000);
+  receive(3000, v2Rev.id);
+  assert.deepEqual(readQcState().inspectedFrameTimesByRun, received);
   const localSb = await inspectAuthorizedQcArtifactAndRecord({
     db, blobs, clock, requestId: qcTurn.reqId, artifactId: cutArtId, revisionId: v3Rev.id, viewMode: "storyboard",
   });
@@ -737,6 +816,21 @@ test("S25-P6-S2-B1 [3/3]: delivery_qc 精确只读放行同成片构件历史成
     lockedSegmentIds: [],
     reason: "测试窄时间窗限制",
   };
+  db.prepare("UPDATE conversations SET media_outbound_policy = 'allow_bound_model' WHERE id=?").run(conv.id);
+  await assert.rejects(readAuthorizedQcArtifactFrames({
+    db, blobs, ownerId: owner, conversationId: conv.id, artifactId: cutArtId, revisionId: v3Rev.id,
+    frameTimesMs: [5999], constraints: { ...baseAllowConstraints, allowedFrameTimesMs: [5999] },
+  }), /授权范围/);
+  const sequenceRead = (endMs: number) => readAuthorizedQcArtifactFrames({
+    db, blobs, ownerId: owner, conversationId: conv.id,
+    artifactId: cutArtId, revisionId: v3Rev.id, viewMode: "storyboard",
+    sequence: { startMs: 100, endMs },
+    constraints: { ...baseAllowConstraints, allowedFrameRangesMs: [{ startMs: 100, endMs: 300 }] },
+  });
+  const strip = await sequenceRead(300);
+  assert.deepEqual(strip.inspectedTimesMs, []);
+  assert.ok(strip.content.some(b => b.type === "image"));
+  await assert.rejects(sequenceRead(301), (e: unknown) => e instanceof AgentToolError && e.code === "AUTHORIZATION_REQUIRED");
   for (const narrow of [
     { ...baseAllowConstraints, allowedFrameRangesMs: [{ startMs: 0, endMs: 2000 }] },
     { ...baseAllowConstraints, allowedFrameTimesMs: [1500] },
@@ -753,4 +847,10 @@ test("S25-P6-S2-B1 [3/3]: delivery_qc 精确只读放行同成片构件历史成
       "窄时间窗/离散点/歧义约束下 storyboard 必须抛 AUTHORIZATION_REQUIRED",
     );
   }
+  const late = prepare(3100);
+  db.prepare("UPDATE director_continuations SET state='completed', delegation_json=json_set(delegation_json,'$.deliveryQc.phase','done','$.deliveryQc.active',0) WHERE id=?").run(contId);
+  const terminal = readQcState();
+  assert.equal((await late)?.framesSent, false);
+  receive(3100);
+  assert.deepEqual(readQcState(), terminal);
 });

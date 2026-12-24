@@ -5692,6 +5692,58 @@ export const contractsSchema: Record<string, unknown> = {
           "maxItems": 8,
           "uniqueItems": true
         },
+        "sequence": {
+          "type": "object",
+          "properties": {
+            "startMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400000
+            },
+            "endMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400000
+            },
+            "crop": {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 86400000
+                },
+                "y": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 86400000
+                },
+                "width": {
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 86400000
+                },
+                "height": {
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 86400000
+                }
+              },
+              "required": [
+                "x",
+                "y",
+                "width",
+                "height"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "startMs",
+            "endMs"
+          ],
+          "additionalProperties": false
+        },
         "viewMode": {
           "type": "string",
           "enum": [
@@ -10881,7 +10933,7 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "autoQc": {
           "type": "boolean",
-          "description": "纯本地完整初剪在无付费提案时显式开启交付前物理质检（Path B delivery_qc）；默认缺省/false 不触发额外后台 QC 回合。"
+          "description": "全权委托本地成片或局改时显式开启交付复查。手动操作缺省或 false 不触发后台复查。"
         }
       },
       "required": [
@@ -16663,6 +16715,25 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "revisionId": {
               "$ref": "#/$defs/Id"
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "recommend",
+                "reject"
+              ]
+            },
+            "comparedRevisionId": {
+              "$ref": "#/$defs/Id"
+            },
+            "unresolved": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 300
+              },
+              "maxItems": 12
             },
             "reason": {
               "type": "string",

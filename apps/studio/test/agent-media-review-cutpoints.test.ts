@@ -586,6 +586,12 @@ test("3. candidateReview 内部协议与隐私/授权硬边界：仅跳过主片
   );
   assert.equal(mainReview.result.signals.shotBoundaryAnalysis?.refinedPatchWindow?.endMs, 37_708);
   assert.equal(mainReview.result.speech.status, "transcribed");
+  const envelope = mainReview.result.signals.audioEnvelope;
+  assert.equal(envelope?.startMs, 33_000);
+  assert.equal(envelope.bucketMs, 250);
+  assert.equal(envelope.mixRms.length, 16);
+  assert.ok(envelope.mixRms.every(v => v > 0.07 && v < 0.1));
+  assert.equal(mainReview.result.verificationBoundary.audioAuditedByModel, false);
   assert.deepEqual(mainReview.result.speech.wordAnchors?.map(w => w.text), ["区间内词"]);
   assert.ok(!JSON.stringify(mainReview.result).includes("区间前词"));
   assert.ok(!JSON.stringify(mainReview.result).includes("区间后切点前词"));
@@ -642,6 +648,7 @@ test("3. candidateReview 内部协议与隐私/授权硬边界：仅跳过主片
     { artifactId: candArt.artifactId, revisionId: candArt.revisionId, includeAsr: true },
     { transcribe: stubTranscribe, candidateReview: true },
   );
+  assert.equal(noOutboundCand.result.signals.audioEnvelope, undefined);
   assert.equal(noOutboundCand.result.speech.status, "not_authorized");
   assert.equal(noOutboundCand.result.speech.segments, undefined);
   assert.equal(noOutboundCand.result.verificationBoundary.transcriptExposed, false);

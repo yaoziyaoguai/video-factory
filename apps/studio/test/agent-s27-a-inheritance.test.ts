@@ -195,7 +195,7 @@ test("本地渲染冻结后连续调整入点、拆镜、重排与换源，授�
   const tailParams = tailProject.operations[0].parameters;
   assert.equal(tailParams.assembly, "mixed_concat");
   tailParams.lipSync = false;
-  assert.deepEqual(await planIds(), ["intro", "insert"]);
+  assert.deepEqual(await planIds(), params.segmentIds, "关闭口型也必须保留明确提交的短尾");
   const voice = { artifactId: inputs[1]!.artifactId, revisionId: inputs[1]!.revisionId };
   const sub = registerSubtitle(db, now, scope, requireWork(db, ownerId, conversationId, workId), voice, {
     format: "subtitles", source: voice, alignment: "local_asr", stylePreset: "clean_bottom",

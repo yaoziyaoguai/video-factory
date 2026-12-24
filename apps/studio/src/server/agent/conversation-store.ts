@@ -730,7 +730,12 @@ export function storeSupersededCommand(
 }
 
 // 与交付/提案回执共用事务：即使 Pi 尚未收到 toolResult，网页也能找到正式成果。
-export function saveAssistantMessage(db: AgentDatabase, now: string, request: RequestRow, text: string, state: MessageRow["state"]): void {
+export function saveAssistantMessage(
+  db: AgentDatabase, now: string, request: RequestRow, text: string, state: MessageRow["state"],
+  deliveryDecision = false,
+): void {
+  // 选版事务已发布唯一结论。不用工具前言或默认文案再创建一条相反回复。
+  if (deliveryDecision && request.delivery_closed) return;
   const id = `msg-${request.id.slice(4)}`;
   const prior = getMessageRow(db, request.owner_id, id);
   const artifacts = stmt(db, `SELECT artifact_id AS artifactId, id AS revisionId FROM artifact_revisions
