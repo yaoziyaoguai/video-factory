@@ -24,6 +24,7 @@ import type { ProductionBlobs } from "./production-blobs.js";
 import type { RenderFileProbe } from "./artifact-store.js";
 import { getArtifactRow, getRevisionRow, rowToArtifactRevision } from "./artifact-store.js";
 import { requireWork } from "./creative-work.js";
+import { parseLipSyncConfig, projectLipSync } from "./lip-contract.js";
 import { cutClock } from "./cut-clock.js";
 import {
   aggregateExplicitCutConstraints,
@@ -2187,6 +2188,7 @@ interface CorePlanContext {
   segments: MixedSegment[];
   segmentIds: string[];
   lockedSegments: ReadonlySet<number>;
+  lipSync?: Extract<RenderParameters, { assembly: "mixed_concat" }>["lipSync"];
   narration?: MixedConcatNarration;
   music?: Extract<RenderParameters, { assembly: "mixed_concat" }>["music"];
   audioMix?: MixedConcatAudioMix;
@@ -2915,6 +2917,11 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
         }
       }
 
+      // 不占用后续原镜头的身份，避免口型或手工锁点随重名迁移到空镜。
+      for (const [index, id] of insertedIds.entries()) {
+        let suffix = 2;
+        while (segmentIds.includes(insertedIds[index]!)) insertedIds[index] = `${id}-${suffix++}`;
+      }
       segments.splice(i, 2, trimmedLeft, ...insertedSegments, trimmedRight);
       segmentIds.splice(i, 2, segmentIds[i]!, ...insertedIds, segmentIds[i + 1]!);
       lockedFlags.splice(i, 2, Boolean(lockedFlags[i]), ...insertedIds.map(() => false), Boolean(lockedFlags[i + 1]));
@@ -2953,7 +2960,11 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       const tailMedia = tailSeg.kind === "video" ? await getSlotMedia(tailSeg.inputSlot) : null;
       const tailIsAudible = tailSeg.kind === "video" && (tailSeg.originalGain ?? 1) > 0 && Boolean(tailMedia?.hasAudio);
 
-      if (tailSeg.kind === "image" || tailIsAudible || tailHasOverlay) {
+      const lip = parseLipSyncConfig(ctx.lipSync);
+      const tailHasLip = lip && (lip.segmentIndices
+        ? lip.segmentIndices.some(i => ctx.segmentIds[i] === segmentIds[lastIdx])
+        : tailSeg.kind === "video" && tailSeg.originalGain === 0 && !tailSeg.pictureSource);
+      if (tailSeg.kind === "image" || tailIsAudible || tailHasOverlay || tailHasLip) {
         tailShot = {
           detected: true,
           originalTailDurationMs: tailSeg.durationMs,
@@ -2964,7 +2975,9 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
             ? `末尾 ${tailSeg.durationMs}ms 为独立图片片尾/Logo，完整保留不吸收。`
             : tailIsAudible
               ? `末尾 ${tailSeg.durationMs}ms 含有效原声（originalGain > 0），完整保留不吸收。`
-              : `末尾 ${tailSeg.durationMs}ms 带有专属贴片/字幕标或字卡，完整保留不吸收。`,
+              : tailHasLip
+                ? "末镜承担口型同步，保留原镜头。"
+                : `末尾 ${tailSeg.durationMs}ms 带有专属贴片/字幕标或字卡，完整保留不吸收。`,
         };
       } else if (isLockedIndex(lastIdx) || isLockedIndex(prevIdx)) {
         tailShot = {
@@ -3606,14 +3619,14 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
   // 保障 segmentIds 唯一且长度与 segments 严格一致
   const finalIds = segmentIds.map((id, idx) => id || `seg-${idx + 1}`);
   const seenIds = new Set<string>();
-  const uniqueIds = finalIds.map((id, idx) => {
+  const uniqueIds = finalIds.map(id => {
     let candidate = id;
     let suffix = 2;
     while (seenIds.has(candidate)) {
       candidate = `${id}-${suffix++}`;
     }
     seenIds.add(candidate);
-    return candidate.slice(0, 64) || `seg-${idx + 1}`;
+    return candidate;
   });
 
   // 仅在实际改动过时间线时复核总时长、cutClock 与 timeAnchors 合法性
@@ -4139,6 +4152,7 @@ export async function refineMixedConcatForRender(
       segments: params.segments,
       segmentIds: params.segmentIds,
       lockedSegments: new Set<number>(),
+      ...(params.lipSync !== undefined ? { lipSync: params.lipSync } : {}),
       ...(futureVideoSlots.size > 0 ? { futureVideoSlots } : {}),
       ...(params.narration ? { narration: params.narration } : {}),
       ...(params.music ? { music: params.music } : {}),
@@ -4180,11 +4194,13 @@ export async function refineMixedConcatForRender(
       visualPatches: _oldPatches,
       ...restParams
     } = params;
+    const lipSync = projectLipSync(params, optimized.segmentIds);
     const nextOp: ToolRenderProject["operations"][number] = {
       ...op,
       inputs: compacted.inputs,
       parameters: {
         ...restParams,
+        ...(lipSync !== undefined ? { lipSync } : {}),
         segmentIds: optimized.segmentIds as [string, ...string[]],
         segments: compacted.segments,
         ...(compacted.narration ? { narration: compacted.narration } : {}),

@@ -26,6 +26,7 @@ import {
   type SubtitleSafeBox,
 } from "./subtitle-track.js";
 import type { PersistedLipSyncAudit } from "./lip-contract.js";
+import { validEffectVerification, type EffectVerification } from "./qc/effect-verification.js";
 import { extractCanonicalNumbers, type DeliveryQcReport } from "./qc/delivery-qc.js";
 
 export type FinalCutQcIssueCode =
@@ -150,6 +151,7 @@ export interface FinishingQcReceipt {
   recoveryEvidence?: FinishingQcRecoveryEvidenceState;
   /** 由 lip-contract.enrichFinishingQcReceiptJson 持久化的实际口型分段审查摘要。 */
   lipSync?: PersistedLipSyncAudit;
+  effectVerification?: EffectVerification;
   /** 交付前真实解码回看的结构化结论（含缺陷时段、指纹与未核项披露），向后兼容旧回执。 */
   deliveryQc?: DeliveryQcReport;
   /** 无付费提案的纯本地自动剪片交付 QC 接续状态（与 director_continuations 共享同套状态机，不改表结构）。 */
@@ -483,6 +485,7 @@ export function parseFinishingQcReceipt(detail: string | null | undefined): Fini
   try {
     const parsed = JSON.parse(detail) as Partial<FinishingQcReceipt>;
     if (parsed.kind !== "finishing_qc" || typeof parsed.ok !== "boolean") return null;
+    if (parsed.effectVerification !== undefined && !validEffectVerification(parsed.effectVerification, parsed.frameCount)) return null;
     return parsed as FinishingQcReceipt;
   } catch {
     return null;

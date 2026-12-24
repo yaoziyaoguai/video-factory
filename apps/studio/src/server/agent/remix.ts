@@ -9,6 +9,8 @@ import type {
   ToolRenderProject,
 } from "../../shared/agent/generated/contracts.js";
 import { rowToArtifactRevision } from "./artifact-store.js";
+import { frame } from "./cut-clock.js";
+import { digestOf } from "./util.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { clampDataCardsToDuration } from "./finishing-cards.js";
@@ -16,19 +18,24 @@ import {
   clampSubtitleWindowsToDuration,
   clampVisualPatchesToDuration,
   collectVisualPatchSlots,
+  projectVisualPatchesOnRecut,
   sliceTimeAnchors,
   timeAnchorsSourceSpanMs,
 } from "./finishing-transforms.js";
+import { parseFinishingQcReceipt } from "./finishing-qc.js";
+import { parseLipSyncConfig, projectLipSync } from "./lip-contract.js";
 import { recutMusic } from "./music-timeline.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import {
+  attemptsFor,
+  attemptOutput,
   operationOutputRevision,
   operationsFor,
   runRow,
   snapshotFor,
 } from "./production-store.js";
-import { resolveCanonicalRenderOperation } from "./run-output-locator.js";
-import { scopedRevision, validateSubtitleCommand } from "./subtitle-service.js";
+import { findMatchingSucceededAttempt, resolveCanonicalRenderOperation } from "./run-output-locator.js";
+import { renderedCues, scopedRevision, validateSubtitleCommand } from "./subtitle-service.js";
 
 const REMIX_LABEL_MAX_LENGTH = 240;
 
@@ -146,12 +153,23 @@ export function resolveVerifiedMediaBlob(
   return blob;
 }
 
-export function frozenEdit(
+export function frozenEdit(db: AgentDatabase, blobs: ProductionBlobs, ownerId: string, runId: string, revisionId: string) {
+  return readFrozenRender(db, blobs, ownerId, runId, revisionId, "edit");
+}
+
+export function frozenSubtitleCues(db: AgentDatabase, blobs: ProductionBlobs, ownerId: string, runId: string, revisionId: string) {
+  const source = readFrozenRender(db, blobs, ownerId, runId, revisionId, "subtitles");
+  if (!source) throw new AgentError("NOT_FOUND", "无法读取字幕所用的剪辑版本。");
+  return renderedCues(db, source.scope, source.run.work_id, source.parameters, source.slots, { allowUnapprovedHeadDraft: true }).cues;
+}
+
+function readFrozenRender(
   db: AgentDatabase,
   blobs: ProductionBlobs,
   ownerId: string,
   runId: string,
   revisionId: string,
+  purpose: "edit" | "subtitles",
 ) {
   const run = runRow(db, runId);
   if (run.owner_id !== ownerId)
@@ -182,6 +200,24 @@ export function frozenEdit(
   const scope = { ownerId, conversationId: run.conversation_id };
   const binding: CreationBinding = JSON.parse(output.creation_binding_json);
   const parameters = canonical.parameters;
+  // 历史收据只能否证无损还原，不能反推身份、授权或镜头参数。
+  if (purpose === "edit" && !parseLipSyncConfig(parameters.lipSync)) {
+    const attempts = attemptsFor(db, runId);
+    for (const id of [operation.id, ...canonical.unwrappedFromOperationIds]) {
+      const row = operationRows.find(item => item.id === id);
+      if (!row?.output_blob_id) continue;
+      const digest = db.prepare("SELECT digest FROM production_blobs WHERE id=? AND owner_id=?")
+        .pluck().get(row.output_blob_id, ownerId) as string | undefined;
+      const matched = findMatchingSucceededAttempt({
+        runId, operationId: id, operationState: row.state, outputBlobId: row.output_blob_id,
+        outputBlobDigest: digest ?? null, attempts,
+        readAttemptOutput: attemptId => attemptOutput(db, attemptId), requireVerifiedReceipt: true,
+      });
+      if (matched.receiptVerified && parseFinishingQcReceipt(matched.attemptOutput?.detail)?.lipSync?.authorized === true) {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "该版本有口型执行记录，冻结时间线却缺少对应配置，无法无损续改。原成片仍保留。");
+      }
+    }
+  }
   const inputs: InputRef[] = [],
     slots = new Map<number, string>(),
     lengths = new Map<number, number | null>(),
@@ -323,6 +359,117 @@ export function readTimeline(
   }
 }
 
+type PatchRange = { startMs: number; endMs: number; offset: number };
+type ShotFrames = { from: number; to: number; start: number; end: number };
+
+function projectTrackedPatch(
+  patch: MixedConcatVisualPatches[number], shots: ShotFrames[], fps: number, duration: number,
+) {
+  const first = frame(patch.startMs, fps), end = frame(patch.endMs, fps);
+  // 与渲染端一致，先在原贴片内确定唯一锚帧。裁掉它后不在切点或下一关键帧重新起跟。
+  const anchor = Math.min(end - 1, Math.max(first, frame(patch.keyframes[0].timeMs, fps)));
+  const from = Math.max(first, shots[0]!.from), to = Math.min(end, shots.at(-1)!.to);
+  if (anchor < from || anchor >= to) return [];
+
+  // 每个切点独立量化。即便原画连续，相邻镜头分到的帧数也可能因前镜时长变化而不同。
+  const project = (n: number) => {
+    const shot = shots.find(s => n >= s.from && n < s.to)!;
+    return Math.min(shot.end - 1, shot.start + n - shot.from);
+  };
+  // 半开区间终点随切点移动，镜内终点由最后一个可显示帧决定。
+  const startFrame = project(from);
+  const endFrame = shots.find(s => s.to === to)?.end ?? project(to - 1) + 1;
+  const msAt = (n: number) => Math.round(n * 1000 / fps);
+  // frame() 四舍五入，落在第 n 帧的整数毫秒恰为 [firstMs(n), firstMs(n + 1))。
+  const firstMs = (n: number) => Math.max(0, Math.ceil((n - 0.5) * 1000 / fps));
+  const boundary = (n: number, offset: number) =>
+    Math.max(firstMs(n), Math.min(msAt(n) + offset, firstMs(n + 1) - 1, duration));
+  const startMs = boundary(startFrame, from === first ? patch.startMs - msAt(first) : 0);
+  const endMs = boundary(endFrame, to === end ? patch.endMs - msAt(end) : 0);
+  // 终点上的关键帧按跟踪器约定归最后一帧。
+  const lastMs = (n: number) => Math.min(duration, firstMs(n === endFrame - 1 ? endFrame + 1 : n + 1) - 1);
+  const anchorFrame = project(anchor);
+  const keyframes = shots.flatMap(shot => {
+    const keys = patch.keyframes.flatMap(k => {
+      const raw = frame(k.timeMs, fps), source = Math.min(end - 1, raw);
+      if (source < shot.from || source >= shot.to) return [];
+      const target = project(source);
+      const tick = raw === end && target === endFrame - 1 ? endFrame : target;
+      const preferred = boundary(tick, k.timeMs - msAt(raw));
+      return [{ k, target, preferred, latest: lastMs(target) }];
+    });
+    if (!keys.length) return [];
+
+    // 从后往前预留整数毫秒，再按原序尽量保留帧内偏移。密集关键帧只可在本镜内让位，首锚不能换帧。
+    let next = firstMs(Math.max(anchorFrame, shot.start));
+    let limit = lastMs(Math.min(endFrame, shot.end) - 1);
+    if (limit - next + 1 < keys.length)
+      throw new AgentError("INVALID_INPUT", "保留的原画时间不足以无损容纳跟踪贴片的全部关键帧。");
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const key = keys[i]!;
+      key.latest = Math.max(next + i, Math.min(limit, key.latest));
+      limit = key.latest - 1;
+    }
+    return keys.map(({ k, target, latest, preferred }) => {
+      const timeMs = Math.min(latest, Math.max(next, firstMs(target), startMs, Math.min(endMs, preferred)));
+      next = timeMs + 1;
+      return { ...k, timeMs };
+    });
+  }) as typeof patch.keyframes;
+  return [{ ...patch, startMs: Math.min(startMs, keyframes[0].timeMs), endMs: Math.max(endMs, keyframes.at(-1)!.timeMs), keyframes }];
+}
+
+export function projectEditPatches(
+  patches: MixedConcatVisualPatches,
+  ranges: readonly PatchRange[],
+  fps: number,
+  fixedTimelineDuration?: number,
+): MixedConcatVisualPatches | undefined {
+  const spans: PatchRange[] = [];
+  const groups: ShotFrames[][] = [];
+  for (const range of ranges) {
+    if (range.startMs >= range.endMs) continue;
+    const last = spans.at(-1);
+    if (last && last.endMs === range.startMs && last.offset + last.endMs - last.startMs === range.offset) {
+      last.endMs = range.endMs;
+    } else spans.push({ ...range });
+
+    const shot = {
+      from: frame(range.startMs, fps), to: frame(range.endMs, fps),
+      start: frame(range.offset, fps), end: frame(range.offset + range.endMs - range.startMs, fps),
+    };
+    if (shot.from >= shot.to || shot.start >= shot.end) continue;
+    const group = groups.at(-1), prev = group?.at(-1);
+    if (group && prev && prev.to === shot.from && prev.end === shot.start) group.push(shot);
+    else groups.push([shot]);
+  }
+  const last = spans.at(-1);
+  const duration = fixedTimelineDuration ?? (last ? last.offset + last.endMs - last.startMs : 0);
+  const result = patches.flatMap(patch => {
+    if (!patch.trackRegion && fixedTimelineDuration !== undefined) {
+      return patch.endMs <= fixedTimelineDuration ? [patch] : clampVisualPatchesToDuration([patch], fixedTimelineDuration) ?? [];
+    }
+    const parts = patch.trackRegion
+      ? groups.flatMap(shots => projectTrackedPatch(patch, shots, fps, duration))
+      : spans.flatMap(span => {
+          const start = Math.max(span.startMs, patch.startMs), end = Math.min(span.endMs, patch.endMs);
+          const delta = span.offset - span.startMs;
+          if (frame(start, fps) >= frame(end, fps) || frame(start + delta, fps) >= frame(end + delta, fps)) return [];
+          if (start !== patch.startMs || end !== patch.endMs) return projectVisualPatchesOnRecut([patch], [span], span.offset) ?? [];
+          if (!delta) return [patch];
+          return [{
+            ...patch, startMs: start + delta, endMs: end + delta,
+            keyframes: patch.keyframes.map(k => ({ ...k, timeMs: k.timeMs + delta })) as typeof patch.keyframes,
+          }];
+        });
+    // 仅真正断开的多段才需子标识，原标识仍能唯一命中首段。
+    return parts.map((part, i) => !i || !patch.id ? part : {
+      ...part, id: `p-${digestOf([patch.id, part.startMs, part.endMs]).slice(0, 20)}`,
+    });
+  });
+  return result.length ? result as MixedConcatVisualPatches : undefined;
+}
+
 export function remixIntentWithSlots(
   frozen: NonNullable<ReturnType<typeof frozenEdit>>,
   input: RemixCommand,
@@ -331,7 +478,8 @@ export function remixIntentWithSlots(
   slots: Map<number, string>;
   lengths: Map<number, number | null>;
 } {
-  const { view, parameters, inputs, binding, narration, music } = frozen;
+  const { view, parameters, inputs, binding } = frozen;
+  const { narration, music } = parameters;
   if (view.revision !== input.expectedRevision)
     throw new AgentError(
       "STALE_REVISION",
@@ -355,7 +503,8 @@ export function remixIntentWithSlots(
     }
     if (
       was.sourceDurationMs === null ||
-      cut.startMs + cut.durationMs > was.sourceDurationMs
+      ((!segment.timeAnchors || segment.pictureSource || (input.originalGain ?? was.originalGain) !== 0)
+        && cut.startMs + cut.durationMs > was.sourceDurationMs)
     )
       throw new AgentError("INVALID_INPUT", "入点和片长超出了原始视频。");
     let pictureSource = "pictureSource" in segment && segment.pictureSource ? segment.pictureSource : undefined;
@@ -397,7 +546,7 @@ export function remixIntentWithSlots(
       ...segment,
       startMs: cut.startMs,
       durationMs: cut.durationMs,
-      originalGain: input.originalGain ?? was.originalGain!,
+      ...(input.originalGain !== undefined ? { originalGain: input.originalGain } : {}),
       ...(pictureSource ? { pictureSource } : {}),
     };
     if (timeAnchors) nextSeg.timeAnchors = timeAnchors;
@@ -411,7 +560,8 @@ export function remixIntentWithSlots(
   )
     throw new AgentError("INVALID_INPUT", "这版成片没有对应的独立音轨。");
   const duration = segments.reduce((sum, s) => sum + s.durationMs, 0);
-  const timedMusic = music?.windows ? recutMusic(music, [{ startMs: 0, endMs: duration }], 0) : music;
+  const shortened = duration < parameters.segments.reduce((sum, seg) => sum + seg.durationMs, 0);
+  const timedMusic = shortened && music?.windows ? recutMusic(music, [{ startMs: 0, endMs: duration }], 0) : music;
   const playMs = timedMusic?.windows ? timedMusic.playDurationMs : timedMusic
     ? Math.min(timedMusic.playDurationMs, duration - timedMusic.timelineStartMs)
     : 0;
@@ -420,12 +570,38 @@ export function remixIntentWithSlots(
   const rawSubtitles =
     input.subtitles === undefined ? parameters.subtitles : input.subtitles;
   let subtitles = rawSubtitles;
-  if (subtitles?.windows) {
+  if (subtitles?.windows && (shortened || input.subtitles !== undefined)) {
     const clampedWindows = clampSubtitleWindowsToDuration(subtitles.windows, duration);
     subtitles = clampedWindows ? { ...subtitles, windows: clampedWindows } : null;
   }
-  const dataCards = clampDataCardsToDuration(frozen.dataCards, duration);
-  let visualPatches = clampVisualPatchesToDuration(frozen.visualPatches, duration);
+  const dataCards = shortened ? clampDataCardsToDuration(parameters.dataCards, duration) : parameters.dataCards;
+  const segmentIds = input.segments.map(s => s.id) as [string, ...string[]];
+  const lipSync = projectLipSync(parameters, segmentIds);
+  const moved = input.segments.some((cut, i) => {
+    const previous = view.segments[i]!;
+    return cut.id !== previous.id || cut.durationMs !== previous.durationMs || cut.startMs !== previous.startMs;
+  });
+  let visualPatches = parameters.visualPatches;
+  if (moved && visualPatches) {
+    // 跟踪贴片绑定原画面，按镜头投影。普通贴片和字卡仍使用成片时轴。
+    let cursor = 0;
+    const windows = new Map(view.segments.map(seg => {
+      const startMs = cursor;
+      cursor += seg.durationMs;
+      return [seg.id, { startMs, endMs: cursor, sourceStartMs: seg.startMs }];
+    }));
+    let at = 0;
+    const ranges = input.segments.map(cut => {
+      const old = windows.get(cut.id)!;
+      const shift = cut.startMs - old.sourceStartMs;
+      const startMs = old.startMs + Math.max(0, shift);
+      const endMs = Math.min(old.endMs, old.startMs + shift + cut.durationMs);
+      const offset = at + Math.max(0, -shift);
+      at += cut.durationMs;
+      return { startMs, endMs, offset };
+    });
+    visualPatches = projectEditPatches(visualPatches, ranges, parameters.fps, duration);
+  }
 
   // 统一紧缩不再被任何轨道或贴片引用的冗余输入槽，并同步重映射 slots/lengths 供上游 patch/recut 复用。
   let finalInputs = inputs;
@@ -491,27 +667,22 @@ export function remixIntentWithSlots(
         patch.kind === "image_patch" && typeof patch.inputSlot === "number"
           ? { ...patch, inputSlot: remap.get(patch.inputSlot)! }
           : patch,
-      );
+      ) as MixedConcatVisualPatches;
     }
   }
 
   const render: Extract<RenderParameters, { assembly: "mixed_concat" }> = {
-    assembly: "mixed_concat",
-    format: "mp4",
-    width: parameters.width,
-    height: parameters.height,
-    fps: parameters.fps,
-    ...(parameters.fitMode ? { fitMode: parameters.fitMode } : {}),
-    segments: finalSegments,
-    segmentIds: input.segments.map((s) => s.id) as [string, ...string[]],
-    ...(finalNarration ? { narration: finalNarration } : {}),
-    ...(finalMusic ? { music: finalMusic } : {}),
-    ...(subtitles ? { subtitles } : {}),
-    ...(frozen.audioMix ? { audioMix: frozen.audioMix } : {}),
-    ...(dataCards ? { dataCards } : {}),
-    ...(visualPatches ? { visualPatches: visualPatches as MixedConcatVisualPatches } : {}),
-    ...(frozen.audioProtection ? { audioProtection: frozen.audioProtection } : {}),
+    ...parameters, segments: finalSegments, segmentIds,
   };
+  if (lipSync !== undefined) render.lipSync = lipSync;
+  if (finalNarration) render.narration = finalNarration;
+  if (finalMusic) render.music = finalMusic;
+  if (subtitles) render.subtitles = subtitles;
+  else delete render.subtitles;
+  if (dataCards) render.dataCards = dataCards;
+  else delete render.dataCards;
+  if (visualPatches) render.visualPatches = visualPatches;
+  else delete render.visualPatches;
   const intent: ToolRenderProject = {
     workId: frozen.run.work_id,
     title: frozen.run.title,

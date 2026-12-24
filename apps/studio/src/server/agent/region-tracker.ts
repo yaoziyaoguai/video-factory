@@ -25,7 +25,7 @@ export interface TrackedFrameState extends PixelTrackBox {
   timelineFrame: number;
   status: TrackFrameStatus;
   confidence: number;
-  refSimilarity: number;
+  previousSimilarity: number;
   anchorSimilarity: number;
   peakMargin: number;
   cellCoverage: number;
@@ -36,16 +36,12 @@ export interface TrackedFrameState extends PixelTrackBox {
 }
 
 export interface RegionTrackerThresholds {
-  /** 首帧参考图局部与视频初始区域的最低匹配度，低于此值视为坐标错误或非同一局部，整段保守跳过。 */
-  minInitialRefSimilarity: number;
   /** 局部纹理最低标准差，过平坦区域拒绝强行跟踪。 */
   minTextureStd: number;
   /** 逐帧综合匹配度下限。 */
   minTrackCombinedSim: number;
   /** 相对首帧锚点模板的匹配度下限。 */
   minTrackAnchorSim: number;
-  /** 相对可信参考图的保底匹配度，防止长期跟踪漂移到无关物体。 */
-  minTrackRefSim: number;
   /** 3x3 子块有效覆盖率下限，捕获局部遮挡。 */
   minCellCoverage: number;
   /** 最高峰与次高峰的最小分差，低于此值且次高峰足够高时判为歧义。 */
@@ -60,11 +56,9 @@ export interface RegionTrackerThresholds {
 }
 
 export const DEFAULT_REGION_TRACKER_THRESHOLDS: RegionTrackerThresholds = {
-  minInitialRefSimilarity: 0.24,
   minTextureStd: 5.5,
   minTrackCombinedSim: 0.42,
   minTrackAnchorSim: 0.34,
-  minTrackRefSim: 0.18,
   minCellCoverage: 0.44,
   minPeakMargin: 0.055,
   minAmbiguousSecondPeak: 0.52,
@@ -76,7 +70,6 @@ export const DEFAULT_REGION_TRACKER_THRESHOLDS: RegionTrackerThresholds = {
 
 export interface RegionTrackResult {
   frames: TrackedFrameState[];
-  initialRefSimilarity: number;
   trackedFrames: number;
   occludedFrames: number;
   ambiguousFrames: number;
@@ -89,9 +82,6 @@ export interface TrackSequenceInput {
   framesRgb: readonly Uint8Array[];
   frameWidth: number;
   frameHeight: number;
-  referenceRgba: Uint8Array;
-  refWidth: number;
-  refHeight: number;
   initialBox: PixelTrackBox;
   anchorFrameIndex?: number;
   startTimelineFrame?: number;
@@ -181,7 +171,6 @@ function extractPatchFeature(
   buf: Uint8Array,
   imgW: number,
   imgH: number,
-  channels: 3 | 4,
   box: PixelTrackBox,
   minTextureStd: number,
 ): PatchFeature {
@@ -221,10 +210,10 @@ function extractPatchFeature(
       const w10 = fx * (1 - fy);
       const w01 = (1 - fx) * fy;
       const w11 = fx * fy;
-      const i00 = (y0 * imgW + x0) * channels;
-      const i10 = (y0 * imgW + x1) * channels;
-      const i01 = (y1 * imgW + x0) * channels;
-      const i11 = (y1 * imgW + x1) * channels;
+      const i00 = (y0 * imgW + x0) * 3;
+      const i10 = (y0 * imgW + x1) * 3;
+      const i01 = (y1 * imgW + x0) * 3;
+      const i11 = (y1 * imgW + x1) * 3;
       const r = buf[i00]! * w00 + buf[i10]! * w10 + buf[i01]! * w01 + buf[i11]! * w11;
       const g = buf[i00 + 1]! * w00 + buf[i10 + 1]! * w10 + buf[i01 + 1]! * w01 + buf[i11 + 1]! * w11;
       const b = buf[i00 + 2]! * w00 + buf[i10 + 2]! * w10 + buf[i01 + 2]! * w01 + buf[i11 + 2]! * w11;
@@ -432,7 +421,6 @@ class StreamingRegionTracker {
   private readonly cfg: RegionTrackerThresholds;
   private readonly frameWidth: number;
   private readonly frameHeight: number;
-  private readonly refFeat: PatchFeature;
   private readonly initialBox: PixelTrackBox;
   private anchorFeat: PatchFeature | null = null;
   private prevFeat: PatchFeature | null = null;
@@ -447,15 +435,11 @@ class StreamingRegionTracker {
   private hadEstablishedMotion = false;
   private lostStreak = 0;
   private lastTracked = false;
-  public initialRefSimilarity = 0;
   public suppressedReason: string | undefined;
 
   constructor(options: {
     frameWidth: number;
     frameHeight: number;
-    referenceRgba: Uint8Array;
-    refWidth: number;
-    refHeight: number;
     initialBox: PixelTrackBox;
     thresholds?: Partial<RegionTrackerThresholds>;
   }) {
@@ -466,135 +450,53 @@ class StreamingRegionTracker {
     this.anchorBox = { ...options.initialBox };
     this.curBox = { ...options.initialBox };
     this.lastGoodBox = { ...options.initialBox };
-    this.refFeat = extractPatchFeature(
-      options.referenceRgba,
-      options.refWidth,
-      options.refHeight,
-      4,
-      { cx: options.refWidth / 2, cy: options.refHeight / 2, width: options.refWidth, height: options.refHeight, rotationDeg: 0 },
-      this.cfg.minTextureStd,
-    );
   }
 
-  /** 在锚点帧校验参考图一致性并做小范围对齐；不匹配或无纹理时直接进入整段保守跳过。 */
+  /** 只用原画目标作为定位模板；两条对边都有明确梯度时才微调粗框中心。 */
   initAnchor(frameRgb: Uint8Array, frameOffset: number, timelineFrame: number): TrackedFrameState {
-    if (!this.refFeat.hasTexture) {
-      this.suppressedReason = "参考局部区域纹理不足，已保守跳过跟踪还原。";
-      return this.makeState(frameOffset, timelineFrame, this.initialBox, "low_confidence", 0, 0, 0, 0, 0, 0, 128);
-    }
-
     const base = this.initialBox;
-    const baseFeat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, 3, base, this.cfg.minTextureStd);
-    let bestBox: PixelTrackBox = { ...base };
-    let bestFeat = baseFeat;
-    let bestSim = featureSimilarity(baseFeat, this.refFeat);
-
-    // 允许在用户/Pi 给定的首帧框附近做小幅局部对齐（粗平移 -> 1px 精平移 -> 多尺度 -> 1px 复核 -> 微角度 -> 亚像素），
-    // 容忍近似框选误差并避免粗格未对齐时误吸收虚假旋转角。
-    const radius = clamp(Math.round(Math.max(base.width, base.height) * 0.16), 4, 28);
-    const step = clamp(Math.round(Math.min(base.width, base.height) / 14), 2, 5);
-    for (let dy = -radius; dy <= radius; dy += step) {
-      for (let dx = -radius; dx <= radius; dx += step) {
-        if (dx === 0 && dy === 0) continue;
-        const candBox: PixelTrackBox = { ...base, cx: base.cx + dx, cy: base.cy + dy };
-        const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, 3, candBox, this.cfg.minTextureStd);
-        const sim = featureSimilarity(feat, this.refFeat);
-        if (sim > bestSim + 0.004) {
-          bestSim = sim;
-          bestBox = candBox;
-          bestFeat = feat;
-        }
-      }
-    }
-    const refineAnchorCenter = () => {
-      const fineR = Math.min(step, 4);
-      const baseCx = bestBox.cx;
-      const baseCy = bestBox.cy;
-      for (let dy = -fineR; dy <= fineR; dy++) {
-        for (let dx = -fineR; dx <= fineR; dx++) {
-          if (dx === 0 && dy === 0) continue;
-          const candBox: PixelTrackBox = { ...bestBox, cx: baseCx + dx, cy: baseCy + dy };
-          const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, 3, candBox, this.cfg.minTextureStd);
-          const sim = featureSimilarity(feat, this.refFeat);
-          if (sim > bestSim + 0.001) {
-            bestSim = sim;
-            bestBox = candBox;
-            bestFeat = feat;
+    const align = (horizontal: boolean) => {
+      const size = horizontal ? base.width : base.height;
+      const span = horizontal ? base.height : base.width;
+      const center = horizontal ? base.cx : base.cy;
+      const cross = horizontal ? base.cy : base.cx;
+      const radius = Math.min(8, Math.floor(size * 0.08));
+      const stride = horizontal ? 3 : this.frameWidth * 3;
+      let best = center;
+      let peak = this.cfg.minTextureStd * 3;
+      for (let d = -radius; d <= radius; d++) {
+        let score = Infinity;
+        for (const side of [-1, 1]) {
+          const edge = Math.round(center + d + side * size / 2);
+          let sum = 0;
+          for (let i = 0; i < FEATURE_GRID; i++) {
+            const pos = Math.floor(cross + ((i + 0.5) / FEATURE_GRID - 0.5) * span);
+            const x = horizontal ? edge : pos;
+            const y = horizontal ? pos : edge;
+            if (x < 1 || y < 1 || x >= this.frameWidth || y >= this.frameHeight) continue;
+            const idx = (y * this.frameWidth + x) * 3;
+            for (let c = 0; c < 3; c++) sum += Math.abs(frameRgb[idx + c]! - frameRgb[idx + c - stride]!);
           }
+          score = Math.min(score, sum / (3 * FEATURE_GRID));
+        }
+        if (score > peak) {
+          peak = score;
+          best = center + d;
         }
       }
+      return best;
     };
-    refineAnchorCenter();
-    for (const s of [0.88, 0.92, 0.96, 1.04, 1.08, 1.12]) {
-      const candBox: PixelTrackBox = { ...bestBox, width: base.width * s, height: base.height * s };
-      const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, 3, candBox, this.cfg.minTextureStd);
-      const sim = featureSimilarity(feat, this.refFeat);
-      if (sim > bestSim + 0.006) {
-        bestSim = sim;
-        bestBox = candBox;
-        bestFeat = feat;
-      }
+    const box = base.rotationDeg === 0 ? { ...base, cx: align(true), cy: align(false) } : base;
+    const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, box, this.cfg.minTextureStd);
+    // 低频背景也可能有较大亮度方差，锚点还需具备足以定位的局部梯度。
+    if (!feat.hasTexture || feat.gradEnergy < 2 * this.cfg.minTextureStd || feat.outOfBoundsRatio > 0.25) {
+      this.suppressedReason = "原画锚点纹理不足或目标区域越界，已保守跳过跟踪还原。";
+      return this.makeState(frameOffset, timelineFrame, box, "low_confidence", 0, 0, 0, 0, 0, 0, feat.meanY);
     }
-    refineAnchorCenter();
-    for (const dRot of [-6, -3, 3, 6]) {
-      const candBox: PixelTrackBox = {
-        ...bestBox,
-        rotationDeg: clamp(base.rotationDeg + dRot, -this.cfg.maxRotationDeg, this.cfg.maxRotationDeg),
-      };
-      const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, 3, candBox, this.cfg.minTextureStd);
-      const sim = featureSimilarity(feat, this.refFeat);
-      if (sim > bestSim + 0.015) {
-        bestSim = sim;
-        bestBox = candBox;
-        bestFeat = feat;
-      }
-    }
-
-    this.initialRefSimilarity = Math.max(0, bestSim);
-    if (!bestFeat.hasTexture || bestSim < this.cfg.minInitialRefSimilarity) {
-      this.suppressedReason = `首帧参考图与视频目标区域匹配度过低（${this.initialRefSimilarity.toFixed(2)} < ${this.cfg.minInitialRefSimilarity.toFixed(2)}），已保守跳过跟踪还原。`;
-      return this.makeState(
-        frameOffset,
-        timelineFrame,
-        bestBox,
-        "low_confidence",
-        this.initialRefSimilarity,
-        this.initialRefSimilarity,
-        0,
-        1,
-        0,
-        0,
-        bestFeat.meanY,
-      );
-    }
-
-    this.anchorFeat = bestFeat;
-    this.prevFeat = bestFeat;
-    this.anchorBox = { ...bestBox };
-    this.curBox = { ...bestBox };
-    this.lastGoodBox = { ...bestBox };
-    this.vx = 0;
-    this.vy = 0;
-    this.lastGoodVx = 0;
-    this.lastGoodVy = 0;
-    this.trackedStreak = 1;
-    this.hadEstablishedMotion = false;
-    this.lostStreak = 0;
-    this.lastTracked = true;
-
-    return this.makeState(
-      frameOffset,
-      timelineFrame,
-      bestBox,
-      "tracked",
-      Math.max(0.75, bestSim),
-      bestSim,
-      1,
-      1,
-      1,
-      1,
-      bestFeat.meanY,
-    );
+    this.anchorFeat = feat;
+    this.anchorBox = box;
+    this.resetToAnchor();
+    return this.makeState(frameOffset, timelineFrame, box, "tracked", 1, 1, 1, 1, 1, 1, feat.meanY);
   }
 
   /** 为逆向追踪半段重置动态状态回锚点。 */
@@ -617,12 +519,11 @@ class StreamingRegionTracker {
     return this.anchorFeat !== null;
   }
 
-  private scoreAgainstTemplates(feat: PatchFeature): { combined: number; anchorSim: number; prevSim: number; refSim: number } {
+  private scoreAgainstTemplates(feat: PatchFeature): { combined: number; anchorSim: number; prevSim: number } {
     const anchorSim = featureSimilarity(feat, this.anchorFeat!);
     const prevSim = featureSimilarity(feat, this.prevFeat!);
-    const refSim = featureSimilarity(feat, this.refFeat);
-    const combined = 0.45 * anchorSim + 0.35 * prevSim + 0.20 * refSim;
-    return { combined, anchorSim, prevSim, refSim };
+    const combined = 0.65 * anchorSim + 0.35 * prevSim;
+    return { combined, anchorSim, prevSim };
   }
 
   /** 追踪下一帧：粗网格 2D 响应图（兼检歧义次高峰） -> 精定位 + 亚像素 + 多尺度/微旋转 -> 遮挡与置信门禁。 */
@@ -679,7 +580,7 @@ class StreamingRegionTracker {
         const cx = searchCx + (ix - halfCols) * step;
         if (cx < -this.curBox.width * 0.25 || cx > this.frameWidth + this.curBox.width * 0.25) continue;
         const candBox: PixelTrackBox = { ...this.curBox, cx, cy };
-        const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, 3, candBox, this.cfg.minTextureStd);
+        const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, candBox, this.cfg.minTextureStd);
         const s = this.scoreAgainstTemplates(feat).combined;
         rawMap[iy * gridN + ix] = s;
         const distPx = this.lostStreak > 0
@@ -702,7 +603,7 @@ class StreamingRegionTracker {
       cy: searchCy + (bestPenIy - halfCols) * step,
     };
     const evalBox = (box: PixelTrackBox) => {
-      const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, 3, box, this.cfg.minTextureStd);
+      const feat = extractPatchFeature(frameRgb, this.frameWidth, this.frameHeight, box, this.cfg.minTextureStd);
       const scores = this.scoreAgainstTemplates(feat);
       return { feat, ...scores };
     };
@@ -909,7 +810,6 @@ class StreamingRegionTracker {
     const minCov = needsReacquire ? Math.min(0.66, this.cfg.minCellCoverage + 0.1) : this.cfg.minCellCoverage;
     const simOk = bestEval.combined >= minSim
       && bestEval.anchorSim >= this.cfg.minTrackAnchorSim
-      && bestEval.refSim >= this.cfg.minTrackRefSim
       && bestEval.feat.outOfBoundsRatio <= 0.25;
     const covOk = cellCoverage >= minCov;
 
@@ -925,7 +825,7 @@ class StreamingRegionTracker {
         this.lastGoodBox,
         "ambiguous",
         Math.max(0, bestEval.combined),
-        Math.max(0, bestEval.refSim),
+        Math.max(0, bestEval.prevSim),
         Math.max(0, bestEval.anchorSim),
         isOffCorridorJump ? 0 : peakMargin,
         cellCoverage,
@@ -947,7 +847,7 @@ class StreamingRegionTracker {
         this.lastGoodBox,
         status,
         Math.max(0, bestEval.combined),
-        Math.max(0, bestEval.refSim),
+        Math.max(0, bestEval.prevSim),
         Math.max(0, bestEval.anchorSim),
         peakMargin,
         cellCoverage,
@@ -997,7 +897,7 @@ class StreamingRegionTracker {
       bestBox,
       "tracked",
       Math.max(0, bestEval.combined),
-      Math.max(0, bestEval.refSim),
+      Math.max(0, bestEval.prevSim),
       Math.max(0, bestEval.anchorSim),
       peakMargin,
       cellCoverage,
@@ -1012,7 +912,7 @@ class StreamingRegionTracker {
     box: PixelTrackBox,
     status: TrackFrameStatus,
     confidence: number,
-    refSimilarity: number,
+    previousSimilarity: number,
     anchorSimilarity: number,
     peakMargin: number,
     cellCoverage: number,
@@ -1029,7 +929,7 @@ class StreamingRegionTracker {
       rotationDeg: box.rotationDeg,
       status,
       confidence,
-      refSimilarity,
+      previousSimilarity,
       anchorSimilarity,
       peakMargin,
       cellCoverage,
@@ -1042,7 +942,6 @@ class StreamingRegionTracker {
 /** 对连续有效跟踪段做局部线性无偏 5 点高斯时序平滑，剔除遮挡/歧义夹缝中的短闪孤岛并在边界施加柔顺权重过渡。 */
 function finalizeTrackStates(
   states: TrackedFrameState[],
-  initialRefSimilarity: number,
   suppressedReason?: string,
   maxRotationDeg = DEFAULT_REGION_TRACKER_THRESHOLDS.maxRotationDeg,
 ): RegionTrackResult {
@@ -1162,7 +1061,6 @@ function finalizeTrackStates(
 
   return {
     frames: states,
-    initialRefSimilarity,
     trackedFrames,
     occludedFrames,
     ambiguousFrames,
@@ -1256,7 +1154,6 @@ export function trackRegionSequence(input: TrackSequenceInput): RegionTrackResul
   if (numFrames === 0) {
     return {
       frames: [],
-      initialRefSimilarity: 0,
       trackedFrames: 0,
       occludedFrames: 0,
       ambiguousFrames: 0,
@@ -1270,9 +1167,6 @@ export function trackRegionSequence(input: TrackSequenceInput): RegionTrackResul
   const tracker = new StreamingRegionTracker({
     frameWidth: input.frameWidth,
     frameHeight: input.frameHeight,
-    referenceRgba: input.referenceRgba,
-    refWidth: input.refWidth,
-    refHeight: input.refHeight,
     initialBox: input.initialBox,
     ...(input.thresholds ? { thresholds: input.thresholds } : {}),
   });
@@ -1290,7 +1184,7 @@ export function trackRegionSequence(input: TrackSequenceInput): RegionTrackResul
         timelineFrame: startTimelineFrame + i,
       };
     }
-    return finalizeTrackStates(states, tracker.initialRefSimilarity, tracker.suppressedReason, maxRotationDeg);
+    return finalizeTrackStates(states, tracker.suppressedReason, maxRotationDeg);
   }
 
   for (let i = anchorIdx + 1; i < numFrames; i++) {
@@ -1303,7 +1197,7 @@ export function trackRegionSequence(input: TrackSequenceInput): RegionTrackResul
     }
   }
 
-  return finalizeTrackStates(states, tracker.initialRefSimilarity, tracker.suppressedReason, maxRotationDeg);
+  return finalizeTrackStates(states, tracker.suppressedReason, maxRotationDeg);
 }
 
 /** 计算参考图（RGBA）的平均亮度（仅统计非透明像素），供合成阶段温和曝光匹配使用。 */
@@ -1590,6 +1484,10 @@ async function streamRgbFramesFromFfmpeg(
         reject(new Error(`局部跟踪解码源画面失败：${stderr.trim() || `exit=${code}`}`));
         return;
       }
+      if (!stoppedEarly && frameIndex !== expectedFrames) {
+        reject(new Error(`局部跟踪解码帧数不足（${frameIndex}/${expectedFrames}）。`));
+        return;
+      }
       resolve(frameIndex);
     });
   });
@@ -1643,34 +1541,22 @@ async function encodeRoiOverlayVideo(
   const child = spawn(ffmpegPath, args, { stdio: ["pipe", "ignore", "pipe"] });
   const detach = attachAbortKill(child, signal);
   let stderr = "";
-  let stdinClosed = false;
-  child.stdin.on("error", () => {
-    stdinClosed = true;
-  });
+  let writeError: Error | undefined;
+  child.stdin.on("error", error => { writeError = error; });
   child.stderr.on("data", (chunk: Buffer) => {
     if (stderr.length < 4096) stderr += chunk.toString("utf8");
   });
-  const done = new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", code => {
-      if (signal?.aborted) {
-        reject(makeAbortError());
-      } else if (code !== 0) {
-        reject(new Error(`编码跟踪叠层失败：${stderr.trim() || `exit=${code}`}`));
-      } else {
-        resolve();
-      }
-    });
+  const done = new Promise<number | null>(resolve => {
+    child.once("error", error => { writeError = error; });
+    child.once("close", resolve);
   });
 
   const frameBuf = Buffer.allocUnsafe(roiW * roiH * 4);
-  const frameView = new Uint8Array(frameBuf.buffer, frameBuf.byteOffset, frameBuf.byteLength);
   try {
     for (const state of states) {
-      assertNotAborted(signal);
-      if (stdinClosed) break;
+      if (signal?.aborted || writeError) break;
       renderTrackedPatchFrameRgba(
-        frameView,
+        frameBuf,
         roiX,
         roiY,
         roiW,
@@ -1682,23 +1568,19 @@ async function encodeRoiOverlayVideo(
         state,
         renderOptions,
       );
-      const ok = child.stdin.write(frameBuf);
-      if (!ok && !stdinClosed) {
-        await new Promise<void>((resolve) => {
-          const onDone = () => {
-            child.stdin.off("error", onDone);
-            child.stdin.off("close", onDone);
-            child.stdin.off("drain", onDone);
-            resolve();
-          };
-          child.stdin.once("drain", onDone);
-          child.stdin.once("error", onDone);
-          child.stdin.once("close", onDone);
+      // write 返回 true 只代表队列未满，回调前改写缓冲会把后续帧（包括透明帧）写入前帧。
+      await new Promise<void>(resolve => {
+        child.stdin.write(frameBuf, error => {
+          if (error) writeError = error;
+          resolve();
         });
-      }
+      });
     }
-    if (!stdinClosed) child.stdin.end();
-    await done;
+    child.stdin.end();
+    const code = await done;
+    assertNotAborted(signal);
+    if (code !== 0) throw new Error(`编码跟踪叠层失败：${stderr.trim() || writeError?.message || `exit=${code}`}`);
+    if (writeError) throw writeError;
   } finally {
     detach();
   }
@@ -1708,7 +1590,7 @@ export interface PrepareTrackedOverlayInput {
   ffmpegPath: string;
   /** 仅覆盖当前贴片生效区间的视频输入参数（与主渲染一致的归一化滤镜输入）。 */
   videoInputArgs: readonly string[];
-  /** 生成 [track_src]（尺寸 width×height、帧率 fps、恰好 activeFrames 帧）的 filter_complex。 */
+  /** 生成 [track_src]（仅贴片与锚点原画的交集，尺寸 width×height、帧率 fps）的 filter_complex。 */
   videoFilterComplex: string;
   frameWidth: number;
   frameHeight: number;
@@ -1716,6 +1598,9 @@ export interface PrepareTrackedOverlayInput {
   startFrame: number;
   activeFrames: number;
   anchorFrameOffset: number;
+  /** 仅在锚点所在的连续原画范围内跟踪，跨切点处保持透明。 */
+  anchorRun?: { startFrame: number; endFrame: number };
+  onStage?: (stage: "reference" | "encode") => void;
   referenceImagePath: string;
   referenceImageWidth: number;
   referenceImageHeight: number;
@@ -1746,33 +1631,26 @@ export async function prepareTrackedImagePatchOverlay(
   input: PrepareTrackedOverlayInput,
 ): Promise<PreparedTrackedOverlay> {
   assertNotAborted(input.signal);
-  const { rgba: refRgba, width: refW, height: refH } = await decodeCroppedReferenceImage(
-    input.ffmpegPath,
-    input.referenceImagePath,
-    input.referenceImageWidth,
-    input.referenceImageHeight,
-    input.sourceCrop,
-    input.signal,
-  );
-  const refMeanY = computeReferenceMeanLuma(refRgba, refW, refH);
   const anchorOffset = clamp(Math.round(input.anchorFrameOffset), 0, Math.max(0, input.activeFrames - 1));
   const tracker = new StreamingRegionTracker({
     frameWidth: input.frameWidth,
     frameHeight: input.frameHeight,
-    referenceRgba: refRgba,
-    refWidth: refW,
-    refHeight: refH,
     initialBox: input.initialBox,
     ...(input.thresholds ? { thresholds: input.thresholds } : {}),
   });
 
+  const startOffset = Math.max(0, (input.anchorRun?.startFrame ?? input.startFrame) - input.startFrame);
+  const endOffset = input.anchorRun ? Math.min(input.activeFrames, input.anchorRun.endFrame - input.startFrame) : input.activeFrames;
+  if (anchorOffset < startOffset || anchorOffset >= endOffset) {
+    throw new AgentError("INVALID_INPUT", "跟踪锚点不在有效画面范围内。");
+  }
   const states = new Array<TrackedFrameState>(input.activeFrames);
   const runStreamSlice = async (
     sliceStart: number,
     sliceCount: number,
     onFrame: (frameRgb: Uint8Array, localIdx: number) => boolean | void,
   ): Promise<number> => {
-    const fc = `${input.videoFilterComplex};[track_src]trim=start_frame=${sliceStart}:end_frame=${sliceStart + sliceCount},setpts=PTS-STARTPTS,format=rgb24[track_rgb]`;
+    const fc = `${input.videoFilterComplex};[track_src]trim=start_frame=${sliceStart - startOffset}:end_frame=${sliceStart - startOffset + sliceCount},setpts=PTS-STARTPTS,format=rgb24[track_rgb]`;
     const args = [
       "-hide_banner",
       "-loglevel",
@@ -1805,76 +1683,42 @@ export async function prepareTrackedImagePatchOverlay(
     );
   };
 
-  // 正向流式跟踪 [anchorOffset .. activeFrames - 1]（恒定单帧内存）；首帧校验未通过时立即中止解码。
-  let forwardCount = 0;
-  let anchorFailedEarly = false;
-  await runStreamSlice(anchorOffset, input.activeFrames - anchorOffset, (frameRgb, localIdx) => {
+  await runStreamSlice(anchorOffset, endOffset - anchorOffset, (frameRgb, localIdx) => {
     const offset = anchorOffset + localIdx;
     const tlFrame = input.startFrame + offset;
-    if (localIdx === 0) {
-      states[offset] = tracker.initAnchor(frameRgb, offset, tlFrame);
-      forwardCount++;
-      if (!tracker.isAnchorValid()) {
-        anchorFailedEarly = true;
-        return false;
-      }
-      return true;
-    }
-    states[offset] = tracker.step(frameRgb, offset, tlFrame);
-    forwardCount++;
-    return true;
+    states[offset] = localIdx === 0
+      ? tracker.initAnchor(frameRgb, offset, tlFrame)
+      : tracker.step(frameRgb, offset, tlFrame);
+    return tracker.isAnchorValid();
   });
-
-  if (forwardCount === 0) {
-    throw new Error("局部跟踪未能从目标时间区间读取到有效视频帧。");
+  for (let i = 0; i < input.activeFrames; i++) {
+    if (tracker.isAnchorValid() && i >= startOffset && i < endOffset) continue;
+    states[i] = {
+      ...input.initialBox, frameOffset: i, timelineFrame: input.startFrame + i,
+      status: "low_confidence", weight: 0, confidence: 0, previousSimilarity: 0,
+      anchorSimilarity: 0, cellCoverage: 0, peakMargin: 0, videoMeanY: 0,
+    };
   }
-  if (anchorFailedEarly) {
-    for (let i = 0; i < input.activeFrames; i++) {
-      if (i === anchorOffset) continue;
-      states[i] = {
-        ...states[anchorOffset]!,
-        frameOffset: i,
-        timelineFrame: input.startFrame + i,
-      };
-    }
-  } else {
-    const actualActive = anchorOffset + forwardCount;
-    if (actualActive < input.activeFrames) {
-      states.length = actualActive;
-    }
-  }
-
-  // 若锚点帧不在区间开头，则以每批最多 24 帧的分块方式逆向补齐 [0 .. anchorOffset - 1]（内存上限可控）。
-  if (anchorOffset > 0) {
-    if (!tracker.isAnchorValid()) {
-      for (let i = 0; i < anchorOffset; i++) {
-        states[i] = {
-          ...states[anchorOffset]!,
-          frameOffset: i,
-          timelineFrame: input.startFrame + i,
-        };
-      }
-    } else {
-      tracker.resetToAnchor();
-      const chunkSize = 24;
-      for (let end = anchorOffset; end > 0; end -= chunkSize) {
-        assertNotAborted(input.signal);
-        const start = Math.max(0, end - chunkSize);
-        const count = end - start;
-        const batch: Uint8Array[] = [];
-        await runStreamSlice(start, count, (frameRgb) => {
-          batch.push(new Uint8Array(frameRgb));
-        });
-        for (let k = batch.length - 1; k >= 0; k--) {
-          const offset = start + k;
-          states[offset] = tracker.step(batch[k]!, offset, input.startFrame + offset);
-        }
+  if (tracker.isAnchorValid() && anchorOffset > startOffset) {
+    // 每批至多暂存 24 帧，逆向追踪至贴片起点。
+    tracker.resetToAnchor();
+    const chunkSize = 24;
+    for (let end = anchorOffset; end > startOffset; end -= chunkSize) {
+      assertNotAborted(input.signal);
+      const start = Math.max(startOffset, end - chunkSize);
+      const batch: Uint8Array[] = [];
+      await runStreamSlice(start, end - start, frameRgb => {
+        batch.push(new Uint8Array(frameRgb));
+      });
+      for (let k = batch.length - 1; k >= 0; k--) {
+        const offset = start + k;
+        states[offset] = tracker.step(batch[k]!, offset, input.startFrame + offset);
       }
     }
   }
 
   const maxRotationDeg = input.thresholds?.maxRotationDeg ?? DEFAULT_REGION_TRACKER_THRESHOLDS.maxRotationDeg;
-  const trackResult = finalizeTrackStates(states, tracker.initialRefSimilarity, tracker.suppressedReason, maxRotationDeg);
+  const trackResult = finalizeTrackStates(states, tracker.suppressedReason, maxRotationDeg);
   if (trackResult.trackedFrames === 0) {
     return {
       overlayFile: null,
@@ -1909,7 +1753,18 @@ export async function prepareTrackedImagePatchOverlay(
   const roiW = Math.max(2, evenFloor(roiX2 - roiX));
   const roiH = Math.max(2, evenFloor(roiY2 - roiY));
 
+  input.onStage?.("reference");
+  const { rgba: refRgba, width: refW, height: refH } = await decodeCroppedReferenceImage(
+    input.ffmpegPath,
+    input.referenceImagePath,
+    input.referenceImageWidth,
+    input.referenceImageHeight,
+    input.sourceCrop,
+    input.signal,
+  );
+  const refMeanY = computeReferenceMeanLuma(refRgba, refW, refH);
   const overlayFile = path.join(input.attemptDir, `vpatch-tracked-${input.patchIndex}.mov`);
+  input.onStage?.("encode");
   await encodeRoiOverlayVideo(
     input.ffmpegPath,
     overlayFile,

@@ -4,6 +4,7 @@ import type {
   EditSource,
   EditVisualPatch,
   InputRef,
+  LocalRenderOperation,
   MixedConcatAudioProtection,
   MixedConcatMusic,
   MixedConcatSegments,
@@ -19,23 +20,20 @@ import { getWorkRow, requireWork } from "./creative-work.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import {
-  clampDataCardsToDuration,
   projectDataCardsOnRecut,
   validateDataCardsTiming,
 } from "./finishing-cards.js";
 import {
-  clampSubtitleWindowsToDuration,
-  clampVisualPatchesToDuration,
   projectSubtitleWindowsOnRecut,
-  projectVisualPatchesOnRecut,
   sliceTimeAnchors,
   validateSubtitleWindows,
   validateTimeAnchors,
   validateVisualPatches,
 } from "./finishing-transforms.js";
+import { projectLipSync } from "./lip-contract.js";
 import { recutMusic, validateMusicTiming } from "./music-timeline.js";
 import type { ProductionBlobs } from "./production-blobs.js";
-import { frozenEdit, remixIntentWithSlots, resolveVerifiedMediaBlob } from "./remix.js";
+import { frozenEdit, projectEditPatches, remixIntentWithSlots, resolveVerifiedMediaBlob } from "./remix.js";
 import { resolvedSubtitle, scopedRevision, validateSubtitleCommand } from "./subtitle-service.js";
 import { digestOf } from "./util.js";
 import { formatDurationText } from "../../shared/agent/edit-presentation.js";
@@ -116,6 +114,21 @@ function compileEditVisualPatches(
   return compiled as MixedConcatVisualPatches;
 }
 
+function updateById<T extends { id?: string }>(
+  prior: readonly T[] | undefined, edits: readonly T[], retain: (item: T) => T,
+): [T, ...T[]] {
+  const updates = new Map<string, T>();
+  for (const item of edits) {
+    if (!item.id) continue;
+    if (updates.has(item.id) || (prior?.filter(p => p.id === item.id).length ?? 0) > 1) {
+      throw new AgentError("INVALID_INPUT", "贴片或字卡标识重复，无法唯一定位。");
+    }
+    updates.set(item.id, item);
+  }
+  const merged = (prior ?? []).map(item => (item.id && updates.get(item.id)) || retain(item));
+  return [...merged, ...edits.filter(item => !item.id || !prior?.some(p => p.id === item.id))] as [T, ...T[]];
+}
+
 function hasTransformPayload(item: EditSegmentTransform): boolean {
   return (
     item.timeAnchors !== undefined
@@ -168,9 +181,11 @@ function resolveReplacementVideoAudioGain(params: {
   return { gain: 1, implicit: true };
 }
 
+type EditCut = { key: string; segment: MixedConcatSegments[number]; sourceId?: string };
+
 function assemble(
   inputs: InputRef[],
-  cuts: { key: string; segment: MixedConcatSegments[number] }[],
+  cuts: EditCut[],
   patchReplacedSegmentIndices?: Set<number>,
   patchImplicitGainSegmentIndices?: Set<number>,
 ) {
@@ -186,7 +201,8 @@ function assemble(
     const currentImplicit = Boolean(inputImplicitIndices?.has(cutIndex));
     const previousImplicit = merged.length > 0 && Boolean(patchImplicitGainSegmentIndices?.has(merged.length - 1));
     // 物理段仅在音频、画面双连续、无分段重定时且同增益、同画幅适配、同构图、同镜像状态、同替镜属性、同隐式/显式增益属性时合并。
-    if (currentReplaced === previousReplaced
+    if (cut.sourceId === merged.at(-1)?.sourceId
+      && currentReplaced === previousReplaced
       && currentImplicit === previousImplicit
       && current.kind === "video" && previous?.kind === "video"
       && !current.timeAnchors && !previous.timeAnchors
@@ -203,7 +219,7 @@ function assemble(
     if (currentReplaced) patchReplacedSegmentIndices?.add(merged.length);
     if (currentImplicit) patchImplicitGainSegmentIndices?.add(merged.length);
     merged.push({
-      key: cut.key,
+      ...cut,
       segment: current.kind === "video"
         ? {
             ...current,
@@ -218,7 +234,8 @@ function assemble(
   const duration = merged.reduce((ms, cut) => ms + cut.segment.durationMs, 0);
   if (duration > 120000) throw new AgentError("INVALID_INPUT", "成片超过 120 秒，请指定要保留的范围或改做精选建议。不会截取前两分钟。");
   return { segments: merged.map(c => c.segment) as MixedConcatSegments,
-    segmentIds: merged.map(c => c.key) as [string, ...string[]], duration };
+    segmentIds: merged.map(c => c.key) as [string, ...string[]],
+    sourceIds: merged.map(c => c.sourceId ?? null), duration };
 }
 
 export function directEdit(db: AgentDatabase, scope: Scope, input: Direct,
@@ -448,6 +465,23 @@ export function compileSelection(db: AgentDatabase, scope: Scope, job: EditJob, 
   return intent;
 }
 
+// 只有宿主从精确历史修订编译的工程才携带恢复来源。工具 JSON 无法注入这个标记。
+const editRestoreSource = Symbol("editRestoreSource");
+type EditOperation = ToolRenderProject["operations"][number] & {
+  [editRestoreSource]?: LocalRenderOperation["restoreSource"];
+};
+
+export function getEditRestoreSource(op: EditOperation) {
+  return op[editRestoreSource];
+}
+
+function bindEditBase(op: EditOperation, base: NonNullable<ReturnType<typeof frozenEdit>>, source: typeof base) {
+  op.baseRevisionId = base.view.base.revisionId;
+  if (source !== base) {
+    op[editRestoreSource] = { runId: source.run.id, revisionId: source.view.base.revisionId };
+  }
+}
+
 // keep 在成片坐标上；拆到原始输入槽后再编译，绝不将已混音的成片当作原片重编码。
 export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scope, input: Recut | Patch): ToolRenderProject {
   if (input.action === "patch") return patchEdit(db, blobs, scope, input);
@@ -459,14 +493,13 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
   const base = load(input.runId, input.baseRevisionId);
   if ((input.restoreRunId === undefined) !== (input.restoreRevisionId === undefined)) throw new AgentError("INVALID_INPUT", "请指定准确的恢复版本。");
   const source = input.restoreRunId ? load(input.restoreRunId, input.restoreRevisionId!) : base;
-  if (source.run.work_id !== base.run.work_id || source.binding.itemId !== base.binding.itemId)
+  if (source.run.work_id !== base.run.work_id || source.binding.groupId !== base.binding.groupId || source.binding.itemId !== base.binding.itemId)
     throw new AgentError("INVALID_INPUT", "不能用其他作品或事项的版本覆盖当前剪辑。");
-  const { intent, slots: baseSlots, lengths: baseLengths } = remixIntentWithSlots(source, { commandId: "recut", expectedRevision: source.view.revision, baseRevisionId: source.view.base.revisionId,
+  const { intent, slots: baseSlots } = remixIntentWithSlots(source, { commandId: "recut", expectedRevision: source.view.revision, baseRevisionId: source.view.base.revisionId,
     segments: source.view.segments.map(({ id, startMs, durationMs }) => ({ id, startMs, durationMs })) as RemixCommand["segments"],
     ...(input.gain !== undefined ? { originalGain: input.gain } : {}) });
-  void baseLengths;
   const op = intent.operations[0];
-  op.baseRevisionId = base.view.base.revisionId;
+  bindEditBase(op, base, source);
   const params = op.parameters;
   if (params.assembly !== "mixed_concat") throw new Error("重剪未生成原生时间线");
   const inputs: InputRef[] = [], slots = new Map<number, number>();
@@ -475,6 +508,12 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     return slots.get(i)!;
   };
   const total = params.segments.reduce((sum, s) => sum + s.durationMs, 0);
+  if (!input.restoreHeadMs && input.keep.length === 1 && input.keep[0].startMs === 0 && input.keep[0].endMs === total) {
+    if (input.autoQc !== undefined) intent.autoQc = input.autoQc;
+    return intent;
+  }
+  const patchRanges: { startMs: number; endMs: number; offset: number }[] = [];
+  let patchOffset = input.restoreHeadMs ?? 0;
   const cuts = input.keep.flatMap(({ startMs, endMs }, k) => {
     if (startMs >= endMs || endMs > total) throw new AgentError("INVALID_INPUT", "保留区间超出成片时间线。");
     let at = 0;
@@ -482,13 +521,15 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
       const offset = at; at += seg.durationMs;
       const begin = Math.max(offset, startMs), length = Math.min(at, endMs) - begin;
       if (length <= 0) return [];
+      patchRanges.push({ startMs: begin, endMs: begin + length, offset: patchOffset });
+      patchOffset += length;
       const shift = begin - offset;
       let segment: MixedConcatSegments[number];
       if (seg.kind === "video") {
         const nextAudioStart = seg.startMs + shift;
         const basePicSlot = seg.pictureSource ? seg.pictureSource.inputSlot : seg.inputSlot;
         const basePicStart = seg.pictureSource ? seg.pictureSource.startMs : seg.startMs;
-        if (seg.timeAnchors) {
+        if (seg.timeAnchors && length !== seg.durationMs) {
           const sliced = sliceTimeAnchors(seg.timeAnchors, shift, shift + length, basePicStart);
           const needsPicSource = Boolean(seg.pictureSource) || sliced.sourceStartMs !== nextAudioStart;
           const nextSeg: Extract<MixedConcatSegments[number], { kind: "video" }> = {
@@ -516,7 +557,9 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
       } else {
         segment = { ...seg, durationMs: length, inputSlot: slot(seg.inputSlot) };
       }
-      return [{ segment, key: `r-${digestOf([params.segmentIds[i], k, begin, length]).slice(0, 20)}` }];
+      const sourceId = params.segmentIds[i]!;
+      const whole = length === seg.durationMs && input.keep.filter(range => range.startMs < at && range.endMs > offset).length === 1;
+      return [{ segment, sourceId, key: whole ? sourceId : `r-${digestOf([sourceId, k, begin, length]).slice(0, 20)}` }];
     });
   });
   if (input.restoreHeadMs !== undefined) {
@@ -533,7 +576,9 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     }
     first.durationMs += input.restoreHeadMs;
   }
-  const { segments, segmentIds } = assemble(inputs, cuts);
+  const { segments, segmentIds, sourceIds } = assemble(inputs, cuts);
+  const lipSync = projectLipSync(params, sourceIds);
+  if (lipSync !== undefined) params.lipSync = lipSync;
   if (params.narration) {
     const voice = params.narration;
     const length = blobs.get(scope.ownerId, baseSlots.get(voice.inputSlot)!).duration_ms;
@@ -563,7 +608,7 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     else delete params.dataCards;
   }
   if (params.visualPatches) {
-    const projectedPatches = projectVisualPatchesOnRecut(params.visualPatches, input.keep, input.restoreHeadMs ?? 0);
+    const projectedPatches = projectEditPatches(params.visualPatches, patchRanges, params.fps ?? 24);
     if (projectedPatches) {
       params.visualPatches = projectedPatches.map(patch =>
         patch.kind === "image_patch" && typeof patch.inputSlot === "number"
@@ -575,7 +620,7 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     }
   }
   if (params.subtitles) {
-    const { track, otherTracks = [], mode, layout, windows } = params.subtitles;
+    const { track, otherTracks = [], windows, ...settings } = params.subtitles;
     // 字幕仅绑定原声/旁白槽位；只留桥接段时，仅作覆盖画面的槽位不保留其字幕轨。
     const audioSlots = new Set<number>();
     for (const seg of segments) {
@@ -585,16 +630,14 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     const reverseSlot = new Map(Array.from(slots.entries(), ([oldSlot, newSlot]) => [newSlot, oldSlot]));
     const retainedBlobs = new Set(Array.from(audioSlots, newSlot => baseSlots.get(reverseSlot.get(newSlot)!)!));
     const [first, ...others] = [track, ...otherTracks].filter(ref => {
-      const { sourceBlob } = resolvedSubtitle(db, scope, source.run.work_id, { track: ref, mode }, { allowUnapprovedHeadDraft: true });
+      const { sourceBlob } = resolvedSubtitle(db, scope, source.run.work_id, { track: ref, mode: settings.mode }, { allowUnapprovedHeadDraft: true });
       return retainedBlobs.has(sourceBlob);
     });
     const projectedWindows = windows ? projectSubtitleWindowsOnRecut(windows, input.keep, input.restoreHeadMs ?? 0) : undefined;
     if (first && (!windows || projectedWindows)) {
       params.subtitles = {
-        track: first,
-        mode,
+        ...settings, track: first,
         ...(others.length ? { otherTracks: others as [RevisionRef, ...RevisionRef[]] } : {}),
-        ...(layout ? { layout } : {}),
         ...(projectedWindows ? { windows: projectedWindows } : {}),
       };
     } else delete params.subtitles;
@@ -1078,7 +1121,7 @@ export function patchEdit(
   };
   const base = load(input.runId, input.baseRevisionId);
   const source = input.restoreRunId ? load(input.restoreRunId, input.restoreRevisionId!) : base;
-  if (source.run.work_id !== base.run.work_id || source.binding.itemId !== base.binding.itemId) {
+  if (source.run.work_id !== base.run.work_id || source.binding.groupId !== base.binding.groupId || source.binding.itemId !== base.binding.itemId) {
     throw new AgentError("INVALID_INPUT", "不能用其他作品或事项的版本覆盖当前剪辑。");
   }
 
@@ -1092,7 +1135,7 @@ export function patchEdit(
   });
   const op = intent.operations[0];
   op.operationId = "patch";
-  op.baseRevisionId = base.view.base.revisionId;
+  bindEditBase(op, base, source);
   op.target = {
     group: { mode: "existing", groupId: base.binding.groupId },
     item: { mode: "existing", itemId: base.binding.itemId },
@@ -1392,7 +1435,7 @@ export function patchEdit(
   }
 
   // 按换画面及画面变换边界切分原始时间线并拼装新物理段。
-  const cuts: { key: string; segment: MixedConcatSegments[number] }[] = [];
+  const cuts: EditCut[] = [];
   // 始终清空并追踪替镜与隐式增益段，确保复用 Set 不残留脏索引且无论是否传出第 6 参都不将隐式段与显式段合并。
   patchReplacedSegmentIndices?.clear();
   const implicitGainIndices = patchImplicitGainSegmentIndices ?? new Set<number>();
@@ -1427,6 +1470,19 @@ export function patchEdit(
       const tr = overlappingTrs.find(item => item.targetStartMs <= pieceStart && item.targetEndMs >= pieceEnd);
 
       if (!rep) {
+        const sourceId = origSegmentIds[segIdx]!;
+        if (keepWholeSegmentId && !tr) {
+          cuts.push({
+            sourceId, key: sourceId,
+            segment: {
+              ...seg, inputSlot: reuseOldSlot(seg.inputSlot, seg.kind),
+              ...(seg.kind === "video" && seg.pictureSource
+                ? { pictureSource: { ...seg.pictureSource, inputSlot: reuseOldSlot(seg.pictureSource.inputSlot, "video") } }
+                : {}),
+            },
+          });
+          continue;
+        }
         if (seg.kind === "video") {
           const nextAudioStart = seg.startMs + shift;
           const basePicOldSlot = seg.pictureSource ? seg.pictureSource.inputSlot : seg.inputSlot;
@@ -1452,6 +1508,8 @@ export function patchEdit(
                 });
               }
             }
+          } else if (keepWholeSegmentId) {
+            nextAnchors = seg.timeAnchors;
           } else if (seg.timeAnchors) {
             const sliced = sliceTimeAnchors(seg.timeAnchors, shift, shift + pieceDuration, basePicStart);
             nextPicStart = sliced.sourceStartMs;
@@ -1481,6 +1539,7 @@ export function patchEdit(
           if (nextFraming) segment.framing = nextFraming;
           else delete segment.framing;
           cuts.push({
+            sourceId,
             key: keepWholeSegmentId
               ? origSegmentIds[segIdx]!
               : `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, tr ? "tr" : "keep", ...(nextFlip ? ["flip"] : []), ...(nextAnchors ? [nextAnchors] : [])]).slice(0, 20)}`,
@@ -1505,6 +1564,7 @@ export function patchEdit(
           if (nextFit) segment.fitMode = nextFit;
           else delete segment.fitMode;
           cuts.push({
+            sourceId,
             key: keepWholeSegmentId
               ? origSegmentIds[segIdx]!
               : `p-${digestOf([origSegmentIds[segIdx], pieceStart, pieceEnd, tr ? "tr" : "keep", ...(nextFlip ? ["flip"] : [])]).slice(0, 20)}`,
@@ -1594,7 +1654,9 @@ export function patchEdit(
     }
   }
 
-  const { segments, segmentIds, duration } = assemble(nextInputs, cuts, patchReplacedSegmentIndices, implicitGainIndices);
+  const { segments, segmentIds, duration, sourceIds } = assemble(nextInputs, cuts, patchReplacedSegmentIndices, implicitGainIndices);
+  const lipSync = projectLipSync(params, sourceIds);
+  if (lipSync !== undefined) params.lipSync = lipSync;
 
   // 独立旁白原样保留（仅重映射槽位与可选音量）。
   if (params.narration) {
@@ -1694,7 +1756,7 @@ export function patchEdit(
   if (input.audioMix === null) {
     delete params.audioMix;
   } else if (input.audioMix !== undefined) {
-    params.audioMix = input.audioMix;
+    params.audioMix = { ...params.audioMix, ...input.audioMix };
   }
 
   // 字幕处理：默认保留原版字幕；如显式替换了唯一原声轨导致某字幕轨失去音源，则自动剔除失效轨。
@@ -1706,7 +1768,7 @@ export function patchEdit(
     }
     params.subtitles = input.subtitles;
   } else if (params.subtitles) {
-    const { track, otherTracks = [], mode, layout, windows } = params.subtitles;
+    const { track, otherTracks = [], windows, ...settings } = params.subtitles;
     const retainedBlobs = new Set<string>();
     for (const seg of segments) {
       if (seg.kind === "video") {
@@ -1719,55 +1781,56 @@ export function patchEdit(
       if (b) retainedBlobs.add(b);
     }
     const [first, ...others] = [track, ...otherTracks].filter(ref => {
-      const { sourceBlob } = resolvedSubtitle(db, scope, source.run.work_id, { track: ref, mode }, { allowUnapprovedHeadDraft: true });
+      const { sourceBlob } = resolvedSubtitle(db, scope, source.run.work_id, { track: ref, mode: settings.mode }, { allowUnapprovedHeadDraft: true });
       return retainedBlobs.has(sourceBlob);
     });
-    const clampedWindows = windows ? clampSubtitleWindowsToDuration(windows, duration) : undefined;
-    if (first && (!windows || clampedWindows)) {
+    if (first) {
       params.subtitles = {
-        track: first,
-        mode,
+        ...settings, track: first,
         ...(others.length ? { otherTracks: others as [RevisionRef, ...RevisionRef[]] } : {}),
-        ...(layout ? { layout } : {}),
-        ...(clampedWindows ? { windows: clampedWindows } : {}),
+        ...(windows ? { windows } : {}),
       };
     } else {
       delete params.subtitles;
     }
   }
 
-  // 数据字卡处理。
   if (input.dataCards === null) {
     delete params.dataCards;
   } else if (input.dataCards !== undefined) {
-    validateDataCardsTiming(input.dataCards, { durationMs: duration, ...(params.fps !== undefined ? { fps: params.fps } : {}) });
-    params.dataCards = input.dataCards;
-  } else if (params.dataCards) {
-    const clamped = clampDataCardsToDuration(params.dataCards, duration);
-    if (clamped) params.dataCards = clamped;
-    else delete params.dataCards;
+    const cards = updateById(params.dataCards, input.dataCards, card => card);
+    validateDataCardsTiming(cards, { durationMs: duration, ...(params.fps !== undefined ? { fps: params.fps } : {}) });
+    params.dataCards = cards;
   }
 
-  // 画面贴片处理：支持替换、null 清空或默认继承（重映射保留的图片贴片槽位）。
   if (input.visualPatches === null) {
     delete params.visualPatches;
-  } else if (input.visualPatches !== undefined) {
-    params.visualPatches = compileEditVisualPatches(
-      input.visualPatches,
-      duration,
-      ref => addMediaRevision(ref, ["image"]).inputSlot,
-      params.width !== undefined && params.height !== undefined ? { width: params.width, height: params.height } : undefined,
-    );
-  } else if (params.visualPatches) {
-    const clampedPatches = clampVisualPatchesToDuration(params.visualPatches, duration);
-    if (clampedPatches) {
-      params.visualPatches = clampedPatches.map(patch =>
-        patch.kind === "image_patch" && typeof patch.inputSlot === "number"
-          ? { ...patch, inputSlot: reuseOldSlot(patch.inputSlot, "image") }
-          : patch,
-      ) as MixedConcatVisualPatches;
-    } else {
-      delete params.visualPatches;
+  } else {
+    if (params.visualPatches?.some(p => p.trackRegion) && sourceIds.includes(null)) {
+      let endMs = 0;
+      const kept = segments.flatMap((seg, i) => {
+        const startMs = endMs;
+        endMs += seg.durationMs;
+        return sourceIds[i] === null ? [] : [{ startMs, endMs, offset: startMs }];
+      });
+      const projected = projectEditPatches(params.visualPatches, kept, params.fps ?? 24, duration);
+      if (projected) params.visualPatches = projected;
+      else delete params.visualPatches;
+    }
+    const reusePatch = (patch: MixedConcatVisualPatch) =>
+      patch.kind === "image_patch" && patch.inputSlot !== undefined
+        ? { ...patch, inputSlot: reuseOldSlot(patch.inputSlot, "image") }
+        : patch;
+    if (input.visualPatches) {
+      const edits = compileEditVisualPatches(
+        input.visualPatches, duration, ref => addMediaRevision(ref, ["image"]).inputSlot,
+        params.width !== undefined && params.height !== undefined ? { width: params.width, height: params.height } : undefined,
+      );
+      // 兼容旧工具无 ID 的整轨替换。具名修改只覆盖对应贴片，保留其余图层与顺序。
+      params.visualPatches = edits.some(p => p.id) ? updateById(params.visualPatches, edits, reusePatch) : edits;
+      validateVisualPatches(params.visualPatches, params.width ?? 640, params.height ?? 360, duration);
+    } else if (params.visualPatches) {
+      params.visualPatches = params.visualPatches.map(reusePatch) as MixedConcatVisualPatches;
     }
   }
 

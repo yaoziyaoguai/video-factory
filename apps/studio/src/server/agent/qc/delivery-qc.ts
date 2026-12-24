@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import type {
   OperationSpec,
+  RenderParameters,
   SubtitleCue,
   SubtitleTrack,
   TimedDataCard,
@@ -54,6 +55,8 @@ import {
   type PersistedLipSyncSegmentAudit,
 } from "../lip-contract.js";
 import { canonicalizeSpeechForCalibration } from "../speech-subtitle-calibration.js";
+import { frame } from "../cut-clock.js";
+import { requestedEffects, verifiedCoverage, type EffectVerification } from "./effect-verification.js";
 import { digestOf } from "../util.js";
 
 // 交付前真实成片解码回看、缺陷定位、用户约束（保原声/手工锁点/禁外发）与同因无进展判定。
@@ -69,6 +72,7 @@ export type DeliveryQcDefectCode =
   | "repeated_visual"
   | "av_sync_drift"
   | "lip_sync_risk"
+  | "effect_coverage"
   | "lip_sync_visual_review"
   | "subtitle_number_mismatch"
   | "subtitle_text_defect"
@@ -122,6 +126,7 @@ export interface DeliveryQcLipSyncAudit {
     | "mouth_roi_missing"
     | "fallback_or_partial"
     | "coverage_gap"
+    | "technical_unverified"
     | "local_mouth_defect"
     | "blocked_by_frame_window";
   canVerifyWithFrames: boolean;
@@ -218,7 +223,7 @@ export interface DeliveryQcConstraints {
   transcriptAllowed: boolean;
   outboundRestricted: boolean;
   explicitVisualReviewRequested: boolean;
-  /** 复用 lip-contract 唯一授权判定的真口型授权标记（严禁另造词表）。 */
+  /** 冻结操作中明确请求口型的标记，独立于执行授权和生成结果。 */
   explicitLipSyncRequested?: boolean;
   /** 复用 lip-contract 返回的口型拒止说明（如有）。 */
   lipSyncBlockedReason?: string;
@@ -332,6 +337,8 @@ export interface InspectDecodedFinalCutInput {
   expectedTexts?: readonly DeliveryQcExpectedTextSource[];
   /** 来自 finishing_qc.lipSync 的实际口型执行回执（含实际像素 mouthRoi）。 */
   lipSync?: PersistedLipSyncAudit;
+  effectParameters?: Extract<RenderParameters, { assembly: "mixed_concat" }>;
+  effectVerification?: EffectVerification;
   /** 可用词界（优先来自配音 dub.boundaries 叠加 timelineStartMs，其次来自字幕轨 words）。 */
   speechWords?: readonly DeliveryQcSpeechWord[];
   constraints: DeliveryQcConstraints;
@@ -2190,6 +2197,23 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
     }
   }
 
+  const expected = input.effectParameters ? requestedEffects(input.effectParameters) : [];
+  const evidence = input.effectVerification?.totalFrames === input.facts.frameCount ? input.effectVerification : undefined;
+  const lipTargets = expected.filter(e => e.kind === "lip");
+  for (const e of expected) {
+    if (e.kind !== "patch" || verifiedCoverage(evidence, e)) continue;
+    const fps = input.effectParameters!.fps;
+    pushDefect({
+      code: "effect_coverage", severity: "warning", confidence: "high", fixability: "visual_review_needed",
+      startMs: e.requested[0] * 1000 / fps, endMs: e.requested[1] * 1000 / fps,
+      message: `画面贴片 #${e.index + 1} 的持续合成、边界或成片覆盖证据不足，保留待核。`,
+      evidence: `patch_coverage_unverified:index=${e.index}`,
+    });
+  }
+  if (expected.some(e => e.kind === "patch")) {
+    unverifiedChecks.push({ item: "visual_semantics", reason: "贴片技术检测无法确认目标身份、遮挡关系与跟踪是否贴合。" });
+  }
+
   // —— 8.5) 真实授权口型回执、覆盖度、词界/发声停顿代表时点与本机嘴部真帧核验 ——
   // 仅当源指令明确委托真口型或 finishing_qc.lipSync 已记录授权口型执行时启用，绝不影响普通无口型任务。
   const clampTime = (ms: number) => Math.max(0, Math.min(Math.max(0, durationMs - 40), Math.round(ms)));
@@ -2202,7 +2226,7 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
   };
 
   let lipSyncAudit: DeliveryQcLipSyncAudit | undefined;
-  const lipSyncCheckActive = Boolean(input.constraints.explicitLipSyncRequested) || Boolean(input.lipSync?.authorized);
+  const lipSyncCheckActive = lipTargets.length > 0 || Boolean(input.constraints.explicitLipSyncRequested) || Boolean(input.lipSync?.authorized);
   if (lipSyncCheckActive) {
     const fineBuckets = scan.fineAudioBuckets;
     const audioRmsAt = (ms: number): number | null => {
@@ -2294,7 +2318,7 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       ? receipt.segments
       : [];
     const receiptPresent = receipt !== null && Array.isArray(receipt.segments);
-    const receiptAuthorized = Boolean(receiptPresent && receipt.authorized === true);
+    const receiptAuthorized = Boolean(receiptPresent && receipt.authorized === true && receipt.identityConstraint !== "unverified_blocked" && !input.constraints.lipSyncBlockedReason);
     const frameW = input.facts.displayWidth ?? input.facts.width;
     const frameH = input.facts.displayHeight ?? input.facts.height;
     const fallbackRanges: TimeRangeMs[] = [];
@@ -2316,7 +2340,7 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       const reasonDesc = !receiptPresent
         ? "已明确委托真口型，但成片缺少 finishing_qc.lipSync 实际口型执行回执（未启用或未落盘证据）"
         : !receiptAuthorized
-          ? "已明确委托真口型，但实际渲染口型回执标记 authorized=false（口型管线未启用或未放行）"
+          ? input.constraints.lipSyncBlockedReason ?? "已明确委托真口型，但实际渲染口型授权或身份约束未放行"
           : "已明确委托真口型，但 finishing_qc.lipSync 未记录任何有效口型处理分段";
       pushDefect({
         code: "lip_sync_risk",
@@ -2524,6 +2548,7 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       if (input.timelineSegments && input.timelineSegments.length > 0) {
         for (const tSeg of input.timelineSegments) {
           if (tSeg.kind !== "video") continue;
+          if (lipTargets.length && !lipTargets.some(t => t.index === tSeg.shotIndex - 1)) continue;
           if (isLockedByUserConstraint(input.constraints, tSeg.timelineStartMs, tSeg.timelineEndMs, tSeg)) continue;
           const voicedMs = voicedDurationIn(tSeg.timelineStartMs, tSeg.timelineEndMs);
           if (voicedMs >= 500) {
@@ -2835,6 +2860,15 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       }
     }
 
+    // 生成收据仅供选择抽帧位置。必须另有与本操作请求、成片帧数一致的逐帧证据。
+    const fps = input.effectParameters?.fps ?? input.facts.frameRate;
+    const confirmed = appliedSegments.filter(seg => receiptAuthorized && fps && seg.protectedFrames === 0
+      && seg.activeFrames === frame(seg.endMs, fps) - frame(seg.startMs, fps) && verifiedCoverage(evidence, {
+        kind: "lip", index: seg.segmentIndex, requested: [frame(seg.startMs, fps), frame(seg.endMs, fps)],
+      }));
+    const missingEvidence = mouthSamples.size !== probeJobs.length || fineBuckets.length === 0
+      || confirmed.length !== appliedSegments.length
+      || lipTargets.some(e => !verifiedCoverage(evidence, e) || !confirmed.some(seg => seg.segmentIndex === e.index));
     const anyBlockedByFrameWindow = targets.some(t => t.blockedByFrameWindow);
     const anyTargetMissingMouthRoi = hasMouthRoiMissingDefect || targets.some(t => !t.mouthRoi || t.mouthRoiMissing);
     const hasAnyLipDefect = hasReceiptMissingDefect
@@ -2865,11 +2899,14 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
     } else if (hasLocalMouthDefect) {
       auditStatus = "local_mouth_defect";
       disclosureNote = "本机按 mouthRoi 解码嘴部真帧或回执指标检测到静态嘴部/损坏/接缝异常，未解决前不得标记已验证。";
+    } else if (missingEvidence) {
+      auditStatus = "technical_unverified";
+      disclosureNote = "口型持续合成、成片解码或声音信号证据不足，相关时段待核，不能确认已完成同步。";
     } else if (!input.constraints.visualFramesAllowed || input.constraints.outboundRestricted) {
       auditStatus = "local_only_no_visual_auth";
       disclosureNote = input.constraints.outboundRestricted
-        ? `已核本机口型回执（${appliedSegments.length}/${receiptSegments.length} 段 applied）与 mouthRoi 解码嘴部动态；因用户禁外发未送审视频帧，未做视觉确认亦未做音素认证。`
-        : `已核本机口型回执（${appliedSegments.length}/${receiptSegments.length} 段 applied）与 mouthRoi 解码嘴部动态；因未获外发看帧授权未送审嘴部真帧，未做视觉确认亦未做音素认证。`;
+        ? `已核本机口型回执（${appliedSegments.length}/${receiptSegments.length} 段已核合成）与 mouthRoi 解码嘴部动态；因用户禁外发未送审视频帧，未做视觉确认亦未做音素认证。`
+        : `已核本机口型回执（${appliedSegments.length}/${receiptSegments.length} 段已核合成）与 mouthRoi 解码嘴部动态；因未获外发看帧授权未送审嘴部真帧，未做视觉确认亦未做音素认证。`;
     } else if (anyBlockedByFrameWindow) {
       auditStatus = "blocked_by_frame_window";
       const blockedSpans = targets.filter(t => t.blockedByFrameWindow).map(t => formatSpan(t.startMs, t.endMs)).join("、");
@@ -2877,7 +2914,7 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
     } else {
       auditStatus = "ready_for_visual_review";
       canVerifyWithFrames = targets.length > 0 && !hasAnyLipDefect;
-      disclosureNote = `本机已核口型回执（${appliedSegments.length}/${receiptSegments.length} 段 applied）及 mouthRoi 嘴部解码动态，仍须经授权抽取各段发声与相邻停顿嘴部真帧复核（绝不承诺音素认证）。`;
+      disclosureNote = `本机已核口型回执（${appliedSegments.length}/${receiptSegments.length} 段已核合成）及 mouthRoi 嘴部解码动态，仍须经授权抽取各段发声与相邻停顿嘴部真帧复核（绝不承诺音素认证）。`;
       const firstTarget = targets[0];
       const lastTarget = targets[targets.length - 1];
       pushDefect({
@@ -2888,7 +2925,7 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
         startMs: firstTarget?.startMs ?? 0,
         endMs: lastTarget?.endMs ?? durationMs,
         respectUserLocks: false,
-        message: `已获画面核查授权且存在实际口型回执与 mouthRoi（${appliedSegments.length} 段 applied），须抽取各代表段发声与相邻停顿嘴部真帧复核后再决定交付结论（不承诺音素认证）。`,
+        message: `已获画面核查授权且存在实际口型回执与 mouthRoi（${appliedSegments.length} 段已核合成），须抽取各代表段发声与相邻停顿嘴部真帧复核后再决定交付结论（不承诺音素认证）。`,
         evidence: `authorized_lip_sync_visual_review:segments=${targets.map(t => t.segmentIndex).join(",")}`,
         suggestedAction: "调用 read_artifact(frameTimesMs=...) 查看建议的发声/停顿相邻真帧与 mouthRoi 嘴部特写，核对嘴部开合与接缝自然度；勿仅凭元数据宣称通过。",
       });
@@ -2902,7 +2939,7 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       status: auditStatus,
       canVerifyWithFrames,
       totalSegments: receiptSegments.length,
-      appliedSegments: appliedSegments.length,
+      appliedSegments: confirmed.length,
       fallbackRanges,
       uncoveredRanges,
       targets,

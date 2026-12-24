@@ -740,7 +740,7 @@ def run_lip_sync(
 
         t_can = target_canon_all[i]
         assert t_can is not None
-        comp_can, _, seam_l1 = VIS.blend_mouth_canonical(
+        layer, alpha, seam_l1 = VIS.prepare_mouth_layer(
             target_canon=t_can,
             donor_canon=clean_canon_u8[d_pos],
             calib=calib,
@@ -751,6 +751,7 @@ def run_lip_sync(
         )
         prev_pos = d_pos
         seam_errors.append(seam_l1)
+        comp_can = t_can * (1.0 - alpha[..., None]) + layer * alpha[..., None]
         out_desc = VIS.extract_mouth_descriptor(comp_can, calib, track=corpus_tracks[orig_donor_idx])
         synth_open_series.append(float(out_desc["inner_h"]))
         synth_width_series.append(float(out_desc["lip_w"]))
@@ -848,7 +849,7 @@ def run_lip_sync(
             t_can = target_canon_all[i]
             assert t_can is not None
             jb = jump_blend_flags[i]
-            comp_can, alpha_can, _ = VIS.blend_mouth_canonical(
+            layer, alpha_can, _ = VIS.prepare_mouth_layer(
                 target_canon=t_can,
                 donor_canon=clean_canon_u8[d_pos],
                 calib=calib,
@@ -859,7 +860,7 @@ def run_lip_sync(
             )
             prev_pos_stream = d_pos
             rgba = VIS.project_canonical_mouth_to_roi(
-                comp_can, alpha_can, tr.left_eye, tr.right_eye, roi_x, roi_y, roi_w, roi_h
+                layer, alpha_can, tr.left_eye, tr.right_eye, roi_x, roi_y, roi_w, roi_h
             )
             if ov_proc and ov_proc.stdin:
                 ov_proc.stdin.write(rgba.tobytes())

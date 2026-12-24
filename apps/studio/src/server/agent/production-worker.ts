@@ -29,7 +29,7 @@ import {
   type FinalCutQcIssueCode,
   type FinishingQcUnverifiedEvidenceKind,
 } from "./finishing-qc.js";
-import { resolveRealUserLipAuthorization } from "./lip-contract.js";
+import { parseLipSyncConfig, resolveRealUserLipAuthorization } from "./lip-contract.js";
 import { isSingleShotCandidatePlan } from "./flow-video-plan.js";
 import { inspectMediaSignals, inspectMp4Faststart, probeVideoFile } from "./media-probe.js";
 import { registerSubtitle, registerTtsVoiceAndSubtitle, reviewedNarration } from "./subtitle-service.js";
@@ -1067,10 +1067,9 @@ export class ProductionWorker {
       const run = runRow(this.db, runId);
       const attempt = attemptsFor(this.db, run.id).find(a => a.id === observation.attemptId);
       if (!attempt || terminal(attempt.state)) return;
-      const opRow = operationsFor(this.db, run.id).find(o => o.id === attempt.operation_id);
-      if (!opRow) return;
-      const op = JSON.parse(opRow.spec_json) as OperationSpec;
-      if (op.kind !== "render") return;
+      // 核验要求取自本次操作的冻结输入。授权被拒或执行记录缺失不能让原始要求消失。
+      const op = snapshotFor(this.db, run).spec.operations.find(o => o.operationId === attempt.operation_id);
+      if (op?.kind !== "render") return;
       const cont = findDeliveryQcContinuationForRun(this.db, run.id);
       if (!cont) return;
 
@@ -1084,11 +1083,13 @@ export class ProductionWorker {
       const filePath = this.blobs.filePath(blob.digest);
       const facts = await probeVideoFile(filePath, undefined, signal);
       const frameAuth = resolveContinuationQcFrameAuth(this.db, cont);
-      const lipAuth = resolveRealUserLipAuthorization(this.db, run);
+      const mixed = op.parameters.assembly === "mixed_concat" ? op.parameters : undefined;
+      const lipRequest = parseLipSyncConfig(mixed?.lipSync);
+      const lipAuth = lipRequest ? resolveRealUserLipAuthorization(this.db, run, { lipSync: lipRequest }) : null;
       const qcConstraints = {
         ...frameAuth.constraints,
-        explicitLipSyncRequested: !frameAuth.constraints.forbidsLocalCheck && lipAuth.authorized,
-        ...(lipAuth.blockedReason ? { lipSyncBlockedReason: lipAuth.blockedReason } : {}),
+        explicitLipSyncRequested: !frameAuth.constraints.forbidsLocalCheck && Boolean(lipRequest),
+        ...(lipAuth && !lipAuth.authorized ? { lipSyncBlockedReason: lipAuth.blockedReason ?? "当前请求口型授权未通过核验。" } : {}),
       };
       const timeline = extractTimelineSegmentsFromRenderOp(this.db, op);
 
@@ -1214,6 +1215,8 @@ export class ProductionWorker {
         ...(timeline.music ? { music: timeline.music } : {}),
         ...(timeline.narration ? { narration: timeline.narration } : {}),
         ...(timeline.speechWords?.length ? { speechWords: timeline.speechWords } : {}),
+        ...(mixed ? { effectParameters: mixed } : {}),
+        ...(baseReceipt?.effectVerification ? { effectVerification: baseReceipt.effectVerification } : {}),
         ...(baseReceipt?.lipSync ? { lipSync: baseReceipt.lipSync } : {}),
         expectedTexts,
         constraints: qcConstraints,

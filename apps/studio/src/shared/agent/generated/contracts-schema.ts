@@ -10778,6 +10778,24 @@ export const contractsSchema: Record<string, unknown> = {
         "target": {
           "$ref": "#/$defs/FrozenReviewTarget"
         },
+        "restoreSource": {
+          "type": "object",
+          "readOnly": true,
+          "description": "仅宿主在恢复历史剪辑时冻结的原始运行和修订。target.baseRevisionId 仍指向本次覆盖的草稿。",
+          "properties": {
+            "runId": {
+              "$ref": "#/$defs/Id"
+            },
+            "revisionId": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "runId",
+            "revisionId"
+          ],
+          "additionalProperties": false
+        },
         "musicSource": {
           "$ref": "#/$defs/MediaProvenance",
           "readOnly": true,

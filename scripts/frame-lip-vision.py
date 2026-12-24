@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-import av
 import numpy as np
 
 CANON_SIZE = 192
@@ -74,6 +73,7 @@ def resolve_default_yunet_path() -> tuple[str | None, str]:
 
 def probe_video_stream_meta(video_path: str) -> tuple[float, int, int, int]:
     """轻量读取视频流 fps、宽高与估算帧数，不把全片像素载入内存。"""
+    import av
     with av.open(video_path) as container:
         stream = container.streams.video[0]
         fps = float(stream.average_rate or stream.base_rate or 24)
@@ -93,6 +93,7 @@ def iter_video_frames(
     """单帧流式解码（强制单线程解码压低参考帧缓冲内存），精确跳过 start_frame 前帧（不转 ndarray），绝不将整段常驻内存。"""
     s0 = max(0, int(start_frame))
     yielded = 0
+    import av
     with av.open(video_path) as container:
         stream = container.streams.video[0]
         try:
@@ -1102,7 +1103,7 @@ def extract_mouth_descriptor(
     }
 
 
-def blend_mouth_canonical(
+def prepare_mouth_layer(
     target_canon: np.ndarray,
     donor_canon: np.ndarray,
     calib: MouthCalibration,
@@ -1154,16 +1155,15 @@ def blend_mouth_canonical(
         alpha = alpha * keep_map
     alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
-    comp = np.clip(target_f * (1.0 - alpha[..., None]) + donor_matched * alpha[..., None], 0.0, 255.0)
-
     # 羽化过渡带接缝 L1 误差（衡量边界皮肤连续性）
     seam_band = (alpha > 0.10) & (alpha < 0.85)
     seam_l1 = float(np.mean(np.abs(donor_matched[seam_band] - target_f[seam_band]))) if np.any(seam_band) else 0.0
-    return comp, alpha, seam_l1
+    # RGBA 叠层使用直通颜色，羽化权重只在最终与原画合成时应用一次。
+    return donor_matched, alpha, seam_l1
 
 
 def project_canonical_mouth_to_roi(
-    comp_canon: np.ndarray,
+    donor_canon: np.ndarray,
     alpha_canon: np.ndarray,
     le: tuple[float, float],
     re: tuple[float, float],
@@ -1183,7 +1183,7 @@ def project_canonical_mouth_to_roi(
     cys = cy[inside]
     a_val = sample_bilinear(alpha_canon, cxs, cys)
     a_val = np.where(a_val < 0.02, 0.0, a_val)
-    rgb_val = sample_bilinear(comp_canon, cxs, cys)
+    rgb_val = sample_bilinear(donor_canon, cxs, cys)
     rgba_flat = np.zeros((cxs.size, 4), dtype=np.uint8)
     rgba_flat[:, :3] = np.clip(np.round(rgb_val), 0, 255).astype(np.uint8)
     rgba_flat[:, 3] = np.clip(np.round(a_val * 255.0), 0, 255).astype(np.uint8)

@@ -501,9 +501,6 @@ test("R2：局部跟踪器——平移、缩放与微旋转轨迹精准还原（
     framesRgb: frames,
     frameWidth: frameW,
     frameHeight: frameH,
-    referenceRgba: refRgba,
-    refWidth: embW,
-    refHeight: embH,
     initialBox: {
       cx: gt[0]!.cx + 4,
       cy: gt[0]!.cy - 3,
@@ -513,7 +510,7 @@ test("R2：局部跟踪器——平移、缩放与微旋转轨迹精准还原（
     },
   });
 
-  assert.ok(result.initialRefSimilarity >= 0.45, `首帧参考匹配度偏低: ${result.initialRefSimilarity}`);
+  assert.ok(Math.hypot(result.frames[0]!.cx - gt[0]!.cx, result.frames[0]!.cy - gt[0]!.cy) < 1.2, "首帧原画边缘应纠正粗框偏差");
   assert.equal(result.trackedFrames, total, `应连续跟踪全部 ${total} 帧，实际 ${result.trackedFrames}`);
   assert.equal(result.occludedFrames, 0);
   assert.equal(result.ambiguousFrames, 0);
@@ -567,9 +564,6 @@ test("R3：局部跟踪器——遮挡抑制不误贴、移开后跨位移重捕
     framesRgb: occFrames,
     frameWidth: frameW,
     frameHeight: frameH,
-    referenceRgba: refRgba,
-    refWidth: embW,
-    refHeight: embH,
     initialBox: { cx: occGt[0]!.cx, cy: occGt[0]!.cy, width: 64, height: 84, rotationDeg: 0 },
   });
   assert.ok(occRes.occludedFrames >= 8, `应检出遮挡区间，实际 occludedFrames=${occRes.occludedFrames}`);
@@ -603,9 +597,6 @@ test("R3：局部跟踪器——遮挡抑制不误贴、移开后跨位移重捕
     framesRgb: ambFrames,
     frameWidth: frameW,
     frameHeight: frameH,
-    referenceRgba: refRgba,
-    refWidth: embW,
-    refHeight: embH,
     initialBox: { cx: 170, cy: 160, width: 60, height: 78, rotationDeg: 0 },
   });
   assert.ok(ambRes.ambiguousFrames >= 8, `双生干扰区间应触发歧义抑制，实际 ambiguousFrames=${ambRes.ambiguousFrames}`);
@@ -616,7 +607,7 @@ test("R3：局部跟踪器——遮挡抑制不误贴、移开后跨位移重捕
   assert.equal(ambRes.frames[26]!.status, "tracked", "双生干扰消失后应恢复正常跟踪");
 });
 
-test("R4：局部跟踪器——低置信度、错位起点与无关/无纹理参考图一律保守跳过不胡贴", () => {
+test("R4：局部跟踪器——错位、越界、无纹理原画跳过，替换外观独立于跟踪", () => {
   const frameW = 400;
   const frameH = 260;
   const embW = 72;
@@ -637,40 +628,40 @@ test("R4：局部跟踪器——低置信度、错位起点与无关/无纹理�
     framesRgb: frames,
     frameWidth: frameW,
     frameHeight: frameH,
-    referenceRgba: refRgba,
-    refWidth: embW,
-    refHeight: embH,
     initialBox: { cx: 310, cy: 130, width: 64, height: 84, rotationDeg: 0 },
   });
   assert.equal(wrongPos.trackedFrames, 0);
   assert.ok(wrongPos.suppressedReason);
   assert.ok(wrongPos.frames.every(f => f.weight === 0));
 
-  // 无关参考图
-  const wrongRef = trackRegionSequence({
-    framesRgb: frames,
-    frameWidth: frameW,
-    frameHeight: frameH,
-    referenceRgba: unrelatedRef,
-    refWidth: embW,
-    refHeight: embH,
-    initialBox: { cx: 120, cy: 130, width: 64, height: 84, rotationDeg: 0 },
+  const outside = trackRegionSequence({
+    framesRgb: frames, frameWidth: frameW, frameHeight: frameH,
+    initialBox: { cx: 1, cy: 130, width: 64, height: 84, rotationDeg: 45 },
   });
-  assert.equal(wrongRef.trackedFrames, 0);
-  assert.ok(wrongRef.frames.every(f => f.weight === 0));
+  assert.equal(outside.trackedFrames, 0);
+  assert.ok(outside.frames.every(f => f.weight === 0));
 
-  // 纯平无纹理参考图
   const flatRes = trackRegionSequence({
-    framesRgb: frames,
-    frameWidth: frameW,
-    frameHeight: frameH,
-    referenceRgba: flatRef,
-    refWidth: embW,
-    refHeight: embH,
+    framesRgb: frames.map(frame => new Uint8Array(frame.length).fill(180)),
+    frameWidth: frameW, frameHeight: frameH,
     initialBox: { cx: 120, cy: 130, width: 64, height: 84, rotationDeg: 0 },
   });
   assert.equal(flatRes.trackedFrames, 0);
   assert.ok(flatRes.suppressedReason?.includes("纹理不足"));
+
+  const sourceTrack = trackRegionSequence({
+    framesRgb: frames, frameWidth: frameW, frameHeight: frameH,
+    initialBox: { cx: 120, cy: 130, width: 64, height: 84, rotationDeg: 0 },
+  });
+  assert.equal(sourceTrack.trackedFrames, frames.length);
+  for (const appearance of [unrelatedRef, flatRef]) {
+    const buf = new Uint8Array(frameW * frameH * 4);
+    const last = sourceTrack.frames.at(-1)!;
+    renderTrackedPatchFrameRgba(buf, 0, 0, frameW, frameH, appearance, embW, embH,
+      computeReferenceMeanLuma(appearance, embW, embH), last, { feather: 0.1, opacity: 1 });
+    assert.equal(buf[(130 * frameW + 142) * 4 + 3], appearance[3]);
+    assert.equal(buf[(130 * frameW + 310) * 4 + 3], 0);
+  }
 
   // 验证羽化渲染：外缘 alpha 平滑递减、中心保持清晰非透明。
   const roiBuf = new Uint8Array(100 * 120 * 4);
@@ -679,7 +670,7 @@ test("R4：局部跟踪器——低置信度、错位起点与无关/无纹理�
     roiBuf, 0, 0, 100, 120, refRgba, embW, embH, meanY,
     {
       frameOffset: 0, timelineFrame: 0, cx: 50, cy: 60, width: 64, height: 84, rotationDeg: 0,
-      status: "tracked", confidence: 0.9, refSimilarity: 0.9, anchorSimilarity: 1,
+      status: "tracked", confidence: 0.9, previousSimilarity: 0.9, anchorSimilarity: 1,
       peakMargin: 1, cellCoverage: 1, weight: 1, videoMeanY: meanY,
     },
     { feather: 0.16, opacity: 1 },
@@ -789,7 +780,7 @@ test("R5：LocalRenderPort 端到端集成——image_patch(sourceCrop + trackRe
   // 抽查末段（第 42 帧）还原像素（统一缩放到 640x360 源网格坐标以屏蔽输出分辨率倍率差异）：
   const sampleFrame640 = async (file: string, frameIdx: number): Promise<Buffer> => {
     const { stdout } = await run("ffmpeg", [
-      "-v", "error", "-i", file, "-vf", `select='eq(n,${frameIdx})',scale=${frameW}:${frameH}`, "-vsync", "0",
+      "-v", "error", "-i", file, "-vf", `select='eq(n,${frameIdx})',scale=${frameW}:${frameH}`, "-fps_mode", "passthrough",
       "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
     ], { encoding: "buffer", maxBuffer: 4 * 1024 * 1024 });
     return stdout;

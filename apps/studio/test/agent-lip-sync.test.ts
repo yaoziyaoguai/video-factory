@@ -384,8 +384,9 @@ describe("lip-contract 结构化授权与物理硬约束门禁", () => {
 
     const flt = buildLipSyncOverlayFilters("vlip_in", [{ inputIndex: 4, startFrame: 36, endFrame: 72, roiX: 100, roiY: 80 }], "vout", 24);
     assert.equal(flt.length, 2);
-    assert.match(flt[0]!, /setpts=N\+36/);
-    assert.match(flt[1]!, /between\(n,36,71\)/);
+    assert.match(flt[0]!, /trim=end_frame=36,settb=1\/24,setpts=N\+36/);
+    assert.match(flt[1]!, /eof_action=pass\[vout\]/);
+    assert.doesNotMatch(flt[1]!, /enable=/);
 
     const prot = planMixedConcatLipDirectives({
       parameters: { ...parameters, audioProtection: "copy_if_compatible" },
@@ -692,7 +693,9 @@ describe("lip-contract 结构化授权与物理硬约束门禁", () => {
       ].entries()) {
         const badStub = await makeStub(`bad-roi-${idx}`, badRoi);
         const badRes = await runWithStub(idx + 1, badStub);
-        assert.equal(badRes.applied, true);
+        assert.equal(badRes.applied, false);
+        assert.equal(badRes.overlayFile, null);
+        assert.equal(badRes.reasonCode, "INVALID_OVERLAY_REPORT");
         assert.equal(badRes.persistedAudit.mouthRoi, undefined, `must drop bad roi: ${JSON.stringify(badRoi)}`);
       }
     } finally {

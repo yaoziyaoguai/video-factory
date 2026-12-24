@@ -64,7 +64,7 @@ interface Cut {
   motion?: string;
   framing?: FramingPreset;
 }
-type UnsupportedFinishingEffect = "timeAnchors" | "flipHorizontal" | "visualPatches";
+type UnsupportedFinishingEffect = "timeAnchors" | "flipHorizontal" | "visualPatches" | "lipSync";
 
 interface FinishingExportFallback {
   effects: UnsupportedFinishingEffect[];
@@ -78,6 +78,7 @@ const FINISHING_EFFECT_LABELS: Record<UnsupportedFinishingEffect, string> = {
   timeAnchors: "分段画面重定时",
   flipHorizontal: "水平镜像",
   visualPatches: "画面遮罩与贴片",
+  lipSync: "口型同步",
 };
 
 function detectNonLosslessFinishingEffects(
@@ -94,6 +95,7 @@ function detectNonLosslessFinishingEffects(
   if (pars.visualPatches?.length) {
     effects.push("visualPatches");
   }
+  if (pars.lipSync === true || (typeof pars.lipSync === "object" && pars.lipSync?.enabled)) effects.push("lipSync");
   return effects;
 }
 
@@ -239,7 +241,7 @@ async function timeline(
     }
     const nonLosslessEffects = detectNonLosslessFinishingEffects(pars);
     if (nonLosslessEffects.length > 0 && pars.assembly === "mixed_concat") {
-      // 外部工程（FCPXML/OTIO/剪映草稿）无法无损表达分段重定时/镜像/贴片；
+      // 外部工程（FCPXML/OTIO/剪映草稿）无法无损表达分段重定时/镜像/贴片/口型；
       // 沿用成片扁平化主轨机制保留可播放精修成片与全部原始素材，不冒充原生可分层效果、不静默丢改动。
       const master = await asset(base, `${run.title}（主轨成片）`);
       picture(master, 0, final.durationMs, 1);

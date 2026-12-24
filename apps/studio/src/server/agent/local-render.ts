@@ -10,6 +10,7 @@ import {
   type MixedVideoRunSpec,
 } from "./mixed-stage-render.js";
 import { inspectMixedMusicOutput } from "./music-qc.js";
+import { attachEffectWitness, verifyRenderedEffects } from "./qc/effect-verification.js";
 import { cutClock, frame } from "./cut-clock.js";
 import { buildVisualNormalizeFilter } from "./visual-normalize.js";
 import { isFramingPreset } from "../../shared/agent/edit-assembly.js";
@@ -51,21 +52,22 @@ import {
   validateTimeAnchors,
   validateVisualPatches,
 } from "./finishing-transforms.js";
-import { prepareTrackedImagePatchOverlay, summarizePartialTrackLoss } from "./region-tracker.js";
+import { prepareTrackedImagePatchOverlay, summarizePartialTrackLoss, type PreparedTrackedOverlay } from "./region-tracker.js";
 import {
   enrichFinishingQcReceiptJson,
   planMixedConcatLipDirectives,
   resolveAuthorizedSpeakerEvidence,
   resolveRealUserLipAuthorization,
+  type LipSyncAuthorizationResult,
   type PersistedLipSyncAudit,
   type PersistedLipSyncSegmentAudit,
 } from "./lip-contract.js";
-import { buildLipSyncOverlayFilters, prepareLipSyncOverlay } from "./lip-sync.js";
+import { buildLipSyncOverlayFilters, prepareLipSyncOverlay, type LipSyncOverlayResult } from "./lip-sync.js";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { withAttemptFiles } from "./media-port-support.js";
 import path from "node:path";
 import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.js";
-import type { CodeProjectParameters, CreativeProjectContent, EditRange, ExecutionInput, ExecutionObservation, FramingPreset, MediaContent, OperationSpec, RecoveryQuery, RenderFitMode, RenderParameters, StillMotion, SubtitleCue, SubtitleLayout, SubtitleStyle } from "../../shared/agent/generated/contracts.js";
+import type { CodeProjectParameters, CreativeProjectContent, EditRange, ExecutionInput, ExecutionObservation, FramingPreset, MediaContent, MixedConcatSegments, OperationSpec, RecoveryQuery, RenderFitMode, RenderParameters, StillMotion, SubtitleCue, SubtitleLayout, SubtitleStyle } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import type { ProductionBlobs } from "./production-blobs.js";
@@ -93,6 +95,23 @@ import {
 export function isMatchingFrameRate(facts: Pick<VideoFileFacts, "nominalFrameRate" | "frameRate">, target: number): boolean {
   return facts.nominalFrameRate !== null && Math.abs(facts.nominalFrameRate - target) < 0.05
     && facts.frameRate !== null && Math.abs(facts.frameRate - target) <= 0.5;
+}
+
+export function collectLipSpeakerSlots(
+  segments: MixedConcatSegments,
+  auth: Pick<LipSyncAuthorizationResult, "authorized" | "segmentIndices">,
+): Set<number> {
+  const slots = new Set<number>();
+  if (!auth.authorized) return slots;
+  const targets = auth.segmentIndices ? new Set(auth.segmentIndices) : undefined;
+  for (const [index, seg] of segments.entries()) {
+    if (targets && !targets.has(index)) continue;
+    if (seg.kind !== "video" || seg.originalGain !== 0) continue;
+    // 同槽 pictureSource 只偏移画面时间，异槽覆盖不能作为原说话人的证据。
+    if (seg.pictureSource && seg.pictureSource.inputSlot !== seg.inputSlot) continue;
+    slots.add(seg.inputSlot);
+  }
+  return slots;
 }
 
 function cutVisualRange(
@@ -511,7 +530,24 @@ export class LocalRenderPort implements MediaExecutionPort {
     const parameters = input.operation.parameters;
     if (parameters.assembly === "narrated_concat") return this.submitNarrated(input, run, parameters, signal);
     if (parameters.assembly === "timed_narrated_concat") return this.submitTimed(input, run, parameters, signal);
-    if (parameters.assembly === "mixed_concat") return this.submitMixed(input, run, parameters, signal);
+    if (parameters.assembly === "mixed_concat") {
+      // 单调时钟按顺序切分，不把父步骤和子步骤重复累计；仅记录阶段和序号，不含路径与素材内容。
+      const elapsedMs: Record<string, number> = {};
+      let stage = "inputs";
+      let since = performance.now();
+      const begin = (next: string) => {
+        const now = performance.now();
+        elapsedMs[stage] = Math.round(now - since);
+        since = now;
+        stage = next;
+      };
+      try {
+        return await this.submitMixed(input, run, parameters, begin, signal);
+      } finally {
+        begin("end");
+        console.info(JSON.stringify({ event: "mixed_render_timing", attemptId: input.attemptId, elapsedMs }));
+      }
+    }
     if (parameters.assembly === "code_project") return this.submitCodeProject(input, run, parameters, signal);
     const filesBySlot = new Map<number, { path: string; facts: VideoFileFacts }>();
     const filesByDigest = new Map<string, { path: string; facts: VideoFileFacts }>();
@@ -932,7 +968,7 @@ export class LocalRenderPort implements MediaExecutionPort {
 
   // M2：视觉时序、逐段原声、音乐选区与完整独立配音共同冻结；只让独立配音控制音乐避让。
   private async submitMixed(input: ExecutionInput, run: ReturnType<typeof runRow>,
-    parameters: Extract<RenderParameters, { assembly: "mixed_concat" }>, signal?: AbortSignal): Promise<ExecutionObservation> {
+    parameters: Extract<RenderParameters, { assembly: "mixed_concat" }>, begin: (stage: string) => void, signal?: AbortSignal): Promise<ExecutionObservation> {
     if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
     // 先按唯一输入槽完成单次探测与校验，再基于合并后的 videoRuns/audioRuns 分配独立 -i，
     // 消除同源跨段复用时 FFmpeg 隐式 split 导致的未消费解码帧滞留。
@@ -1334,14 +1370,8 @@ export class LocalRenderPort implements MediaExecutionPort {
     let persistedLipAudit: PersistedLipSyncAudit | undefined;
     const hasPatches = Boolean(parameters.visualPatches?.length);
     const hasCards = Boolean(parameters.dataCards?.length);
-    const preparedLipOverlays: Array<{
-      overlayFile: string;
-      startFrame: number;
-      endFrame: number;
-      roiX: number;
-      roiY: number;
-    }> = [];
-    const preparedTrackedOverlays = new Map<number, { overlayFile: string; roiX: number; roiY: number } | null>();
+    const preparedLipOverlays: Array<LipSyncOverlayResult & { overlayFile: string }> = [];
+    const preparedTrackedOverlays = new Map<number, PreparedTrackedOverlay | null>();
     let renderedCards: Awaited<ReturnType<typeof renderDataCardImages>> = [];
     try {
       const runFrameBounds: Array<{ startFrame: number; endFrame: number }> = [];
@@ -1353,30 +1383,20 @@ export class LocalRenderPort implements MediaExecutionPort {
 
       // 真口型仅对经宿主查库核实真实用户明确授权且满足同人身份证据约束的静音口播段启用；
       // 缺证据、跨人分镜或触发保护一律回退原画，并将紧凑分段审查记录与告警持久化入 finishing_qc 回执。
-      const lipAuth = resolveRealUserLipAuthorization(this.db, run);
+      begin("lipPlan");
+      const lipAuth = resolveRealUserLipAuthorization(this.db, run, { operationId: input.operationId });
       const videoFilePathsBySlot = new Map<number, string>();
       const videoBlobIdsBySlot = new Map<number, string>();
+      const speakerSlots = collectLipSpeakerSlots(parameters.segments, lipAuth);
       const candidateSpeakerSlots: Array<{ slot: number; blobId: string; digest: string; filePath: string }> = [];
-      for (const [slot, entry] of files.entries()) {
-        if (!entry.isImage) {
-          videoFilePathsBySlot.set(slot, entry.path);
-          const resolved = resolvedBySlot.get(slot);
-          if (resolved) videoBlobIdsBySlot.set(slot, resolved.blobId);
-        }
-      }
-      if (lipAuth.authorized) {
-        for (const seg of parameters.segments) {
-          if (seg.kind !== "video" || seg.originalGain !== 0 || seg.pictureSource) continue;
-          const entry = files.get(seg.inputSlot);
-          const resolved = resolvedBySlot.get(seg.inputSlot);
-          if (entry && !entry.isImage && resolved) {
-            candidateSpeakerSlots.push({
-              slot: seg.inputSlot,
-              blobId: resolved.blobId,
-              digest: resolved.digest,
-              filePath: entry.path,
-            });
-          }
+      for (const [slot, entry] of files) {
+        if (entry.isImage) continue;
+        videoFilePathsBySlot.set(slot, entry.path);
+        const resolved = resolvedBySlot.get(slot);
+        if (!resolved) continue;
+        videoBlobIdsBySlot.set(slot, resolved.blobId);
+        if (speakerSlots.has(slot)) {
+          candidateSpeakerSlots.push({ slot, blobId: resolved.blobId, digest: resolved.digest, filePath: entry.path });
         }
       }
       const speakerEvidence = lipAuth.authorized
@@ -1445,7 +1465,9 @@ export class LocalRenderPort implements MediaExecutionPort {
           subFilters.push(
             `${joinedInputs}concat=n=${selectedCount}:v=1:a=0,settb=1/${parameters.fps},setpts=N,trim=start_frame=${trimStart}:end_frame=${trimEnd},setpts=PTS-STARTPTS[lip_src]`,
           );
+          begin(`lipSlice.${directive.segmentIndex}`);
           const lipRes = await prepareLipSyncOverlay({
+            onEngineStart: () => begin(`lipEngine.${directive.segmentIndex}`),
             directive,
             ffmpegPath: this.options.ffmpegPath ?? "ffmpeg",
             videoInputArgs: localInputArgs,
@@ -1460,13 +1482,7 @@ export class LocalRenderPort implements MediaExecutionPort {
           trackedWarnings.push(...lipRes.warnings);
           lipSegmentAudits.push(lipRes.persistedAudit);
           if (lipRes.applied && lipRes.overlayFile) {
-            preparedLipOverlays.push({
-              overlayFile: lipRes.overlayFile,
-              startFrame: lipRes.startFrame,
-              endFrame: lipRes.endFrame,
-              roiX: lipRes.roiX,
-              roiY: lipRes.roiY,
-            });
+            preparedLipOverlays.push({ ...lipRes, overlayFile: lipRes.overlayFile });
           }
         }
       }
@@ -1481,6 +1497,7 @@ export class LocalRenderPort implements MediaExecutionPort {
         };
       }
 
+      begin("patchPlan");
       if (hasPatches && parameters.visualPatches) {
         const availableImageSlots = new Set<number>();
         for (const [slot, entry] of files.entries()) {
@@ -1516,47 +1533,34 @@ export class LocalRenderPort implements MediaExecutionPort {
           const firstKf = patch.keyframes[0]!;
           const anchorOffset = Math.max(0, Math.min(activeFrames - 1, frame(firstKf.timeMs, parameters.fps) - patchStartFrame));
 
-          // 构造与主渲染完全同源的局部视频子滤镜链（仅覆盖与贴片区间重叠的 videoRuns），确保构图/镜像/重定时坐标零偏移。
-          const localInputArgs: string[] = [];
-          const subFilters: string[] = [];
-          let firstCoveredStart = -1;
-          let selectedCount = 0;
-          for (let r = 0; r < videoRuns.length; r++) {
-            const bounds = runFrameBounds[r]!;
-            if (bounds.endFrame <= patchStartFrame || bounds.startFrame >= patchEndFrame) continue;
-            const vr = videoRuns[r]!;
-            if (firstCoveredStart < 0) firstCoveredStart = bounds.startFrame;
-            const srcEntry = files.get(vr.inputSlot);
-            if (!srcEntry) throw new AgentError("INVALID_INPUT", "局部跟踪缺少对应的源画面输入。");
-            const localIdx = selectedCount;
-            if (vr.kind === "image") {
-              localInputArgs.push("-threads", "1", "-loop", "1", "-framerate", String(parameters.fps), "-i", srcEntry.path);
-            } else {
-              localInputArgs.push("-an", "-threads", "1", "-i", srcEntry.path);
-            }
-            subFilters.push(buildMixedVideoRunFilter(vr, localIdx, `tv${selectedCount}`, parameters));
-            selectedCount++;
-          }
-          if (selectedCount === 0 || firstCoveredStart < 0) {
-            throw new AgentError("INVALID_INPUT", `画面贴片 #${patchIdx + 1} 未覆盖任何有效画面帧。`);
-          }
-          const trimStart = patchStartFrame - firstCoveredStart;
-          const trimEnd = trimStart + activeFrames;
-          const joinedInputs = Array.from({ length: selectedCount }, (_, k) => `[tv${k}]`).join("");
-          subFilters.push(
-            `${joinedInputs}concat=n=${selectedCount}:v=1:a=0,settb=1/${parameters.fps},setpts=N,trim=start_frame=${trimStart}:end_frame=${trimEnd},setpts=PTS-STARTPTS[track_src]`,
-          );
+          const anchorFrame = patchStartFrame + anchorOffset;
+          const runIndex = runFrameBounds.findIndex(b => b.startFrame <= anchorFrame && anchorFrame < b.endFrame);
+          const anchorRun = runFrameBounds[runIndex];
+          const vr = videoRuns[runIndex];
+          if (!anchorRun || !vr) throw new AgentError("INVALID_INPUT", `画面贴片 #${patchIdx + 1} 缺少锚点对应的原画。`);
+          const srcEntry = files.get(vr.inputSlot);
+          if (!srcEntry) throw new AgentError("INVALID_INPUT", "局部跟踪缺少对应的源画面输入。");
 
+          // 仅解码锚点所在的连续原画，复用主链构图、镜像与重定时，跨切点帧由跟踪器补透明。
+          const localInputArgs = vr.kind === "image"
+            ? ["-threads", "1", "-loop", "1", "-framerate", String(parameters.fps), "-i", srcEntry.path]
+            : ["-an", "-threads", "1", "-i", srcEntry.path];
+          const trimStart = Math.max(0, patchStartFrame - anchorRun.startFrame);
+          const trimEnd = Math.min(vr.frames, patchEndFrame - anchorRun.startFrame);
+          const source = buildMixedVideoRunFilter(vr, 0, "tv", parameters);
+          begin(`track.${patchIdx}`);
           const prepared = await prepareTrackedImagePatchOverlay({
+            onStage: stage => begin(`track.${patchIdx}.${stage}`),
             ffmpegPath: this.options.ffmpegPath ?? "ffmpeg",
             videoInputArgs: localInputArgs,
-            videoFilterComplex: subFilters.join(";"),
+            videoFilterComplex: `${source};[tv]trim=start_frame=${trimStart}:end_frame=${trimEnd},settb=1/${parameters.fps},setpts=N[track_src]`,
             frameWidth: parameters.width,
             frameHeight: parameters.height,
             fps: parameters.fps,
             startFrame: patchStartFrame,
             activeFrames,
             anchorFrameOffset: anchorOffset,
+            anchorRun,
             referenceImagePath: refEntry.path,
             referenceImageWidth: refEntry.imageFacts.width,
             referenceImageHeight: refEntry.imageFacts.height,
@@ -1576,11 +1580,7 @@ export class LocalRenderPort implements MediaExecutionPort {
           });
 
           if (prepared.overlayFile) {
-            preparedTrackedOverlays.set(patchIdx, {
-              overlayFile: prepared.overlayFile,
-              roiX: prepared.roiX,
-              roiY: prepared.roiY,
-            });
+            preparedTrackedOverlays.set(patchIdx, prepared);
             const partialLoss = summarizePartialTrackLoss(prepared.trackResult, parameters.fps, patchIdx + 1);
             if (partialLoss.warning) {
               trackedWarnings.push(partialLoss.warning);
@@ -1593,6 +1593,7 @@ export class LocalRenderPort implements MediaExecutionPort {
           }
         }
       }
+      begin("captionsAndCards");
       captions = this.resolveCaptions(input, run, parameters);
       if (captions) {
         subtitleBox = computeSubtitleSafeBox(captions.style, captions.layout, parameters.width, parameters.height);
@@ -1620,6 +1621,7 @@ export class LocalRenderPort implements MediaExecutionPort {
     const usesLoudnorm = mixConfig.targetLufs !== null && (hasAudibleOriginal || hasAudibleNarration || hasAudibleMusic);
     const audibleAudioRunCount = audioRuns.filter(r => r.hasAudio && r.originalGain > 0).length;
 
+    begin("assembly");
     const strategy = planMixedRenderStrategy({
       width: parameters.width,
       height: parameters.height,
@@ -1702,6 +1704,7 @@ export class LocalRenderPort implements MediaExecutionPort {
           filter.push(buildMixedVideoRunFilter(videoRun, videoRun.fileIndex, `v${index}`, parameters));
         }
       } else {
+        begin("stageChunks");
         const stageRes = await renderMixedVideoStageChunks({
           workRoot: this.options.workRoot,
           attemptId: input.attemptId,
@@ -1741,9 +1744,10 @@ export class LocalRenderPort implements MediaExecutionPort {
         narrationInputIndex = stagedPlan.narrationFileIndex;
       }
 
+      begin("filters");
       try {
         if (preparedLipOverlays.length > 0) {
-          const appliedLipOverlays = preparedLipOverlays.map(item => {
+          const lipInputs = preparedLipOverlays.map(item => {
             const inputIndex = inputArgs.length;
             inputArgs.push(["-threads", "1", "-i", item.overlayFile]);
             return {
@@ -1756,7 +1760,7 @@ export class LocalRenderPort implements MediaExecutionPort {
           });
           lipFilters = buildLipSyncOverlayFilters(
             "vlip_in",
-            appliedLipOverlays,
+            lipInputs,
             hasPatches ? "vconcat" : hasCards ? "vbase" : "vout",
             parameters.fps,
           );
@@ -1765,13 +1769,15 @@ export class LocalRenderPort implements MediaExecutionPort {
         if (hasPatches && parameters.visualPatches) {
           const trackedImageOverlays = new Map<number, PrecomputedTrackedImageOverlay | null>();
           for (const [patchIdx, prepared] of preparedTrackedOverlays.entries()) {
-            if (prepared) {
+            if (prepared?.overlayFile) {
               const overlayInputIdx = inputArgs.length;
               inputArgs.push(["-threads", "1", "-i", prepared.overlayFile]);
               trackedImageOverlays.set(patchIdx, {
                 inputIndex: overlayInputIdx,
                 roiX: prepared.roiX,
                 roiY: prepared.roiY,
+                roiW: prepared.roiW,
+                roiH: prepared.roiH,
               });
             } else {
               trackedImageOverlays.set(patchIdx, null);
@@ -1967,11 +1973,19 @@ export class LocalRenderPort implements MediaExecutionPort {
           } else if (passthroughSoftSubtitlePath) {
             this.attachPassthroughSoftSubtitle(args, inputArgs.length, passthroughSoftSubtitlePath);
           }
+          if (lipFilters.length || patchFilters.length) {
+            attachEffectWitness(args, {
+              parameters, totalFrames, attemptDir,
+              beforeLabel: concatVideoLabel,
+              afterLabel: hasCards ? "vbase" : "vout",
+            });
+          }
         } catch (error) {
-          // 启动 ffmpeg 前的字幕封装失败必须落明确 failed 收据以释放本地唯一并发槽位，不可上抛变成无收据 unknown 死锁。
+          // 启动 ffmpeg 前的参数装配失败必须落明确 failed 收据以释放本地唯一并发槽位，不可上抛变成无收据 unknown 死锁。
           return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
         }
       }
+      begin("ffmpeg");
       outcome = await this.runFfmpeg(input.attemptId, args, signal, attemptDir);
     } finally {
       await stageCleanup?.();
@@ -1996,6 +2010,7 @@ export class LocalRenderPort implements MediaExecutionPort {
       ...(captions ? { subtitles: captions } : {}),
       ...(parameters.dataCards ? { dataCards: parameters.dataCards } : {}),
     };
+    begin("finalCutQc");
     const qc = await inspectFinalCut(temporary, qcExpectation, {
       ...(this.options.ffmpegPath ? { ffmpegPath: this.options.ffmpegPath } : {}),
       ...(this.options.ffprobePath ? { ffprobePath: this.options.ffprobePath } : {}),
@@ -2008,6 +2023,7 @@ export class LocalRenderPort implements MediaExecutionPort {
       return this.terminal(input.attemptId, "failed", "全长等长包装透传上游软字幕后未检测到输出字幕流。");
     }
     if (hasAudibleMusic && parameters.music) {
+      begin("musicQc");
       const musicQc = await inspectMixedMusicOutput(
         temporary,
         {
@@ -2025,17 +2041,31 @@ export class LocalRenderPort implements MediaExecutionPort {
       trackedWarnings.push(...musicQc.warnings);
     }
     const outputFacts = qc.facts;
-    const persistedDetail = enrichFinishingQcReceiptJson(
+    const detail = enrichFinishingQcReceiptJson(
       serializeFinishingQcReceipt(qc),
       trackedWarnings,
       persistedLipAudit,
     );
+    begin("effectVerification");
+    let persistedDetail: string;
+    try {
+      persistedDetail = await verifyRenderedEffects({
+        detail, file: temporary, parameters, totalFrames, attemptDir,
+        lipOverlays: preparedLipOverlays, trackedOverlays: preparedTrackedOverlays,
+        ...(this.options.ffmpegPath ? { ffmpegPath: this.options.ffmpegPath } : {}),
+        ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
+      return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
+    }
+    if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
     const persistedReceipt = parseFinishingQcReceipt(persistedDetail);
     if (!persistedReceipt || !persistedReceipt.ok) {
       throw new Error("终剪质检回执序列化校验失败，未落盘成片。");
     }
-    if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
     // 先证据后成片：先计算临时成片内容摘要并原子落盘旁路收据，再把成片改名到确定性路径，避免 rename 后 persist 前中断丢失口型与配乐细节。
+    begin("persist");
     const preparedOutput = await this.blobs.prepareFile(temporary);
     if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
     await writeFinishingQcSidecar(attemptDir, {

@@ -2,9 +2,10 @@ import { revisionFileName } from "../../shared/agent/download-name.js";
 import { frozenArchive } from "./export-bundle.js";
 import { exportTimeline } from "./edit-timeline.js";
 import { StudioAccountsStore } from "./studio-accounts.js";
-import {createSubtitle,editSubtitles,renderedCues,validateSubtitleCommand} from "./subtitle-service.js";
+import {createSubtitle,editSubtitles,validateSubtitleCommand} from "./subtitle-service.js";
 import {subtitleText} from "./subtitle-track.js";
-import {frozenEdit,readTimeline,remixIntent} from "./remix.js";
+import {parseLipSyncConfig,resolveRealUserLipAuthorization} from "./lip-contract.js";
+import {frozenEdit,frozenSubtitleCues,readTimeline,remixIntent} from "./remix.js";
 import type {CreateSubtitleTrack,SaveSubtitleRevision,RemixCommand,LocalCreationReceipt} from "../../shared/agent/generated/contracts.js";
 import { hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import type { Readable } from "node:stream";
@@ -1629,9 +1630,7 @@ export class AgentService {
     if(revision.content.format==="subtitles") return subtitleText(revision.content.cues,format);
     const row=getRevisionRow(db,artifactId,revisionId)!;
     if(revision.content.format!=="media" || !revision.content.subtitles || !row.run_id) throw new AgentError("NOT_FOUND","这一版没有字幕轨。");
-    const edit=frozenEdit(db,this.mediaService().blobs,ownerId,row.run_id,revisionId);
-    if(!edit) throw new AgentError("NOT_FOUND","无法读取字幕所用的剪辑版本。");
-    return subtitleText(renderedCues(db,edit.scope,edit.run.work_id,edit.parameters,edit.slots,{allowUnapprovedHeadDraft:true}).cues,format);
+    return subtitleText(frozenSubtitleCues(db,this.mediaService().blobs,ownerId,row.run_id,revisionId),format);
   }
 
   get edits() {
@@ -1643,7 +1642,7 @@ export class AgentService {
 
   async remix(ownerId:string,runId:string,input:RemixCommand){
     validateSubtitleCommand("RemixCommand",input);
-    const {db,clock,hub}=this.options,production=this.mediaService();
+    const {db,clock}=this.options,production=this.mediaService();
     const key={ownerId,operation:"remixProposal",targetId:runId,commandId:input.commandId};
     const prior=checkCommandReceipt<LocalCreationReceipt>(db,key,input);
     if(prior.kind==="replay") return prior.receipt;
@@ -1652,6 +1651,7 @@ export class AgentService {
     const intent=remixIntent(edit,input), conversationId=edit.scope.conversationId;
     requireActiveConversation(db,ownerId,conversationId);
     const probes=await probeRenderInputs(db,production.blobs,edit.scope,intent);
+    let created=false;
     const receipt=db.transaction(()=>{
       const replay=checkCommandReceipt<LocalCreationReceipt>(db,key,input);
       if(replay.kind==="replay") return replay.receipt;
@@ -1667,12 +1667,18 @@ export class AgentService {
       const attachesNewSubtitleTrack = Boolean(
         input.subtitles && input.subtitles.track.revisionId !== baseSubtitleRevId,
       );
-      const result=production.admitLocalRender(ownerId,conversationId,{requestId,messageId},intent,probes,runId,{ allowUnapprovedHeadDraft: !attachesNewSubtitleTrack });
+      const result=production.admitLocalRenderInTransaction(ownerId,conversationId,{requestId,messageId},intent,probes,runId,{ allowUnapprovedHeadDraft: !attachesNewSubtitleTrack });
       storeCommandReceipt(db,now,key,input,result);
+      const operation=intent.operations[0];
+      if(operation.parameters.assembly==="mixed_concat" && parseLipSyncConfig(operation.parameters.lipSync)){
+        const auth=resolveRealUserLipAuthorization(db,runRow(db,result.run.id),{operationId:operation.operationId});
+        if(!auth.authorized) throw new AgentError("AUTHORIZATION_REQUIRED",auth.blockedReason ?? "无法确认原版口型处理授权。");
+      }
       touchConversation(db,now,conversationId);
+      created=true;
       return result;
     })();
-    hub.notifyCommitted(conversationId);
+    if(created) production.notifyLocalRenderCommitted(conversationId);
     return receipt;
   }
 

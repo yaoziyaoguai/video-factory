@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { timedOverlayInput } from "./finishing-transforms.js";
 import { sanitizePersistedMouthRoi, type LipSyncDirective, type PersistedLipSyncSegmentAudit } from "./lip-contract.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -12,6 +13,7 @@ export interface LipSyncOverlayResult {
   startFrame: number;
   endFrame: number;
   activeFrames: number;
+  /** 仅表示预处理产生叠层，成片生效范围由解码核验确定。 */
   applied: boolean;
   status: "applied" | "partial_fallback" | "fallback_original";
   overlayFile: string | null;
@@ -44,6 +46,7 @@ export interface PrepareLipSyncOverlayInput {
   scriptPath?: string;
   asrModelDir?: string;
   skipAsr?: boolean;
+  onEngineStart?: () => void;
 }
 
 /** 按 Frame 既有部署约定解析离线 Python 解释器（优先环境变量 -> FRAME_ASR_HOME -> 线上 /opt/frame-asr）。 */
@@ -225,6 +228,7 @@ export async function prepareLipSyncOverlay(input: PrepareLipSyncOverlayInput): 
       pyArgs.push("--skip-asr");
     }
 
+    input.onEngineStart?.();
     const pyRes = await runSubprocess(pythonPath, pyArgs, input.signal, 240_000);
     if (pyRes.aborted) {
       return fallback("ABORTED", "真口型计算已取消或超时。");
@@ -266,7 +270,7 @@ export async function prepareLipSyncOverlay(input: PrepareLipSyncOverlayInput): 
     const multiF = typeof parsed.frame_stats?.multi_face === "number" ? parsed.frame_stats.multi_face : 0;
     const occF = typeof parsed.frame_stats?.occluded === "number" ? parsed.frame_stats.occluded : 0;
 
-    if (!parsed.applied || !parsed.roi || !existsSync(overlayFile)) {
+    if (parsed.applied !== true || !parsed.roi || !existsSync(overlayFile)) {
       const reasonCode = parsed.reason_code ?? "FALLBACK_ORIGINAL";
       return {
         segmentIndex: directive.segmentIndex,
@@ -292,7 +296,7 @@ export async function prepareLipSyncOverlay(input: PrepareLipSyncOverlayInput): 
           startMs: directive.startMs,
           endMs: directive.endMs,
           activeFrames: 0,
-          protectedFrames: totalF,
+          protectedFrames: directive.activeFrames,
           ...(multiF > 0 ? { multiFaceFrames: multiF } : {}),
           ...(occF > 0 ? { occludedFrames: occF } : {}),
           reasonCode,
@@ -301,9 +305,14 @@ export async function prepareLipSyncOverlay(input: PrepareLipSyncOverlayInput): 
       };
     }
 
-    const warnings = (parsed.warnings ?? []).map(w => `第 ${directive.segmentIndex + 1} 段真口型：${w}`);
-    const status = parsed.status === "partial_fallback" ? "partial_fallback" : "applied";
     const mouthRoi = sanitizePersistedMouthRoi(parsed.roi, input.frameWidth, input.frameHeight);
+    if (!mouthRoi || parsed.frame_stats?.total !== directive.endFrame - directive.startFrame
+      || !Number.isSafeInteger(activeF) || activeF <= 0 || activeF > totalF
+      || (parsed.status !== "applied" && parsed.status !== "partial_fallback")) {
+      return fallback("INVALID_OVERLAY_REPORT", "引擎返回的区域、状态或有效帧数与目标区间不符。");
+    }
+    const warnings = (parsed.warnings ?? []).map(w => `第 ${directive.segmentIndex + 1} 段真口型：${w}`);
+    const status = protectedF > 0 ? "partial_fallback" : parsed.status;
     return {
       segmentIndex: directive.segmentIndex,
       startFrame: directive.startFrame,
@@ -312,10 +321,10 @@ export async function prepareLipSyncOverlay(input: PrepareLipSyncOverlayInput): 
       applied: true,
       status,
       overlayFile,
-      roiX: parsed.roi.x,
-      roiY: parsed.roi.y,
-      roiW: parsed.roi.width,
-      roiH: parsed.roi.height,
+      roiX: mouthRoi.x,
+      roiY: mouthRoi.y,
+      roiW: mouthRoi.width,
+      roiH: mouthRoi.height,
       reportFile,
       warnings,
       persistedAudit: {
@@ -330,7 +339,7 @@ export async function prepareLipSyncOverlay(input: PrepareLipSyncOverlayInput): 
         ...(typeof parsed.qc?.mean_seam_l1 === "number" ? { meanSeamL1: parsed.qc.mean_seam_l1 } : {}),
         ...(typeof parsed.qc?.mean_open_voiced_px === "number" ? { meanOpenVoicedPx: parsed.qc.mean_open_voiced_px } : {}),
         ...(typeof parsed.qc?.mean_open_silent_px === "number" ? { meanOpenSilentPx: parsed.qc.mean_open_silent_px } : {}),
-        ...(mouthRoi ? { mouthRoi } : {}),
+        mouthRoi,
       },
       audit: parsed as unknown as Record<string, unknown>,
     };
@@ -343,7 +352,7 @@ export async function prepareLipSyncOverlay(input: PrepareLipSyncOverlayInput): 
 
 /**
  * 构建在 concat 之后、visualPatches/dataCards/subtitles 之前叠加的真口型局部 RGBA ROI 滤镜链。
- * 口外像素保持原视频流零重采样，严格按 cutClock 帧范围 enable。
+ * 口外像素保持原视频流零重采样，严格按 cutClock 帧范围合成。
  */
 export function buildLipSyncOverlayFilters(
   baseLabel: string,
@@ -365,10 +374,9 @@ export function buildLipSyncOverlayFilters(
     const isLast = i === overlays.length - 1;
     const next = isLast ? outputLabel : `vlip_${i}`;
     const streamLbl = `lip_ov_${i}`;
-    const enableExpr = `between(n,${ov.startFrame},${Math.max(ov.startFrame, ov.endFrame - 1)})`;
-    filters.push(`[${ov.inputIndex}:v]settb=1/${fps},setpts=N+${ov.startFrame},format=yuva420p[${streamLbl}]`);
+    filters.push(`[${ov.inputIndex}:v]${timedOverlayInput(ov.startFrame, ov.endFrame, fps)}[${streamLbl}]`);
     filters.push(
-      `[${current}][${streamLbl}]overlay=x=${ov.roiX}:y=${ov.roiY}:eval=init:eof_action=pass:enable='${enableExpr}'[${next}]`,
+      `[${current}][${streamLbl}]overlay=x=${ov.roiX}:y=${ov.roiY}:eval=init:eof_action=pass[${next}]`,
     );
     current = next;
   }

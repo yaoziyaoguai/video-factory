@@ -1,11 +1,14 @@
-import type { RenderParameters } from "../../shared/agent/generated/contracts.js";
-import { getMessageRow, getRequestRow } from "./conversation-store.js";
+import type { LocalCreationReceipt, LocalRenderOperation, MixedConcatLipSync, RenderParameters } from "../../shared/agent/generated/contracts.js";
+import { getMessageRow, getRequestRow, lookupCommandReceipt } from "./conversation-store.js";
 import { cutClock, frame } from "./cut-clock.js";
 import type { AgentDatabase } from "./db.js";
 import { getContinuationForRequest } from "./director/continuation.js";
 import { AgentToolError } from "./errors.js";
 import type { ProductionBlobs } from "./production-blobs.js";
-import type { RunRow } from "./production-store.js";
+import { operationsFor, snapshotFor, type RunRow } from "./production-store.js";
+import { resolveCanonicalRenderOperation } from "./run-output-locator.js";
+import { mapTargetMsToSourceMs } from "./finishing-transforms.js";
+import { canonicalJson } from "./util.js";
 
 // 纯结构化同人口型同步契约与物理约束（零自然语言句法穷举正则）：
 // 1) 口型启用严格依赖显式结构化 lipSync 参数（或生产快照中的结构化 lipSync 声明），并查库核验 owner/会话/非停手/真实 user 来源；
@@ -48,6 +51,7 @@ export interface LipSyncAuthorizationResult {
   namedSubjectCue?: string;
   identityReference?: ExactRevisionRef;
   segmentIndices?: readonly number[];
+  targetInputSlots?: readonly number[];
   blockedReason?: string;
 }
 
@@ -163,6 +167,7 @@ export function parseLipSyncConfig(raw: unknown): LipSyncRequestConfig | null {
   const speakerName = typeof rec.speakerName === "string" && rec.speakerName.trim().length > 0
     ? rec.speakerName.trim()
     : undefined;
+  if (rec.speakerName !== undefined && !speakerName) return null;
   let identityReference: ExactRevisionRef | undefined;
   if (rec.identityReference && typeof rec.identityReference === "object" && !Array.isArray(rec.identityReference)) {
     const ref = rec.identityReference as Record<string, unknown>;
@@ -170,10 +175,13 @@ export function parseLipSyncConfig(raw: unknown): LipSyncRequestConfig | null {
       identityReference = { artifactId: ref.artifactId, revisionId: ref.revisionId };
     }
   }
+  if (rec.identityReference !== undefined && !identityReference) return null;
   let segmentIndices: number[] | undefined;
-  if (Array.isArray(rec.segmentIndices)) {
+  if (rec.segmentIndices !== undefined) {
+    if (!Array.isArray(rec.segmentIndices) || !rec.segmentIndices.length) return null;
     const valid = rec.segmentIndices.filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0);
-    if (valid.length > 0) segmentIndices = [...new Set(valid)].sort((a, b) => a - b);
+    if (valid.length !== rec.segmentIndices.length) return null;
+    segmentIndices = [...new Set(valid)].sort((a, b) => a - b);
   }
   return {
     enabled: true,
@@ -183,7 +191,40 @@ export function parseLipSyncConfig(raw: unknown): LipSyncRequestConfig | null {
   };
 }
 
-function readSnapshotLipSyncConfig(db: AgentDatabase, snapshotId: string | null | undefined): LipSyncRequestConfig | null {
+// 变速切片的画面入点可能与音频不同，但仍取自同一个输入槽。真正换源的切片没有 sourceId。
+function isLipCandidate(segment: Extract<RenderParameters, { assembly: "mixed_concat" }>["segments"][number]) {
+  return segment.kind === "video" && segment.originalGain === 0
+    && (!segment.pictureSource || segment.pictureSource.inputSlot === segment.inputSlot);
+}
+
+// 父镜头 ID 跟随切片移动。新插入或换源的画面没有可继承的同人证据，绝不沿用旧下标。
+export function projectLipSync(
+  parent: Pick<Extract<RenderParameters, { assembly: "mixed_concat" }>, "segmentIds" | "segments" | "lipSync">,
+  sourceIds: readonly (string | null)[],
+): MixedConcatLipSync | undefined {
+  const config = parent.lipSync;
+  if (!config || (typeof config === "object" && !config.enabled)) return config;
+  const explicit = typeof config === "object" ? config.segmentIndices : undefined;
+  const origins = new Set(parent.segmentIds);
+  if (origins.size !== parent.segments.length || parent.segmentIds.length !== parent.segments.length
+    || explicit?.some(i => parent.segments[i]?.kind !== "video")) {
+    throw new AgentToolError("INVALID_INPUT", "口型目标无法唯一定位到原视频镜头。");
+  }
+  if (!explicit && sourceIds.every(id => id !== null && origins.has(id))) return config;
+  const targets = new Set(explicit
+    ? explicit.map(i => parent.segmentIds[i]!)
+    : parent.segmentIds.filter((_, i) => isLipCandidate(parent.segments[i]!)));
+  const indices = sourceIds.flatMap((id, i) => id !== null && targets.has(id) ? [i] : []);
+  // 空数组不符合契约，省略 segmentIndices 又会扩大到所有镜头。
+  if (!indices.length) return false;
+  if (explicit && explicit.length === indices.length && explicit.every(i => indices.includes(i))) return config;
+  return { ...(config === true ? { enabled: true } : config), segmentIndices: indices as [number, ...number[]] };
+}
+
+function readSnapshotLipSyncConfig(db: AgentDatabase, snapshotId: string | null | undefined, operationId?: string): {
+  config: LipSyncRequestConfig | null;
+  operation?: LocalRenderOperation;
+} | null {
   if (!snapshotId) return null;
   const row = db.prepare("SELECT spec_json FROM production_snapshots WHERE id = ?").get(snapshotId) as
     | { spec_json: string }
@@ -196,19 +237,23 @@ function readSnapshotLipSyncConfig(db: AgentDatabase, snapshotId: string | null 
     return null;
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const spec = parsed as { lipSync?: unknown; operations?: unknown };
-  const topLevel = parseLipSyncConfig(spec.lipSync);
-  if (topLevel) return topLevel;
-  if (Array.isArray(spec.operations)) {
-    for (const op of spec.operations) {
-      if (!op || typeof op !== "object") continue;
-      const params = (op as { parameters?: unknown }).parameters;
-      if (!params || typeof params !== "object") continue;
-      const opLip = parseLipSyncConfig((params as { lipSync?: unknown }).lipSync);
-      if (opLip) return opLip;
-    }
-  }
-  return null;
+  const spec = parsed as { lipSync?: unknown; operations?: unknown; finalOutput?: { operationId: string; outputSlot: string } };
+  // 旧单操作记录没有 finalOutput。含操作图时绝不回退到全局或其他操作。
+  if (spec.operations === undefined && !spec.finalOutput) return { config: parseLipSyncConfig(spec.lipSync) };
+  if (!Array.isArray(spec.operations)) return null;
+  const targetId = operationId ?? spec.finalOutput?.operationId;
+  if (targetId !== undefined && (typeof targetId !== "string" || !targetId)) return null;
+  const matches = targetId === undefined && spec.finalOutput === undefined && spec.operations.length === 1
+    ? spec.operations
+    : spec.operations.filter(op => targetId !== undefined && op?.operationId === targetId);
+  if (matches.length !== 1) return null;
+  const op = matches[0];
+  if (operationId === undefined && spec.finalOutput && (!spec.finalOutput.outputSlot || op.outputSlot !== spec.finalOutput.outputSlot)) return null;
+  if ((op?.kind !== undefined && op.kind !== "render")
+    || (op?.parameters?.assembly !== undefined && op.parameters.assembly !== "mixed_concat")) return null;
+  const config = parseLipSyncConfig(op?.parameters?.lipSync);
+  if (config?.segmentIndices?.some(i => op.parameters.segments?.[i]?.kind !== "video")) return null;
+  return { config, operation: op };
 }
 
 // 兼容导出签名（零自然语言正则猜测）：口型启用已完全迁移至结构化 lipSync 参数。
@@ -224,28 +269,21 @@ export function evaluateLipSyncUserTexts(_userTexts: readonly string[]): {
   return { authorized: false };
 }
 
-/**
- * 确定性结构化口型同步归属与启用核验：
- * - 仅接受显式结构化 lipSync 配置（options.lipSync 或 production_snapshots.spec_json 内结构化 lipSync）；
- * - 严格通过 run.source_request_id 核验同 owner、同会话、未停手、真实 role='user' 请求（及续剪 source_message_id），绝不放行伪造或越权。
- */
-export function resolveRealUserLipAuthorization(
-  db: AgentDatabase,
-  run: Pick<RunRow, "owner_id" | "conversation_id" | "source_request_id"> & { snapshot_id?: string | null },
-  options?: { lipSync?: LipSyncRequestConfig | boolean | null },
-): LipSyncAuthorizationResult {
+type LipRun = Pick<RunRow, "owner_id" | "conversation_id" | "source_request_id"> & { id?: string; snapshot_id?: string | null };
+
+function requestAuthorization(db: AgentDatabase, run: LipRun): LipSyncAuthorizationResult {
   const sourceRequestId = run.source_request_id?.trim();
-  if (!sourceRequestId) {
+  if (!sourceRequestId) return { authorized: false, mode: "none", sourceMessageIds: [] };
+  const req = getRequestRow(db, run.owner_id, sourceRequestId);
+  if (!req || req.conversation_id !== run.conversation_id) {
     return { authorized: false, mode: "none", sourceMessageIds: [] };
   }
-
-  const lipConfig = options?.lipSync !== undefined
-    ? parseLipSyncConfig(options.lipSync)
-    : readSnapshotLipSyncConfig(db, run.snapshot_id);
-  if (!lipConfig?.enabled) {
-    return { authorized: false, mode: "none", sourceMessageIds: [] };
+  if (req.stop_requested > 0 || req.state === "stopped") {
+    return {
+      authorized: false, mode: "turn", sourceMessageIds: [],
+      blockedReason: "本轮请求已收到停手指令，已关闭口型替换。",
+    };
   }
-
   const continuation = getContinuationForRequest(db, sourceRequestId);
   if (continuation) {
     if (
@@ -263,7 +301,7 @@ export function resolveRealUserLipAuthorization(
       };
     }
     const sourceReq = getRequestRow(db, run.owner_id, continuation.source_request_id);
-    if (sourceReq && (sourceReq.stop_requested > 0 || sourceReq.state === "stopped")) {
+    if (!sourceReq || sourceReq.conversation_id !== run.conversation_id || sourceReq.stop_requested > 0 || sourceReq.state === "stopped") {
       return {
         authorized: false,
         mode: "continuation",
@@ -277,6 +315,7 @@ export function resolveRealUserLipAuthorization(
       || sourceMsg.owner_id !== run.owner_id
       || sourceMsg.conversation_id !== run.conversation_id
       || sourceMsg.role !== "user"
+      || sourceMsg.request_id !== sourceReq.id
     ) {
       return {
         authorized: false,
@@ -289,47 +328,116 @@ export function resolveRealUserLipAuthorization(
       authorized: true,
       mode: "continuation",
       sourceMessageIds: [sourceMsg.id],
-      ...(lipConfig.speakerName ? { namedSubjectCue: lipConfig.speakerName } : {}),
-      ...(lipConfig.identityReference ? { identityReference: lipConfig.identityReference } : {}),
-      ...(lipConfig.segmentIndices ? { segmentIndices: lipConfig.segmentIndices } : {}),
     };
   }
 
-  const req = getRequestRow(db, run.owner_id, sourceRequestId);
-  if (!req || req.owner_id !== run.owner_id || req.conversation_id !== run.conversation_id) {
-    return { authorized: false, mode: "none", sourceMessageIds: [] };
-  }
-  if (req.stop_requested > 0 || req.state === "stopped") {
-    return {
-      authorized: false,
-      mode: "turn",
-      sourceMessageIds: [],
-      blockedReason: "本轮请求已收到停手指令，已关闭口型替换。",
-    };
-  }
-
-  const messageIds = new Set<string>();
-  const primary = getMessageRow(db, run.owner_id, req.message_id);
-  if (primary && primary.owner_id === run.owner_id && primary.conversation_id === run.conversation_id && primary.role === "user") {
-    messageIds.add(primary.id);
-  }
-  const turnRows = db.prepare(
+  const rows = db.prepare(
     `SELECT id FROM messages
      WHERE request_id = ? AND owner_id = ? AND conversation_id = ? AND role = 'user'
-     ORDER BY created_seq ASC, rowid ASC`,
-  ).all(req.id, run.owner_id, run.conversation_id) as { id: string }[];
-  for (const row of turnRows) messageIds.add(row.id);
+     ORDER BY id = ? DESC, created_seq ASC, rowid ASC`,
+  ).all(req.id, run.owner_id, run.conversation_id, req.message_id) as { id: string }[];
+  return { authorized: rows.length > 0, mode: "turn", sourceMessageIds: rows.map(row => row.id) };
+}
 
-  if (messageIds.size === 0) {
-    return { authorized: false, mode: "turn", sourceMessageIds: [] };
+// 系统通知本身没有授权。只允许服务已受理、回执精确绑定本子版的微调回溯原委托。
+function acceptedRemix(db: AgentDatabase, run: RunRow): boolean {
+  if (!run.remix_of_run_id || !run.source_request_id) return false;
+  const req = getRequestRow(db, run.owner_id, run.source_request_id);
+  if (!req || req.conversation_id !== run.conversation_id || req.stop_requested || req.state !== "completed") return false;
+  const msg = getMessageRow(db, run.owner_id, req.message_id);
+  if (!msg || msg.role !== "system_notice" || msg.request_id !== req.id || msg.conversation_id !== run.conversation_id) return false;
+  const found = lookupCommandReceipt<LocalCreationReceipt>(db, {
+    ownerId: run.owner_id, operation: "remixProposal", targetId: run.remix_of_run_id, commandId: req.command_id,
+  });
+  return found.kind === "accepted" && found.receipt.run.id === run.id && found.receipt.run.remixOf === run.remix_of_run_id;
+}
+
+function inheritedAuthorization(db: AgentDatabase, run: RunRow, operation: LocalRenderOperation): LipSyncAuthorizationResult {
+  const denied: LipSyncAuthorizationResult = {
+    authorized: false, mode: "none", sourceMessageIds: [],
+    blockedReason: "无法核实该版口型处理的原用户授权与身份依据，已保留原画面。",
+  };
+  // 每轮都核验当前请求。身份只沿同作品同事项的精确来源追溯，避免新附件改变人物。
+  let child = run, op = operation;
+  while (child.remix_of_run_id || op.restoreSource) {
+    if (op.kind !== "render" || op.parameters.assembly !== "mixed_concat" || !op.target?.baseRevisionId) return denied;
+    const current = requestAuthorization(db, child);
+    const manual = !op.restoreSource && !current.authorized && !current.blockedReason && acceptedRemix(db, child);
+    if (!current.authorized && !manual) return current.blockedReason ? current : denied;
+    // 当前草稿只决定覆写基准。恢复时身份及镜头参数均来自实际取材的同一历史版。
+    const target: LocalRenderOperation["target"] = op.target;
+    const origin = op.restoreSource ?? { runId: child.remix_of_run_id, revisionId: target.baseRevisionId };
+    const parent = db.prepare(`SELECT * FROM production_runs WHERE id=? AND owner_id=? AND conversation_id=?
+      AND work_id=? AND created_seq<?`).get(origin.runId, child.owner_id, child.conversation_id, child.work_id, child.created_seq) as RunRow | undefined;
+    if (!parent) return denied;
+    const rows = operationsFor(db, parent.id);
+    const matches = rows.filter(row => row.output_revision_id === origin.revisionId && row.state === "succeeded");
+    if (matches.length !== 1) return denied;
+    const snapshot = snapshotFor(db, parent);
+    if (snapshot.kind !== "local" || snapshot.spec.workId !== parent.work_id
+      || snapshot.spec.requestSource?.requestId !== parent.source_request_id) return denied;
+    const { operations } = snapshot.spec;
+    const sources = operations.filter(item => item.operationId === matches[0]!.id);
+    const source = sources[0];
+    if (sources.length !== 1 || !source || source.kind !== "render"
+      || source.target?.groupId !== target.groupId || source.target?.itemId !== target.itemId) return denied;
+    const resolved = resolveCanonicalRenderOperation({
+      targetOp: source, allOperations: operations, operationStatesById: new Map(rows.map(r => [r.id, r.state])),
+    });
+    if (resolved.kind !== "resolved") return denied;
+    const before = parseLipSyncConfig(resolved.parameters.lipSync);
+    const after = parseLipSyncConfig(op.parameters.lipSync);
+    if (!before || !after || before.speakerName !== after.speakerName
+      || canonicalJson(before.identityReference ?? null) !== canonicalJson(after.identityReference ?? null)) return denied;
+    if (manual) {
+      const { segmentIds: ids, segments } = op.parameters;
+      const originalIds = new Set(resolved.parameters.segmentIds);
+      if (!ids || new Set(ids).size !== ids.length || ids.length !== originalIds.size || ids.some(id => !originalIds.has(id))
+        || canonicalJson(parseLipSyncConfig(projectLipSync(resolved.parameters, ids))) !== canonicalJson(after)) return denied;
+      for (const [index, segment] of segments.entries()) {
+        if (after.segmentIndices && !after.segmentIndices.includes(index)) continue;
+        const originalIndex = resolved.parameters.segmentIds.indexOf(ids[index]!);
+        if (isLipCandidate(segment) && !isLipCandidate(resolved.parameters.segments[originalIndex]!)) return denied;
+      }
+    }
+    child = parent;
+    op = source;
   }
+  const original = requestAuthorization(db, child);
+  return original.authorized || original.blockedReason ? original : denied;
+}
+
+export function resolveRealUserLipAuthorization(
+  db: AgentDatabase,
+  run: LipRun,
+  options?: { operationId?: string; lipSync?: LipSyncRequestConfig | boolean | null },
+): LipSyncAuthorizationResult {
+  const snapshot = options?.lipSync === undefined ? readSnapshotLipSyncConfig(db, run.snapshot_id, options?.operationId) : null;
+  const config = options?.lipSync !== undefined ? parseLipSyncConfig(options.lipSync) : snapshot?.config;
+  if (!config) return { authorized: false, mode: "none", sourceMessageIds: [] };
+  const operation = snapshot?.operation;
+  const child = operation && run.id ? db.prepare("SELECT * FROM production_runs WHERE id=?")
+    .get(run.id) as RunRow | undefined : undefined;
+  let auth: LipSyncAuthorizationResult;
+  if (operation && (child?.remix_of_run_id || operation.restoreSource)) {
+    if (!child || child.owner_id !== run.owner_id || child.conversation_id !== run.conversation_id
+      || child.source_request_id !== run.source_request_id || child.snapshot_id !== run.snapshot_id
+      || !db.prepare("SELECT 1 FROM production_operations WHERE run_id=? AND id=? AND spec_json=?")
+        .get(child.id, operation.operationId, canonicalJson(operation))) {
+      return { authorized: false, mode: "none", sourceMessageIds: [], blockedReason: "口型微调运行与冻结操作不符。" };
+    }
+    auth = inheritedAuthorization(db, child, operation);
+  } else auth = requestAuthorization(db, run);
+  if (!auth.authorized) return { ...auth, blockedReason: auth.blockedReason ?? "未核实真实用户授权，已关闭口型替换。" };
+  const segments = operation?.parameters.assembly === "mixed_concat" ? operation.parameters.segments : undefined;
+  const targetInputSlots = segments?.flatMap((segment, i) =>
+    (!config.segmentIndices || config.segmentIndices.includes(i)) && isLipCandidate(segment) ? [segment.inputSlot] : []);
   return {
-    authorized: true,
-    mode: "turn",
-    sourceMessageIds: [...messageIds],
-    ...(lipConfig.speakerName ? { namedSubjectCue: lipConfig.speakerName } : {}),
-    ...(lipConfig.identityReference ? { identityReference: lipConfig.identityReference } : {}),
-    ...(lipConfig.segmentIndices ? { segmentIndices: lipConfig.segmentIndices } : {}),
+    ...auth,
+    ...(config.speakerName ? { namedSubjectCue: config.speakerName } : {}),
+    ...(config.identityReference ? { identityReference: config.identityReference } : {}),
+    ...(config.segmentIndices ? { segmentIndices: config.segmentIndices } : {}),
+    ...(targetInputSlots ? { targetInputSlots: [...new Set(targetInputSlots)] } : {}),
   };
 }
 
@@ -478,6 +586,9 @@ export function validateMixedConcatLipSyncContract(args: {
   const narEndMs = narStartMs + narrationDurationMs;
   const explicitSet = lipSync.segmentIndices ? new Set(lipSync.segmentIndices) : null;
 
+  if (explicitSet && (!explicitSet.size || [...explicitSet].some(i => !parameters.segments[i]))) {
+    throw new AgentToolError("INVALID_INPUT", "口型同步指定的片段不存在。");
+  }
   for (const [idx, seg] of parameters.segments.entries()) {
     if (explicitSet && !explicitSet.has(idx)) continue;
     if (seg.kind !== "video") {
@@ -515,10 +626,18 @@ export function resolveAuthorizedSpeakerEvidence(args: {
   auth: LipSyncAuthorizationResult;
   candidateSlots: ReadonlyArray<{ slot: number; blobId: string; digest: string; filePath: string }>;
 }): AuthorizedSpeakerEvidence {
-  const { db, blobs, run, auth, candidateSlots } = args;
-  if (!auth.authorized || candidateSlots.length === 0) {
-    return { constraintMode: "none" };
+  const { db, blobs, run, auth } = args;
+  if (!auth.authorized) return { constraintMode: "none" };
+  const targets = auth.targetInputSlots;
+  const candidateSlots = targets ? args.candidateSlots.filter(s => targets.includes(s.slot)) : args.candidateSlots;
+  if (targets?.some(slot => !candidateSlots.some(s => s.slot === slot))) {
+    return {
+      constraintMode: "unverified_blocked",
+      blockedReasonCode: "SPEAKER_IDENTITY_UNVERIFIED",
+      blockedMessage: "口型目标的原画素材证据不全，已保留原画面。",
+    };
   }
+  if (!candidateSlots.length) return { constraintMode: "none" };
 
   // 0) 显式结构化参考图坐标优先核验（精准零歧义）
   if (auth.identityReference) {
@@ -709,9 +828,11 @@ export function planMixedConcatLipDirectives(args: {
     return { directives: [], skipped: [], warnings, identityConstraint };
   }
 
+  const explicitSet = auth.segmentIndices ? new Set(auth.segmentIndices) : null;
   if (speakerEvidence?.blockedReasonCode && speakerEvidence.blockedMessage) {
     warnings.push(speakerEvidence.blockedMessage);
     for (const [segmentIndex, segment] of parameters.segments.entries()) {
+      if (explicitSet && !explicitSet.has(segmentIndex)) continue;
       if (segment.kind !== "video" || segment.originalGain !== 0) continue;
       const entry = clock[segmentIndex]!;
       skipped.push({
@@ -728,7 +849,6 @@ export function planMixedConcatLipDirectives(args: {
 
   const narStartMs = parameters.narration.timelineStartMs;
   const narEndMs = narStartMs + narrationDurationMs;
-  const explicitSet = auth.segmentIndices ? new Set(auth.segmentIndices) : null;
 
   for (const [segmentIndex, segment] of parameters.segments.entries()) {
     if (explicitSet && !explicitSet.has(segmentIndex)) continue;
@@ -744,7 +864,7 @@ export function planMixedConcatLipDirectives(args: {
       skipped.push({ segmentIndex, startMs: segStartMs, endMs: segEndMs, protectedFrames: entry.frames, code: "ORIGINAL_AUDIO_PRESERVED", message: `第 ${segmentIndex + 1} 段保留原声（originalGain=${segment.originalGain ?? 1}），已保护原口型不变。` });
       continue;
     }
-    if (segment.pictureSource) {
+    if (!isLipCandidate(segment)) {
       skipped.push({ segmentIndex, startMs: segStartMs, endMs: segEndMs, protectedFrames: entry.frames, code: "PICTURE_REPLACEMENT_SOURCE", message: `第 ${segmentIndex + 1} 段使用了独立覆盖画面源（pictureSource），已跳过口型替换。` });
       continue;
     }
@@ -783,7 +903,9 @@ export function planMixedConcatLipDirectives(args: {
       segmentIndex,
       inputSlot: segment.inputSlot,
       corpusFilePath,
-      corpusCenterMs: segment.startMs + Math.round(segment.durationMs / 2),
+      corpusCenterMs: (segment.pictureSource?.startMs ?? segment.startMs) + Math.round(segment.timeAnchors
+        ? mapTargetMsToSourceMs(segment.timeAnchors, segment.durationMs / 2)
+        : segment.durationMs / 2),
       ...(speakerEvidence?.identityReferencePath ? { identityReferencePath: speakerEvidence.identityReferencePath } : {}),
       startFrame,
       endFrame,

@@ -175,25 +175,22 @@ export function resolveRenderNarrationOriginalGain(
   mediaIndex: VerifiedRenderMediaIndex,
   options: NarrationGainResolveOptions,
 ): ToolRenderProject {
-  const { patchTargetSegmentIndices } = options;
-  if (patchTargetSegmentIndices && patchTargetSegmentIndices.size === 0) return project;
-
-  const explicitLipSync = options.lipSync !== undefined ? parseLipSyncConfig(options.lipSync) : null;
-  const authLip = explicitLipSync
-    ? resolveRealUserLipAuthorization(
-        db,
-        { owner_id: options.ownerId, conversation_id: options.conversationId, source_request_id: options.requestId },
-        { lipSync: explicitLipSync },
-      )
-    : null;
-
+  // 局改目标仅限制换音决策，不能跳过继承口型的授权和物理冲突核验。
   for (const op of project.operations) {
     if (op.parameters.assembly !== "mixed_concat") continue;
     const mixedParams = op.parameters;
-    const opLipSync = parseLipSyncConfig((mixedParams as { lipSync?: unknown }).lipSync) ?? explicitLipSync;
-    if (!opLipSync?.enabled) continue;
-    if (authLip && !authLip.authorized) {
+    const opLipSync = parseLipSyncConfig(mixedParams.lipSync ?? options.lipSync);
+    if (!opLipSync) continue;
+    const authLip = resolveRealUserLipAuthorization(
+      db,
+      { owner_id: options.ownerId, conversation_id: options.conversationId, source_request_id: options.requestId },
+      { lipSync: opLipSync },
+    );
+    if (!authLip.authorized) {
       throw new AgentToolError("INVALID_INPUT", authLip.blockedReason ?? "当前请求归属或状态不允许启用同人口型同步。");
+    }
+    if (opLipSync.segmentIndices?.some(i => i >= mixedParams.segments.length)) {
+      throw new AgentToolError("INVALID_INPUT", "口型同步指定的镜头超出当前操作范围。");
     }
 
     const slotProbe = (slot: number): RenderFileProbe | undefined => {

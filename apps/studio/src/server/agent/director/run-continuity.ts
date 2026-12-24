@@ -3,12 +3,15 @@ import type {
   MixedConcatAudioMix,
   MixedConcatDataCards,
   MixedConcatMusic,
+  MixedConcatLipSync,
+  NormalizedCropBox,
   OperationSpec,
   ProviderUsage,
   RenderSubtitles,
 } from "../../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "../db.js";
 import { AgentError } from "../errors.js";
+import { MAX_VISUAL_PATCHES } from "../finishing-transforms.js";
 import { parseFinishingQcReceipt } from "../finishing-qc.js";
 import { isSingleShotCandidatePlan } from "../flow-video-plan.js";
 import type { ProductionBlobs } from "../production-blobs.js";
@@ -133,6 +136,8 @@ export interface ContinuityVisualPatch {
   keyframeCount: number;
   keyframes: ContinuityVisualPatchKeyframe[];
   keyframesTruncated?: boolean;
+  trackRegion?: boolean;
+  sourceCrop?: NormalizedCropBox;
   opacity?: number;
   blurStrength?: number;
   backdropBlur?: number;
@@ -194,6 +199,7 @@ export type ContinuityEditableTimeline =
       dataCards: MixedConcatDataCards | null;
       visualPatches?: ContinuityVisualPatch[];
       audioProtection?: ContinuityAudioProtection;
+      lipSync?: MixedConcatLipSync;
     }
   | {
       available: false;
@@ -247,7 +253,7 @@ function projectVisualPatches(
 ): ContinuityVisualPatch[] | undefined {
   if (!Array.isArray(rawPatches) || rawPatches.length === 0) return undefined;
   const result: ContinuityVisualPatch[] = [];
-  for (const item of rawPatches.slice(0, 12)) {
+  for (const item of rawPatches.slice(0, MAX_VISUAL_PATCHES)) {
     if (!item || typeof item !== "object") continue;
     const p = item as Record<string, unknown>;
     if (p.kind !== "blur_mask" && p.kind !== "text_patch" && p.kind !== "image_patch") continue;
@@ -293,6 +299,14 @@ function projectVisualPatches(
       ...(typeof p.backgroundOpacity === "number" ? { backgroundOpacity: p.backgroundOpacity } : {}),
       ...(p.fontWeight === "regular" || p.fontWeight === "bold" ? { fontWeight: p.fontWeight } : {}),
     };
+    if (p.kind === "image_patch") {
+      if (typeof p.trackRegion === "boolean") patchOut.trackRegion = p.trackRegion;
+      const crop = p.sourceCrop as NormalizedCropBox | undefined;
+      if (crop && [crop.x, crop.y, crop.width, crop.height].every(Number.isFinite)) {
+        const { x, y, width, height } = crop;
+        patchOut.sourceCrop = { x, y, width, height };
+      }
+    }
     if (typeof p.text === "string" && p.text.length > 0) {
       // 严禁把文字贴片原文直接回传给模型；仅回传有限元信息供二次修改判断是否已有文字贴片。
       patchOut.hasText = true;
@@ -661,10 +675,13 @@ export function readRunContinuityDetail(
             dataCards: frozen.dataCards ?? null,
             ...(visualPatches ? { visualPatches } : {}),
             ...(audioProtection ? { audioProtection } : {}),
+            ...(frozen.parameters.lipSync !== undefined ? { lipSync: frozen.parameters.lipSync } : {}),
           };
         }
-      } catch {
-        editableTimeline = { available: false, reason: "原时间线引用的部分素材已归档或缺失，无法直接续改；请保留旧成片并按需要重新组织可用素材。" };
+      } catch (error) {
+        if (!(error instanceof AgentError)) throw error;
+        editableTimeline = { available: false, reason: error.code === "CAPABILITY_UNAVAILABLE"
+          ? error.message : "原时间线引用的部分素材已归档或缺失，无法直接续改；请保留旧成片并按需要重新组织可用素材。" };
       }
       }
     }

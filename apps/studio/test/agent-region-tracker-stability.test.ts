@@ -175,9 +175,6 @@ test("B2-1：无偏局部线性 5 点平滑消除匀速平移片头/片尾与遮
     framesRgb: panFrames,
     frameWidth: fw,
     frameHeight: fh,
-    referenceRgba: emb,
-    refWidth: ew,
-    refHeight: eh,
     initialBox: { cx: panGt[0]!, cy: 180, width: bw, height: bh, rotationDeg: 0 },
   });
   assert.equal(panRes.trackedFrames, 22);
@@ -206,9 +203,6 @@ test("B2-1：无偏局部线性 5 点平滑消除匀速平移片头/片尾与遮
     framesRgb: biFrames,
     frameWidth: fw,
     frameHeight: fh,
-    referenceRgba: emb,
-    refWidth: ew,
-    refHeight: eh,
     anchorFrameIndex: 12,
     initialBox: { cx: biGt[12]!, cy: 180, width: bw, height: bh, rotationDeg: 0 },
   });
@@ -229,9 +223,6 @@ test("B2-1：无偏局部线性 5 点平滑消除匀速平移片头/片尾与遮
     framesRgb: jitterFrames,
     frameWidth: fw,
     frameHeight: fh,
-    referenceRgba: emb,
-    refWidth: ew,
-    refHeight: eh,
     initialBox: { cx: 300, cy: 180, width: bw, height: bh, rotationDeg: 0 },
   });
   assert.equal(jitRes.trackedFrames, jitterOffsets.length);
@@ -261,9 +252,6 @@ test("B2-2：高速平移不失锁、高速穿遮挡稳定重捕，以及双生/
     framesRgb: fastFrames,
     frameWidth: fw,
     frameHeight: fh,
-    referenceRgba: emb,
-    refWidth: ew,
-    refHeight: eh,
     initialBox: { cx: 60, cy: 180, width: bw, height: bh, rotationDeg: 0 },
   });
   assert.equal(fastRes.trackedFrames, 12);
@@ -285,9 +273,6 @@ test("B2-2：高速平移不失锁、高速穿遮挡稳定重捕，以及双生/
     framesRgb: fastOccFrames,
     frameWidth: fw,
     frameHeight: fh,
-    referenceRgba: emb,
-    refWidth: ew,
-    refHeight: eh,
     initialBox: { cx: 50, cy: 180, width: bw, height: bh, rotationDeg: 0 },
   });
   assert.equal(fastOccRes.trackedFrames, 10, `高速穿遮挡后应完整重捕 10/14 帧，实际 ${fastOccRes.trackedFrames}`);
@@ -313,9 +298,6 @@ test("B2-2：高速平移不失锁、高速穿遮挡稳定重捕，以及双生/
     framesRgb: ambFrames,
     frameWidth: fw,
     frameHeight: fh,
-    referenceRgba: emb,
-    refWidth: ew,
-    refHeight: eh,
     initialBox: { cx: 180, cy: 180, width: bw, height: bh, rotationDeg: 0 },
   });
   for (let i = 6; i <= 13; i++) {
@@ -337,9 +319,6 @@ test("B2-2：高速平移不失锁、高速穿遮挡稳定重捕，以及双生/
     framesRgb: hijackFrames,
     frameWidth: fw,
     frameHeight: fh,
-    referenceRgba: emb,
-    refWidth: ew,
-    refHeight: eh,
     initialBox: { cx: 180, cy: 180, width: bw, height: bh, rotationDeg: 0 },
   });
   for (let i = 5; i <= 10; i++) {
@@ -358,19 +337,19 @@ test("B2-3：summarizePartialTrackLoss、LocalRenderPort 部分失锁告警保�
     timelineFrame,
     cx: 100, cy: 100, width: 48, height: 48, rotationDeg: 0,
     status, confidence: status === "tracked" ? 0.9 : 0.2,
-    refSimilarity: 0.8, anchorSimilarity: 0.8, peakMargin: 0.5, cellCoverage: 0.9,
+    previousSimilarity: 0.8, anchorSimilarity: 0.8, peakMargin: 0.5, cellCoverage: 0.9,
     weight: status === "tracked" ? 1 : 0, videoMeanY: 120,
   });
   const cleanResult: RegionTrackResult = {
     frames: Array.from({ length: 48 }, (_, i) => makeState(i, "tracked")),
-    initialRefSimilarity: 0.9, trackedFrames: 48, occludedFrames: 0, ambiguousFrames: 0, lowConfidenceFrames: 0, meanTrackedConfidence: 0.9,
+    trackedFrames: 48, occludedFrames: 0, ambiguousFrames: 0, lowConfidenceFrames: 0, meanTrackedConfidence: 0.9,
   };
   assert.equal(summarizePartialTrackLoss(cleanResult, 24, 1).substantial, false);
   assert.equal(summarizePartialTrackLoss(cleanResult, 24, 1).warning, null);
 
   const partialResult: RegionTrackResult = {
     frames: Array.from({ length: 48 }, (_, i) => makeState(i, i >= 12 && i <= 21 ? "occluded" : "tracked")),
-    initialRefSimilarity: 0.9, trackedFrames: 38, occludedFrames: 10, ambiguousFrames: 0, lowConfidenceFrames: 0, meanTrackedConfidence: 0.9,
+    trackedFrames: 38, occludedFrames: 10, ambiguousFrames: 0, lowConfidenceFrames: 0, meanTrackedConfidence: 0.9,
   };
   const partialSummary = summarizePartialTrackLoss(partialResult, 24, 1);
   assert.equal(partialSummary.substantial, true);

@@ -26,6 +26,7 @@ import {
   resolveRealUserLipAuthorization,
   type PersistedLipSyncAudit,
 } from "../src/server/agent/lip-contract.js";
+import type { EffectVerification } from "../src/server/agent/qc/effect-verification.js";
 import { mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
 import { probeVideoFile } from "../src/server/agent/media-probe.js";
 import { defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
@@ -220,6 +221,17 @@ const SAMPLE_WORDS: DeliveryQcSpeechWord[] = [
   // 4800-6000ms 尾停顿
 ];
 
+// 渲染桩独立提供技术证据；生成回执本身不能证明成片已核。
+function fullCoverage(totalFrames: number, ...spans: [number, number, number][]): EffectVerification {
+  return {
+    totalFrames, checkedFrames: totalFrames, unexpected: [], semantic: "unverified",
+    effects: spans.map(([index, start, end]) => ({
+      kind: "lip", index, requested: [start, end], generated: [[start, end]], composited: [[start, end]],
+      decoded: [[start, end]], fallback: [], unverified: [],
+    })),
+  };
+}
+
 function makeLipAudit(segments: PersistedLipSyncAudit["segments"], authorized = true): PersistedLipSyncAudit {
   return {
     authorized,
@@ -356,9 +368,9 @@ test("resolveDeliveryQcConstraints 直接消费结构化 media_outbound_policy�
   const snapOn = newAgentId("snp");
   const snapOff = newAgentId("snp");
   runtime.database.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)")
-    .run(snapOn, JSON.stringify({ operations: [{ parameters: { lipSync: { enabled: true } } }] }), "d-on", clock());
+    .run(snapOn, JSON.stringify({ finalOutput: { operationId: "cut", outputSlot: "final" }, operations: [{ kind: "render", operationId: "cut", outputSlot: "final", parameters: { assembly: "mixed_concat", lipSync: { enabled: true } } }] }), "d-on", clock());
   runtime.database.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)")
-    .run(snapOff, JSON.stringify({ operations: [{ parameters: {} }] }), "d-off", clock());
+    .run(snapOff, JSON.stringify({ finalOutput: { operationId: "cut", outputSlot: "final" }, operations: [{ kind: "render", operationId: "cut", outputSlot: "final", parameters: { assembly: "mixed_concat" } }] }), "d-off", clock());
   assert.equal(
     resolveRealUserLipAuthorization(runtime.database, { owner_id: ownerId, conversation_id: conv.id, source_request_id: reqId, snapshot_id: snapOn }).authorized,
     true,
@@ -495,6 +507,7 @@ test("真实口型回执缺失、回退、缺片段覆盖与静态嘴部均阻�
     expectAudibleAudio: true,
     timelineSegments: twoShotTimeline,
     speechWords: SAMPLE_WORDS,
+    effectVerification: fullCoverage(144, [1, 72, 144]),
     lipSync: makeLipAudit([
       { segmentIndex: 1, status: "applied", startMs: 3000, endMs: 6000, activeFrames: 72, protectedFrames: 0, meanSeamL1: 5.8, meanOpenVoicedPx: 7.2, meanOpenSilentPx: 1.1, mouthRoi: CENTER_MOUTH_ROI },
     ]),
@@ -539,6 +552,7 @@ test("真实口型回执缺失、回退、缺片段覆盖与静态嘴部均阻�
     expectAudibleAudio: true,
     timelineSegments: twoShotTimeline,
     speechWords: SAMPLE_WORDS,
+    effectVerification: fullCoverage(144, [0, 0, 72], [1, 72, 144]),
     lipSync: makeLipAudit([
       { segmentIndex: 0, status: "applied", startMs: 0, endMs: 3000, activeFrames: 72, protectedFrames: 0, meanSeamL1: 5.5, meanOpenVoicedPx: 7.4, meanOpenSilentPx: 1.1, mouthRoi: CENTER_MOUTH_ROI },
       { segmentIndex: 1, status: "applied", startMs: 3000, endMs: 6000, activeFrames: 72, protectedFrames: 0, meanSeamL1: 5.8, meanOpenVoicedPx: 7.1, meanOpenSilentPx: 1.0, mouthRoi: CENTER_MOUTH_ROI },
@@ -626,7 +640,10 @@ test("端到端真实链路：ProductionWorker 接入 finishing_qc.lipSync 回�
   const talkingTech = await inspectFinalCut(talkingPath, {
     width: 640, height: 360, fps: 24, expectedDurationMs: 6000, expectAudio: true, expectAudibleAudio: true,
   });
-  const baseTechJson = serializeFinishingQcReceipt(talkingTech);
+  const baseTechJson = JSON.stringify({
+    ...JSON.parse(serializeFinishingQcReceipt(talkingTech)),
+    effectVerification: fullCoverage(144, [0, 0, 72], [1, 72, 144]),
+  });
 
   // 可控本地渲染桩：向 production_attempt_outputs.detail 写入带或不带真实 finishing_qc.lipSync 的回执。
   let nextLipAudit: PersistedLipSyncAudit | null = null;
@@ -1143,8 +1160,9 @@ test("偏心人物按真实 mouthRoi 取样不受中央与底部字幕干扰，�
     expectAudibleAudio: true,
     timelineSegments: singleShot,
     speechWords: words,
+    effectVerification: fullCoverage(96, [0, 0, 96]),
     lipSync: makeLipAudit([
-      { segmentIndex: 0, status: "applied", startMs: 0, endMs: 4000, activeFrames: 48, protectedFrames: 0, meanSeamL1: 5.0, meanOpenVoicedPx: 7.0, meanOpenSilentPx: 1.0, mouthRoi: OFFCENTER_MOUTH_ROI },
+      { segmentIndex: 0, status: "applied", startMs: 0, endMs: 4000, activeFrames: 96, protectedFrames: 0, meanSeamL1: 5.0, meanOpenVoicedPx: 7.0, meanOpenSilentPx: 1.0, mouthRoi: OFFCENTER_MOUTH_ROI },
     ]),
     constraints,
   });

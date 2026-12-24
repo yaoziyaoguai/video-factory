@@ -4564,6 +4564,13 @@ export interface LocalRenderOperation {
   model: null;
   parameters: RenderParameters;
   target: FrozenReviewTarget;
+  /**
+   * 仅宿主在恢复历史剪辑时冻结的原始运行和修订。target.baseRevisionId 仍指向本次覆盖的草稿。
+   */
+  restoreSource?: {
+    runId: Id;
+    revisionId: Id;
+  };
   musicSource?: MediaProvenance2;
 }
 /**

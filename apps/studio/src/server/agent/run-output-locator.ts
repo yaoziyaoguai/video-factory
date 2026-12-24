@@ -2,7 +2,6 @@ import type {
   InputRef,
   LocalCreationSpec,
   LocalRenderOperation,
-  MixedConcatAudioMix,
   MixedConcatAudioProtection,
   MixedConcatDataCards,
   MixedConcatMusic,
@@ -11,12 +10,11 @@ import type {
   MixedConcatVisualPatches,
   OperationSpec,
   ProductionSpec,
-  RenderFitMode,
   RenderParameters,
-  RenderSubtitles,
 } from "../../shared/agent/generated/contracts.js";
 import { resolveAudioMixConfig } from "./finishing-rhythm.js";
 import { MAX_VISUAL_PATCHES } from "./finishing-transforms.js";
+import { parseLipSyncConfig } from "./lip-contract.js";
 import { canonicalJson } from "./util.js";
 
 /** 快照冻结操作的统一联合类型（覆盖付费 ProductionSpec.OperationSpec 与本地 LocalCreationSpec.LocalRenderOperation）。 */
@@ -246,26 +244,7 @@ export function resolveEditableSegmentIds(
   };
 }
 
-interface NormalizedLayer {
-  operationId: string;
-  sourceAssembly: "mixed_concat" | "timed_narrated_concat";
-  inputs: InputRef[];
-  width: number;
-  height: number;
-  fps: 24 | 25 | 30 | 60;
-  fitMode?: RenderFitMode;
-  segments: MixedConcatSegments;
-  segmentIds: [string, ...string[]];
-  hasExplicitSegmentIds: boolean;
-  legacySegmentIdsByIndex: string[][];
-  narration?: MixedConcatNarration;
-  music?: MixedConcatMusic;
-  subtitles?: RenderSubtitles;
-  audioMix?: MixedConcatAudioMix;
-  dataCards?: MixedConcatDataCards;
-  visualPatches?: MixedConcatVisualPatches;
-  audioProtection?: MixedConcatAudioProtection;
-}
+type NormalizedLayer = Omit<Extract<CanonicalRenderResolution, { kind: "resolved" }>, "kind" | "unwrappedFromOperationIds">;
 
 function normalizeRenderLayer(op: SnapshotOperation): NormalizedLayer | { ambiguous: string } | null {
   if (op.kind !== "render") return null;
@@ -274,11 +253,12 @@ function normalizeRenderLayer(op: SnapshotOperation): NormalizedLayer | { ambigu
   if (!Array.isArray(params.segments) || params.segments.length === 0) {
     return { ambiguous: `操作 ${op.operationId} 缺少有效片段。` };
   }
+  const validSlot = (slot: number) => Number.isInteger(slot) && slot >= 0 && slot < op.inputs.length;
   for (const seg of params.segments) {
-    if (!Number.isFinite(seg.durationMs) || seg.durationMs <= 0 || seg.inputSlot < 0 || seg.inputSlot >= op.inputs.length) {
+    if (!Number.isFinite(seg.durationMs) || seg.durationMs <= 0 || !validSlot(seg.inputSlot)) {
       return { ambiguous: `操作 ${op.operationId} 片段时长或槽位无效。` };
     }
-    if (seg.kind === "video" && "pictureSource" in seg && seg.pictureSource && (seg.pictureSource.inputSlot < 0 || seg.pictureSource.inputSlot >= op.inputs.length)) {
+    if (seg.kind === "video" && "pictureSource" in seg && seg.pictureSource && !validSlot(seg.pictureSource.inputSlot)) {
       return { ambiguous: `操作 ${op.operationId} 覆盖画面槽位越界。` };
     }
   }
@@ -286,52 +266,54 @@ function normalizeRenderLayer(op: SnapshotOperation): NormalizedLayer | { ambigu
   if (!idRes.ok) return { ambiguous: idRes.reason };
 
   const base = {
-    operationId: op.operationId,
-    inputs: [...op.inputs],
-    width: params.width,
-    height: params.height,
-    fps: params.fps,
-    ...(params.fitMode ? { fitMode: params.fitMode } : {}),
-    segmentIds: idRes.segmentIds,
+    inputs: structuredClone(op.inputs),
+    sourceAssembly: params.assembly,
     hasExplicitSegmentIds: idRes.hasExplicitSegmentIds,
     legacySegmentIdsByIndex: idRes.legacySegmentIdsByIndex,
-    ...(params.subtitles ? { subtitles: params.subtitles } : {}),
   };
   if (params.assembly === "timed_narrated_concat") {
-    if (params.narrationInputSlot < 0 || params.narrationInputSlot >= op.inputs.length) {
-      return { ambiguous: `操作 ${op.operationId} 旁白槽位越界。` };
-    }
+    const { narrationInputSlot, segments, ...rest } = structuredClone(params);
+    if (!validSlot(narrationInputSlot)) return { ambiguous: `操作 ${op.operationId} 旁白槽位越界。` };
     return {
       ...base,
-      sourceAssembly: "timed_narrated_concat",
-      segments: params.segments.map(seg => (seg.kind === "video" ? { ...seg, originalGain: 0 } : { ...seg })) as MixedConcatSegments,
-      narration: { inputSlot: params.narrationInputSlot, timelineStartMs: 0, gain: 1 },
+      parameters: {
+        ...rest, assembly: "mixed_concat", segmentIds: idRes.segmentIds,
+        segments: segments.map(seg => seg.kind === "video" ? { ...seg, originalGain: 0 } : seg) as MixedConcatSegments,
+        narration: { inputSlot: narrationInputSlot, timelineStartMs: 0, gain: 1 },
+      },
     };
   }
-  return {
-    ...base,
-    sourceAssembly: "mixed_concat",
-    segments: params.segments.map(seg =>
-      seg.kind === "video" && seg.pictureSource ? { ...seg, pictureSource: { ...seg.pictureSource } } : { ...seg },
-    ) as MixedConcatSegments,
-    ...(params.narration ? { narration: { ...params.narration } } : {}),
-    ...(params.music ? { music: { ...params.music } } : {}),
-    ...(params.audioMix ? { audioMix: { ...params.audioMix } } : {}),
-    ...(params.dataCards ? { dataCards: [...params.dataCards] as MixedConcatDataCards } : {}),
-    ...(params.visualPatches ? { visualPatches: [...params.visualPatches] as MixedConcatVisualPatches } : {}),
-    ...(params.audioProtection ? { audioProtection: params.audioProtection } : {}),
-  };
+  if ((params.narration && !validSlot(params.narration.inputSlot))
+    || (params.music && !validSlot(params.music.inputSlot))
+    || params.visualPatches?.some(p => p.kind === "image_patch" && !validSlot(p.inputSlot!))) {
+    return { ambiguous: `操作 ${op.operationId} 音轨或贴片槽位无效。` };
+  }
+  const lip = parseLipSyncConfig(params.lipSync);
+  if (params.lipSync !== undefined && params.lipSync !== false && !(typeof params.lipSync === "object" && params.lipSync?.enabled === false)
+    && (!lip || lip.segmentIndices?.some(idx => params.segments[idx]?.kind !== "video"))) {
+    return { ambiguous: `操作 ${op.operationId} 口型配置或目标镜头无效。` };
+  }
+  return { ...base, parameters: { ...structuredClone(params), segmentIds: idRes.segmentIds } };
 }
 
 function mergeWrappedLayers(
-  upstream: NormalizedLayer,
-  wrapper: NormalizedLayer,
+  source: NormalizedLayer,
+  outer: NormalizedLayer,
   wrapSeg: Extract<MixedConcatSegments[number], { kind: "video" }>,
   mode: CanonicalRenderMode,
 ): NormalizedLayer | { ambiguous: string } | { notFlattenable: string } {
-  const wrapGain = wrapper.sourceAssembly === "timed_narrated_concat" ? 0 : (wrapSeg.originalGain ?? 1);
+  const upstream = source.parameters, wrapper = outer.parameters;
+  const wrapGain = outer.sourceAssembly === "timed_narrated_concat" ? 0 : (wrapSeg.originalGain ?? 1);
   if (!Number.isFinite(wrapGain) || wrapGain < 0 || wrapGain > 2) {
     return { ambiguous: "包装段音频增益超出合法范围。" };
+  }
+
+  const upstreamLip = parseLipSyncConfig(upstream.lipSync);
+  if (parseLipSyncConfig(wrapper.lipSync)) {
+    return { notFlattenable: "包装段口型依赖上游成片，不能将其下标套用到源镜。" };
+  }
+  if (upstreamLip && (wrapGain === 0 || wrapper.audioProtection === "copy_if_compatible")) {
+    return { notFlattenable: "包装改变了上游口型所依赖的配音或音轨保护条件。" };
   }
 
   const upNar = wrapGain > 0 ? upstream.narration : undefined;
@@ -364,7 +346,7 @@ function mergeWrappedLayers(
 
     // 2) 上下游叠层（贴片/字卡/烧录字幕）与镜像/构图/绘制层级顺序必须可证明等价。
     const upstreamHasPixelOverlay = Boolean(
-      upstream.visualPatches?.length || upstream.dataCards?.length || upstream.subtitles?.mode === "burn_in",
+      upstreamLip || upstream.visualPatches?.length || upstream.dataCards?.length || upstream.subtitles?.mode === "burn_in",
     );
     if (wrapSeg.flipHorizontal && upstreamHasPixelOverlay) {
       return { notFlattenable: "下游镜像变换作用于上游贴片/字卡/烧录字幕之后，扁平重编不等价。" };
@@ -470,8 +452,8 @@ function mergeWrappedLayers(
       return next;
     };
   };
-  const mapUp = makeMapper(upstream.inputs);
-  const mapWrap = makeMapper(wrapper.inputs);
+  const mapUp = makeMapper(source.inputs);
+  const mapWrap = makeMapper(outer.inputs);
   const scaleGain = (g: number) => (wrapGain === 0 ? 0 : wrapGain === 1 ? g : Number((g * wrapGain).toFixed(4)));
 
   let mergedSegments: MixedConcatSegments;
@@ -539,29 +521,19 @@ function mergeWrappedLayers(
 
   // 同尺寸扁平下保留上游画布 fitMode，避免下游 fitMode 篡改未显式设 fitMode 的上游源段裁剪；trace_source 保留时间轴。
   const mergedFitMode = mode === "flatten_edit" ? upstream.fitMode : (wrapper.fitMode ?? upstream.fitMode);
-  const mergedSubtitles = wrapper.subtitles ?? upstream.subtitles;
-  const mergedAudioMix = wrapper.audioMix ?? upMix;
-
-  return {
-    operationId: upstream.operationId,
-    sourceAssembly: upstream.sourceAssembly,
-    inputs: mergedInputs,
-    width: wrapper.width,
-    height: wrapper.height,
-    fps: wrapper.fps,
-    ...(mergedFitMode !== undefined ? { fitMode: mergedFitMode } : {}),
-    segments: mergedSegments,
-    segmentIds: upstream.segmentIds,
-    hasExplicitSegmentIds: upstream.hasExplicitSegmentIds,
-    legacySegmentIdsByIndex: upstream.legacySegmentIdsByIndex,
-    ...(mergedNarration !== undefined ? { narration: mergedNarration } : {}),
-    ...(mergedMusic !== undefined ? { music: mergedMusic } : {}),
-    ...(mergedSubtitles !== undefined ? { subtitles: mergedSubtitles } : {}),
-    ...(mergedAudioMix !== undefined ? { audioMix: mergedAudioMix } : {}),
-    ...(mergedDataCards !== undefined ? { dataCards: mergedDataCards } : {}),
-    ...(mergedVisualPatches !== undefined ? { visualPatches: mergedVisualPatches } : {}),
-    ...(mergedAudioProtection !== undefined ? { audioProtection: mergedAudioProtection } : {}),
-  };
+  const parameters = { ...upstream, width: wrapper.width, height: wrapper.height, fps: wrapper.fps, segments: mergedSegments };
+  if (mergedFitMode !== undefined) parameters.fitMode = mergedFitMode;
+  if (mergedNarration) parameters.narration = mergedNarration;
+  else delete parameters.narration;
+  if (mergedMusic) parameters.music = mergedMusic;
+  else delete parameters.music;
+  if (wrapper.subtitles) parameters.subtitles = wrapper.subtitles;
+  if (wrapper.audioMix) parameters.audioMix = wrapper.audioMix;
+  else if (!upMix) delete parameters.audioMix;
+  if (mergedDataCards) parameters.dataCards = mergedDataCards;
+  if (mergedVisualPatches) parameters.visualPatches = mergedVisualPatches;
+  if (mergedAudioProtection) parameters.audioProtection = mergedAudioProtection;
+  return { ...source, inputs: mergedInputs, parameters };
 }
 
 /**
@@ -606,7 +578,7 @@ export function resolveCanonicalRenderOperation(params: {
     // 有限操作图配合 visited 集合天然终止，不引入额外深度上限。
     while (true) {
       let referencesRenderProducer = false;
-      for (const seg of current.segments) {
+      for (const seg of current.parameters.segments) {
         const refs = [
           current.inputs[seg.inputSlot],
           ...(seg.kind === "video" && seg.pictureSource ? [current.inputs[seg.pictureSource.inputSlot]] : []),
@@ -620,7 +592,7 @@ export function resolveCanonicalRenderOperation(params: {
       }
       if (!referencesRenderProducer) break;
 
-      const wrapSeg = current.segments.length === 1 ? current.segments[0]! : null;
+      const wrapSeg = current.parameters.segments.length === 1 ? current.parameters.segments[0]! : null;
       if (!wrapSeg || wrapSeg.kind !== "video" || wrapSeg.startMs !== 0 || wrapSeg.pictureSource !== undefined || (wrapSeg.timeAnchors && wrapSeg.timeAnchors.length > 0)) {
         return { kind: "ambiguous", reason: "下游渲染存在多段混装、偏移、盖画或非等速重定时，无法唯一追溯源镜。" };
       }
@@ -635,7 +607,7 @@ export function resolveCanonicalRenderOperation(params: {
       if (upstreamLayer === null) return { kind: "ambiguous", reason: `上游渲染 ${found.operationId} 非分镜时间线装配，无法追溯源镜。` };
       if ("ambiguous" in upstreamLayer) return { kind: "ambiguous", reason: upstreamLayer.ambiguous };
 
-      const upstreamTotalMs = upstreamLayer.segments.reduce((sum, s) => sum + s.durationMs, 0);
+      const upstreamTotalMs = upstreamLayer.parameters.segments.reduce((sum, s) => sum + s.durationMs, 0);
       if (upstreamTotalMs <= 0 || wrapSeg.durationMs !== upstreamTotalMs) {
         return { kind: "ambiguous", reason: `下游包装时长（${wrapSeg.durationMs}ms）与上游总时长（${upstreamTotalMs}ms）不等，拒绝追溯。` };
       }
@@ -648,29 +620,5 @@ export function resolveCanonicalRenderOperation(params: {
     }
   }
 
-  return {
-    kind: "resolved",
-    inputs: current.inputs,
-    parameters: {
-      assembly: "mixed_concat",
-      format: "mp4",
-      width: current.width,
-      height: current.height,
-      fps: current.fps,
-      ...(current.fitMode ? { fitMode: current.fitMode } : {}),
-      segments: current.segments,
-      segmentIds: current.segmentIds,
-      ...(current.narration ? { narration: current.narration } : {}),
-      ...(current.music ? { music: current.music } : {}),
-      ...(current.subtitles ? { subtitles: current.subtitles } : {}),
-      ...(current.audioMix ? { audioMix: current.audioMix } : {}),
-      ...(current.dataCards ? { dataCards: current.dataCards } : {}),
-      ...(current.visualPatches ? { visualPatches: current.visualPatches } : {}),
-      ...(current.audioProtection ? { audioProtection: current.audioProtection } : {}),
-    },
-    hasExplicitSegmentIds: current.hasExplicitSegmentIds,
-    legacySegmentIdsByIndex: current.legacySegmentIdsByIndex,
-    unwrappedFromOperationIds,
-    sourceAssembly: current.sourceAssembly,
-  };
+  return { kind: "resolved", ...current, unwrappedFromOperationIds };
 }

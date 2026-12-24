@@ -443,28 +443,17 @@ function sliceKeyframes(
   sliceEndMs: number,
   outputOffsetMs: number,
 ): [NormalizedTrackKeyframe, ...NormalizedTrackKeyframe[]] {
-  const inside = keyframes
-    .filter(kf => kf.timeMs >= sliceStartMs && kf.timeMs <= sliceEndMs)
-    .map(kf => ({ ...kf, timeMs: outputOffsetMs + (kf.timeMs - sliceStartMs) }));
-  if (keyframes.length === 1) {
-    return [{ ...keyframes[0]!, timeMs: outputOffsetMs }];
+  const first = keyframes[0]!;
+  const last = keyframes[keyframes.length - 1]!;
+  const result = keyframes.filter(kf => kf.timeMs >= sliceStartMs && kf.timeMs <= sliceEndMs);
+  // 只为截断的线性区间插值。两侧沿用端值，无需补点挤掉原锚；每个插值必然对应至少一个被裁掉的点。
+  if (first.timeMs < sliceStartMs && result[0]?.timeMs !== sliceStartMs) {
+    result.unshift(interpolateKeyframe(keyframes, sliceStartMs));
   }
-  const result: NormalizedTrackKeyframe[] = [];
-  if (!inside.length || inside[0]!.timeMs > outputOffsetMs) {
-    const startKf = interpolateKeyframe(keyframes, sliceStartMs);
-    result.push({ ...startKf, timeMs: outputOffsetMs });
+  if (last.timeMs > sliceEndMs && result.at(-1)?.timeMs !== sliceEndMs) {
+    result.push(interpolateKeyframe(keyframes, sliceEndMs));
   }
-  result.push(...inside);
-  const endOut = outputOffsetMs + (sliceEndMs - sliceStartMs);
-  if (result[result.length - 1]!.timeMs < endOut) {
-    const endKf = interpolateKeyframe(keyframes, sliceEndMs);
-    result.push({ ...endKf, timeMs: endOut });
-  }
-  // 关键帧受契约上限 32 约束，极端裁切插值边界时裁剪冗余中点。
-  while (result.length > MAX_PATCH_KEYFRAMES) {
-    result.splice(result.length - 2, 1);
-  }
-  return result as [NormalizedTrackKeyframe, ...NormalizedTrackKeyframe[]];
+  return result.map(kf => ({ ...kf, timeMs: outputOffsetMs + (kf.timeMs - sliceStartMs) })) as [NormalizedTrackKeyframe, ...NormalizedTrackKeyframe[]];
 }
 
 /** 在 recut 重剪时按保留区间与开头恢复偏移投影画面贴片，不丢弃仍落入保留段的有效贴片。 */
@@ -475,8 +464,15 @@ export function projectVisualPatchesOnRecut(
 ): MixedConcatVisualPatch[] | undefined {
   if (!patches?.length) return undefined;
   const projected: MixedConcatVisualPatch[] = [];
-  let cursor = headShiftMs;
+  // 相邻保留段之间没有删帧，拆开投影会在原画连续处凭空增加跟踪起点。
+  const ranges: EditRange[] = [];
   for (const range of keepRanges) {
+    const previous = ranges.at(-1);
+    if (previous?.endMs === range.startMs) previous.endMs = range.endMs;
+    else ranges.push({ ...range });
+  }
+  let cursor = headShiftMs;
+  for (const range of ranges) {
     for (const patch of patches) {
       const start = Math.max(patch.startMs, range.startMs);
       const end = Math.min(patch.endMs, range.endMs);
@@ -682,10 +678,20 @@ function evenCeil(value: number, minVal = 4): number {
   return n % 2 === 0 ? n : n + 1;
 }
 
+/** 延时叠层只用本地帧数和 PTS 控制 [start,end)，FFmpeg 5 的双流 overlay 中 n 并非主轨帧号。 */
+export function timedOverlayInput(startFrame: number, endFrame: number, fps: number): string {
+  if (!Number.isSafeInteger(startFrame) || !Number.isSafeInteger(endFrame) || startFrame < 0 || endFrame <= startFrame) {
+    throw new AgentError("INVALID_INPUT", "叠层帧区间无效。");
+  }
+  return `trim=end_frame=${endFrame - startFrame},settb=1/${fps},setpts=N+${startFrame},format=yuva420p`;
+}
+
 export interface PrecomputedTrackedImageOverlay {
   inputIndex: number;
   roiX: number;
   roiY: number;
+  roiW: number;
+  roiH: number;
 }
 
 export interface VisualPatchRenderContext {
@@ -722,7 +728,6 @@ export async function buildVisualPatchOverlayFilters(
   filters.push(`[${baseLabel}]format=yuv420p[${current}]`);
 
   for (const [index, patch] of patches.entries()) {
-    // 严格复用 cutClock 帧序号边界（between(n, startFrame, endFrame - 1)），消除非整帧毫秒切点下的首尾 1 帧漏字或叠字错帧。
     const startFrame = frame(patch.startMs, ctx.fps);
     const endFrame = frame(patch.endMs, ctx.fps);
     if (endFrame <= startFrame) {
@@ -731,6 +736,30 @@ export async function buildVisualPatchOverlayFilters(
     const activeFrames = endFrame - startFrame;
     const activeDurSec = (activeFrames / ctx.fps).toFixed(4);
     const enableExpr = `between(n,${startFrame},${endFrame - 1})`;
+    if (patch.kind === "image_patch" && patch.trackRegion) {
+      const tracked = ctx.trackedImageOverlays?.get(index);
+      if (tracked === undefined) throw new AgentError("INVALID_INPUT", `画面贴片 #${index + 1} 缺少跟踪结果。`);
+      if (!tracked) continue;
+      const { inputIndex, roiX, roiY, roiW, roiH } = tracked;
+      const label = `vp_${index}`;
+      const place = `overlay=x=${roiX}:y=${roiY}:eval=init:eof_action=pass`;
+      const stream = `[${inputIndex}:v]${timedOverlayInput(startFrame, endFrame, ctx.fps)}`;
+      if (patch.backdropBlur) {
+        // 背景柔化必须随同一透明通道移动，不能在遮挡、跨镜或失锁时留下固定模糊块。
+        filters.push(`${stream},split[${label}_trk][${label}_alpha]`);
+        filters.push(`[${label}_alpha]alphaextract[${label}_mask]`);
+        filters.push(`[${current}]split[${label}_base][${label}_src]`);
+        filters.push(`[${label}_src]crop=${roiW}:${roiH}:${roiX}:${roiY},gblur=sigma=${patch.backdropBlur}:enable='${enableExpr}'[${label}_blur]`);
+        filters.push(`[${label}_blur][${label}_mask]alphamerge=eof_action=pass[${label}_masked]`);
+        filters.push(`[${label}_base][${label}_masked]${place}:enable='${enableExpr}'[${label}_bg]`);
+        current = `${label}_bg`;
+      } else {
+        filters.push(`${stream}[${label}_trk]`);
+      }
+      filters.push(`[${current}][${label}_trk]${place}[${label}_afterimg]`);
+      current = `${label}_afterimg`;
+      continue;
+    }
 
     const cxPoints = patch.keyframes.map(kf => ({ timeSec: kf.timeMs / 1000, value: (kf.x + kf.width / 2) * ctx.width }));
     const cyPoints = patch.keyframes.map(kf => ({ timeSec: kf.timeMs / 1000, value: (kf.y + kf.height / 2) * ctx.height }));
@@ -860,7 +889,7 @@ export async function buildVisualPatchOverlayFilters(
         filters.push(`color=c=black:s=${rw}x${rh}:r=${ctx.fps}:d=${activeDurSec},settb=1/${ctx.fps},trim=end_frame=${activeFrames},setpts=N+${startFrame},format=gray[${acanvas}]`);
         filters.push(`[${maskIdx}:v]trim=end_frame=1,format=rgba${preLoopScale},loop=-1:1:0,settb=1/${ctx.fps},trim=end_frame=${activeFrames},setpts=N+${startFrame}${postLoopScale}${rotateMask}[${rmask}]`);
         filters.push(`[${acanvas}][${rmask}]overlay=x='(${localCxExpr})-overlay_w/2':y='(${localCyExpr})-overlay_h/2':shortest=1,format=gray[${amask}]`);
-        filters.push(`[${blurred}][${amask}]alphamerge=eof_action=pass:enable='${enableExpr}'[${bmasked}]`);
+        filters.push(`[${blurred}][${amask}]alphamerge=eof_action=pass[${bmasked}]`);
         filters.push(`[${baseSplit}][${bmasked}]overlay=x=${rx}:y=${ry}:eval=init:eof_action=pass:enable='${enableExpr}'[${afterBlur}]`);
         current = afterBlur;
       }
@@ -937,26 +966,11 @@ export async function buildVisualPatchOverlayFilters(
           `[${plateIdx}:v]trim=end_frame=1,format=rgba,drawtext=fontfile='${escapeFfmpegOptionPath(fontFile)}':textfile='${escapeFfmpegOptionPath(textFile)}':expansion=none:fontsize=${fontSize}:fontcolor=${textColor}${outlineOpts}${shadowOpts}:x=${alignX}:y=(h-text_h)/2${opacityStage}${preLoopScale},loop=-1:1:0,settb=1/${ctx.fps},trim=end_frame=${activeFrames},setpts=N+${startFrame}${postLoopScale}${rotateStage},format=yuva420p[${tpatch}]`,
         );
         filters.push(
-          `[${current}][${tpatch}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':eof_action=pass:enable='${enableExpr}'[${afterText}]`,
+          `[${current}][${tpatch}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':eof_action=pass[${afterText}]`,
         );
       }
       current = afterText;
     } else if (patch.kind === "image_patch") {
-      // 若由 local-render 已完成 trackRegion 局部跟踪渲染，直接叠加 ROI 逐帧羽化叠层（低置信度为 null 则保守跳过不误贴）。
-      if (patch.trackRegion && ctx.trackedImageOverlays?.has(index)) {
-        const tracked = ctx.trackedImageOverlays.get(index);
-        if (tracked) {
-          const tstream = `vp_${index}_trk`;
-          const afterImg = `vp_${index}_afterimg`;
-          filters.push(`[${tracked.inputIndex}:v]settb=1/${ctx.fps},setpts=N+${startFrame},format=yuva420p[${tstream}]`);
-          filters.push(
-            `[${current}][${tstream}]overlay=x=${tracked.roiX}:y=${tracked.roiY}:eval=init:eof_action=pass:enable='${enableExpr}'[${afterImg}]`,
-          );
-          current = afterImg;
-        }
-        continue;
-      }
-
       const imgIdx = ctx.imageSlotToInputIndex(patch.inputSlot!);
       const sourceCropStage = patch.sourceCrop
         ? `crop=w='max(2,round(iw*${patch.sourceCrop.width.toFixed(6)}))':h='max(2,round(ih*${patch.sourceCrop.height.toFixed(6)}))':x='min(iw-2,round(iw*${patch.sourceCrop.x.toFixed(6)}))':y='min(ih-2,round(ih*${patch.sourceCrop.y.toFixed(6)}))',`
@@ -1010,7 +1024,7 @@ export async function buildVisualPatchOverlayFilters(
           `[${preparedImgLabel}]loop=-1:1:0,settb=1/${ctx.fps},trim=end_frame=${activeFrames},setpts=N+${startFrame}${scaleStage}${rotateStage},format=yuva420p[${ipatch}]`,
         );
         filters.push(
-          `[${current}][${ipatch}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':eof_action=pass:enable='${enableExpr}'[${afterImg}]`,
+          `[${current}][${ipatch}]overlay=x='(${cxExpr})-overlay_w/2':y='(${cyExpr})-overlay_h/2':eof_action=pass[${afterImg}]`,
         );
       }
       current = afterImg;
