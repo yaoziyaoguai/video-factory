@@ -457,7 +457,8 @@ export function classifyRevisionSources(
     if (run.audioSummary?.music?.source) {
       addProvenanceSources([run.audioSummary.music.source], categories, details);
     }
-    if (run.audioSummary?.narration) {
+    const nar = run.audioSummary?.narration;
+    if (nar && Boolean(nar.providerName || nar.modelName || nar.voiceName)) {
       categories.add("generated");
     }
   }

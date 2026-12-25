@@ -11,6 +11,8 @@ import {
   enrichFinishingQcReceiptJson,
   evaluateLipSyncUserTexts,
   planMixedConcatLipDirectives,
+  projectLipSync,
+  readSkippedImplicitLipSegmentIndices,
   resolveAuthorizedSpeakerEvidence,
   resolveRealUserLipAuthorization,
   validateMixedConcatLipSyncContract,
@@ -374,13 +376,39 @@ describe("lip-contract 结构化授权与物理硬约束门禁", () => {
     const d = plan.directives[0]!;
     assert.equal(d.segmentIndex, 1);
     assert.equal(d.corpusFilePath, "/tmp/v1.mp4");
-      assert.equal(d.startFrame, 36);
-      assert.equal(d.endFrame, 72);
-      assert.equal(d.startMs, 1500);
-      assert.equal(d.endMs, 3000);
-      assert.equal(d.activeFrames, 36);
+    assert.equal(d.explicitSegmentTargeted, false);
+    assert.equal(d.sourceStartMs, 1050);
+    assert.equal(d.sourceDurationMs, 1550);
+    assert.equal(d.startFrame, 36);
+    assert.equal(d.endFrame, 72);
+    assert.equal(d.startMs, 1500);
+    assert.equal(d.endMs, 3000);
+    assert.equal(d.activeFrames, 36);
     assert.equal(d.narrationSliceStartMs, 0);
     assert.equal(d.narrationSliceDurationMs, 1500);
+
+    // 隐式全片混剪下无音轨视频段直接豁免为 NON_SPEAKER_BROLL；显式 segmentIndices 绝不豁免。
+    const implicitNoAudio = planMixedConcatLipDirectives({
+      parameters,
+      auth: { authorized: true, mode: "turn", sourceMessageIds: ["m1"] },
+      videoFilePathsBySlot: new Map([[0, "/tmp/v0.mp4"], [1, "/tmp/v1.mp4"]]),
+      videoAudioFactsBySlot: new Map([[0, { hasAudio: true }], [1, { hasAudio: false }]]),
+      narrationFilePath: "/tmp/nar.wav",
+      narrationDurationMs: 2500,
+    });
+    assert.equal(implicitNoAudio.directives.length, 0);
+    assert.equal(implicitNoAudio.skipped.find(s => s.segmentIndex === 1)?.code, "NON_SPEAKER_BROLL");
+
+    const explicitNoAudio = planMixedConcatLipDirectives({
+      parameters,
+      auth: { authorized: true, mode: "turn", sourceMessageIds: ["m1"], segmentIndices: [1] },
+      videoFilePathsBySlot: new Map([[0, "/tmp/v0.mp4"], [1, "/tmp/v1.mp4"]]),
+      videoAudioFactsBySlot: new Map([[0, { hasAudio: true }], [1, { hasAudio: false }]]),
+      narrationFilePath: "/tmp/nar.wav",
+      narrationDurationMs: 2500,
+    });
+    assert.equal(explicitNoAudio.directives.length, 1);
+    assert.equal(explicitNoAudio.directives[0]!.explicitSegmentTargeted, true);
 
     const flt = buildLipSyncOverlayFilters("vlip_in", [{ inputIndex: 4, startFrame: 36, endFrame: 72, roiX: 100, roiY: 80 }], "vout", 24);
     assert.equal(flt.length, 2);
@@ -850,7 +878,7 @@ describe("LocalRenderPort 真口型自动锚点接线与保守回退集成", () 
       seedRenderRunRow(db, {
         ownerId, conversationId: convId, workId: "w-1", requestId: reqAuthId,
         runId: run1, snapshotId: snap1, operationId: op1, attemptId: att1,
-        snapshotSpecJson: JSON.stringify({ lipSync: { enabled: true } }),
+        snapshotSpecJson: JSON.stringify({ lipSync: { enabled: true, segmentIndices: [0] } }),
       });
       const obs1 = await renderPort.submit(makeExecInput(run1, snap1, op1, att1), issueSubmitPermit(att1, 0));
       assert.equal(obs1.state, "succeeded", `authorized fallback must succeed: ${JSON.stringify(obs1)}`);
@@ -892,6 +920,79 @@ describe("LocalRenderPort 真口型自动锚点接线与保守回退集成", () 
       const obs2 = await renderPort.submit(makeExecInput(run2, snap2, op2, att2), issueSubmitPermit(att2, 0));
       assert.equal(obs2.state, "succeeded");
       assert.equal(obs2.message?.includes("真口型") ?? false, false);
+    } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("P2-NEW-1: 隐式全片口型 patch 替换镜头时，projectLipSync 结合父版回执排除已豁免 B-roll 且不继承新换源镜头", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-lip-p2-"));
+    const db = openAgentDatabase(dir);
+    try {
+      const ownerId = "u-p2";
+      const convId = newAgentId("cnv");
+      const reqId = newAgentId("req");
+      const msgId = newAgentId("msg");
+      const runId = newAgentId("run");
+      const snapId = newAgentId("snap");
+      const opId = newAgentId("op");
+      const attId = newAgentId("att");
+      seedConversationAndRequest(db, { ownerId, conversationId: convId, requestId: reqId, messageId: msgId, text: "口型同步" });
+      seedRenderRunRow(db, { ownerId, conversationId: convId, workId: "w-p2", requestId: reqId, runId, snapshotId: snapId, operationId: opId, attemptId: attId });
+
+      const receipt = JSON.stringify({
+        kind: "finishing_qc",
+        warnings: [],
+        lipSync: {
+          authorized: true,
+          authMode: "turn",
+          sourceMessageCount: 1,
+          identityConstraint: "same_person",
+          segments: [
+            { segmentIndex: 0, status: "applied", startMs: 0, endMs: 3000, activeFrames: 72, protectedFrames: 0 },
+            { segmentIndex: 1, status: "skipped", startMs: 3000, endMs: 6000, activeFrames: 0, protectedFrames: 72, reasonCode: "NON_SPEAKER_BROLL" },
+            { segmentIndex: 2, status: "skipped", startMs: 6000, endMs: 9000, activeFrames: 0, protectedFrames: 72, reasonCode: "NO_NARRATION_OVERLAP" },
+            { segmentIndex: 3, status: "applied", startMs: 9000, endMs: 12000, activeFrames: 72, protectedFrames: 0 },
+          ],
+        },
+      });
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO production_blobs(id, owner_id, conversation_id, digest, mime_type, size_bytes, duration_ms, created_at)
+         VALUES('blob-p2', ?, ?, 'dig-p2', 'video/mp4', 1024, 12000, ?)`,
+      ).run(ownerId, convId, now);
+      db.prepare(
+        `INSERT INTO production_attempt_outputs(attempt_id, blob_id, digest, exit_code, exit_kind, detail, created_at, updated_at)
+         VALUES(?, 'blob-p2', 'dig-p2', 0, 'completed', ?, ?, ?)`,
+      ).run(attId, receipt, now, now);
+
+      const skipped = readSkippedImplicitLipSegmentIndices(db, runId);
+      assert.deepEqual([...(skipped ?? [])].sort((a, b) => a - b), [1, 2]);
+
+      const parent: Pick<Extract<RenderParameters, { assembly: "mixed_concat" }>, "segmentIds" | "segments" | "lipSync"> = {
+        segmentIds: ["host-0", "broll-1", "tail-2", "host-3"],
+        segments: [
+          { kind: "video", inputSlot: 0, startMs: 0, durationMs: 3000, originalGain: 0 },
+          { kind: "video", inputSlot: 1, startMs: 0, durationMs: 3000, originalGain: 0 },
+          { kind: "video", inputSlot: 2, startMs: 0, durationMs: 3000, originalGain: 0 },
+          { kind: "video", inputSlot: 0, startMs: 3000, durationMs: 3000, originalGain: 0 },
+        ],
+        lipSync: { enabled: true, speakerName: "主讲人" },
+      };
+
+      // 仅替换第 2 段（索引 1 的 B-roll）为新素材（sourceIds[1] = null），第 0/3 段保留原人物、第 2 段为已豁免尾镜
+      const projected = projectLipSync(parent, ["host-0", null, "tail-2", "host-3"], { excludedParentSegmentIndices: skipped });
+      assert.deepEqual(projected, { enabled: true, speakerName: "主讲人", segmentIndices: [0, 3] });
+
+      // 若未换源（纯 remix），保持原隐式配置不变
+      const remixProjected = projectLipSync(parent, ["host-0", "broll-1", "tail-2", "host-3"], { excludedParentSegmentIndices: skipped });
+      assert.deepEqual(remixProjected, parent.lipSync);
+
+      // 若父版已显式指定 segmentIndices，则完全尊重显式集合，不受 excludedParentSegmentIndices 干扰
+      const explicitParent = { ...parent, lipSync: { enabled: true, segmentIndices: [0, 1] as [number, ...number[]] } };
+      const explicitProjected = projectLipSync(explicitParent, ["host-0", "broll-1", null, "host-3"], { excludedParentSegmentIndices: skipped });
+      assert.deepEqual(explicitProjected, explicitParent.lipSync);
     } finally {
       db.close();
       await rm(dir, { recursive: true, force: true });

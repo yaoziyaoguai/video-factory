@@ -8,9 +8,9 @@ import type { PreparedTrackedOverlay } from "./region-tracker.js";
 import { resolveLipPythonPath, resolveLipScriptPath, type LipSyncOverlayResult } from "./lip-sync.js";
 import { digestOf } from "./util.js";
 
-// 默认保留最近 3 个成功快照（覆盖 v1 -> v2 -> v3 后回退以 v1 改 v4）；
+// 默认保留最近 4 个成功快照（覆盖 v1 -> v2 -> v3 -> v4 跨版复用与回退）；
 // 受控磁盘模式单版上限 96 MiB（零堆大缓冲，跨版硬链接共享），内存回退模式单版上限 16 MiB。
-export const DEFAULT_EFFECT_POOL_MAX_SNAPSHOTS = 3;
+export const DEFAULT_EFFECT_POOL_MAX_SNAPSHOTS = 4;
 const DEFAULT_MEMORY_MAX_BYTES = 16 * 1024 * 1024;
 const DEFAULT_DISK_MAX_BYTES = 96 * 1024 * 1024;
 const DEFAULT_EFFECT_POOL_TTL_MS = 30 * 60_000;
@@ -141,7 +141,7 @@ export async function cleanOrphanEffectCacheRoot(cacheRoot: string): Promise<voi
 }
 
 /**
- * 跨版压缩叠层池：按 runId 保留最近至多 3 个成功快照（支持 v1 -> v2 -> v3 后退回基于 v1 改 v4），
+ * 跨版压缩叠层池：按 runId 保留最近至多 4 个成功快照（支持 v1..v4 跨版复用与回退），
  * 跨版硬链接共享零重复磁盘占用，并带 30 分钟 unref 过期与关闭清理。
  */
 export class RenderEffectPool {
@@ -246,10 +246,36 @@ export class RenderEffects {
   ): SavedLayer | undefined {
     const local = this.layers.get(key);
     if (local) return local;
-    if (!previous || !this.parent || !this.scope) return undefined;
-    const snap = previous instanceof Map ? previous.get(this.parent) : previous;
-    if (!snap || snap.runId !== this.parent || snap.scope !== this.scope) return undefined;
-    return snap.layers.get(key);
+    if (!previous || !this.scope) return undefined;
+    if ("layers" in previous) {
+      if (previous.scope !== this.scope) return undefined;
+      if (this.parent && previous.runId !== this.parent) return undefined;
+      return previous.layers.get(key);
+    }
+    // 1) 优先命中显式父运行快照
+    if (this.parent) {
+      const parentSnap = previous.get(this.parent);
+      if (parentSnap && parentSnap.scope === this.scope) {
+        const hit = parentSnap.layers.get(key);
+        if (hit) return hit;
+      }
+    }
+    // 2) 同 owner + conversation + work + reviewTarget + engine 的跨版/回滚快照逆序查找（最新优先）
+    const snaps = [...previous.values()];
+    for (let i = snaps.length - 1; i >= 0; i--) {
+      const snap = snaps[i]!;
+      if (snap.scope !== this.scope) continue;
+      const hit = snap.layers.get(key);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  hasPrevious(
+    previous: RenderEffectSnapshot | ReadonlyMap<string, RenderEffectSnapshot> | undefined,
+    key: string | null,
+  ): boolean {
+    return Boolean(key && this.lookupPrevious(previous, key));
   }
 
   async prepare<T extends Overlay>(

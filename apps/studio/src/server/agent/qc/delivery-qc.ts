@@ -34,6 +34,14 @@ import {
   type SnapshotOperation,
 } from "../run-output-locator.js";
 import { grayFrameMad } from "../director/cut-boundaries.js";
+import {
+  compareVisualFingerprints,
+  DEFAULT_VISUAL_REPEAT_THRESHOLDS,
+  extractVisualBandFingerprint,
+  isTexturedVisualFingerprint,
+  matchVisualFingerprintSequences,
+  type VisualBandFingerprint,
+} from "../director/visual-fingerprint.js";
 import { resolveActiveDecisionByScope } from "../director/shot-evidence-scope.js";
 import type { DirectorShotDecisionMemory } from "../director/work-memory.js";
 import {
@@ -981,6 +989,7 @@ interface SampledFrameMetrics {
   greenDominanceRatio: number;
   magentaDominanceRatio: number;
   gray: Buffer;
+  fingerprint: VisualBandFingerprint;
 }
 
 interface DecodedScanResult {
@@ -1073,6 +1082,11 @@ async function scanDecodedRgbFrames(
       const meanY = sumY / pixelCount;
       const variance = Math.max(0, sumY2 / pixelCount - meanY * meanY);
       const timeMs = Math.min(durationMs, Math.round((frameIdx * 1000) / sampleFps));
+      const fingerprint = extractVisualBandFingerprint(
+        buf.subarray(offset, offset + SAMPLE_FRAME_BYTES),
+        SAMPLE_W,
+        SAMPLE_H,
+      );
       frames.push({
         timeMs,
         meanR: sumR / pixelCount,
@@ -1083,6 +1097,7 @@ async function scanDecodedRgbFrames(
         greenDominanceRatio: greenDom / pixelCount,
         magentaDominanceRatio: magentaDom / pixelCount,
         gray,
+        fingerprint,
       });
     };
 
@@ -1614,6 +1629,7 @@ export function computeDeliveryQcDefectSignature(defects: readonly DeliveryQcDef
     d => d.code !== "subject_identity_review"
       && d.code !== "lip_sync_visual_review"
       && !isCrossSourceVisualSimilarityAdvisory(d)
+      && !(d.code === "repeated_visual" && d.severity !== "blocking")
       && (d.fixability === "free_patch" || d.fixability === "visual_review_needed"),
   );
   if (actionable.length === 0) return "";
@@ -1857,15 +1873,159 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       afterMs: number;
     }> = [];
 
+    const isUsableSceneFrame = (f: SampledFrameMetrics): boolean =>
+      f.greenDominanceRatio < 0.45
+      && f.magentaDominanceRatio < 0.45
+      && isTexturedVisualFingerprint(f.fingerprint);
+
+    const nearestFrameInSpan = (
+      spanStartMs: number,
+      spanEndMs: number,
+      targetMs: number,
+      inclusiveEnd = false,
+    ): SampledFrameMetrics | undefined => {
+      let best: SampledFrameMetrics | undefined;
+      let bestDist = Infinity;
+      for (const f of scan.frames) {
+        if (f.timeMs < spanStartMs) continue;
+        if (inclusiveEnd ? f.timeMs > spanEndMs : f.timeMs >= spanEndMs) continue;
+        const d = Math.abs(f.timeMs - targetMs);
+        if (d < bestDist) {
+          bestDist = d;
+          best = f;
+        }
+      }
+      return best;
+    };
+
+    const timelineSegments = input.timelineSegments;
+    const segmentVisualProfiles = timelineSegments.map((seg, segIdx) => {
+      const isLast = segIdx === timelineSegments.length - 1;
+      const segFrames = seg.kind === "video"
+        ? scan.frames.filter(f =>
+            f.timeMs >= seg.timelineStartMs
+            && (isLast ? f.timeMs <= seg.timelineEndMs : f.timeMs < seg.timelineEndMs))
+        : [];
+      let intraMotion = 0;
+      if (segFrames.length >= 2) {
+        let sumMad = 0;
+        for (let k = 1; k < segFrames.length; k++) {
+          sumMad += grayFrameMad(segFrames[k - 1]!.gray, segFrames[k]!.gray);
+        }
+        intraMotion = sumMad / (segFrames.length - 1);
+      }
+      const fingerprints: VisualBandFingerprint[] = [];
+      if (seg.kind === "video" && seg.durationMs >= 800 && segFrames.length > 0) {
+        const usableFrames = segFrames.filter(isUsableSceneFrame);
+        if (usableFrames.length <= 12) {
+          for (const f of usableFrames) fingerprints.push(f.fingerprint);
+        } else {
+          // 超 12 帧时等步长均匀抽稀至 12 帧（保留首尾），避免 2fps 下过度抽稀引入奇偶半秒反相混叠。
+          const maxCount = 12;
+          const lastIdx = usableFrames.length - 1;
+          for (let k = 0; k < maxCount; k++) {
+            const idx = Math.round((k * lastIdx) / (maxCount - 1));
+            fingerprints.push(usableFrames[idx]!.fingerprint);
+          }
+        }
+      }
+      return { seg, segFrames, intraMotion, fingerprints };
+    });
+
+    const activeLipSpeakerSegments = (input.lipSync?.authorized && Array.isArray(input.lipSync.segments))
+      ? input.lipSync.segments.filter(s => s.status === "applied" || s.status === "partial_fallback")
+      : [];
+    const isLipSpeakerSegment = (seg: DeliveryQcTimelineSegment): boolean => {
+      if (activeLipSpeakerSegments.length === 0) return false;
+      const segIdx = seg.shotIndex - 1;
+      return activeLipSpeakerSegments.some(ls => {
+        if (ls.segmentIndex === segIdx) return true;
+        const ov = Math.min(seg.timelineEndMs, ls.endMs) - Math.max(seg.timelineStartMs, ls.startMs);
+        return ov > 0 && ov >= Math.min(seg.durationMs, Math.max(1, ls.endMs - ls.startMs)) * 0.5;
+      });
+    };
+
+    const blockingRepeatedAdjCutKeys = new Set<string>();
+
     for (let i = 1; i < input.timelineSegments.length; i++) {
       const prev = input.timelineSegments[i - 1]!;
       const cur = input.timelineSegments[i]!;
+      const prevProfile = segmentVisualProfiles[i - 1]!;
+      const curProfile = segmentVisualProfiles[i]!;
       if (prev.kind !== "video" || cur.kind !== "video") continue;
+      const cutMs = cur.timelineStartMs;
       const sameSource = (prev.sourceBlobDigest && cur.sourceBlobDigest && prev.sourceBlobDigest === cur.sourceBlobDigest)
         || prev.inputSlot === cur.inputSlot;
+
+      // 相邻段（j = i + 1）跨源/重叠背靠背多相位重播跳剪检测：
+      // - 要求两段各自具备真实中心带画面演进（区分真实动作重播与 testsrc2/纯静态同机位长镜连续切分）；
+      // - 排除相邻双段同机位主讲人 lipSync 活跃口播，以及同源正常前向跳剪（由下方 jump_cut 处理）。
+      const hasCenterBandProgression = (fps: readonly VisualBandFingerprint[]): boolean => {
+        if (fps.length < 2) return false;
+        for (let a = 0; a < fps.length; a++) {
+          for (let b = a + 1; b < fps.length; b++) {
+            const diff = compareVisualFingerprints(fps[a]!, fps[b]!);
+            if (diff.trimmedNcc < 0.97 || diff.meanAbsDiff >= 4.0) return true;
+          }
+        }
+        return false;
+      };
+      const isSameSourceForwardJump = sameSource && cur.sourceStartMs >= prev.sourceStartMs + prev.durationMs;
+      if (
+        prev.durationMs >= 800
+        && cur.durationMs >= 800
+        && !isSameSourceForwardJump
+        && !(isLipSpeakerSegment(prev) && isLipSpeakerSegment(cur))
+        && hasCenterBandProgression(prevProfile.fingerprints)
+        && hasCenterBandProgression(curProfile.fingerprints)
+      ) {
+        const adjMulti = matchVisualFingerprintSequences(
+          prevProfile.fingerprints,
+          curProfile.fingerprints,
+          DEFAULT_VISUAL_REPEAT_THRESHOLDS,
+        );
+        const prevFps = prevProfile.fingerprints;
+        const curFps = curProfile.fingerprints;
+        const boundaryCmp = compareVisualFingerprints(prevFps[prevFps.length - 1]!, curFps[0]!);
+        let bestEarlierNcc = -1;
+        let bestEarlierDiff = Infinity;
+        for (let k = 0; k < prevFps.length - 1; k++) {
+          const earlierCmp = compareVisualFingerprints(prevFps[k]!, curFps[0]!);
+          if (earlierCmp.trimmedNcc > bestEarlierNcc) bestEarlierNcc = earlierCmp.trimmedNcc;
+          if (earlierCmp.meanAbsDiff < bestEarlierDiff) bestEarlierDiff = earlierCmp.meanAbsDiff;
+        }
+        // 真实背靠背重播在切点处发生明显相位回跳（后段首帧与前段早期帧明显比与前段末帧更接近），以此与连续单镜头切分（如 testsrc2）区分。
+        const hasReplayReset =
+          boundaryCmp.trimmedNcc < bestEarlierNcc - 0.05
+          && boundaryCmp.meanAbsDiff > bestEarlierDiff + 4.0;
+        const isAdjacentReplay = adjMulti.matched && hasReplayReset;
+        if (isAdjacentReplay) {
+          blockingRepeatedAdjCutKeys.add(`${prev.shotIndex}:${cur.shotIndex}`);
+          const repNcc = adjMulti.meanMatchedNcc;
+          const repHam = Math.round(adjMulti.meanMatchedHamming);
+          const repChroma = adjMulti.meanMatchedChromaL1;
+          pushDefect({
+            code: "repeated_visual",
+            severity: "blocking",
+            confidence: "high",
+            fixability: "free_patch",
+            startMs: cur.timelineStartMs,
+            endMs: cur.timelineEndMs,
+            shotIndex: cur.shotIndex,
+            message: `第 ${prev.shotIndex} 镜与相邻第 ${cur.shotIndex} 镜（切点 ${(cutMs / 1000).toFixed(2)}s）发生背靠背同画面重播跳剪（匹配点=${adjMulti.matchedCount}，trimmedNcc=${repNcc.toFixed(3)}，hamming=${repHam}），须局部替换重播段。`,
+            evidence: `adjacent_repeated_visual:prevShot=${prev.shotIndex},curShot=${cur.shotIndex},matches=${adjMulti.matchedCount},ncc=${repNcc.toFixed(3)},hamming=${repHam},chroma=${repChroma.toFixed(1)}`,
+            suggestedAction: "通过 edit_video(patch) 将重播段替换为允许清单内不同镜头的干净画面，避免相邻同镜重放。",
+          });
+        }
+      }
+
       if (!sameSource) {
-        if (prev.durationMs >= 500 && cur.durationMs >= 500 && crossSourceCutsToCheck.length < MAX_CROSS_SOURCE_CUT_CHECKS) {
-          const cutMs = cur.timelineStartMs;
+        if (
+          !blockingRepeatedAdjCutKeys.has(`${prev.shotIndex}:${cur.shotIndex}`)
+          && prev.durationMs >= 500
+          && cur.durationMs >= 500
+          && crossSourceCutsToCheck.length < MAX_CROSS_SOURCE_CUT_CHECKS
+        ) {
           const beforeMs = Math.max(prev.timelineStartMs + 80, cutMs - 120);
           const afterMs = Math.min(cur.timelineEndMs - 80, cutMs + 120);
           if (beforeMs < cutMs && afterMs > cutMs && afterMs < durationMs) {
@@ -1877,18 +2037,71 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       const expectedContiguous = prev.sourceStartMs + prev.durationMs;
       const jumpGapMs = Math.abs(cur.sourceStartMs - expectedContiguous);
       if (jumpGapMs >= 250) {
-        const cutMs = cur.timelineStartMs;
+        // 同文件异镜正常硬切防误报：切点前后均为有效实景且视觉差异显著（trimmedNcc < 0.55 && meanAbsDiff > 26.0）时不报 jump_cut。
+        const beforeFrame = nearestFrameInSpan(
+          prev.timelineStartMs,
+          cutMs,
+          Math.max(prev.timelineStartMs + 80, cutMs - 160),
+        );
+        const afterFrame = nearestFrameInSpan(
+          cutMs,
+          cur.timelineEndMs,
+          Math.min(cur.timelineEndMs - 80, cutMs + 160),
+          i === input.timelineSegments.length - 1,
+        );
+        let isDistinctSceneCut = false;
+        if (beforeFrame && afterFrame && isUsableSceneFrame(beforeFrame) && isUsableSceneFrame(afterFrame)) {
+          const cutCmp = compareVisualFingerprints(beforeFrame.fingerprint, afterFrame.fingerprint);
+          if (cutCmp.trimmedNcc < 0.55 && cutCmp.meanAbsDiff > 26.0) {
+            isDistinctSceneCut = true;
+          }
+        }
+        if (!isDistinctSceneCut && !blockingRepeatedAdjCutKeys.has(`${prev.shotIndex}:${cur.shotIndex}`)) {
+          pushDefect({
+            code: "jump_cut",
+            severity: "warning",
+            confidence: "high",
+            fixability: "free_patch",
+            startMs: Math.max(0, cutMs - 250),
+            endMs: Math.min(durationMs, cutMs + 250),
+            shotIndex: cur.shotIndex,
+            message: `第 ${prev.shotIndex} 镜与第 ${cur.shotIndex} 镜衔接处（${(cutMs / 1000).toFixed(2)}s）为同源非连续跳剪（源时间跳变 ${jumpGapMs}ms，缺少过渡空镜）。`,
+            evidence: `timeline_same_source_jump:slot=${cur.inputSlot},gap=${jumpGapMs}ms`,
+            suggestedAction: "可在该切点附近通过 edit_video(patch) 局部插入允许清单内授权空镜遮剪或微调入点。",
+          });
+        }
+      }
+    }
+
+    // 非相邻跨段重复画面检测（j >= i + 2）：排除已命中 lipSync 的主讲人口播段，防误杀多段主持人出镜。
+    const reportedNonAdjRepeatShots = new Set<number>();
+    for (let i = 0; i < segmentVisualProfiles.length; i++) {
+      const first = segmentVisualProfiles[i]!;
+      if (first.seg.kind !== "video" || first.seg.durationMs < 800 || first.fingerprints.length < 2) continue;
+      if (isLipSpeakerSegment(first.seg)) continue;
+      for (let j = i + 2; j < segmentVisualProfiles.length; j++) {
+        const second = segmentVisualProfiles[j]!;
+        if (reportedNonAdjRepeatShots.has(second.seg.shotIndex)) continue;
+        if (second.seg.kind !== "video" || second.seg.durationMs < 800 || second.fingerprints.length < 2) continue;
+        if (isLipSpeakerSegment(second.seg)) continue;
+        const match = matchVisualFingerprintSequences(
+          first.fingerprints,
+          second.fingerprints,
+          DEFAULT_VISUAL_REPEAT_THRESHOLDS,
+        );
+        if (!match.matched) continue;
+        reportedNonAdjRepeatShots.add(second.seg.shotIndex);
         pushDefect({
-          code: "jump_cut",
+          code: "repeated_visual",
           severity: "warning",
           confidence: "high",
           fixability: "free_patch",
-          startMs: Math.max(0, cutMs - 250),
-          endMs: Math.min(durationMs, cutMs + 250),
-          shotIndex: cur.shotIndex,
-          message: `第 ${prev.shotIndex} 镜与第 ${cur.shotIndex} 镜衔接处（${(cutMs / 1000).toFixed(2)}s）为同源非连续跳剪（源时间跳变 ${jumpGapMs}ms，缺少过渡空镜）。`,
-          evidence: `timeline_same_source_jump:slot=${cur.inputSlot},gap=${jumpGapMs}ms`,
-          suggestedAction: "可在该切点附近通过 edit_video(patch) 局部插入允许清单内授权空镜遮剪或微调入点。",
+          startMs: second.seg.timelineStartMs,
+          endMs: second.seg.timelineEndMs,
+          shotIndex: second.seg.shotIndex,
+          message: `第 ${second.seg.shotIndex} 镜（${(second.seg.timelineStartMs / 1000).toFixed(2)}–${(second.seg.timelineEndMs / 1000).toFixed(2)}s）与前文第 ${first.seg.shotIndex} 镜（${(first.seg.timelineStartMs / 1000).toFixed(2)}–${(first.seg.timelineEndMs / 1000).toFixed(2)}s）主画面高度重复（匹配点=${match.matchedCount}，trimmedNcc=${match.meanMatchedNcc.toFixed(3)}，hamming=${Math.round(match.meanMatchedHamming)}）。`,
+          evidence: `cross_segment_repeated_visual:firstShot=${first.seg.shotIndex},secondShot=${second.seg.shotIndex},matches=${match.matchedCount},ncc=${match.meanMatchedNcc.toFixed(3)},hamming=${Math.round(match.meanMatchedHamming)},chroma=${match.meanMatchedChromaL1.toFixed(1)}`,
+          suggestedAction: "核对两段是否来自合集或重复源素材，建议用 edit_video(patch) 替换后段为未使用的允许镜头。",
         });
       }
     }
@@ -2360,6 +2573,28 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
     }
 
     // 2) 分段回执逐段审计（applied / partial_fallback / fallback_original / skipped 及零生效帧/接缝/张合/mouthRoi 校验）
+    // 隐式全片模式（未显式指定 lipSync.segmentIndices）下，无人空镜/非视频静图/旁白后尾镜在存在真实人物口播段时免报阻断；
+    // 显式指定 segmentIndices 或全片 0 段人物生效时仍 100% 保持阻断。
+    const rawLipSyncConfig = input.effectParameters?.lipSync;
+    const hasExplicitLipSegmentIndices = Boolean(
+      rawLipSyncConfig
+      && typeof rawLipSyncConfig === "object"
+      && Array.isArray(rawLipSyncConfig.segmentIndices)
+      && rawLipSyncConfig.segmentIndices.length > 0,
+    );
+    const implicitExemptSkipReasons = new Set(["NON_SPEAKER_BROLL", "NON_VIDEO", "NO_NARRATION_OVERLAP"]);
+    const isImplicitExemptLipSkipSeg = (seg: PersistedLipSyncSegmentAudit): boolean =>
+      !hasExplicitLipSegmentIndices
+      && seg.status === "skipped"
+      && typeof seg.reasonCode === "string"
+      && implicitExemptSkipReasons.has(seg.reasonCode);
+    const brollSkippedSegments = receiptSegments.filter(isImplicitExemptLipSkipSeg);
+    const activeSpeakerReceiptSegments = receiptSegments.filter(seg => !isImplicitExemptLipSkipSeg(seg));
+    const hasAnySpeakerReceipt = activeSpeakerReceiptSegments.some(
+      seg => seg.status === "applied" || seg.status === "partial_fallback" || seg.status === "fallback_original",
+    );
+    const brollSkippedIndexSet = new Set(brollSkippedSegments.map(seg => seg.segmentIndex));
+
     const appliedSegments: PersistedLipSyncSegmentAudit[] = [];
     const validMouthRoiBySeg = new Map<number, PersistedLipMouthRoi>();
     for (const seg of receiptSegments) {
@@ -2379,6 +2614,10 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
           message: `口型分段 #${seg.segmentIndex} 时码范围无效或超出成片时长（${seg.startMs}-${seg.endMs}ms），缺少有效证据。`,
           evidence: `lip_sync_segment_invalid_range:seg=${seg.segmentIndex}`,
         });
+        continue;
+      }
+      if (isImplicitExemptLipSkipSeg(seg)) {
+        // 隐式全片豁免段（NON_SPEAKER_BROLL / NON_VIDEO / NO_NARRATION_OVERLAP）：存在真实人物口播回执时免阻断；全片全豁免由下方防漏底线拦截。
         continue;
       }
       if (seg.status === "fallback_original") {
@@ -2523,6 +2762,33 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       }
     }
 
+    // 防漏底线：若显式要求了口型同步（或存在有效口型回执）但全片所有段均落入 NON_SPEAKER_BROLL（0 段真实人物段），仍硬阻断。
+    if (
+      receiptPresent
+      && receiptAuthorized
+      && brollSkippedSegments.length > 0
+      && !hasAnySpeakerReceipt
+      && appliedSegments.length === 0
+    ) {
+      hasFallbackDefect = true;
+      const brollStart = brollSkippedSegments.reduce((min, s) => Math.min(min, Math.max(0, Math.round(s.startMs))), durationMs);
+      const brollEnd = brollSkippedSegments.reduce((max, s) => Math.max(max, Math.min(durationMs, Math.round(s.endMs))), 0);
+      const spanStart = brollEnd > brollStart ? brollStart : 0;
+      const spanEnd = brollEnd > brollStart ? brollEnd : durationMs;
+      fallbackRanges.push({ startMs: spanStart, endMs: spanEnd });
+      pushDefect({
+        code: "lip_sync_risk",
+        severity: "blocking",
+        confidence: "high",
+        fixability: input.constraints.visualFramesAllowed ? "visual_review_needed" : "free_patch",
+        startMs: spanStart,
+        endMs: spanEnd,
+        message: `${formatSpan(spanStart, spanEnd)} 已要求真口型同步，但全片所有分段均落入无人空镜豁免（NON_SPEAKER_BROLL），无任何生效人物口播段，不得宣称口型已验证。`,
+        evidence: "lip_sync_no_active_speaker_segments",
+        suggestedAction: "核对人物出镜分段并显式指定 lipSync.segmentIndices 或更换含清晰正面人像的授权镜头。",
+      });
+    }
+
     // 3) 片段覆盖缺口审计：已明确委托真口型时，检查非锁定有声视频镜头/发声块是否被有效口型段覆盖。
     if (receiptPresent && receiptAuthorized && receiptSegments.length > 0 && voicedAtomRanges.length > 0) {
       const coveredSpanMs = (spanStart: number, spanEnd: number, segs: readonly PersistedLipSyncSegmentAudit[]): number => {
@@ -2548,6 +2814,7 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       if (input.timelineSegments && input.timelineSegments.length > 0) {
         for (const tSeg of input.timelineSegments) {
           if (tSeg.kind !== "video") continue;
+          if (hasAnySpeakerReceipt && brollSkippedIndexSet.has(tSeg.shotIndex - 1)) continue;
           if (lipTargets.length && !lipTargets.some(t => t.index === tSeg.shotIndex - 1)) continue;
           if (isLockedByUserConstraint(input.constraints, tSeg.timelineStartMs, tSeg.timelineEndMs, tSeg)) continue;
           const voicedMs = voicedDurationIn(tSeg.timelineStartMs, tSeg.timelineEndMs);
@@ -2625,6 +2892,17 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
             ...(roi ? { mouthRoi: roi } : {}),
           };
         })
+      : activeSpeakerReceiptSegments.length > 0
+        ? pickRepresentativeSegments(activeSpeakerReceiptSegments).map(s => {
+            const roi = normalizeAuthorizedMouthRoi(s.mouthRoi, frameW, frameH);
+            return {
+              segmentIndex: s.segmentIndex,
+              startMs: Math.max(0, Math.min(durationMs, Math.round(s.startMs))),
+              endMs: Math.max(0, Math.min(durationMs, Math.round(s.endMs))),
+              status: s.status,
+              ...(roi ? { mouthRoi: roi } : {}),
+            };
+          })
       : receiptSegments.length > 0
         ? pickRepresentativeSegments(receiptSegments).map(s => {
             const roi = normalizeAuthorizedMouthRoi(s.mouthRoi, frameW, frameH);
@@ -2868,7 +3146,9 @@ export async function inspectDecodedFinalCut(input: InspectDecodedFinalCutInput)
       }));
     const missingEvidence = mouthSamples.size !== probeJobs.length || fineBuckets.length === 0
       || confirmed.length !== appliedSegments.length
-      || lipTargets.some(e => !verifiedCoverage(evidence, e) || !confirmed.some(seg => seg.segmentIndex === e.index));
+      || lipTargets.some(e =>
+        !(hasAnySpeakerReceipt && brollSkippedIndexSet.has(e.index))
+        && (!verifiedCoverage(evidence, e) || !confirmed.some(seg => seg.segmentIndex === e.index)));
     const anyBlockedByFrameWindow = targets.some(t => t.blockedByFrameWindow);
     const anyTargetMissingMouthRoi = hasMouthRoiMissingDefect || targets.some(t => !t.mouthRoi || t.mouthRoiMissing);
     const hasAnyLipDefect = hasReceiptMissingDefect

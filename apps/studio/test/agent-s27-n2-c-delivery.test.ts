@@ -91,14 +91,14 @@ for (const verdict of ["recommend", "reject"] as const) {
       return decision;
     });
     const both = [parent.revisionId, child.revisionId];
-    if (verdict === "recommend") {
-      recordReceivedDeliveryFrames(db, now, requestId, child.revisionId, [2000, 3100]);
-      recordReceivedDeliveryFrames(db, now, requestId, parent.revisionId, [2000]);
-    }
     assert.throws(() => recordDeliveryDecision(db, now, requestId, {
       ...child, verdict: "recommend", reason: "选新版",
     }, both), /comparedRevisionId/);
     assert.throws(() => select([parent.revisionId]), /接收证据/);
+    if (verdict === "recommend") {
+      recordReceivedDeliveryFrames(db, now, requestId, child.revisionId, [2000, 3100]);
+      recordReceivedDeliveryFrames(db, now, requestId, parent.revisionId, [2000]);
+    }
     assert.throws(() => select(both, true), /rollback/);
     assert.equal(head(), child.revisionId);
     const result = select(both);

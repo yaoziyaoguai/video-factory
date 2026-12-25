@@ -30,7 +30,7 @@ import {
   validateTimeAnchors,
   validateVisualPatches,
 } from "./finishing-transforms.js";
-import { projectLipSync } from "./lip-contract.js";
+import { projectLipSync, readSkippedImplicitLipSegmentIndices } from "./lip-contract.js";
 import { recutMusic, validateMusicTiming } from "./music-timeline.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import { frozenEdit, projectEditPatches, remixIntentWithSlots, resolveVerifiedMediaBlob } from "./remix.js";
@@ -586,7 +586,8 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     first.durationMs += input.restoreHeadMs;
   }
   const { segments, segmentIds, sourceIds } = assemble(inputs, cuts);
-  const lipSync = projectLipSync(params, sourceIds);
+  const excludedParentSegmentIndices = readSkippedImplicitLipSegmentIndices(db, source.run.id);
+  const lipSync = projectLipSync(params, sourceIds, excludedParentSegmentIndices ? { excludedParentSegmentIndices } : undefined);
   if (lipSync !== undefined) params.lipSync = lipSync;
   if (params.narration) {
     const voice = params.narration;
@@ -1669,7 +1670,8 @@ export function patchEdit(
   }
 
   const { segments, segmentIds, duration, sourceIds } = assemble(nextInputs, cuts, patchReplacedSegmentIndices, implicitGainIndices);
-  const lipSync = projectLipSync(params, sourceIds);
+  const excludedParentSegmentIndices = readSkippedImplicitLipSegmentIndices(db, source.run.id);
+  const lipSync = projectLipSync(params, sourceIds, excludedParentSegmentIndices ? { excludedParentSegmentIndices } : undefined);
   if (lipSync !== undefined) params.lipSync = lipSync;
 
   // 独立旁白原样保留（仅重映射槽位与可选音量）。

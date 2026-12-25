@@ -110,6 +110,161 @@ def iter_video_frames(
             yielded += 1
 
 
+def _sample_frames_from_container(
+    container: Any,
+    timestamps_ms: list[float],
+    window_start_ms: float | None = None,
+    window_end_ms: float | None = None,
+    max_tolerance_sec: float = 0.6,
+) -> list[np.ndarray]:
+    """
+    从已打开的 PyAV 兼容容器按时刻流式抽帧（零回退第 0 帧兜底）：
+      - 升序时间戳若同 GOP 近距则顺向续解避免重复重解，单次追帧上限 >= max(600, round(fps * 12))；
+      - 仅当解码帧时间戳落在 target ± max_tolerance_sec 且（如给窗口）落在 [window_start - 0.25s, window_end + 0.25s] 内才采纳，否则丢弃。
+    """
+    if not timestamps_ms or not container.streams.video:
+        return []
+    stream = container.streams.video[0]
+    try:
+        stream.thread_count = 1
+    except Exception:
+        pass
+
+    tb = float(stream.time_base) if stream.time_base else 0.0
+    fps = float(stream.average_rate or stream.base_rate or 24.0)
+    fps = max(fps, 1.0)
+    max_decode = max(600, int(round(fps * 12.0)))
+
+    start_pts = int(stream.start_time) if stream.start_time is not None else 0
+    start_sec = start_pts * tb if tb > 0.0 else 0.0
+    dur_sec = 0.0
+    if stream.duration and tb > 0.0:
+        dur_sec = float(stream.duration) * tb
+    elif container.duration:
+        dur_sec = float(container.duration) / 1_000_000.0
+
+    tol = max(0.0, float(max_tolerance_sec))
+    win_lo = (float(window_start_ms) / 1000.0 - 0.25) if window_start_ms is not None else None
+    win_hi = (float(window_end_ms) / 1000.0 + 0.25) if window_end_ms is not None else None
+
+    def _frame_rel_time(frame: Any) -> float | None:
+        if frame.time is not None:
+            return float(frame.time) - start_sec
+        if frame.pts is not None and tb > 0.0:
+            return float(int(frame.pts) - start_pts) * tb
+        return None
+
+    def _time_valid(f_time: float | None, target_sec: float) -> bool:
+        if f_time is None:
+            return False
+        if abs(f_time - target_sec) > tol:
+            return False
+        if win_lo is not None and f_time < win_lo:
+            return False
+        if win_hi is not None and f_time > win_hi:
+            return False
+        return True
+
+    frames_out: list[np.ndarray] = []
+    frame_iter: Iterator[Any] | None = None
+    cur_frame: Any = None
+    cur_time: float | None = None
+
+    for t_ms in timestamps_ms:
+        t_sec = max(0.0, float(t_ms) / 1000.0)
+        # 仅在靠近文件末尾（微小取整误差）时把 seek 目标略前移；校验始终对照原始 t_sec 绝不误收越界帧
+        seek_sec = min(t_sec, max(0.0, dur_sec - 0.04)) if (dur_sec > 0.1 and t_sec <= dur_sec + tol) else t_sec
+
+        can_continue_forward = (
+            frame_iter is not None
+            and cur_time is not None
+            and cur_time <= t_sec + 0.02
+            and (t_sec - cur_time) <= 4.0
+        )
+        can_reuse_current = (
+            cur_frame is not None
+            and cur_time is not None
+            and (t_sec - 0.02) <= cur_time <= (t_sec + tol)
+        )
+
+        if not can_reuse_current and not can_continue_forward:
+            seek_ok = False
+            if tb > 0.0:
+                seek_pts = max(0, start_pts + int(round(seek_sec / tb)))
+                try:
+                    container.seek(seek_pts, backward=True, any_frame=False, stream=stream)
+                    seek_ok = True
+                except Exception:
+                    seek_ok = False
+            if not seek_ok:
+                try:
+                    container.seek(max(0, int(round(seek_sec * 1_000_000))), backward=True, any_frame=False)
+                except Exception:
+                    frame_iter = None
+                    cur_frame = None
+                    cur_time = None
+                    continue
+            frame_iter = iter(container.decode(video=0))
+            cur_frame = None
+            cur_time = None
+
+        best_frame = None
+        best_time: float | None = None
+        best_err = float("inf")
+        if cur_frame is not None and cur_time is not None:
+            best_frame = cur_frame
+            best_time = cur_time
+            best_err = abs(cur_time - t_sec)
+
+        if not can_reuse_current and frame_iter is not None:
+            decoded = 0
+            while decoded < max_decode:
+                try:
+                    frame = next(frame_iter)
+                except StopIteration:
+                    frame_iter = None
+                    break
+                decoded += 1
+                f_time = _frame_rel_time(frame)
+                cur_frame = frame
+                cur_time = f_time
+                if f_time is not None:
+                    err = abs(f_time - t_sec)
+                    if err < best_err:
+                        best_frame = frame
+                        best_time = f_time
+                        best_err = err
+                    if f_time >= t_sec - 0.02:
+                        break
+
+        if best_frame is not None and _time_valid(best_time, t_sec):
+            frames_out.append(best_frame.to_ndarray(format="rgb24"))
+
+    return frames_out
+
+
+def sample_video_frames_at_ms(
+    video_path: str,
+    timestamps_ms: list[float],
+    window_start_ms: float | None = None,
+    window_end_ms: float | None = None,
+    max_tolerance_sec: float = 0.6,
+) -> list[np.ndarray]:
+    """按指定毫秒时刻流式跳帧解码单帧 RGB（零全片重编码、零跨窗口借帧、内存仅驻留单帧）。"""
+    if not timestamps_ms:
+        return []
+    import av
+
+    with av.open(video_path) as container:
+        return _sample_frames_from_container(
+            container,
+            timestamps_ms,
+            window_start_ms=window_start_ms,
+            window_end_ms=window_end_ms,
+            max_tolerance_sec=max_tolerance_sec,
+        )
+
+
 @lru_cache(maxsize=32)
 def _gaussian_edge_matrix(n: int, sigma_key: int) -> np.ndarray:
     """预构建与 mode='edge' 1D 卷积严格等价的 (n, n) 稀疏带状高斯矩阵，用于小图加速。"""
@@ -309,6 +464,32 @@ def _nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thr: float = 0.30) -> 
     return keep
 
 
+def is_anatomically_valid_landmarks(
+    left_eye: tuple[float, float],
+    right_eye: tuple[float, float],
+    nose_tip: tuple[float, float],
+    mouth_left: tuple[float, float],
+    mouth_right: tuple[float, float],
+    iod: float | None = None,
+) -> bool:
+    """五点地标解剖学比例校验（眼距归一局部坐标系），剔除手势/衣褶纹理触发的拓扑畸变伪框。"""
+    dx = right_eye[0] - left_eye[0]
+    dy = right_eye[1] - left_eye[1]
+    eye_dist = float(np.hypot(dx, dy)) if iod is None else float(iod)
+    if eye_dist < 1e-3:
+        return False
+    ux, uy = dx / eye_dist, dy / eye_dist
+    vx, vy = -uy, ux
+    mid_x = 0.5 * (left_eye[0] + right_eye[0])
+    mid_y = 0.5 * (left_eye[1] + right_eye[1])
+    nose_v = ((nose_tip[0] - mid_x) * vx + (nose_tip[1] - mid_y) * vy) / eye_dist
+    mouth_mx = 0.5 * (mouth_left[0] + mouth_right[0])
+    mouth_my = 0.5 * (mouth_left[1] + mouth_right[1])
+    mouth_v = ((mouth_mx - mid_x) * vx + (mouth_my - mid_y) * vy) / eye_dist
+    mouth_w_ratio = float(np.hypot(mouth_right[0] - mouth_left[0], mouth_right[1] - mouth_left[1])) / eye_dist
+    return (0.16 <= nose_v <= 0.98) and (0.62 <= mouth_v <= 1.58) and (0.36 <= mouth_w_ratio <= 1.48)
+
+
 class YuNetOnnxDetector:
     """OpenCV Zoo YuNet (MIT) 纯 onnxruntime+numpy CPU 推理器，严格 SHA-256 校验，零联网，有界线程。"""
 
@@ -446,6 +627,8 @@ class YuNetOnnxDetector:
             iod = float(np.hypot(re[0] - le[0], re[1] - le[1]))
             if iod < 14.0 or bw < 28.0 or bh < 28.0:
                 continue
+            if not is_anatomically_valid_landmarks(le, re, nose, ml, mr, iod=iod):
+                continue
             roll = float(np.degrees(np.arctan2(re[1] - le[1], re[0] - le[0])))
             ux = (re[0] - le[0]) / max(iod, 1e-3)
             uy = (re[1] - le[1]) / max(iod, 1e-3)
@@ -475,8 +658,10 @@ def filter_inanimate_false_positive_detections(
     dets: list[FaceDetection],
 ) -> list[FaceDetection]:
     """
-    剔除前景高分主脸旁远景低分非肤色无机圆物（如黄色金属雕塑/圆灯）伪框，
-    同时 100% 保留任何人类肤色域次级人脸（哪怕 score=0.65）或 score>=0.72 检测框以严守 multi_face 安全边界。
+    剔除两类纯几何/物理无机伪框：
+      1) 前景高分主讲人（score>=0.85, iod>=36）自身正下方躯干柱内的极小附属印刷图案（面积<=9%主脸，物理上不可能为同景深真人头部）；
+      2) 前景主脸旁远景低分非肤色无机圆物（如金属雕塑/圆灯）伪框。
+    同时 100% 保留任何主脸侧方/远景真实人类肤色域次级人脸（哪怕 score=0.65）以严守 multi_face 安全边界。
     """
     if len(dets) <= 1:
         return list(dets)
@@ -489,15 +674,23 @@ def filter_inanimate_false_positive_detections(
     d0_my = 0.5 * (d0.left_eye[1] + d0.right_eye[1])
     kept: list[FaceDetection] = [d0]
     for d in ordered[1:]:
-        # 硬红线：只有同时满足低置信度、明显更小、空间分离且双颊非人类肤色全部 4 项才剔除，否则一律保留触发 multi_face
+        d_mx = 0.5 * (d.left_eye[0] + d.right_eye[0])
+        d_my = 0.5 * (d.left_eye[1] + d.right_eye[1])
+        # 规则 1：前景主讲人自身正下方躯干柱内极小附属图案排除
+        if (
+            d0.iod >= 36.0
+            and abs(d_mx - d0_mx) <= 0.90 * d0.iod
+            and (1.85 * d0.iod <= (d_my - d0_my) <= 5.2 * d0.iod)
+            and d.iod <= 0.30 * d0.iod
+        ):
+            continue
+        # 规则 2 硬红线：只有同时满足低置信度、明显更小、空间分离且双颊非人类肤色全部 4 项才剔除，否则一律保留触发 multi_face
         if d.score >= 0.72:
             kept.append(d)
             continue
-        if d.iod >= 0.72 * d0.iod:
+        if d.iod >= 0.80 * d0.iod:
             kept.append(d)
             continue
-        d_mx = 0.5 * (d.left_eye[0] + d.right_eye[0])
-        d_my = 0.5 * (d.left_eye[1] + d.right_eye[1])
         if float(np.hypot(d_mx - d0_mx, d_my - d0_my)) <= 2.2 * d0.iod:
             kept.append(d)
             continue
@@ -535,8 +728,9 @@ def extract_reference_upper_face(
                 if d0.iod < 18.0 or abs(d0.roll_deg) > 25.0 or d0.yaw_ratio > 0.45:
                     continue
                 can = warp_canonical(rgb, d0.left_eye, d0.right_eye, size=64)
+                # 覆盖额际/眉弓/双眼/鼻梁与上颊（8:38, 10:54），供跨镜刚性结构同人核验
                 upper_y = (
-                    0.299 * can[12:38, 10:54, 0] + 0.587 * can[12:38, 10:54, 1] + 0.114 * can[12:38, 10:54, 2]
+                    0.299 * can[8:38, 10:54, 0] + 0.587 * can[8:38, 10:54, 1] + 0.114 * can[8:38, 10:54, 2]
                 ).astype(np.float32)
                 cheek = np.concatenate(
                     [can[32:44, 10:22].reshape(-1, 3), can[32:44, 42:54].reshape(-1, 3)],
@@ -566,47 +760,458 @@ def check_upper_face_identity(
     return matched, round(sim, 4), round(chroma_delta, 2)
 
 
+def upper_face_structural_ncc(
+    cand_upper_y: np.ndarray,
+    ref_upper_y: np.ndarray,
+) -> float:
+    """
+    对整体照度/对比度缩放不变、但对眉眼轮廓/鼻梁/发际五官结构高度敏感的局部高通 + 梯度结构相关：
+      - LCN 高通（I - blur(I, 2.2) 经局部 RMS 归一）：剔除同棚低频打光轮廓，均衡眉/眼/鼻/额际权重；
+      - 中心差分水平+垂直梯度相关（在 sigma=0.7 轻去噪图上提取）：抑制压缩噪点同时刻画刚性边缘轮廓。
+    """
+    a = cand_upper_y.astype(np.float32)
+    b = ref_upper_y.astype(np.float32)
+    if a.shape != b.shape or a.shape[0] < 6 or a.shape[1] < 6:
+        return 0.0
+
+    hp_a = a - gaussian_blur_separable(a, 2.2)
+    hp_b = b - gaussian_blur_separable(b, 2.2)
+    lcn_a = hp_a / np.sqrt(gaussian_blur_separable(hp_a * hp_a, 3.0) + 25.0)
+    lcn_b = hp_b / np.sqrt(gaussian_blur_separable(hp_b * hp_b, 3.0) + 25.0)
+    lcn_sim = ncc(lcn_a, lcn_b)
+
+    sa = gaussian_blur_separable(a, 0.7)
+    sb = gaussian_blur_separable(b, 0.7)
+    gxa = sa[1:-1, 2:] - sa[1:-1, :-2]
+    gya = sa[2:, 1:-1] - sa[:-2, 1:-1]
+    gxb = sb[1:-1, 2:] - sb[1:-1, :-2]
+    gyb = sb[2:, 1:-1] - sb[:-2, 1:-1]
+    grad_a = np.concatenate([gxa.ravel(), gya.ravel()])
+    grad_b = np.concatenate([gxb.ravel(), gyb.ravel()])
+    grad_sim = ncc(grad_a, grad_b)
+    return float(0.5 * lcn_sim + 0.5 * grad_sim)
+
+
+def verify_multiframe_upper_face_identity(
+    canon_frames_u8: list[np.ndarray],
+    ref_upper_y: np.ndarray,
+    ref_cheek_rgb: np.ndarray | None,
+    max_samples: int = 15,
+    search_px: float = 1.0,
+    allow_scale: bool = False,
+) -> dict[str, Any]:
+    """
+    多帧刚性微平移对齐 + 灰度/结构双分位数同人核验（严禁使用 max(NCC) 与尺度形变凑高分）：
+      - 均匀抽取最多 M=15 帧，在 64x64 尺度经 _refine_upper_face_translation(..., search_px=1.0, allow_scale=False) 微平移对齐；
+      - 综合上半脸灰度分位数（upper_ncc_p50/p80）、光照不变高通+梯度结构分位数（struct_ncc_p50/p80）与脸颊色度差（chroma_delta）判定。
+    """
+    n_avail = len(canon_frames_u8)
+    if n_avail == 0:
+        return {
+            "checked": True,
+            "matched": False,
+            "sampled_frames": 0,
+            "upper_ncc": 0.0,
+            "upper_ncc_p50": 0.0,
+            "upper_ncc_p80": 0.0,
+            "struct_ncc_p50": 0.0,
+            "struct_ncc_p80": 0.0,
+            "pass_ratio": 0.0,
+            "chroma_delta": 0.0,
+        }
+
+    m = max(1, min(int(max_samples), n_avail))
+    if n_avail <= m:
+        sample_indices = list(range(n_avail))
+    else:
+        sample_indices = [int(round(x)) for x in np.linspace(0, n_avail - 1, m)]
+
+    init_le_64 = (CANON_LE[0] / 3.0, CANON_LE[1] / 3.0)
+    init_re_64 = (CANON_RE[0] / 3.0, CANON_RE[1] / 3.0)
+    y0_roi = 8 if ref_upper_y.shape[0] == 30 else 12
+    y1_roi = y0_roi + int(ref_upper_y.shape[0])
+    sims: list[float] = []
+    structs: list[float] = []
+    chromas: list[float] = []
+
+    for idx in sample_indices:
+        can = canon_frames_u8[idx]
+        if can.shape[0] == CANON_SIZE and can.shape[1] == CANON_SIZE:
+            can64 = can[::3, ::3]
+        elif can.shape[0] == 64 and can.shape[1] == 64:
+            can64 = can
+        else:
+            ys_i = np.clip(np.round(np.linspace(0.0, can.shape[0] - 1.0, 64)).astype(np.int32), 0, can.shape[0] - 1)
+            xs_i = np.clip(np.round(np.linspace(0.0, can.shape[1] - 1.0, 64)).astype(np.int32), 0, can.shape[1] - 1)
+            can64 = can[ys_i[:, None], xs_i[None, :]]
+
+        r_le, r_re, s_m = _refine_upper_face_translation(
+            can64,
+            ref_upper_y,
+            init_le_64,
+            init_re_64,
+            search_px=float(search_px),
+            allow_scale=bool(allow_scale),
+        )
+        sims.append(float(s_m))
+        aligned64 = warp_canonical(can64, r_le, r_re, size=64)
+        aligned_y = (
+            0.299 * aligned64[y0_roi:y1_roi, 10:54, 0]
+            + 0.587 * aligned64[y0_roi:y1_roi, 10:54, 1]
+            + 0.114 * aligned64[y0_roi:y1_roi, 10:54, 2]
+        ).astype(np.float32)
+        structs.append(upper_face_structural_ncc(aligned_y, ref_upper_y))
+        if ref_cheek_rgb is not None:
+            cheek = np.concatenate(
+                [aligned64[32:44, 10:22].reshape(-1, 3), aligned64[32:44, 42:54].reshape(-1, 3)],
+                axis=0,
+            )
+            cand_cheek = np.mean(cheek, axis=0).astype(np.float32)
+            c_n = cand_cheek / max(float(np.mean(cand_cheek)), 10.0)
+            r_n = ref_cheek_rgb / max(float(np.mean(ref_cheek_rgb)), 10.0)
+            chromas.append(float(np.mean(np.abs(c_n - r_n)) * 255.0))
+        else:
+            chromas.append(0.0)
+
+    sims_arr = np.array(sims, dtype=np.float32)
+    structs_arr = np.array(structs, dtype=np.float32)
+    s50 = float(np.median(sims_arr))
+    s80 = float(np.percentile(sims_arr, 80))
+    r_pass = float(np.mean(sims_arr >= 0.50))
+    st50 = float(np.median(structs_arr))
+    st80 = float(np.percentile(structs_arr, 80))
+    r_struct_pass = float(np.mean(structs_arr >= 0.44))
+    c50 = float(np.median(chromas)) if chromas else 0.0
+
+    gray_ok = (s50 >= 0.53 and s80 >= 0.58) or (s50 >= 0.50 and s80 >= 0.64 and r_pass >= 0.50)
+    struct_ok = (st50 >= 0.45 and st80 >= 0.50) or (st50 >= 0.42 and st80 >= 0.56 and r_struct_pass >= 0.50)
+    matched = bool(c50 <= 26.0 and gray_ok and struct_ok)
+    return {
+        "checked": True,
+        "matched": matched,
+        "sampled_frames": len(sims),
+        "upper_ncc": round(s50, 4),
+        "upper_ncc_p50": round(s50, 4),
+        "upper_ncc_p80": round(s80, 4),
+        "struct_ncc_p50": round(st50, 4),
+        "struct_ncc_p80": round(st80, 4),
+        "pass_ratio": round(r_pass, 4),
+        "chroma_delta": round(c50, 2),
+    }
+
+
+def _suppress_transient_ghost_multiface(
+    dets_by_frame: dict[int, list[FaceDetection]],
+    total_frames: int,
+) -> int:
+    """
+    Pass 1 后处理：对 T>=36 且主脸连续有效率>=85% 的片段，抑制极离散瞬态幽灵多脸帧
+    （r_multi < 0.12 且最长连续跨度 L_max <= 6 且所有次级框中心距主脸嘴心 > 1.8 * iod0）。
+    持续在场旁人（无论远近/低分）因 r_multi 或 L_max 超阈将 100% 保留。
+    """
+    if total_frames < 36 or not dets_by_frame:
+        return 0
+    key_indices = sorted(dets_by_frame.keys())
+    n_keys = len(key_indices)
+    if n_keys == 0:
+        return 0
+
+    multi_keys: list[int] = []
+    valid_primary = 0
+    max_span = 0
+    run_start: int | None = None
+    run_last: int | None = None
+
+    for k in key_indices:
+        ds = dets_by_frame[k]
+        if ds:
+            d0 = max(ds, key=lambda d: d.score)
+            if d0.iod >= 20.0 and abs(d0.roll_deg) <= 22.0 and d0.yaw_ratio <= 0.45:
+                valid_primary += 1
+        if len(ds) >= 2:
+            multi_keys.append(k)
+            if run_start is None:
+                run_start = k
+            run_last = k
+            max_span = max(max_span, run_last - run_start + 1)
+        else:
+            run_start = None
+            run_last = None
+
+    if not multi_keys:
+        return 0
+    if (valid_primary / float(n_keys)) < 0.85:
+        return 0
+    if (len(multi_keys) / float(n_keys)) >= 0.12:
+        return 0
+    if max_span > 6:
+        return 0
+
+    # 要求所有多脸关键帧的主脸均有效，且所有次级框中心距主脸嘴心 > 1.8 * iod0（远离嘴区才可视为瞬态幽灵框）
+    iod0_list: list[float] = []
+    sec_centers: list[tuple[float, float]] = []
+    for k in multi_keys:
+        ds = sorted(dets_by_frame[k], key=lambda d: d.score, reverse=True)
+        d0 = ds[0]
+        if d0.iod < 20.0:
+            return 0
+        iod0_list.append(float(d0.iod))
+        m0_x = 0.5 * (d0.mouth_left[0] + d0.mouth_right[0])
+        m0_y = 0.5 * (d0.mouth_left[1] + d0.mouth_right[1])
+        for d in ds[1:]:
+            sc_x = d.box[0] + 0.5 * d.box[2]
+            sc_y = d.box[1] + 0.5 * d.box[3]
+            if float(np.hypot(sc_x - m0_x, sc_y - m0_y)) <= 1.8 * d0.iod:
+                return 0
+            sec_centers.append((float(sc_x), float(sc_y)))
+
+    # 长跨度同位置间歇旁人保护：总帧跨度 > 24 且所有次级框空间聚集（全局最大位移 < 1.2 * median_iod0）时判定为真实旁人阈值抖动，不抑制
+    if len(multi_keys) >= 2 and (multi_keys[-1] - multi_keys[0]) > 24 and len(sec_centers) >= 2:
+        med_iod0 = float(np.median(iod0_list))
+        pts = np.array(sec_centers, dtype=np.float64)
+        diffs = pts[:, None, :] - pts[None, :, :]
+        max_disp = float(np.max(np.hypot(diffs[..., 0], diffs[..., 1])))
+        if max_disp < 1.2 * med_iod0:
+            return 0
+
+    for k in multi_keys:
+        ds = sorted(dets_by_frame[k], key=lambda d: d.score, reverse=True)
+        dets_by_frame[k] = [ds[0]]
+    return len(multi_keys)
+
+
+def _anchor_pose_quality(d: FaceDetection) -> float:
+    """正面姿态质量权重 q_k：偏好高置信度且接近零滚转/零侧偏的正面帧。"""
+    roll_w = max(0.0, 1.0 - 0.45 * abs(float(d.roll_deg)) / 22.0)
+    yaw_w = max(0.0, 1.0 - 0.55 * float(d.yaw_ratio) / 0.45)
+    return float(d.score) * roll_w * yaw_w
+
+
+def _normalize_track_upper_template(ref: np.ndarray) -> np.ndarray:
+    """兼容 extract_reference_upper_face 的 30×44 ([8:38, 10:54]) 与追踪侧 26×44 ([12:38, 10:54]) 上半脸模板。"""
+    if ref.ndim == 2 and ref.shape == (30, 44):
+        return ref[4:30, :]
+    return ref
+
+
+def select_medoid_anchor(
+    anchor_candidates: list[tuple[int, float, np.ndarray]],
+    reference_upper_y: np.ndarray | None = None,
+    max_top_k: int = 11,
+) -> tuple[int, np.ndarray | None]:
+    """
+    稳健锚点选择：
+      - 若传入外部 reference_upper_y（如分段续追），按 0.7 * ncc(U_k, ref) + 0.3 * q_k 选最优匹配；
+      - 否则按姿态质量权重 q_k 选前 K<=11 候选，取 0.75 * median_j(NCC(U_k, U_j)) + 0.25 * q_k 最大的中心代表帧（Medoid）。
+    """
+    if not anchor_candidates:
+        return -1, None
+    if reference_upper_y is not None:
+        ref_cmp = _normalize_track_upper_template(reference_upper_y)
+        best_rank = -1e9
+        best_idx = -1
+        best_upper: np.ndarray | None = None
+        for idx, q_k, cand_upper in anchor_candidates:
+            rank = 0.7 * ncc(_normalize_track_upper_template(cand_upper), ref_cmp) + 0.3 * float(q_k)
+            if rank > best_rank:
+                best_rank = rank
+                best_idx = idx
+                best_upper = cand_upper
+        return best_idx, best_upper
+
+    top_k = sorted(anchor_candidates, key=lambda item: (-float(item[1]), int(item[0])))[: max(1, int(max_top_k))]
+    k_len = len(top_k)
+    if k_len == 1:
+        return int(top_k[0][0]), top_k[0][2]
+
+    sim_mat = np.ones((k_len, k_len), dtype=np.float32)
+    for a in range(k_len):
+        ua = top_k[a][2]
+        for b in range(a + 1, k_len):
+            s = float(ncc(ua, top_k[b][2]))
+            sim_mat[a, b] = s
+            sim_mat[b, a] = s
+
+    best_score = -1e9
+    best_pos = 0
+    for a in range(k_len):
+        med_sim = float(np.median(sim_mat[a]))
+        combined = 0.75 * med_sim + 0.25 * float(top_k[a][1])
+        if combined > best_score:
+            best_score = combined
+            best_pos = a
+    return int(top_k[best_pos][0]), top_k[best_pos][2]
+
+
 def _refine_upper_face_translation(
     rgb: np.ndarray,
     ref_upper_y: np.ndarray,
     init_le: tuple[float, float],
     init_re: tuple[float, float],
     search_px: float = 2.5,
+    allow_scale: bool = True,
 ) -> tuple[tuple[float, float], tuple[float, float], float]:
-    """在 64x64 刚性上半脸（双眼+鼻梁）做极速亚像素平移与轻量尺度稳像，消除 YuNet 量化微抖与眨眼缩放漂移。"""
+    """在 64x64 刚性上半脸（双眼+鼻梁）做极速亚像素平移（及可选轻量尺度稳像），跨视频身份核验须置 allow_scale=False 杜绝尺度凑分。"""
+    y0_roi = 8 if ref_upper_y.shape[0] == 30 else 12
+    y1_roi = y0_roi + int(ref_upper_y.shape[0])
+
     def eval_pose(le: tuple[float, float], re: tuple[float, float]) -> float:
         canon = warp_canonical(rgb, le, re, size=64)
         cy = 0.299 * canon[..., 0] + 0.587 * canon[..., 1] + 0.114 * canon[..., 2]
-        return ncc(cy[12:38, 10:54], ref_upper_y)
+        return ncc(cy[y0_roi:y1_roi, 10:54], ref_upper_y)
 
     le = np.array(init_le, dtype=np.float64)
     re = np.array(init_re, dtype=np.float64)
     best_sc = eval_pose((le[0], le[1]), (re[0], re[1]))
-    for step_t in (search_px * 0.55, 0.65):
-        for axis in (0, 1):
-            for sgn in (-1.0, 1.0):
-                d = np.zeros(2, dtype=np.float64)
-                d[axis] = sgn * step_t
-                sc = eval_pose((le[0] + d[0], le[1] + d[1]), (re[0] + d[0], re[1] + d[1]))
-                if sc > best_sc + 0.002:
-                    best_sc = sc
-                    le, re = le + d, re + d
-    # 围绕两眼中点做轻量尺度微调，仅当显著提升上半脸相关性（+0.004）时采用
-    mid = 0.5 * (le + re)
-    half_vec = 0.5 * (re - le)
-    base_sc = best_sc
-    best_le, best_re = le, re
-    for scale_mul in (0.96, 1.0, 1.04):
-        if scale_mul == 1.0:
-            continue
-        cand_le = mid - half_vec * scale_mul
-        cand_re = mid + half_vec * scale_mul
-        sc = eval_pose((float(cand_le[0]), float(cand_le[1])), (float(cand_re[0]), float(cand_re[1])))
-        if sc > best_sc and sc > base_sc + 0.004:
-            best_sc = sc
-            best_le, best_re = cand_le, cand_re
-    le, re = best_le, best_re
+    if search_px > 1e-3:
+        steps = (search_px * 0.55, min(0.65, search_px * 0.35))
+        for step_t in steps:
+            if step_t <= 1e-3:
+                continue
+            for axis in (0, 1):
+                for sgn in (-1.0, 1.0):
+                    d = np.zeros(2, dtype=np.float64)
+                    d[axis] = sgn * step_t
+                    sc = eval_pose((le[0] + d[0], le[1] + d[1]), (re[0] + d[0], re[1] + d[1]))
+                    if sc > best_sc + 0.002:
+                        best_sc = sc
+                        le, re = le + d, re + d
+    if allow_scale:
+        # 仅在同段同人稳像模式下围绕两眼中点做轻量尺度微调，消除单帧眨眼微缩
+        mid = 0.5 * (le + re)
+        half_vec = 0.5 * (re - le)
+        base_sc = best_sc
+        best_le, best_re = le, re
+        for scale_mul in (0.96, 1.04):
+            cand_le = mid - half_vec * scale_mul
+            cand_re = mid + half_vec * scale_mul
+            sc = eval_pose((float(cand_le[0]), float(cand_le[1])), (float(cand_re[0]), float(cand_re[1])))
+            if sc > best_sc and sc > base_sc + 0.004:
+                best_sc = sc
+                best_le, best_re = cand_le, cand_re
+        le, re = best_le, best_re
     return (float(le[0]), float(le[1])), (float(re[0]), float(re[1])), float(best_sc)
+
+
+def _bridge_short_blink_tracks(
+    tracks: list[FrameTrack],
+    canon_uint8: list[np.ndarray | None],
+    canon_uint8_raw: list[np.ndarray | None],
+    raw_dets: list[FaceDetection | None],
+    frame_face_counts: list[int],
+    coords: np.ndarray,
+    valid_pose: np.ndarray,
+    local_nccs: np.ndarray,
+    i_nccs: np.ndarray,
+    max_blink_len: int = 5,
+) -> int:
+    """
+    同人瞬态短眨眼/眯眼微笑桥接：
+      - 仅当连续低 NCC 区间长度 <= 5 帧，每帧均为单脸高分合规姿态（score >= 0.80, l_ncc >= 0.28, i_ncc >= 0.28），
+        且左右紧邻 1 帧均为高同人度 tracked（l_ncc >= 0.55, i_ncc >= 0.50）并满足眼心/眼距空间连续时，
+        判定为正常眨眼保留为 tracked 并以左右邻帧轻量平滑眼坐标（<=2px）。
+      - 切镜异人、持续 >5 帧、单侧缺邻帧或遮眼低分帧 100% 保持拦截。
+    """
+    n = len(tracks)
+    if n < 3:
+        return 0
+
+    def is_blink_candidate(idx: int) -> bool:
+        tr = tracks[idx]
+        if tr.status not in ("no_face", "identity_mismatch"):
+            return False
+        if frame_face_counts[idx] != 1 or not bool(valid_pose[idx]):
+            return False
+        d = raw_dets[idx]
+        if d is None or canon_uint8_raw[idx] is None:
+            return False
+        if tr.left_eye is None or tr.right_eye is None:
+            return False
+        if tr.iod < 20.0 or abs(tr.roll_deg) > 22.0 or d.yaw_ratio > 0.45:
+            return False
+        if d.score < 0.80:
+            return False
+        return float(local_nccs[idx]) >= 0.28 and float(i_nccs[idx]) >= 0.28
+
+    bridged = 0
+    i = 0
+    while i < n:
+        if not is_blink_candidate(i):
+            i += 1
+            continue
+        s = i
+        while i < n and is_blink_candidate(i):
+            i += 1
+        e = i
+        run_len = e - s
+        if run_len > max_blink_len or s <= 0 or e >= n:
+            continue
+        left, right = s - 1, e
+        tr_l, tr_r = tracks[left], tracks[right]
+        if tr_l.status != "tracked" or tr_r.status != "tracked":
+            continue
+        if float(local_nccs[left]) < 0.55 or float(i_nccs[left]) < 0.50:
+            continue
+        if float(local_nccs[right]) < 0.55 or float(i_nccs[right]) < 0.50:
+            continue
+
+        c_l = coords[left]
+        c_r = coords[right]
+        mid_l = np.array([0.5 * (c_l[0] + c_l[2]), 0.5 * (c_l[1] + c_l[3])], dtype=np.float64)
+        mid_r = np.array([0.5 * (c_r[0] + c_r[2]), 0.5 * (c_r[1] + c_r[3])], dtype=np.float64)
+        iod_l = float(np.hypot(c_l[2] - c_l[0], c_l[3] - c_l[1]))
+        iod_r = float(np.hypot(c_r[2] - c_r[0], c_r[3] - c_r[1]))
+        min_iod = max(min(iod_l, iod_r), 1e-3)
+        if float(np.hypot(*(mid_r - mid_l))) >= 0.45 * min_iod or abs(iod_r - iod_l) / min_iod >= 0.20:
+            continue
+
+        spatially_ok = True
+        interp_coords: list[np.ndarray] = []
+        for k in range(s, e):
+            t = (k - left) / float(right - left)
+            ic = (1.0 - t) * c_l + t * c_r
+            interp_coords.append(ic)
+            imid = np.array([0.5 * (ic[0] + ic[2]), 0.5 * (ic[1] + ic[3])], dtype=np.float64)
+            iiod = max(float(np.hypot(ic[2] - ic[0], ic[3] - ic[1])), 1e-3)
+            ck = coords[k]
+            mid_k = np.array([0.5 * (ck[0] + ck[2]), 0.5 * (ck[1] + ck[3])], dtype=np.float64)
+            iod_k = float(np.hypot(ck[2] - ck[0], ck[3] - ck[1]))
+            if float(np.hypot(*(mid_k - imid))) >= 0.25 * iiod or abs(iod_k - iiod) / iiod >= 0.16:
+                spatially_ok = False
+                break
+        if not spatially_ok:
+            continue
+
+        for offset, k in enumerate(range(s, e)):
+            d = raw_dets[k]
+            assert d is not None
+            ic = interp_coords[offset]
+            delta = np.clip(0.45 * (ic - coords[k]), -2.0, 2.0)
+            sm_c = coords[k] + delta
+            le = (float(sm_c[0]), float(sm_c[1]))
+            re = (float(sm_c[2]), float(sm_c[3]))
+            iod = float(np.hypot(re[0] - le[0], re[1] - le[1]))
+            roll = float(np.degrees(np.arctan2(re[1] - le[1], re[0] - le[0])))
+            min_ncc = min(float(local_nccs[k]), float(i_nccs[k]))
+            canon_uint8[k] = canon_uint8_raw[k]
+            tracks[k] = FrameTrack(
+                frame_idx=k,
+                status="tracked",
+                face_count=1,
+                left_eye=le,
+                right_eye=re,
+                nose_tip=d.nose_tip,
+                mouth_left=d.mouth_left,
+                mouth_right=d.mouth_right,
+                iod=iod,
+                roll_deg=roll,
+                yaw_proxy=d.yaw_ratio,
+                upper_ncc=min_ncc,
+                confidence=float(np.clip(0.55 * d.score + 0.45 * min_ncc, 0.0, 1.0)),
+                weight=1.0,
+            )
+            bridged += 1
+    return bridged
 
 
 def _file_stamp(file_path: str) -> tuple[str, int, int, int, int, int] | None:
@@ -682,7 +1287,7 @@ def track_face_stream(
                             0.299 * ac[12:38, 10:54, 0] + 0.587 * ac[12:38, 10:54, 1] + 0.114 * ac[12:38, 10:54, 2]
                         ).astype(np.float32)
                         cand_upper.setflags(write=False)
-                        anchor_candidates.append((idx, float(d0.score), cand_upper))
+                        anchor_candidates.append((idx, _anchor_pose_quality(d0), cand_upper))
                 last_rgb_is_key = True
             else:
                 last_rgb_is_key = False
@@ -698,7 +1303,10 @@ def track_face_stream(
                     0.299 * ac[12:38, 10:54, 0] + 0.587 * ac[12:38, 10:54, 1] + 0.114 * ac[12:38, 10:54, 2]
                 ).astype(np.float32)
                 cand_upper.setflags(write=False)
-                anchor_candidates.append((last_idx, float(ds[0].score), cand_upper))
+                anchor_candidates.append((last_idx, _anchor_pose_quality(ds[0]), cand_upper))
+
+        # Pass 1 后处理：抑制离散瞬态幽灵多脸关键帧（保持远景持续真旁人 100% 触发 multi_face）
+        _suppress_transient_ghost_multiface(dets_by_frame, total_frames)
 
         # 预插值关键帧 5 点地标；若相邻关键帧出现多人则标记需精确单帧复核
         raw_dets_base: list[FaceDetection | None] = [None] * total_frames
@@ -805,15 +1413,10 @@ def track_face_stream(
     if total_frames == 0:
         return [], [], reference_upper_y, fps, w, h
 
-    best_anchor_score = -1.0
-    anchor_idx = -1
-    anchor_upper_y: np.ndarray | None = None
-    for idx, score, cand_upper in pass1["anchor_candidates"]:
-        rank = 0.7 * ncc(cand_upper, reference_upper_y) + 0.3 * score if reference_upper_y is not None else score
-        if rank > best_anchor_score:
-            best_anchor_score = rank
-            anchor_idx = idx
-            anchor_upper_y = cand_upper
+    anchor_idx, anchor_upper_y = select_medoid_anchor(
+        pass1["anchor_candidates"],
+        reference_upper_y=reference_upper_y,
+    )
 
     if anchor_upper_y is None:
         any_multi = pass1["any_multi"]
@@ -821,7 +1424,7 @@ def track_face_stream(
         fc = 2 if any_multi else 0
         return [FrameTrack(frame_idx=i, status=st, face_count=fc) for i in range(total_frames)], [None] * total_frames, reference_upper_y, fps, w, h
 
-    ref_template = reference_upper_y if reference_upper_y is not None else anchor_upper_y
+    ref_template = _normalize_track_upper_template(reference_upper_y) if reference_upper_y is not None else anchor_upper_y
     pass2_key = (pass1_key, anchor_idx) if pass1_key is not None else None
     pass2_store = session_cache.setdefault("pass2", {}) if session_cache is not None else None
     pass2 = pass2_store.get(pass2_key) if (pass2_store is not None and pass2_key is not None) else None
@@ -906,6 +1509,7 @@ def track_face_stream(
     same_ref = ref_template is anchor_upper_y
     tracks: list[FrameTrack] = []
     canon_uint8: list[np.ndarray | None] = [None] * total_frames
+    i_nccs = np.zeros(total_frames, dtype=np.float32)
     for i in range(total_frames):
         fc = frame_face_counts[i]
         if fc >= 2:
@@ -923,6 +1527,7 @@ def track_face_stream(
         roll = float(np.degrees(np.arctan2(re[1] - le[1], re[0] - le[0])))
         l_ncc = float(local_nccs[i])
         i_ncc = l_ncc if same_ref else float(ncc(upper_y, ref_template))
+        i_nccs[i] = i_ncc
 
         if iod < 20.0 or abs(roll) > 22.0 or d.yaw_ratio > 0.45:
             tracks.append(
@@ -957,6 +1562,20 @@ def track_face_stream(
                 weight=1.0,
             )
         )
+
+    # 桥接同人 1~5 帧短眨眼/眯眼微笑引起的短暂低 NCC 抖动（长于 5 帧、异人或遮眼 100% 维持原拦截）
+    _bridge_short_blink_tracks(
+        tracks=tracks,
+        canon_uint8=canon_uint8,
+        canon_uint8_raw=canon_uint8_raw,
+        raw_dets=raw_dets,
+        frame_face_counts=frame_face_counts,
+        coords=coords,
+        valid_pose=valid_pose,
+        local_nccs=local_nccs,
+        i_nccs=i_nccs,
+        max_blink_len=5,
+    )
     return tracks, canon_uint8, anchor_upper_y, fps, w, h
 
 
@@ -1137,11 +1756,11 @@ def extract_mouth_descriptor(
     calib: MouthCalibration,
     track: FrameTrack | None = None,
 ) -> dict[str, Any]:
-    """从标准脸口区提取真实物理嘴型指标（上下红唇间真实开口高、暗腔、露齿、嘴角宽与外观向量）。"""
+    """从标准脸口区提取真实物理嘴型指标（自适应口心 + 无重叠腔体优先上下唇定位，杜绝大张嘴归零）。"""
     can_f = canon_rgb.astype(np.float32)
     mx, my = int(round(calib.cx)), int(round(calib.cy))
     x0, x1 = max(0, mx - 38), min(CANON_SIZE, mx + 38)
-    y0, y1 = max(0, my - 20), min(CANON_SIZE, my + 24)
+    y0, y1 = max(0, my - 22), min(CANON_SIZE, my + 30)
     patch = can_f[y0:y1, x0:x1]
     py, pcb, pcr = rgb_to_ycbcr(patch)
 
@@ -1152,16 +1771,11 @@ def extract_mouth_descriptor(
 
     ph, pw = py.shape
     cx_p = pw // 2
-    cy_p = int(round(calib.cy - y0))
 
-    cr_excess = pcr - cheek_cr
-    lip_thr = max(6.5, float(np.percentile(cr_excess, 84)) * 0.58)
-    lip_mask = cr_excess >= lip_thr
-
-    mid_band = lip_mask[max(0, cy_p - 14):min(ph, cy_p + 16), :]
-    col_hits = np.nonzero(np.sum(mid_band, axis=0) >= 2)[0]
-    px_lip_w = float(col_hits[-1] - col_hits[0] + 1) if len(col_hits) >= 2 else 26.0
-    yu_lip_w = px_lip_w
+    # 单帧自适应口心纵坐标：跟随左右嘴角地标上下移动（仰头/微笑/大张嘴下颌下移）
+    frame_my = float(calib.cy)
+    frame_nose_y = float(calib.nose_y)
+    yu_lip_w: float | None = None
     if track is not None and track.left_eye and track.right_eye and track.mouth_left and track.mouth_right:
         mcx, mcy = frame_to_canon_xy(
             np.array([track.mouth_left[0], track.mouth_right[0]], dtype=np.float32),
@@ -1170,8 +1784,27 @@ def extract_mouth_descriptor(
             track.right_eye,
             size=CANON_SIZE,
         )
+        frame_my = float(np.clip(0.5 * (float(mcy[0]) + float(mcy[1])), calib.cy - 8.0, calib.cy + 10.0))
         yu_lip_w = float(np.hypot(mcx[1] - mcx[0], mcy[1] - mcy[0]))
-    lip_w = 0.65 * px_lip_w + 0.35 * yu_lip_w
+        if track.nose_tip is not None:
+            _, ncy = frame_to_canon_xy(
+                np.array([track.nose_tip[0]], dtype=np.float32),
+                np.array([track.nose_tip[1]], dtype=np.float32),
+                track.left_eye,
+                track.right_eye,
+                size=CANON_SIZE,
+            )
+            frame_nose_y = float(ncy[0])
+    cy_p = int(np.clip(round(frame_my - y0), 1, max(1, ph - 2)))
+
+    cr_excess = pcr - cheek_cr
+    lip_thr = max(6.5, float(np.percentile(cr_excess, 84)) * 0.58)
+    lip_mask = cr_excess >= lip_thr
+
+    mid_band = lip_mask[max(0, cy_p - 14):min(ph, cy_p + 18), :]
+    col_hits = np.nonzero(np.sum(mid_band, axis=0) >= 2)[0]
+    px_lip_w = float(col_hits[-1] - col_hits[0] + 1) if len(col_hits) >= 2 else 26.0
+    lip_w = 0.65 * px_lip_w + 0.35 * (yu_lip_w if yu_lip_w is not None else px_lip_w)
 
     c0, c1 = max(0, cx_p - 14), min(pw, cx_p + 14)
     center_cr = np.mean(cr_excess[:, c0:c1], axis=1)
@@ -1179,23 +1812,116 @@ def extract_mouth_descriptor(
     center_cb = pcb[:, c0:c1]
     center_cr2 = pcr[:, c0:c1]
 
-    up_slice = center_cr[max(0, cy_p - 14):max(1, cy_p + 1)]
-    lo_slice = center_cr[min(ph - 1, cy_p):min(ph, cy_p + 18)]
-    r_up = max(0, cy_p - 14) + int(np.argmax(up_slice)) if up_slice.size else max(0, cy_p - 4)
-    r_lo = min(ph - 1, cy_p) + int(np.argmax(lo_slice)) if lo_slice.size else min(ph - 1, cy_p + 4)
+    # 腔体优先直测：仅在中心窄唇带与红唇包络（或紧界）内检测真正深暗腔与严格消色差白牙，杜绝嘴角/人中/下巴皮肤与阴影误判
+    w_center = c1 - c0
+    nc0 = max(0, (cx_p - 10) - c0)
+    nc1 = min(w_center, (cx_p + 10) - c0)
+    tc0 = max(0, (cx_p - 9) - c0)
+    tc1 = min(w_center, (cx_p + 9) - c0)
+
+    nose_floor = min(max(0, cy_p - 6), max(0, int(round(frame_nose_y + 6.0 - y0))))
+    lip_v0 = max(0, cy_p - 15, nose_floor)
+    lip_v1 = min(ph, cy_p + 22)
+    tight_v0 = max(0, cy_p - 9, nose_floor)
+    tight_v1 = min(ph, cy_p + 14)
+
+    lip_env = np.zeros(ph, dtype=bool)
+    lip_row_hits = np.empty(0, dtype=np.int64)
+    if lip_v1 > lip_v0 and nc1 > nc0:
+        narrow_cr = cr_excess[lip_v0:lip_v1, c0 + nc0 : c0 + nc1]
+        lip_row_thr = max(4.5, float(np.percentile(narrow_cr, 80)) * 0.45)
+        lip_row_hits = np.nonzero(np.sum(narrow_cr >= lip_row_thr, axis=1) >= 4)[0] + lip_v0
+        if lip_row_hits.size >= 2 and int(lip_row_hits[-1] - lip_row_hits[0]) >= 3:
+            lip_env[int(lip_row_hits[0]) + 1 : int(lip_row_hits[-1])] = True
+
+    dark_row_zone = np.zeros(ph, dtype=bool)
+    if np.any(lip_env) and (
+        int(lip_row_hits[-1] - lip_row_hits[0]) >= 5
+        or (int(lip_row_hits[0]) <= cy_p <= int(lip_row_hits[-1]))
+    ):
+        dark_row_zone = lip_env
+    elif tight_v1 > tight_v0:
+        dark_row_zone[tight_v0:tight_v1] = True
+
+    dark_cand_rows = np.zeros(ph, dtype=bool)
+    if nc1 > nc0:
+        dark_cand_px = (
+            (center_y[:, nc0:nc1] < cheek_y - 40.0)
+            & (np.abs(center_cb[:, nc0:nc1] - 128.0) < 16.0)
+            & (center_cr2[:, nc0:nc1] < cheek_cr + 6.0)
+        )
+        dark_cand_rows = dark_row_zone & (np.sum(dark_cand_px, axis=1) >= 4)
+
+    teeth_cand_rows = np.zeros(ph, dtype=bool)
+    if tc1 > tc0 and np.any(lip_env):
+        # 仅允许严格低于肤色红度（cheek_cr - 5.5）的消色差白牙在红唇包络内辅助撑开 r_up/r_lo，严禁普通皮肤触发
+        teeth_cand_px = (
+            (center_y[:, tc0:tc1] > cheek_y - 12.0)
+            & (center_cr2[:, tc0:tc1] < cheek_cr - 5.5)
+            & (np.abs(center_cb[:, tc0:tc1] - 128.0) < 10.0)
+        )
+        teeth_cand_rows = lip_env & (np.sum(teeth_cand_px, axis=1) >= 4)
+
+    open_cand_rows = np.nonzero(dark_cand_rows | teeth_cand_rows)[0]
+
+    if open_cand_rows.size >= 1:
+        open_r0 = int(open_cand_rows[0])
+        open_r1 = int(open_cand_rows[-1])
+        if open_r0 > 0:
+            up_start = max(0, open_r0 - 10)
+            up_slice = center_cr[up_start:open_r0]
+            r_up = up_start + int(np.argmax(up_slice))
+        else:
+            r_up = 0
+        if open_r1 + 1 < ph:
+            lo_start = open_r1 + 1
+            lo_end = min(ph, open_r1 + 12)
+            lo_slice = center_cr[lo_start:lo_end]
+            r_lo = lo_start + int(np.argmax(lo_slice))
+        else:
+            r_lo = ph - 1
+    else:
+        up_start = max(0, cy_p - 14)
+        up_end = max(up_start + 1, cy_p)
+        lo_start = min(ph - 1, cy_p + 1)
+        lo_end = min(ph, cy_p + 16)
+        up_slice = center_cr[up_start:up_end]
+        lo_slice = center_cr[lo_start:lo_end]
+        r_up = up_start + int(np.argmax(up_slice)) if up_slice.size else max(0, cy_p - 4)
+        r_lo = lo_start + int(np.argmax(lo_slice)) if lo_slice.size else min(ph - 1, cy_p + 4)
+
     lip_h = float(max(3.0, r_lo - r_up + 1))
 
+    # 最终暗腔与白牙严格只在上下红唇之间的 inner_band（r_up + 1 : r_lo）内统计，杜绝唇外皮肤/阴影污染
     inner_band = np.zeros_like(center_y, dtype=bool)
     if r_lo - r_up >= 2:
-        inner_band[r_up + 1:r_lo, :] = True
+        inner_band[r_up + 1 : r_lo, :] = True
 
-    dark_cavity = inner_band & (center_y < cheek_y - 34.0)
-    teeth_mask = (
+    dark_cavity = (
         inner_band
-        & (center_y > cheek_y - 20.0)
-        & (center_cr2 < cheek_cr + 4.5)
+        & (center_y < cheek_y - 36.0)
+        & (np.abs(center_cb - 128.0) < 18.0)
+        & (center_cr2 < cheek_cr + 8.0)
+    )
+    adj_cav_row = np.zeros(ph, dtype=bool)
+    cav_rows = np.nonzero(np.sum(dark_cavity, axis=1) >= 2)[0]
+    for r in cav_rows:
+        adj_cav_row[max(0, int(r) - 3) : min(ph, int(r) + 4)] = True
+
+    teeth_col_mask = np.zeros(w_center, dtype=bool)
+    teeth_col_mask[tc0:tc1] = True
+    teeth_strict = (
+        (center_y > cheek_y - 18.0)
+        & (center_cr2 < cheek_cr - 3.5)
         & (np.abs(center_cb - 128.0) < 12.0)
     )
+    teeth_adj = (
+        adj_cav_row[:, None]
+        & (center_y > cheek_y - 18.0)
+        & (center_cr2 < cheek_cr + 1.0)
+        & (np.abs(center_cb - 128.0) < 11.0)
+    )
+    teeth_mask = inner_band & teeth_col_mask[None, :] & (teeth_strict | teeth_adj)
     open_mask = dark_cavity | teeth_mask
     cavity_frac = float(np.sum(dark_cavity)) / max(float(center_y.size), 1.0)
     teeth_frac = float(np.sum(teeth_mask)) / max(float(center_y.size), 1.0)

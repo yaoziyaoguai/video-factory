@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -29,6 +30,15 @@ import { asrCacheKey, scopedRevision, transcribeSource } from "../subtitle-servi
 import type { SpeechTiming } from "../subtitle-track.js";
 import { readContinuationAllowedAssets, type ContinuationRow } from "./continuation.js";
 import { computeVisualDelta, SCAN_RGB_BYTES, type ReusableBoundaryScan } from "./cut-boundaries.js";
+import {
+  computePortraitFramingGeometry,
+  DEFAULT_VISUAL_REPEAT_THRESHOLDS,
+  deserializeVisualBandFingerprint,
+  matchVisualFingerprintSequences,
+  type PortraitFramingGeometry,
+  type VisualBandFingerprint,
+} from "./visual-fingerprint.js";
+import { resolveLipPythonPath, resolveLipScriptPath } from "../lip-sync.js";
 import { extractAuthoritativeTurnInlineScript } from "./inline-script.js";
 import {
   resolveAuthoritativeTurnUserMessages,
@@ -278,6 +288,15 @@ export interface CandidateDialogueEvidence {
   note: string;
 }
 
+export type { PortraitFramingGeometry };
+export { computePortraitFramingGeometry };
+
+export interface CandidateShotVisualOverlap {
+  candidateIndex: number;
+  shotIndex: number;
+  windowMs: TimeRangeMs;
+}
+
 export interface InspectedCandidateReport {
   candidateKey: string;
   ref: InputRef;
@@ -311,8 +330,11 @@ export interface InspectedCandidateReport {
       endMs: number;
       durationMs: number;
       anchorTimeMs: number | null;
+      visualOverlapWith?: CandidateShotVisualOverlap[];
     }>;
   };
+  framingGeometry?: PortraitFramingGeometry;
+  visualOverlapWith?: CandidateShotVisualOverlap[];
   dialogueEvidence: CandidateDialogueEvidence;
   sampledFrames: SampledKeyframeReceiptEntry[];
   deduplicatedFrameCount: number;
@@ -2517,6 +2539,112 @@ export function checkUploadVisualAccess(params: {
  * - 严守本轮视觉/转写外发授权、授权时间区间、版本号、Flow 原片边界与禁止追加付费约束；
  * - 无合格候选时优先指引走原提案门（prepare_production）补缺或披露无法核验的实际缺项。
  */
+let framingProbeEnvUnavailable = false;
+
+interface FramingProbeJsonOutput {
+  probe_framing?: boolean;
+  has_single_frontal_face?: boolean;
+  iod?: number | null;
+  mouth_y?: number | null;
+  frame_height?: number | null;
+  reason_code?: string;
+}
+
+/**
+ * 轻量单帧正脸几何探针：
+ * - 统一复用 scripts/frame-lip-sync.py --probe-framing-ms（内置 YUNET_SHA256 校验与 PyAV/onnxruntime，零 cv2 依赖）；
+ * - 不向子进程 stdin 写缓冲，杜绝 EPIPE；仅在缺环境（ENOENT / DETECTOR_UNAVAILABLE / 缺 onnxruntime|av）安全降级，绝不吞 AbortError。
+ */
+export async function probeSingleFrontalFaceGeometry(input: {
+  filePath: string;
+  timeMs: number;
+  width: number;
+  height: number;
+  signal?: AbortSignal;
+  pythonPath?: string;
+  scriptPath?: string;
+}): Promise<{ iod: number; mouthY: number; frameHeight: number } | null> {
+  const usesDefaultRuntime = !input.pythonPath && !input.scriptPath;
+  if (usesDefaultRuntime && framingProbeEnvUnavailable) return null;
+  if (input.signal?.aborted) throw createAbortError(input.signal);
+
+  const python = resolveLipPythonPath(input.pythonPath);
+  const script = resolveLipScriptPath(input.scriptPath);
+  if (!existsSync(script)) {
+    if (usesDefaultRuntime) framingProbeEnvUnavailable = true;
+    return null;
+  }
+
+  const probeMs = String(Math.max(0, Math.round(input.timeMs)));
+  return new Promise((resolve, reject) => {
+    execFile(
+      python,
+      [script, "--probe-framing-ms", probeMs, "--target-video", input.filePath, "--threads", "2"],
+      { timeout: 10_000, maxBuffer: 256 * 1024, signal: input.signal },
+      (err, stdout, stderr) => {
+        if (input.signal?.aborted) {
+          reject(createAbortError(input.signal));
+          return;
+        }
+        if (err) {
+          if (err.name === "AbortError") {
+            reject(createAbortError(input.signal));
+            return;
+          }
+          if (
+            usesDefaultRuntime
+            && (
+              (err as NodeJS.ErrnoException).code === "ENOENT"
+              || /ModuleNotFoundError|No module named.*(?:onnxruntime|av)|DETECTOR_UNAVAILABLE/i.test(stderr ?? "")
+            )
+          ) {
+            framingProbeEnvUnavailable = true;
+          }
+          resolve(null);
+          return;
+        }
+        const trimmed = stdout.trim();
+        if (!trimmed) {
+          resolve(null);
+          return;
+        }
+        const lines = trimmed.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
+        const lastLine = lines.at(-1);
+        if (!lastLine) {
+          resolve(null);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(lastLine) as FramingProbeJsonOutput | null;
+          if (parsed?.reason_code === "DETECTOR_UNAVAILABLE" && usesDefaultRuntime) {
+            framingProbeEnvUnavailable = true;
+            resolve(null);
+            return;
+          }
+          if (
+            parsed?.probe_framing === true
+            && parsed.has_single_frontal_face === true
+            && typeof parsed.iod === "number"
+            && Number.isFinite(parsed.iod)
+            && parsed.iod > 0
+            && typeof parsed.mouth_y === "number"
+            && Number.isFinite(parsed.mouth_y)
+            && typeof parsed.frame_height === "number"
+            && Number.isFinite(parsed.frame_height)
+            && parsed.frame_height > 0
+          ) {
+            resolve({ iod: parsed.iod, mouthY: parsed.mouth_y, frameHeight: parsed.frame_height });
+            return;
+          }
+        } catch {
+          // 非法输出按未检出单人正脸安全降级
+        }
+        resolve(null);
+      },
+    );
+  });
+}
+
 export async function inspectShotCandidates(
   db: AgentDatabase,
   blobs: ProductionBlobs,
@@ -2535,6 +2663,14 @@ export async function inspectShotCandidates(
     attachedPickerMessageText?: string;
     flowAuthorizedIds?: ReadonlySet<string>;
     transcribe?: typeof transcribeSource;
+    /** 可选单人正脸构图探测钩子（默认在本地已安装 YuNet/OpenCV 时按单帧轻量探测，不可用时安全返回 null）。 */
+    probePortraitGeometry?: (input: {
+      filePath: string;
+      timeMs: number;
+      width: number;
+      height: number;
+      signal?: AbortSignal;
+    }) => Promise<{ iod: number; mouthY: number; frameHeight: number } | null>;
     deliveredFrameKeys?: Set<string>;
     sessionId?: string | null;
     /** 仅当运行于真实 Pi 会话中时由当下 sessionManager.buildSessionProjection() 算出：仅此集合中真实存活的画面允许去重。 */
@@ -2907,6 +3043,7 @@ export async function inspectShotCandidates(
   // 再严格按 resolvedCandidates 原始下标 0..N-1 串行完成上下文去重、返回块组装与收据落库，保证顺序与去重 100% 确定性一致。
   const candidateReports: InspectedCandidateReport[] = [];
   const edgeVisualsByKey = new Map<string, { edge?: EdgeVisualSummary; width: number | null; height: number | null }>();
+  const candidateShotFingerprints = new Map<number, Map<number, VisualBandFingerprint[]>>();
   const keyById = new Map<string, string>();
   const allowBoundaryScanReuse = Boolean(!forceRefreshApplied && !input.forceRefresh);
 
@@ -3776,6 +3913,46 @@ export async function inspectShotCandidates(
       height: facts.displayHeight ?? facts.height,
     });
 
+    const shotFpsByShotIndex = new Map<number, VisualBandFingerprint[]>();
+    for (const shot of detectedShots) {
+      const fpsList: VisualBandFingerprint[] = [];
+      for (const seg of scanned.shotSegments) {
+        if (!seg.fingerprints?.length) continue;
+        const ov = Math.min(shot.endMs, seg.endMs) - Math.max(shot.startMs, seg.startMs);
+        if (ov <= 0) continue;
+        for (const rawFp of seg.fingerprints) {
+          const parsed = deserializeVisualBandFingerprint(rawFp);
+          if (parsed) fpsList.push(parsed);
+        }
+      }
+      if (fpsList.length > 0) shotFpsByShotIndex.set(shot.shotIndex, fpsList);
+    }
+    candidateShotFingerprints.set(candidateReports.length, shotFpsByShotIndex);
+
+    // 单人正脸纯几何构图探测（严格受 allowCandVisual 视觉门禁控制，local_only/无看画权限绝不触发，零特定物体硬编码）。
+    let framingGeometry: PortraitFramingGeometry | undefined;
+    const frameW = facts.displayWidth ?? facts.width;
+    const frameH = facts.displayHeight ?? facts.height;
+    if (frameW && frameH && (allowCandVisual || Boolean(options.probePortraitGeometry))) {
+      const probeTimeMs = detectedShots[0]?.anchorTimeMs
+        ?? sampledFrames[0]?.timeMs
+        ?? Math.round(durationMs / 2);
+      const geometryProbe = options.probePortraitGeometry ?? probeSingleFrontalFaceGeometry;
+      try {
+        const rawGeom = await geometryProbe({
+          filePath: file,
+          timeMs: probeTimeMs,
+          width: frameW,
+          height: frameH,
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        const computed = rawGeom ? computePortraitFramingGeometry(rawGeom) : null;
+        if (computed) framingGeometry = computed;
+      } catch (error) {
+        if (options.signal?.aborted) throw createAbortError(options.signal);
+      }
+    }
+
     candidateReports.push({
       candidateKey,
       ref: cand.ref,
@@ -3805,12 +3982,66 @@ export async function inspectShotCandidates(
         cleanWindowsMs,
         detectedShots,
       },
+      ...(framingGeometry ? { framingGeometry } : {}),
       dialogueEvidence,
       sampledFrames,
       deduplicatedFrameCount,
       suspectFrameCount,
       preliminaryFlags,
     });
+  }
+
+  // 2.5) 多文件候选子镜头跨文件视觉指纹去重标注（visualOverlapWith）：辅助首轮选镜识别合集素材与单镜重叠。
+  for (let i = 0; i < candidateReports.length; i++) {
+    const repA = candidateReports[i]!;
+    const shotsA = candidateShotFingerprints.get(i);
+    if (repA.mediaKind !== "video" || !shotsA || shotsA.size === 0) continue;
+    for (let j = i + 1; j < candidateReports.length; j++) {
+      const repB = candidateReports[j]!;
+      const shotsB = candidateShotFingerprints.get(j);
+      if (repB.mediaKind !== "video" || !shotsB || shotsB.size === 0) continue;
+      for (const shotA of repA.localSignals.detectedShots) {
+        const fpsA = shotsA.get(shotA.shotIndex);
+        if (!fpsA?.length) continue;
+        for (const shotB of repB.localSignals.detectedShots) {
+          const fpsB = shotsB.get(shotB.shotIndex);
+          if (!fpsB?.length) continue;
+          const match = matchVisualFingerprintSequences(fpsA, fpsB, {
+            ...DEFAULT_VISUAL_REPEAT_THRESHOLDS,
+            minMatches: 1,
+          });
+          if (!match.matched) continue;
+          const appendOverlap = (
+            target: { visualOverlapWith?: CandidateShotVisualOverlap[] },
+            entry: CandidateShotVisualOverlap,
+          ) => {
+            const list = target.visualOverlapWith ?? [];
+            if (
+              list.length >= 6
+              || list.some(o => o.candidateIndex === entry.candidateIndex && o.shotIndex === entry.shotIndex)
+            ) {
+              return;
+            }
+            list.push(entry);
+            target.visualOverlapWith = list;
+          };
+          const overlapA: CandidateShotVisualOverlap = {
+            candidateIndex: j,
+            shotIndex: shotB.shotIndex,
+            windowMs: { startMs: shotB.startMs, endMs: shotB.endMs },
+          };
+          const overlapB: CandidateShotVisualOverlap = {
+            candidateIndex: i,
+            shotIndex: shotA.shotIndex,
+            windowMs: { startMs: shotA.startMs, endMs: shotA.endMs },
+          };
+          appendOverlap(shotA, overlapA);
+          appendOverlap(repA, overlapA);
+          appendOverlap(shotB, overlapB);
+          appendOverlap(repB, overlapB);
+        }
+      }
+    }
   }
 
   // 3) 跨镜切点动作/画面连续性本机比对（按 plannedSegments 或候选顺序相邻段实测首尾 32×18 RGB 视觉差）。

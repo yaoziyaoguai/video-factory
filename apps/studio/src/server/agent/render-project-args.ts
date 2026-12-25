@@ -111,54 +111,62 @@ function normalizeArrayItemFieldRefs(
 }
 
 export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
-  if (!isPlainObject(rawArgs) || rawArgs.purpose !== "draft") return rawArgs;
-  if (!Array.isArray(rawArgs.operations) || rawArgs.operations.length !== 1) return rawArgs;
+  if (!isPlainObject(rawArgs)) return rawArgs;
+  // 仅当未显式指定 purpose 且未传非空 reviewInputs 时缺省补 "draft"；显式传入 purpose:"production" 等值绝不改写。
+  const purposeDefaulted =
+    rawArgs.purpose === undefined
+    && (rawArgs.reviewInputs === undefined || (Array.isArray(rawArgs.reviewInputs) && rawArgs.reviewInputs.length === 0));
+  const workingArgs: Record<string, unknown> = purposeDefaulted
+    ? { ...rawArgs, purpose: "draft" }
+    : rawArgs;
+  if (workingArgs.purpose !== "draft") return rawArgs;
+  if (!Array.isArray(workingArgs.operations) || workingArgs.operations.length !== 1) return workingArgs;
 
-  const rawOp = rawArgs.operations[0];
-  if (!isPlainObject(rawOp) || rawOp.baseRevisionId !== undefined) return rawArgs;
+  const rawOp = workingArgs.operations[0];
+  if (!isPlainObject(rawOp) || rawOp.baseRevisionId !== undefined) return workingArgs;
   const rawParams = rawOp.parameters;
-  if (!isPlainObject(rawParams) || rawParams.assembly !== "mixed_concat") return rawArgs;
+  if (!isPlainObject(rawParams) || rawParams.assembly !== "mixed_concat") return workingArgs;
 
   // 1) 唯一新草稿单操作：仅将误置在根且操作缺少 target 的明确新建 target 移回 operations[0].target。
-  const hasRootTarget = Object.hasOwn(rawArgs, "target") && rawArgs.target !== undefined;
+  const hasRootTarget = Object.hasOwn(workingArgs, "target") && workingArgs.target !== undefined;
   const hasOpTarget = Object.hasOwn(rawOp, "target") && rawOp.target !== undefined;
   let movedRootTarget = false;
   let effectiveTarget: unknown = rawOp.target;
   if (hasRootTarget) {
-    if (hasOpTarget || !isCreateTarget(rawArgs.target)) return rawArgs;
+    if (hasOpTarget || !isCreateTarget(workingArgs.target)) return workingArgs;
     movedRootTarget = true;
-    effectiveTarget = rawArgs.target;
+    effectiveTarget = workingArgs.target;
   }
-  if (!isCreateTarget(effectiveTarget)) return rawArgs;
+  if (!isCreateTarget(effectiveTarget)) return workingArgs;
 
   // 2) inputSources / reviewInputs 类型保护：显式传入非数组非法类型时原样保留让 Schema 拒绝；仅 undefined 时按空数组派生。
-  if (rawArgs.inputSources !== undefined && !Array.isArray(rawArgs.inputSources)) return rawArgs;
-  if (rawArgs.reviewInputs !== undefined && !Array.isArray(rawArgs.reviewInputs)) return rawArgs;
-  if (!Array.isArray(rawOp.inputs)) return rawArgs;
+  if (workingArgs.inputSources !== undefined && !Array.isArray(workingArgs.inputSources)) return workingArgs;
+  if (workingArgs.reviewInputs !== undefined && !Array.isArray(workingArgs.reviewInputs)) return workingArgs;
+  if (!Array.isArray(rawOp.inputs)) return workingArgs;
 
   const opRevOrder: ArtifactRevisionSource[] = [];
   const opRevByKey = new Map<string, ArtifactRevisionSource>();
   const opRevByArtifact = new Map<string, string>();
   for (const item of rawOp.inputs) {
-    if (!validateInputRef(item).ok) return rawArgs;
+    if (!validateInputRef(item).ok) return workingArgs;
     const ref = item as InputRef;
     if (ref.kind !== "artifact_revision") continue;
     const key = revKey(ref);
     const existing = opRevByKey.get(key);
     if (existing) {
-      if (existing.digest !== ref.digest) return rawArgs;
+      if (existing.digest !== ref.digest) return workingArgs;
       continue;
     }
     const existingRev = opRevByArtifact.get(ref.artifactId);
-    if (existingRev !== undefined && existingRev !== ref.revisionId) return rawArgs;
+    if (existingRev !== undefined && existingRev !== ref.revisionId) return workingArgs;
     opRevByKey.set(key, ref);
     opRevByArtifact.set(ref.artifactId, ref.revisionId);
     opRevOrder.push(ref);
   }
 
   const reviewDeclaredRevs = new Map<string, ArtifactRevisionSource>();
-  if (Array.isArray(rawArgs.reviewInputs)) {
-    for (const entry of rawArgs.reviewInputs) {
+  if (Array.isArray(workingArgs.reviewInputs)) {
+    for (const entry of workingArgs.reviewInputs) {
       if (!validateReviewInput(entry).ok) continue;
       const src = (entry as ReviewInputInput).source;
       if (src.kind !== "artifact_revision") continue;
@@ -172,12 +180,12 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
     }
   }
 
-  const rawInputSources: readonly unknown[] = rawArgs.inputSources ?? [];
+  const rawInputSources: readonly unknown[] = workingArgs.inputSources ?? [];
   const nextInputSources: ContentSourceInput1[] = [];
   const seenSourceByKey = new Map<string, ArtifactRevisionSource>();
   const seenSourceRevByArtifact = new Map<string, string>();
   for (const rawSource of rawInputSources) {
-    if (!validateContentSource(rawSource).ok) return rawArgs;
+    if (!validateContentSource(rawSource).ok) return workingArgs;
     const src = rawSource as ContentSourceInput1;
     if (src.kind === "message_text") {
       nextInputSources.push(src);
@@ -186,18 +194,18 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
     const key = revKey(src);
     const opMatch = opRevByKey.get(key);
     if (opMatch) {
-      if (opMatch.digest !== src.digest) return rawArgs;
+      if (opMatch.digest !== src.digest) return workingArgs;
     } else {
       const opArtifactRev = opRevByArtifact.get(src.artifactId);
-      if (opArtifactRev !== undefined && opArtifactRev !== src.revisionId) return rawArgs;
+      if (opArtifactRev !== undefined && opArtifactRev !== src.revisionId) return workingArgs;
       const reviewMatch = reviewDeclaredRevs.get(key);
-      if (!reviewMatch || reviewMatch.digest !== src.digest) return rawArgs;
+      if (!reviewMatch || reviewMatch.digest !== src.digest) return workingArgs;
     }
     const prevRev = seenSourceRevByArtifact.get(src.artifactId);
-    if (prevRev !== undefined && prevRev !== src.revisionId) return rawArgs;
+    if (prevRev !== undefined && prevRev !== src.revisionId) return workingArgs;
     const prev = seenSourceByKey.get(key);
     if (prev) {
-      if (prev.digest !== src.digest) return rawArgs;
+      if (prev.digest !== src.digest) return workingArgs;
       continue;
     }
     seenSourceByKey.set(key, src);
@@ -210,21 +218,21 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
     const key = revKey(opRev);
     if (seenSourceByKey.has(key)) continue;
     const prevRev = seenSourceRevByArtifact.get(opRev.artifactId);
-    if (prevRev !== undefined && prevRev !== opRev.revisionId) return rawArgs;
+    if (prevRev !== undefined && prevRev !== opRev.revisionId) return workingArgs;
     seenSourceByKey.set(key, opRev);
     seenSourceRevByArtifact.set(opRev.artifactId, opRev.revisionId);
     nextInputSources.push(opRev);
     derivedInputSources = true;
   }
 
-  if (nextInputSources.length > MAX_RENDER_INPUT_SOURCES) return rawArgs;
+  if (nextInputSources.length > MAX_RENDER_INPUT_SOURCES) return workingArgs;
 
   // 3) 确定性纯结构默认值与 RevisionRef 位置精确 InputRef 规范化（不删未知键、不猜媒体或画幅参数）。
-  const inputSourcesChanged = rawArgs.inputSources === undefined || derivedInputSources;
-  const reviewInputsChanged = rawArgs.reviewInputs === undefined;
+  const inputSourcesChanged = workingArgs.inputSources === undefined || derivedInputSources;
+  const reviewInputsChanged = workingArgs.reviewInputs === undefined;
   const derivedScope =
-    rawArgs.scope === undefined && typeof rawArgs.title === "string" && rawArgs.title.trim().length > 0
-      ? rawArgs.title.trim()
+    workingArgs.scope === undefined && typeof workingArgs.title === "string" && workingArgs.title.trim().length > 0
+      ? workingArgs.title.trim()
       : undefined;
   const operationIdChanged = rawOp.operationId === undefined;
   const outputSlotChanged = rawOp.outputSlot === undefined;
@@ -256,11 +264,11 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
     || visualPatchesNorm.changed;
   const opChanged = movedRootTarget || operationIdChanged || outputSlotChanged || paramsChanged;
 
-  if (!opChanged && !inputSourcesChanged && !reviewInputsChanged && derivedScope === undefined) {
+  if (!purposeDefaulted && !opChanged && !inputSourcesChanged && !reviewInputsChanged && derivedScope === undefined) {
     return rawArgs;
   }
 
-  const nextArgs: Record<string, unknown> = { ...rawArgs };
+  const nextArgs: Record<string, unknown> = { ...workingArgs };
   if (movedRootTarget) {
     delete nextArgs.target;
   }

@@ -292,6 +292,7 @@ class LipSession:
     """只在一次授权渲染的串行命令内存活。保留模型、参考脸、单槽语料人脸索引与小型声学特征，绝不保留 PCM 或跨人判定。"""
 
     def __init__(self):
+        self.request: int = 0
         self.detector = lru_cache(maxsize=1)(VIS.YuNetOnnxDetector)
         self.whisper = lru_cache(maxsize=1)(PHON.load_whisper_model)
         self.features: dict[tuple, tuple[dict, int]] = {}
@@ -376,6 +377,237 @@ class LipSession:
                 self.features.pop(next(iter(self.features)))
             self.features[key] = result
         return result
+
+
+def compute_silent_natural_rest_weights(
+    valid_mask: np.ndarray,
+    vad: np.ndarray,
+    close_target: np.ndarray,
+    target_canon_all: list[np.ndarray | None],
+    target_tracks: list[Any],
+    calib: Any,
+    min_run_frames: int = 6,
+    ramp_frames: int = 4,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    持续静音段原片同态自然回归（Natural Rest Blend-Back）：
+      - 仅当连续 >=6 帧满足 vad < 0.18、close_target > 0.80 且目标原片自身已自然闭唇（inner_h <= 1.5 且 cavity < 0.008）时，
+        用 4 帧余弦斜坡将 frame_weight 平滑降至 0.0（发声重起前 4 帧平滑升回 1.0）；
+      - 若原片在静音期仍在张嘴说话（inner_h > 1.5 或 cavity >= 0.008），保持 weight = 1.0 由闭唇供体自然闭合。
+    """
+    T = int(len(valid_mask))
+    weights = valid_mask.astype(np.float32).copy()
+    silent_rest_mask = np.zeros(T, dtype=bool)
+    if T == 0:
+        return weights, silent_rest_mask
+
+    is_rest_cand = np.zeros(T, dtype=bool)
+    for i in range(T):
+        if not bool(valid_mask[i]):
+            continue
+        t_can = target_canon_all[i]
+        if t_can is None:
+            continue
+        if float(vad[i]) < 0.18 and float(close_target[i]) > 0.80:
+            t_desc = VIS.extract_mouth_descriptor(t_can, calib, track=target_tracks[i])
+            if float(t_desc["inner_h"]) <= 1.5 and float(t_desc["cavity"]) < 0.008:
+                is_rest_cand[i] = True
+
+    i = 0
+    ramp = max(1, int(ramp_frames))
+    min_run = max(1, int(min_run_frames))
+    while i < T:
+        if not is_rest_cand[i]:
+            i += 1
+            continue
+        s = i
+        while i < T and is_rest_cand[i]:
+            i += 1
+        e = i
+        run_len = e - s
+        if run_len < min_run:
+            continue
+        silent_rest_mask[s:e] = True
+        has_prev_active = (s > 0) and bool(valid_mask[s - 1])
+        has_next_active = (e < T) and bool(valid_mask[e])
+        run_w = np.zeros(run_len, dtype=np.float32)
+        if has_prev_active:
+            for k in range(min(ramp, run_len)):
+                w_down = float(0.5 * (1.0 + np.cos(np.pi * (k + 1) / float(ramp))))
+                run_w[k] = max(run_w[k], w_down)
+        if has_next_active:
+            up_len = min(ramp, run_len)
+            for m in range(up_len):
+                idx_in_run = run_len - up_len + m
+                w_up = float(0.5 * (1.0 - np.cos(np.pi * m / float(ramp))))
+                run_w[idx_in_run] = max(run_w[idx_in_run], w_up)
+        weights[s:e] = run_w
+
+    return weights, silent_rest_mask
+
+
+def mask_to_half_open_ranges(mask: np.ndarray) -> list[list[int]]:
+    """将布尔帧掩膜合并为有序不相交的半开 0-based 帧区间 [[start_frame, end_frame], ...]。"""
+    n = int(len(mask))
+    ranges: list[list[int]] = []
+    i = 0
+    while i < n:
+        if not bool(mask[i]):
+            i += 1
+            continue
+        s = i
+        while i < n and bool(mask[i]):
+            i += 1
+        ranges.append([s, i])
+    return ranges
+
+
+def probe_speaker_only(
+    *,
+    target_video: str,
+    source_start_ms: float = 0.0,
+    source_duration_ms: float | None = None,
+    yunet_onnx_path: str | None = None,
+    yunet_sha256: str | None = None,
+    ffmpeg_path: str = "ffmpeg",
+    threads: int = 2,
+    session: LipSession | None = None,
+) -> dict[str, Any]:
+    """
+    与渲染管线锁定的极速稀疏人脸探测（零全片重编码、零跨窗口借帧）：
+      - 抽取 [startMs + 0.15*dur, startMs + 0.50*dur, startMs + 0.85*dur] 处 3 帧；
+      - 经 filter_inanimate_false_positive_detections(rgb, detector.detect(rgb)) 统计 face_frames；
+      - 仅当 detector.active 且 sampled_frames >= 1 且 face_frames == 0 时标记 is_non_speaker_broll=True。
+    """
+    _ = ffmpeg_path
+    bounded_threads = max(1, min(2, int(threads)))
+    session = session or LipSession()
+    detector = session.detector(
+        model_path=yunet_onnx_path,
+        expected_sha256=yunet_sha256,
+        threads=bounded_threads,
+    )
+    if not detector.active:
+        return {
+            "probe_only": True,
+            "has_face": False,
+            "face_frames": 0,
+            "sampled_frames": 0,
+            "is_non_speaker_broll": False,
+            "reason_code": "DETECTOR_UNAVAILABLE",
+        }
+
+    start_ms = max(0.0, float(source_start_ms))
+    dur_ms = float(source_duration_ms) if (source_duration_ms is not None and source_duration_ms > 0.0) else 0.0
+    if dur_ms <= 0.0:
+        try:
+            fps, _, _, est_n = VIS.probe_video_stream_meta(target_video)
+            est_total_ms = (est_n / max(fps, 1.0)) * 1000.0 if est_n > 0 else 0.0
+            dur_ms = max(0.0, est_total_ms - start_ms)
+        except Exception:
+            dur_ms = 0.0
+
+    if dur_ms > 0.0:
+        timestamps_ms = [start_ms + 0.15 * dur_ms, start_ms + 0.50 * dur_ms, start_ms + 0.85 * dur_ms]
+    else:
+        timestamps_ms = [start_ms]
+
+    try:
+        sampled_rgb = VIS.sample_video_frames_at_ms(
+            target_video,
+            timestamps_ms,
+            window_start_ms=start_ms,
+            window_end_ms=(start_ms + dur_ms if dur_ms > 0.0 else None),
+        )
+    except Exception:
+        sampled_rgb = []
+
+    sampled_frames = len(sampled_rgb)
+    face_frames = 0
+    for rgb in sampled_rgb:
+        ds = VIS.filter_inanimate_false_positive_detections(rgb, detector.detect(rgb))
+        if len(ds) >= 1:
+            face_frames += 1
+
+    is_non_speaker_broll = bool(detector.active and sampled_frames >= 1 and face_frames == 0)
+    reason_code = "NON_SPEAKER_BROLL" if is_non_speaker_broll else "OK"
+    return {
+        "probe_only": True,
+        "has_face": face_frames > 0,
+        "face_frames": face_frames,
+        "sampled_frames": sampled_frames,
+        "is_non_speaker_broll": is_non_speaker_broll,
+        "reason_code": reason_code,
+    }
+
+
+def probe_framing_at_ms(
+    *,
+    target_video: str,
+    probe_ms: float,
+    yunet_onnx_path: str | None = None,
+    yunet_sha256: str | None = None,
+    threads: int = 2,
+    session: LipSession | None = None,
+) -> dict[str, Any]:
+    """
+    单帧构图几何探测（纯 onnxruntime + numpy，零 cv2，零全片重编码）：
+      - 经已校验 YUNET_SHA256 的 YuNetOnnxDetector 与流式单帧跳解检测单人正脸；
+      - 返回 iod、mouth_y 与 frame_height，供镜头景别与下三分之一字幕安全区重叠评估。
+    """
+    def _fail(code: str) -> dict[str, Any]:
+        return {
+            "probe_framing": True,
+            "has_single_frontal_face": False,
+            "iod": None,
+            "mouth_y": None,
+            "frame_height": None,
+            "reason_code": code,
+        }
+
+    bounded_threads = max(1, min(2, int(threads)))
+    session = session or LipSession()
+    detector = session.detector(
+        model_path=yunet_onnx_path,
+        expected_sha256=yunet_sha256,
+        threads=bounded_threads,
+    )
+    if not detector.active:
+        return _fail("DETECTOR_UNAVAILABLE")
+
+    t_ms = max(0.0, float(probe_ms))
+    try:
+        frames = VIS.sample_video_frames_at_ms(
+            target_video,
+            [t_ms],
+            max_tolerance_sec=0.6,
+        )
+    except Exception:
+        frames = []
+
+    if not frames:
+        return _fail("UNREADABLE")
+
+    rgb = frames[0]
+    ds = VIS.filter_inanimate_false_positive_detections(rgb, detector.detect(rgb))
+    if len(ds) == 0:
+        return _fail("NO_FACE")
+    if len(ds) >= 2:
+        return _fail("MULTI_FACE")
+
+    d0 = ds[0]
+    if d0.iod < 18.0 or abs(d0.roll_deg) > 25.0 or d0.yaw_ratio > 0.45:
+        return _fail("POSE_OUT_OF_RANGE")
+
+    mouth_y = 0.5 * (float(d0.mouth_left[1]) + float(d0.mouth_right[1]))
+    return {
+        "probe_framing": True,
+        "has_single_frontal_face": True,
+        "iod": round(float(d0.iod), 2),
+        "mouth_y": round(mouth_y, 2),
+        "frame_height": int(rgb.shape[0]),
+        "reason_code": "OK",
+    }
 
 
 def run_lip_sync(
@@ -490,7 +722,7 @@ def run_lip_sync(
             },
         }
 
-    # 1b) 若存在授权人物参考图/锚点视频，直接对照 target_video 本段主讲人核验身份（拦截非授权他人目标段且不被复合源片跨镜误杀）
+    # 1b) 若存在授权人物参考图/锚点视频，从稳像后的目标有效帧均匀抽样最多 15 帧做亚像素微对齐分位数双门限核验
     identity_check_info: dict[str, Any] = {"checked": False}
     if identity_reference:
         ref_upper, ref_cheek, ref_status = session.reference_upper_face(identity_reference, detector)
@@ -501,21 +733,27 @@ def run_lip_sync(
                 "reason_code": ref_status,
                 "reason": f"授权人物参考图/锚点无法核实单人正脸（{ref_status}），保守跳过并保留原画面。",
             }
-        sample_can = target_canon_all[valid_target_indices[len(valid_target_indices) // 2]]
-        assert sample_can is not None
-        can64 = sample_can[::3, ::3].astype(np.float32)
-        target_cheek = np.mean(
-            np.concatenate([can64[32:44, 10:22].reshape(-1, 3), can64[32:44, 42:54].reshape(-1, 3)], axis=0),
-            axis=0,
-        ).astype(np.float32)
-        same_person, id_sim, chroma_d = VIS.check_upper_face_identity(target_ref_upper, target_cheek, ref_upper, ref_cheek)
-        identity_check_info = {"checked": True, "matched": same_person, "upper_ncc": id_sim, "chroma_delta": chroma_d}
-        if not same_person:
+        target_valid_canons = [target_canon_all[idx] for idx in valid_target_indices if target_canon_all[idx] is not None]
+        identity_check_info = VIS.verify_multiframe_upper_face_identity(
+            target_valid_canons,
+            ref_upper,
+            ref_cheek,
+            max_samples=15,
+            search_px=1.0,
+            allow_scale=False,
+        )
+        if not identity_check_info["matched"]:
             return {
                 "applied": False,
                 "status": "fallback_original",
                 "reason_code": "SPEAKER_IDENTITY_MISMATCH",
-                "reason": f"本段说话人与授权参考人物上半脸一致性不符（NCC={id_sim:.2f}），为保护非授权人物已保留原画面。",
+                "reason": (
+                    f"本段说话人与授权参考人物上半脸一致性不符"
+                    f"（P50={identity_check_info['upper_ncc_p50']:.2f}, P80={identity_check_info['upper_ncc_p80']:.2f}, "
+                    f"structP50={identity_check_info['struct_ncc_p50']:.2f}, structP80={identity_check_info['struct_ncc_p80']:.2f}, "
+                    f"pass={identity_check_info['pass_ratio']:.2f}, chroma={identity_check_info['chroma_delta']:.1f}），"
+                    f"为保护非授权人物已保留原画面。"
+                ),
                 "identity_check": identity_check_info,
             }
 
@@ -714,10 +952,9 @@ def run_lip_sync(
         "identity_check": identity_check_info,
             }
 
-    # 5) 目标逐帧遮挡检查（二值门禁：有效帧 weight=1.0 杜绝半透明双嘴重影，遮挡帧严格 weight=0.0）
-    target_keep_maps: list[np.ndarray | None] = [None] * T
+    # 5) 目标逐帧严格二值遮挡门禁（occ >= 0.56 整帧回退原片保护；occ < 0.56 未遮挡活跃帧全程使用 keep_map=None 杜绝局部抠洞）
     target_ring_rgb = np.zeros((T, 3), dtype=np.float32)
-    weights = np.zeros(T, dtype=np.float32)
+    base_weights = np.zeros(T, dtype=np.float32)
     t_occluded = 0
 
     for i in range(T):
@@ -725,26 +962,25 @@ def run_lip_sync(
         can = target_canon_all[i]
         if tr.status != "tracked" or can is None:
             continue
-        occ, keep_map = VIS.detect_mouth_occlusion(can, calib)
+        occ, _ = VIS.detect_mouth_occlusion(can, calib)
         tr.occlusion_score = occ
         if occ >= 0.56:
             tr.status = "occluded"
             tr.weight = 0.0
             t_occluded += 1
             continue
-        target_keep_maps[i] = keep_map
         target_ring_rgb[i] = np.mean(can.astype(np.float32)[calib.ring_mask], axis=0)
-        weights[i] = 1.0
+        base_weights[i] = 1.0
 
-    # 过滤孤立单帧闪烁（若前后均回退原画则本帧也回退原画，绝不做 0.45 半透明叠加）
+    # 过滤孤立单帧闪烁（若前后均回退原画则本帧也回退原画，绝不做半透明叠加）
     for i in range(T):
-        if weights[i] > 0.5:
-            prev_z = i > 0 and weights[i - 1] <= 0.5
-            next_z = i + 1 < T and weights[i + 1] <= 0.5
+        if base_weights[i] > 0.5:
+            prev_z = i > 0 and base_weights[i - 1] <= 0.5
+            next_z = i + 1 < T and base_weights[i + 1] <= 0.5
             if prev_z and next_z:
-                weights[i] = 0.0
+                base_weights[i] = 0.0
 
-    valid_mask = weights > 0.5
+    valid_mask = base_weights > 0.5
     active_frames = int(np.sum(valid_mask))
     if active_frames == 0:
         if t_multi > 0:
@@ -767,6 +1003,18 @@ def run_lip_sync(
                 "no_face": t_no_face, "pose_out_of_range": t_pose, "identity_mismatch": t_id_mis,
             },
         }
+
+    # 5b) 持续静音期原片闭唇同态平滑回归（连续>=6帧静音且原片自身已自然闭唇 -> 4帧余弦斜坡平滑回落原片）
+    weights, silent_rest_mask = compute_silent_natural_rest_weights(
+        valid_mask=valid_mask,
+        vad=target_feat["vad"],
+        close_target=target_feat["close_target"],
+        target_canon_all=target_canon_all,
+        target_tracks=target_tracks,
+        calib=calib,
+    )
+    for i in range(T):
+        target_tracks[i].weight = float(weights[i])
 
     # 6) Viterbi 真实口形序列检索
     clean_idx_arr = np.array(clean_indices, dtype=np.int32)
@@ -825,6 +1073,19 @@ def run_lip_sync(
             synth_aspect_series.append(0.0)
             continue
 
+        t_can = target_canon_all[i]
+        assert t_can is not None
+        fw = float(weights[i])
+        if fw <= 1e-4:
+            # 持续静音期自然闭唇原片回归帧：直接保留原生闭唇画面并实测开口度
+            prev_pos = None
+            jump_blend_flags.append(0.0)
+            out_desc = VIS.extract_mouth_descriptor(t_can, calib, track=target_tracks[i])
+            synth_open_series.append(float(out_desc["inner_h"]))
+            synth_width_series.append(float(out_desc["lip_w"]))
+            synth_aspect_series.append(float(out_desc["aspect"]))
+            continue
+
         # 仅在相邻跳接帧形态非常接近时做轻柔 0.14 衔接；大跨度形态切变绝不混叠以免牙齿缩团重影！
         jb = 0.0
         if prev_pos is not None and orig_donor_idx != selected_orig_frames[i - 1] + 1:
@@ -834,21 +1095,20 @@ def run_lip_sync(
                 jb = 0.14
         jump_blend_flags.append(jb)
 
-        t_can = target_canon_all[i]
-        assert t_can is not None
         layer, alpha, seam_l1 = VIS.prepare_mouth_layer(
             target_canon=t_can,
             donor_canon=clean_canon_u8[d_pos],
             calib=calib,
-            frame_weight=1.0,
-            keep_map=target_keep_maps[i],
+            frame_weight=fw,
+            keep_map=None,
             prev_donor_canon=clean_canon_u8[prev_pos] if (prev_pos is not None and jb > 0.0) else None,
             jump_blend=jb,
         )
         prev_pos = d_pos
         seam_errors.append(seam_l1)
         comp_can = t_can * (1.0 - alpha[..., None]) + layer * alpha[..., None]
-        out_desc = VIS.extract_mouth_descriptor(comp_can, calib, track=corpus_tracks[orig_donor_idx])
+        desc_track = target_tracks[i] if fw < 0.5 else corpus_tracks[orig_donor_idx]
+        out_desc = VIS.extract_mouth_descriptor(comp_can, calib, track=desc_track)
         synth_open_series.append(float(out_desc["inner_h"]))
         synth_width_series.append(float(out_desc["lip_w"]))
         synth_aspect_series.append(float(out_desc["aspect"]))
@@ -932,7 +1192,8 @@ def run_lip_sync(
         for i in range(T):
             base_fr = next(frame_iter)[1] if frame_iter is not None else None
             d_pos = int(selected_pos[i])
-            if not valid_mask[i] or target_canon_all[i] is None:
+            fw = float(weights[i])
+            if not valid_mask[i] or target_canon_all[i] is None or fw <= 1e-4:
                 prev_pos_stream = None
                 if ov_proc and ov_proc.stdin:
                     ov_proc.stdin.write(empty_rgba_bytes)
@@ -949,8 +1210,8 @@ def run_lip_sync(
                 target_canon=t_can,
                 donor_canon=clean_canon_u8[d_pos],
                 calib=calib,
-                frame_weight=1.0,
-                keep_map=target_keep_maps[i],
+                frame_weight=fw,
+                keep_map=None,
                 prev_donor_canon=clean_canon_u8[prev_pos_stream] if (prev_pos_stream is not None and jb > 0.0) else None,
                 jump_blend=jb,
             )
@@ -996,6 +1257,10 @@ def run_lip_sync(
 
     dom_ids = np.argmax(target_feat["viseme_probs"], axis=1)
     viseme_counts = {PHON.VISEMES[k]: int(np.sum(dom_ids == k)) for k in range(PHON.NUM_VISEMES)}
+    # 仅限 valid_mask 为 True 的合法静音闭唇自然回归帧，绝不混入任何真实回退帧
+    pure_natural_rest_mask = silent_rest_mask & valid_mask
+    natural_rest_ranges = mask_to_half_open_ranges(pure_natural_rest_mask)
+    natural_rest_frames = int(np.sum(pure_natural_rest_mask))
 
     return {
         "applied": True,
@@ -1006,6 +1271,8 @@ def run_lip_sync(
         "frame_size": {"width": t_w, "height": t_h, "fps": round(t_fps, 4)},
         "overlay_file": overlay_out,
         "output_mp4": output_mp4,
+        "natural_rest_ranges": natural_rest_ranges,
+        "natural_rest_frames": natural_rest_frames,
         "frame_stats": {
             "total": T,
             "active": active_frames,
@@ -1015,6 +1282,7 @@ def run_lip_sync(
             "no_face": t_no_face,
             "pose_out_of_range": t_pose,
             "identity_mismatch": t_id_mis,
+            "silent_rest": natural_rest_frames,
         },
         "corpus_stats": {
             "total_frames": N,
@@ -1053,9 +1321,13 @@ def run_lip_sync(
 
 def main(argv: list[str] | None = None, session: LipSession | None = None) -> int:
     ap = argparse.ArgumentParser(description="Frame 本地流式低内存真口型检索与局部合成")
+    ap.add_argument("--probe-speaker-only", action="store_true")
+    ap.add_argument("--probe-framing-ms", type=float, default=None)
     ap.add_argument("--target-video", required=True)
-    ap.add_argument("--corpus-video", required=True)
-    ap.add_argument("--target-audio", required=True)
+    ap.add_argument("--corpus-video", default=None)
+    ap.add_argument("--target-audio", default=None)
+    ap.add_argument("--source-start-ms", type=float, default=0.0)
+    ap.add_argument("--source-duration-ms", type=float, default=None)
     ap.add_argument("--audio-start-ms", type=float, default=0.0)
     ap.add_argument("--audio-duration-ms", type=float, default=None)
     ap.add_argument("--word-boundaries-json", default=None)
@@ -1074,6 +1346,43 @@ def main(argv: list[str] | None = None, session: LipSession | None = None) -> in
     ap.add_argument("--identity-reference", default=None)
     ap.add_argument("--skip-asr", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.probe_framing_ms is not None:
+        res = probe_framing_at_ms(
+            target_video=args.target_video,
+            probe_ms=args.probe_framing_ms,
+            yunet_onnx_path=args.yunet_onnx,
+            yunet_sha256=args.yunet_sha256,
+            threads=args.threads,
+            session=session,
+        )
+        if args.report_json:
+            Path(args.report_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.report_json).write_text(json.dumps(res, ensure_ascii=False, indent=2), "utf-8")
+        out_payload: dict[str, Any] = {"request": session.request, "result": res} if session is not None else res
+        print(json.dumps(out_payload, ensure_ascii=False), flush=True)
+        return 0
+
+    if args.probe_speaker_only:
+        res = probe_speaker_only(
+            target_video=args.target_video,
+            source_start_ms=args.source_start_ms,
+            source_duration_ms=args.source_duration_ms,
+            yunet_onnx_path=args.yunet_onnx,
+            yunet_sha256=args.yunet_sha256,
+            ffmpeg_path=args.ffmpeg,
+            threads=args.threads,
+            session=session,
+        )
+        if args.report_json:
+            Path(args.report_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.report_json).write_text(json.dumps(res, ensure_ascii=False, indent=2), "utf-8")
+        out_payload = {"request": session.request, "result": res} if session is not None else res
+        print(json.dumps(out_payload, ensure_ascii=False), flush=True)
+        return 0
+
+    if not args.corpus_video or not args.target_audio:
+        ap.error("--corpus-video and --target-audio are required unless --probe-speaker-only or --probe-framing-ms is set")
 
     wbs = None
     if args.word_boundaries_json and Path(args.word_boundaries_json).is_file():

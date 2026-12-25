@@ -39,6 +39,8 @@ import type { SpeechTiming } from "../subtitle-track.js";
 import {
   grayFrameMad,
   grayMeanLuma,
+  SCAN_HEIGHT,
+  SCAN_WIDTH,
   scanShotBoundaries,
   subsampleFramesByStep,
   type CutBoundaryConfidence,
@@ -47,6 +49,14 @@ import {
   type ReusableBoundaryScan,
   type ShotBoundaryAnalysis,
 } from "./cut-boundaries.js";
+import {
+  DEFAULT_VISUAL_REPEAT_THRESHOLDS,
+  extractVisualBandFingerprint,
+  matchVisualFingerprintSequences,
+  serializeVisualBandFingerprint,
+  type SerializedVisualBandFingerprint,
+  type VisualBandFingerprint,
+} from "./visual-fingerprint.js";
 import { readRunContinuityDetail } from "./run-continuity.js";
 import type { TimeRangeMs } from "./shot-evidence-scope.js";
 import {
@@ -428,7 +438,14 @@ async function scanAudioRmsBuckets(
 
 interface VisualMotionScan {
   audioEnvelope?: AudioEnvelope;
-  shotSegments: Array<{ startMs: number; endMs: number; meanMotion: number; midLuma: number; signature: Buffer }>;
+  shotSegments: Array<{
+    startMs: number;
+    endMs: number;
+    meanMotion: number;
+    midLuma: number;
+    signature: Buffer;
+    fingerprints: VisualBandFingerprint[];
+  }>;
   repeatedPairs: Array<{ first: TimeRangeMs; second: TimeRangeMs; similarityDiff: number }>;
   audioOnFrozen: SignalInterval[];
   silentActiveMotion: SignalInterval[];
@@ -533,12 +550,42 @@ async function scanVisualAndAvRisks(
     const segDiffs = segSampleIndices.slice(1).map(idx => diffs[idx]!);
     const meanMotion = segDiffs.length ? segDiffs.reduce((a, b) => a + b, 0) / segDiffs.length : 0;
     const sig = midFrame.luma;
-    return { startMs, endMs, meanMotion, midLuma: grayMeanLuma(sig), signature: sig };
+    const segDur = Math.max(0, endMs - startMs);
+    const fingerprints: VisualBandFingerprint[] = [];
+    if (sigSource.length > 0) {
+      const targetTimes = segDur >= 600
+        ? [
+            Math.min(endMs - 1, startMs + 160),
+            startMs + Math.round(segDur * 0.2),
+            startMs + Math.round(segDur * 0.5),
+            startMs + Math.round(segDur * 0.8),
+            Math.max(startMs, endMs - 160),
+          ]
+        : [startMs + Math.round(segDur * 0.5)];
+      const picked = new Map<number, (typeof sigSource)[number]>();
+      for (const target of targetTimes) {
+        let best = sigSource[0]!;
+        let bestDist = Math.abs(best.timeMs - target);
+        for (const f of sigSource) {
+          const d = Math.abs(f.timeMs - target);
+          if (d < bestDist) {
+            bestDist = d;
+            best = f;
+          }
+        }
+        picked.set(best.timeMs, best);
+      }
+      const ordered = [...picked.values()].sort((a, b) => a.timeMs - b.timeMs);
+      for (const f of ordered) {
+        fingerprints.push(extractVisualBandFingerprint(f.rgb, SCAN_WIDTH, SCAN_HEIGHT));
+      }
+    }
+    return { startMs, endMs, meanMotion, midLuma: grayMeanLuma(sig), signature: sig, fingerprints };
   });
 
-  // 2) 检测重复画面/重复镜头：
+  // 2) 检测重复画面/重复镜头（中心安全带抗角标/抗字幕多相位视觉指纹 + 低纹理 MAD 兼容）：
   // - 非相邻镜头（j >= i + 2）：中间隔着其他画面，排除纯黑镜头；
-  // - 相邻镜头（j === i + 1）：仅当两段本身均有明显动态（因末帧跳回首帧才触发切点）且代表帧高度一致，避免误报连续静态冻结。
+  // - 相邻镜头（j === i + 1）：仅当两段本身均有明显动态（因末帧跳回首帧才触发切点）且中心带指纹高度一致，避免误报连续静态冻结。
   const repeatedPairs: Array<{ first: TimeRangeMs; second: TimeRangeMs; similarityDiff: number }> = [];
   for (let i = 0; i < shotSegments.length && repeatedPairs.length < 6; i++) {
     const a = shotSegments[i]!;
@@ -547,12 +594,21 @@ async function scanVisualAndAvRisks(
       const b = shotSegments[j]!;
       if (b.endMs - b.startMs < 600 || b.midLuma < 14) continue;
       if (j === i + 1 && (a.meanMotion < 1.5 || b.meanMotion < 1.5)) continue;
+      const minMatches = Math.min(2, Math.max(1, Math.min(a.fingerprints.length, b.fingerprints.length)));
+      const fpMatch = matchVisualFingerprintSequences(a.fingerprints, b.fingerprints, {
+        ...DEFAULT_VISUAL_REPEAT_THRESHOLDS,
+        minMatches,
+      });
       const sim = grayFrameMad(a.signature, b.signature);
-      if (sim <= 4.5 && Math.abs(a.meanMotion - b.meanMotion) <= 2.5) {
+      const legacyMadHit = sim <= 4.5 && Math.abs(a.meanMotion - b.meanMotion) <= 2.5;
+      if (fpMatch.matched || legacyMadHit) {
+        const scoreDiff = fpMatch.matched
+          ? Math.max(0, (1 - fpMatch.meanMatchedNcc) * 100)
+          : sim;
         repeatedPairs.push({
           first: { startMs: a.startMs, endMs: a.endMs },
           second: { startMs: b.startMs, endMs: b.endMs },
-          similarityDiff: Number(sim.toFixed(2)),
+          similarityDiff: Number(scoreDiff.toFixed(2)),
         });
       }
     }
@@ -1150,14 +1206,19 @@ export interface CachedLocalMediaSignals {
   blackIntervals: SignalInterval[];
   freezeIntervals: SignalInterval[];
   silenceIntervals: SignalInterval[];
-  shotSegments: Array<{ startMs: number; endMs: number; midLuma: number }>;
+  shotSegments: Array<{
+    startMs: number;
+    endMs: number;
+    midLuma: number;
+    fingerprints?: SerializedVisualBandFingerprint[];
+  }>;
   repeatedPairs: Array<{ first: TimeRangeMs; second: TimeRangeMs; similarityDiff: number }>;
   audioOnFrozen: SignalInterval[];
   silentActiveMotion: SignalInterval[];
   shotBoundaryAnalysis?: ShotBoundaryAnalysis;
 }
 
-const SIGNAL_CACHE_VERSION = "v3";
+const SIGNAL_CACHE_VERSION = "v4";
 const MAX_SIGNAL_CACHE_ENTRIES = 96;
 const localSignalCache = new Map<string, CachedLocalMediaSignals>();
 let signalDiskTmpSeq = 0;
@@ -1327,11 +1388,21 @@ export async function scanLocalMediaSignalsCached(
     freezeIntervals,
     silenceIntervals,
     ...(visualScan.audioEnvelope ? { audioEnvelope: visualScan.audioEnvelope } : {}),
-    shotSegments: visualScan.shotSegments.map(seg => ({
-      startMs: seg.startMs,
-      endMs: seg.endMs,
-      midLuma: seg.midLuma,
-    })),
+    shotSegments: visualScan.shotSegments.map(seg => {
+      const compactFps = seg.fingerprints.length <= 3
+        ? seg.fingerprints
+        : [
+            seg.fingerprints[0]!,
+            seg.fingerprints[Math.floor(seg.fingerprints.length / 2)]!,
+            seg.fingerprints[seg.fingerprints.length - 1]!,
+          ];
+      return {
+        startMs: seg.startMs,
+        endMs: seg.endMs,
+        midLuma: seg.midLuma,
+        ...(compactFps.length ? { fingerprints: compactFps.map(serializeVisualBandFingerprint) } : {}),
+      };
+    }),
     repeatedPairs: visualScan.repeatedPairs,
     audioOnFrozen: visualScan.audioOnFrozen,
     silentActiveMotion: visualScan.silentActiveMotion,

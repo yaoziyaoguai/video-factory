@@ -35,6 +35,43 @@ import {
 
 const EditReviewStage = lazy(() => import("./EditSuggestions.js").then(module => ({ default: module.EditReviewStage })));
 
+function formatLocalHourMinute(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+export function formatRunHistoryChipLabel(
+  run: Run,
+  revisionCache: Readonly<Record<string, ArtifactRevision>>,
+  allRuns: readonly Run[],
+  hasMoreRuns = false,
+): string {
+  const primaryOut = run.outputRevisions[0];
+  let versionNumber: number | null = null;
+  if (primaryOut) {
+    const cached = revisionCache[`${primaryOut.artifactId}:${primaryOut.revisionId}`];
+    if (cached && Number.isFinite(cached.revisionNumber) && cached.revisionNumber > 0) {
+      versionNumber = cached.revisionNumber;
+    } else if (!hasMoreRuns) {
+      const siblingRuns = allRuns
+        .filter(item => item.outputRevisions.some(out => out.artifactId === primaryOut.artifactId))
+        .sort((a, b) =>
+          (a.createdAt || a.updatedAt).localeCompare(b.createdAt || b.updatedAt)
+          || a.id.localeCompare(b.id));
+      const idx = siblingRuns.findIndex(item => item.id === run.id);
+      if (idx >= 0) versionNumber = idx + 1;
+    }
+  }
+  const timeLabel = formatLocalHourMinute(run.updatedAt || run.createdAt);
+  const parts: string[] = [];
+  if (versionNumber !== null) parts.push(`v${versionNumber}`);
+  if (timeLabel) parts.push(timeLabel);
+  parts.push(run.title);
+  return parts.join(" · ");
+}
+
 export interface WorkStageSurfaceProps {
   page: FramePage;
   conversationId: string | null;
@@ -292,10 +329,19 @@ export function WorkStageSurface({
         </div>
       </Suspense>
       : selectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={onCloseRun}>回到作品</button></header><RunCard key={selectedRun.id} run={selectedRun} onCancel={onCancelRun} onOpen={onOpenArtifact} simulated={isSimulated} proposals={proposals} artifacts={artifacts} revisions={revisionCache} works={works} onRetry={onRetryReferences} />
-        {runs.length > 1 || runCursor ? <details className="agent-run-history"><summary>其他制作记录</summary><div className="agent-production-actions">{runs.filter(run => run.id !== selectedRun.id).map(run => <button key={run.id} type="button" onClick={() => onOpenRun(run.id)}>{run.title}</button>)}{runCursor ? <button type="button" onClick={() => onLoadMoreOutputs("runs")}>更早的制作</button> : null}</div></details> : null}</article>
+        {runs.length > 1 || runCursor ? <details className="agent-run-history"><summary>其他制作记录</summary><div className="agent-production-actions">{runs.filter(run => run.id !== selectedRun.id).map(run => <button key={run.id} type="button" onClick={() => onOpenRun(run.id)}>{formatRunHistoryChipLabel(run, revisionCache, runs, Boolean(runCursor))}</button>)}{runCursor ? <button type="button" onClick={() => onLoadMoreOutputs("runs")}>更早的制作</button> : null}</div></details> : null}</article>
       : inspectedRun ? <article className="agent-paper"><header className="agent-preview-header"><h2>制作记录</h2><button type="button" onClick={onBackToWork}>回到作品</button></header><div className="agent-preview-body" role="status">{referenceErrors[`run:${inspectedRun}`] ? <>制作记录读取失败。<button type="button" onClick={onRetryRunRead}>重试读取制作记录</button></> : "正在恢复制作记录…"}</div></article>
       : openArtifactHead ? <article className="agent-paper">
-        <header className="agent-preview-header"><h2>{original ?? openArtifactHead.title}</h2><div className="agent-paper-tools">{works.length ? <button className="agent-text-link" type="button" onClick={onBackToWork}>← 返回作品总览</button> : null}<details className="agent-version-picker"><summary>{stageOwnedLabel(works, openArtifactHead)} v{openRevision?.revisionNumber ?? "…"}</summary><div>{openRevision?.baseRevisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id, openRevision.baseRevisionId!)}>上一版</button> : null}{selection?.revisionId !== openArtifactHead.revisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id)}>查看最新 v{openArtifactHead.revisionNumber}</button> : <span>当前最新版本</span>}</div></details>{previewReadOnly
+        <header className="agent-preview-header"><h2>{original ?? openArtifactHead.title}</h2><div className="agent-paper-tools">{works.length ? <button className="agent-text-link" type="button" onClick={onBackToWork}>← 返回作品总览</button> : null}<details className="agent-version-picker"><summary>{stageOwnedLabel(works, openArtifactHead)} v{openRevision?.revisionNumber ?? "…"}</summary><div>{openRevision?.baseRevisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id, openRevision.baseRevisionId!)}>上一版</button> : null}{selection?.revisionId !== openArtifactHead.revisionId ? <button type="button" onClick={() => onOpenArtifact(openArtifactHead.id)}>查看最新 v{openArtifactHead.revisionNumber}</button> : <span>当前最新版本</span>}{(() => {
+          const readyRevisions = Object.values(revisionCache)
+            .filter(rev => rev.artifactId === openArtifactHead.id)
+            .sort((a, b) => b.revisionNumber - a.revisionNumber);
+          return readyRevisions.length > 1 ? readyRevisions.map(rev => (
+            rev.revisionId === openRevision?.revisionId
+              ? <button key={rev.revisionId} type="button" disabled aria-current="true">v{rev.revisionNumber}（当前）</button>
+              : <button key={rev.revisionId} type="button" onClick={() => onOpenArtifact(openArtifactHead.id, rev.revisionId)}>v{rev.revisionNumber}</button>
+          )) : null;
+        })()}</div></details>{previewReadOnly
           ? <>
             <span className="agent-stage-muted">{original || !openRevision ? "只读" : unresolvedVideo ? "未定位审阅事项 · 只读" : "历史版本仅阅读"}</span>
             {viewingOldRevision && !unresolvedVideo ? <button className="agent-feedback-trigger" type="button"

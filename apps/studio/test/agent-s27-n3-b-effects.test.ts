@@ -661,7 +661,8 @@ test("LocalRenderPort 端到端：局改缩短首镜导致后镜贴片平移时�
     item: { mode: "existing", itemId: frozenTarget.itemId },
   };
 
-  // v1 -> v2 (首镜 750ms) -> v3 (首镜 500ms) -> 回退以 v1 为父版改 v4 (首镜 875ms)，全部命中平移复用且提交 v4 后才淘汰最老 v1。
+  // v1 -> v2 (首镜 750ms) -> v3 (首镜 500ms) -> 回退以 v1 为父版改 v4 (首镜 875ms) -> v5 (首镜 625ms)，
+  // 默认池容量为 4：提交 v4 时 v1 仍在池中，提交第 5 版 v5 后才淘汰最老 v1，全部命中平移复用。
   const run2 = await renderCut(750, run1, sameTarget);
   assert.equal(timings.length, 2);
   assert.ok("trackReuse.0" in timings[1]!, `预期 v2 命中 trackReuse.0，实际计时：${JSON.stringify(timings[1])}`);
@@ -670,18 +671,28 @@ test("LocalRenderPort 端到端：局改缩短首镜导致后镜贴片平移时�
   const run3 = await renderCut(500, run2, sameTarget);
   assert.equal(timings.length, 3);
   assert.ok("trackReuse.0" in timings[2]!, `预期 v3 命中 trackReuse.0，实际计时：${JSON.stringify(timings[2])}`);
-  assert.equal(existsSync(path.join(cacheDir, run1)), true, "保留 3 版时 v1 尚未淘汰");
+  assert.equal(existsSync(path.join(cacheDir, run1)), true, "保留 4 版时 v1 尚未淘汰");
 
   const run4 = await renderCut(875, run1, sameTarget);
   assert.equal(timings.length, 4);
   assert.ok("trackReuse.0" in timings[3]!, `预期回退基于 v1 的 v4 命中 trackReuse.0，实际计时：${JSON.stringify(timings[3])}`);
   assert.equal("track.0.encode" in timings[3]!, false);
-  assert.equal(existsSync(path.join(cacheDir, run1)), false, "提交第 4 版后应淘汰最老的 v1 缓存目录");
+  assert.equal(existsSync(path.join(cacheDir, run1)), true, "默认容量为 4 时提交第 4 版 v1 仍在缓存池");
   assert.equal(existsSync(path.join(cacheDir, run2)), true);
   assert.equal(existsSync(path.join(cacheDir, run3)), true);
   assert.equal(existsSync(path.join(cacheDir, run4)), true);
 
-  // 失败/取消渲染尝试不能在 .effects-cache 留下该 runId 的残留目录，也不能污染已有 3 版缓存。
+  const run5 = await renderCut(625, run4, sameTarget);
+  assert.equal(timings.length, 5);
+  assert.ok("trackReuse.0" in timings[4]!, `预期 v5 命中 trackReuse.0，实际计时：${JSON.stringify(timings[4])}`);
+  assert.equal("track.0.encode" in timings[4]!, false);
+  assert.equal(existsSync(path.join(cacheDir, run1)), false, "提交第 5 版后应淘汰最老的 v1 缓存目录");
+  assert.equal(existsSync(path.join(cacheDir, run2)), true);
+  assert.equal(existsSync(path.join(cacheDir, run3)), true);
+  assert.equal(existsSync(path.join(cacheDir, run4)), true);
+  assert.equal(existsSync(path.join(cacheDir, run5)), true);
+
+  // 失败/取消渲染尝试不能在 .effects-cache 留下该 runId 的残留目录，也不能污染已有 4 版缓存。
   const failIntent: ToolRenderProject = {
     workId, title: "失败清理", scope: "局改", purpose: "draft",
     inputSources: [vidRef, vidRef, badgeRef], reviewInputs: [],
@@ -715,7 +726,7 @@ test("LocalRenderPort 端到端：局改缩短首镜导致后镜贴片平移时�
     }],
   };
   const failProbes = await probeRenderInputs(db, production.blobs, convScope, failIntent);
-  const { run: failRun } = production.admitLocalRender(ownerId, conversationId, request, failIntent, failProbes, run4);
+  const { run: failRun } = production.admitLocalRender(ownerId, conversationId, request, failIntent, failProbes, run5);
   for (let n = 0; n < 10 && !["failed", "cancelled", "succeeded"].includes(service.getRun(ownerId, failRun.id).state); n++) {
     await runtime.worker!.pollOnce();
   }
@@ -724,6 +735,7 @@ test("LocalRenderPort 端到端：局改缩短首镜导致后镜贴片平移时�
   assert.equal(existsSync(path.join(cacheDir, run2)), true);
   assert.equal(existsSync(path.join(cacheDir, run3)), true);
   assert.equal(existsSync(path.join(cacheDir, run4)), true);
+  assert.equal(existsSync(path.join(cacheDir, run5)), true);
 
   // 验证 v4 成片在第二镜中点（875 + 500 = 1375ms，第 33 帧）绿色贴片贴在正确新位置，且第一镜中点（第 10 帧）无污染。
   const final4 = resolveRunFinalOutput(db, runRow(db, run4));
@@ -745,4 +757,5 @@ test("LocalRenderPort 端到端：局改缩短首镜导致后镜贴片平移时�
   assert.equal(existsSync(path.join(cacheDir, run2)), false);
   assert.equal(existsSync(path.join(cacheDir, run3)), false);
   assert.equal(existsSync(path.join(cacheDir, run4)), false);
+  assert.equal(existsSync(path.join(cacheDir, run5)), false);
 });

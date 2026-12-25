@@ -51,7 +51,7 @@ export const AGENT_SYSTEM_PROMPT = `${SHARED_CORE_SAFETY_PREFIX}
 - 仅上传或生成素材不授权剪辑。剪辑/重剪先 read_run 核实复用原片，目标唯一直接做，不索要零元确认。要求先审方案或暂缓渲染时禁直接渲染，按指令报切点与音画待确认。
 - 混剪或配音合片用 mixed_concat，不搭临时 code_project，不建零元确认卡。仅改音优先保画直拷贝。获授权看帧核对白且有多候选/参考图/脚本时先 inspect_shot_candidates，按版本/digest 核帧、对白与连续性，禁凭文件名或把看过冒充选好。复合素材按 shot=#k window=start..endMs 选子镜头，避重复远景；仅跨轮留痕记 shotDecisions。普通授权混剪看到真实画面后可直接调 render_project，按所选入点、时长与配乐执行。仅预检、先看方案或用 cutawayInputs 遮剪同源跳剪时，在工具列表含 plan_mixed_cut 时先调 plan_mixed_cut。
 - 全片字幕禁用底部 text_patch 模拟。委托整片加同步字幕且无需先审时，可复用同源待审头版；缺稿则先调 create_subtitles 生成时间码字幕草稿，再直接绑定 parameters.subtitles（{track,mode:"burn_in"}），一次渲染初剪并保留待审态，绝不调 confirm_review 伪造认可。仅做或先审字幕则停待认可。
-- 仅明确授权本地修指定角色口型时传 lipSync:{enabled:true,speakerName,identityReference:{artifactId,revisionId}}，换音段 originalGain:0，禁配 copy_if_compatible。关键数据可配 dataCards。512px 仅粗筛，微距定镜前用 read_artifact 以 1280px 复核参考图与人物镜头。局部不符且参考清晰优先 image_patch，归一化 sourceCrop、trackRegion:true，首关键帧给目标区。
+- 无 reviewInputs 的本地初剪/返修一律 purpose:"draft"（可省，无"final"）；明确修指定角色口型传 lipSync:{enabled:true,speakerName,identityReference:{artifactId,revisionId},segmentIndices:[口播段下标]}，换音段 originalGain:0，禁配 copy_if_compatible。数据配 dataCards。512px 仅粗筛，微距定镜用 read_artifact 1280px 核参考图与人物。局部不符且参考清晰用 image_patch，归一化 sourceCrop、trackRegion:true，首关键帧给目标区。
 - 精确区间用 direct，裁切用 recut。局改先查 continuity.editableTimeline，有工程依底稿 patch，孤立 MP4 说明无底稿并区间换画保声。去停顿等需取舍用 suggest（实拍 highlights，逐字稿/字幕 speech），先 read 再 revise，找回原片点「回到原片调整」。
 - 获授权后用 review_media 查底稿、备选、对白与声音测量（不代表听审），read_artifact 核画面，storyboard 通览，sequence 看动作切点。返修后同批读父子版同区间，用 edit_video(action="select_revision") 说明取舍与未核范围，可选旧版或均不推荐。
 - 附件与媒体模型：本条上传附件为已授权素材（图原生发送，视频首帧可作参考图）。可用模型以 frame-current-state 为准；点名模型绑精确 mediaModels 并标 modelSource="user_named"，不可用如实列选项，不暗换厂商或丢图；问默认区分「当前配置默认」与历史冻结默认。
@@ -533,9 +533,84 @@ function providerImages(payload: unknown) {
   return images;
 }
 
+const MAX_CONFIRMED_VISUAL_REQUESTS = 8;
+
+/**
+ * 投影副本内剥离已存活重复图像块时，同步按被保留图像下标裁剪 details.visualEvidence、
+ * details.preparedFrameTimesMs 与 details.selectionPreviewItems，确保 PiVisualDelivery.project 看到的
+ * imageCount === visualEvidence.length === preparedFrameTimesMs.length，避免部分重叠导致整批收图回执丢失。
+ */
+export function pruneTurnToolResultVisualDuplicates<
+  TBlock extends { type: string; text?: string; data?: string; mimeType?: string },
+  TDetails = unknown,
+>(
+  content: readonly TBlock[],
+  details: TDetails,
+  seenLiveEvidenceInTurn: Set<string>,
+): { content: TBlock[]; details: TDetails } {
+  const recorded = readToolVisualEvidenceDetails(details);
+  if (!recorded) return { content: [...content], details };
+
+  const entryByDigest = new Map<string, string[]>();
+  for (const entry of recorded.entries) {
+    const list = entryByDigest.get(entry.d) ?? [];
+    list.push(entry.k);
+    entryByDigest.set(entry.d, list);
+  }
+  const nextContent: TBlock[] = [];
+  const keptImageIndices: number[] = [];
+  let originalImageCount = 0;
+  for (const block of content) {
+    if (block.type === "image") {
+      const imageOrdinal = originalImageCount++;
+      const digest = visualImageBlockDigest(block as { mimeType: string; data: string });
+      const queue = entryByDigest.get(digest);
+      const evidenceKey = queue?.length ? (queue.length > 1 ? queue.shift() : queue[0]) : undefined;
+      if (evidenceKey && !recorded.forceRefresh && seenLiveEvidenceInTurn.has(evidenceKey)) {
+        const prev = nextContent.at(-1);
+        if (prev?.type === "text" && typeof prev.text === "string" && IMAGE_DIMENSION_NOTE_LINE_RE.test(prev.text)) {
+          nextContent.pop();
+        }
+        nextContent.push({
+          type: "text",
+          text: "[同版本同分辨率画面已在本请求当前上下文中，直接复用]",
+        } as TBlock);
+        continue;
+      }
+      if (evidenceKey) seenLiveEvidenceInTurn.add(evidenceKey);
+      keptImageIndices.push(imageOrdinal);
+    }
+    nextContent.push(block);
+  }
+
+  if (keptImageIndices.length === originalImageCount) {
+    return { content: nextContent, details };
+  }
+
+  if (!details || typeof details !== "object") {
+    return { content: nextContent, details };
+  }
+  const rawDetails = details as Record<string, unknown>;
+  const nextDetails: Record<string, unknown> = { ...rawDetails };
+  const filterAligned = (key: string) => {
+    const arr = rawDetails[key];
+    if (!Array.isArray(arr)) return;
+    if (keptImageIndices.length === 0) {
+      nextDetails[key] = [];
+    } else if (arr.length === originalImageCount) {
+      nextDetails[key] = keptImageIndices.map(i => arr[i]);
+    }
+  };
+  filterAligned("visualEvidence");
+  filterAligned("preparedFrameTimesMs");
+  filterAligned("selectionPreviewItems");
+  return { content: nextContent, details: nextDetails as TDetails };
+}
+
 /** 每个 Pi 会话只留最近一次请求的短摘要。接收图像和模型作出判断是两件事。 */
-class PiVisualDelivery {
+export class PiVisualDelivery {
   readonly confirmations = new Map<string, (frames: ProjectedFrame[]) => void>();
+  private readonly confirmedRevisionsByRequest = new Map<string, Set<string>>();
   private projected: ProjectedFrame[] = [];
   private pending: ProjectedFrame[] = [];
   private received: ProjectedFrame[] = [];
@@ -622,8 +697,28 @@ class PiVisualDelivery {
   }
 
   finish(success: boolean): void {
-    // HTTP 2xx 之后流仍可能失败或被取消。只有完整响应才能把内存候选写为收据。
-    if (!success) this.received = [];
+    // HTTP 2xx 之后流仍可能失败或被取消。只有完整响应（且非 local_only）才能把内存候选写为收据与本请求已确认修订集合。
+    if (!success) {
+      this.received = [];
+    } else {
+      for (const frame of this.received) {
+        if (!frame.requestId || !frame.revisionId) continue;
+        let confirmed = this.confirmedRevisionsByRequest.get(frame.requestId);
+        if (!confirmed) {
+          confirmed = new Set<string>();
+          this.confirmedRevisionsByRequest.set(frame.requestId, confirmed);
+          while (this.confirmedRevisionsByRequest.size > MAX_CONFIRMED_VISUAL_REQUESTS) {
+            const oldestKey = this.confirmedRevisionsByRequest.keys().next().value;
+            if (oldestKey === undefined) break;
+            this.confirmedRevisionsByRequest.delete(oldestKey);
+          }
+        } else {
+          this.confirmedRevisionsByRequest.delete(frame.requestId);
+          this.confirmedRevisionsByRequest.set(frame.requestId, confirmed);
+        }
+        confirmed.add(frame.revisionId);
+      }
+    }
     const callbacks = [...this.confirmations];
     this.confirmations.clear();
     for (const [callId, confirm] of callbacks) {
@@ -637,7 +732,15 @@ class PiVisualDelivery {
   }
 
   revisions(requestId: string): string[] {
-    return [...new Set(this.received.filter(f => f.requestId === requestId && f.revisionId).map(f => f.revisionId))];
+    const merged = new Set<string>();
+    const confirmed = this.confirmedRevisionsByRequest.get(requestId);
+    if (confirmed) {
+      for (const revId of confirmed) merged.add(revId);
+    }
+    for (const f of this.received) {
+      if (f.requestId === requestId && f.revisionId) merged.add(f.revisionId);
+    }
+    return [...merged];
   }
 }
 
@@ -906,44 +1009,17 @@ export class PiRuntimeHost {
             }
             // 同请求当前轮（含同批并行工具调用）投影去重：仅读取挂在 toolResult.details 上的单向短哈希，
             // 当同请求、同会话、同版本/基线、同授权、同时间、同分辨率、同裁剪的真实图像块已在本轮前文存活
-            // 且当前结果未标主动重看时，在本次投影副本中省去重复图像块，绝不改持久 JSONL。
+            // 且当前结果未标主动重看时，在本次投影副本中省去重复图像块并同步裁剪 details 数组，绝不改持久 JSONL。
+            let projectedDetails = original.role === "toolResult" ? original.details : undefined;
             if (
               index >= currentTurn
               && currentTurn >= 0
               && original.role === "toolResult"
               && !original.isError
             ) {
-              const recorded = readToolVisualEvidenceDetails(original.details);
-              if (recorded) {
-                const entryByDigest = new Map<string, string[]>();
-                for (const entry of recorded.entries) {
-                  const list = entryByDigest.get(entry.d) ?? [];
-                  list.push(entry.k);
-                  entryByDigest.set(entry.d, list);
-                }
-                const nextContent: typeof content = [];
-                for (const block of content) {
-                  if (block.type === "image") {
-                    const digest = visualImageBlockDigest(block);
-                    const queue = entryByDigest.get(digest);
-                    const evidenceKey = queue?.length ? (queue.length > 1 ? queue.shift() : queue[0]) : undefined;
-                    if (evidenceKey && !recorded.forceRefresh && seenLiveEvidenceInTurn.has(evidenceKey)) {
-                      const prev = nextContent.at(-1);
-                      if (prev?.type === "text" && IMAGE_DIMENSION_NOTE_LINE_RE.test(prev.text)) {
-                        nextContent.pop();
-                      }
-                      nextContent.push({
-                        type: "text",
-                        text: "[同版本同分辨率画面已在本请求当前上下文中，直接复用]",
-                      });
-                      continue;
-                    }
-                    if (evidenceKey) seenLiveEvidenceInTurn.add(evidenceKey);
-                  }
-                  nextContent.push(block);
-                }
-                content = nextContent;
-              }
+              const pruned = pruneTurnToolResultVisualDuplicates(content, original.details, seenLiveEvidenceInTurn);
+              content = pruned.content;
+              projectedDetails = pruned.details;
             }
             const imagePositions: number[] = [];
             for (let pos = 0; pos < content.length; pos++) {
@@ -985,7 +1061,11 @@ export class PiRuntimeHost {
                 content[pos + offset] = { ...block, data: resized.data, mimeType: resized.mimeType };
               }
             }
-            messages.push({ ...original, content } as typeof original);
+            messages.push(
+              original.role === "toolResult" && projectedDetails !== original.details
+                ? { ...original, content, details: projectedDetails } as typeof original
+                : { ...original, content } as typeof original,
+            );
           }
           visuals.project(messages);
           const content = currentContext();

@@ -21,10 +21,10 @@ export interface ResolvedAudioMixConfig {
 const PRESET_DEFAULTS: Record<NonNullable<MixedConcatAudioMix["preset"]>, Omit<ResolvedAudioMixConfig, "preset">> = {
   balanced: {
     duckMusicUnderOriginal: false,
-    duckThreshold: 0.02,
-    duckRatio: 8,
-    duckAttackMs: 10,
-    duckReleaseMs: 250,
+    duckThreshold: 0.045,
+    duckRatio: 3.5,
+    duckAttackMs: 18,
+    duckReleaseMs: 620,
     dialogueEnhance: false,
     cutCrossfadeMs: 0,
     targetLufs: null,

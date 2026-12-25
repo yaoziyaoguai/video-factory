@@ -58,6 +58,16 @@ function add(ranges: Range[], n: number) {
   else ranges.push([n, n + 1]);
 }
 
+function isNaturalRestFrame(
+  o: LipSyncOverlayResult | PreparedTrackedOverlay | undefined,
+  frameOffset: number,
+): boolean {
+  if (!o || !("persistedAudit" in o) || frameOffset < 0) return false;
+  const ranges = o.persistedAudit.naturalRestRanges;
+  if (!ranges?.length) return false;
+  return ranges.some(([s, e]) => frameOffset >= s && frameOffset < e);
+}
+
 function effect(kind: Effect["kind"], index: number, requested: Range): Effect {
   return { kind, index, requested, generated: [], composited: [], decoded: [], fallback: [], unverified: [] };
 }
@@ -198,12 +208,13 @@ async function measureOverlay(input: Input, target: Target, budget: { remaining:
     regions.push({ left, top, right, bottom, pixels });
   });
   budget.remaining -= bytes;
-  // 只有保护计数与真实透明帧一致时才定位局部回退。其余无信号帧保留待核。
+  // 只有保护计数与非自然静息的真实透明帧一致时才定位局部回退。其余无信号帧保留待核。
+  const nonRestNulls = regions.filter((r, i) => !r && !isNaturalRestFrame(o, i)).length;
   const protectedLip = "persistedAudit" in o && o.persistedAudit.status === "partial_fallback"
-    && o.persistedAudit.protectedFrames === regions.filter(r => !r).length;
+    && o.persistedAudit.protectedFrames === nonRestNulls;
   target.regions = regions;
   for (const [i, region] of regions.entries()) {
-    if (region) add(target.effect.generated, start + i);
+    if (region || isNaturalRestFrame(o, i)) add(target.effect.generated, start + i);
     else if (protectedLip || ("trackResult" in o && o.trackResult.frames[i]!.status !== "tracked")) add(target.effect.fallback, start + i);
   }
 }
@@ -228,13 +239,16 @@ function inspectFrame(samples: FrameSamples, n: number, input: Input, layers: Ta
   const { width, height, before, after, encodedInput, decoded } = samples;
   const { at } = witnessGrid(input);
   mask.fill(0);
-  const regions = [];
+  const regions: Array<{ effect: Effect; naturalRest: boolean } & Region> = [];
+  const naturalRestTransparentEffects: Effect[] = [];
   for (const target of layers) {
     const { effect, patch, overlay } = target;
     const [start, end] = effect.requested;
     if (n < start || n >= end) continue;
     const offset = overlay && "startFrame" in overlay ? overlay.startFrame : start;
-    let region = target.regions?.[n - offset];
+    const frameOffset = n - offset;
+    const naturalRest = Boolean(effect.kind === "lip" && overlay && isNaturalRestFrame(overlay, frameOffset));
+    let region = target.regions?.[frameOffset];
     if (patch && !patch.trackRegion) {
       const box = patchBox(patch, n, input.parameters);
       region = {
@@ -242,7 +256,12 @@ function inspectFrame(samples: FrameSamples, n: number, input: Input, layers: Ta
         right: Math.min(width, at(box.x + box.width + 2)), bottom: Math.min(height, at(box.y + box.height + 2)),
       };
     }
-    if (!region) continue;
+    if (!region) {
+      if (naturalRest && target.regions && frameOffset >= 0 && frameOffset < target.regions.length) {
+        naturalRestTransparentEffects.push(effect);
+      }
+      continue;
+    }
     const { left, top, right, bottom, pixels } = region;
     let i = 0;
     for (let y = top; y < bottom; y++) {
@@ -250,15 +269,22 @@ function inspectFrame(samples: FrameSamples, n: number, input: Input, layers: Ta
         if (!pixels || pixels[i]) mask[y * width + x]!++;
       }
     }
-    regions.push({ effect, ...region });
+    regions.push({ effect, naturalRest, ...region });
   }
+  // 严格保留口外像素零污染红线：任一口外篡改或解码异常直接判帧异常，绝不放行自然静息帧或普通帧。
   let stray = 0;
   for (let p = 0; p < mask.length; p++) {
     if (mask[p]) continue;
     if (before[p] !== after[p] || (Math.abs(decoded[p]! - encodedInput[p]!) > 32 && ++stray >= 4)) return false;
   }
-  for (const { effect, pixels, left, top, right, bottom } of regions) {
-    let expected = 0, changed = 0, retained = 0, i = 0;
+  for (const effect of naturalRestTransparentEffects) {
+    add(effect.composited, n);
+    add(effect.decoded, n);
+  }
+  for (const { effect, naturalRest, pixels, left, top, right, bottom } of regions) {
+    let expected = 0, changed = 0, retained = 0;
+    let restTotal = 0, restComposited = 0, restDecoded = 0, restExpectedMatch = 0;
+    let i = 0;
     for (let y = top; y < bottom; y++) {
       for (let x = left; x < right; x++, i += 2) {
         const p = y * width + x;
@@ -266,7 +292,18 @@ function inspectFrame(samples: FrameSamples, n: number, input: Input, layers: Ta
         if (mask[p] !== 1 || (pixels && !pixels[i])) continue;
         const base = before[p]!;
         const predicted = pixels ? base + pixels[i]! / 255 * (pixels[i + 1]! - base) : after[p]!;
-        if (Math.abs(predicted - base) < 6) continue;
+        const strongExpected = Math.abs(predicted - base) >= 6;
+        if (naturalRest && pixels) {
+          restTotal++;
+          if (Math.abs(after[p]! - predicted) <= 2) {
+            restComposited++;
+            if (strongExpected) restExpectedMatch++;
+            if (encodedInput[p] === after[p] && Math.abs(decoded[p]! - after[p]!) <= 12) {
+              restDecoded++;
+            }
+          }
+        }
+        if (!strongExpected) continue;
         expected++;
         // 允许 YUV 整数混合取整，不将位置恰好相同的其他变化当成当前效果。
         const delta = Math.abs(after[p]! - base);
@@ -275,10 +312,25 @@ function inspectFrame(samples: FrameSamples, n: number, input: Input, layers: Ta
         if (Math.abs(decoded[p]! - after[p]!) < delta / 2 && encodedInput[p] === after[p]) retained++;
       }
     }
-    if (changed < 4 || changed < expected * 0.8) continue;
-    if (!pixels) add(effect.generated, n);
-    add(effect.composited, n);
-    if (retained >= 4 && retained >= expected * 0.8) add(effect.decoded, n);
+    if (changed >= 4 && changed >= expected * 0.8) {
+      if (!pixels) add(effect.generated, n);
+      add(effect.composited, n);
+      if (retained >= 4 && retained >= expected * 0.8) add(effect.decoded, n);
+      continue;
+    }
+    // 静音回归余弦斜坡过渡帧（0 < fw < 1）：原片与闭唇供体高度一致致 expected < 4 或 changed < 4 时，
+    // 按预测值与编码容差逐点核验，且仍保证有显著预期差异的像素确实完成合成。
+    if (
+      naturalRest
+      && pixels
+      && (expected < 4 || changed < 4)
+      && restTotal > 0
+      && (expected === 0 || restExpectedMatch >= expected * 0.8)
+      && restComposited >= restTotal * 0.9
+    ) {
+      add(effect.composited, n);
+      if (restDecoded >= restTotal * 0.9) add(effect.decoded, n);
+    }
   }
   return true;
 }

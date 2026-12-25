@@ -1945,7 +1945,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
     </header>
     {shown && (showDeliveryNotice || hasDeliveryFacts || hasDeliveryActions || restoreError) ? (
       <div className="agent-delivery-meta-bar" aria-label="当前交付信息与快捷调整">
-        {showDeliveryNotice ? <p className="agent-stage-muted">{workStatus.deliveryNotice}</p> : null}
+        {showDeliveryNotice ? <p className="agent-stage-muted" style={{ whiteSpace: "pre-line" }}>{workStatus.deliveryNotice}</p> : null}
         {hasDeliveryFacts ? <div className="agent-delivery-facts">
           {deliveryFacts?.source ? <span className="agent-source-pill" data-mixed={deliveryFacts.source.mixed || undefined}>来源：{deliveryFacts.source.label}</span> : null}
           {deliveryFacts?.frameDurationLabel ? <span className="agent-delivery-spec">{deliveryFacts.frameDurationLabel}</span> : null}

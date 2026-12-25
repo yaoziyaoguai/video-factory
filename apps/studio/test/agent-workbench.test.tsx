@@ -6731,3 +6731,229 @@ describe("设置页往返保原会话与供应商余额不足跨供应商切换"
     });
   });
 });
+
+describe("S28 WP-C 工作台来源分类、历史版本胶囊与复校通知排版", () => {
+  const uploadProv = {
+    provider: "user_upload" as const,
+    assetId: "up-1",
+    sourceUrl: "upload://clip.mp4",
+    creatorName: null,
+    creatorUrl: null,
+    licenseUrl: null,
+    acquiredAt: "2026-12-25T05:00:00.000Z",
+  };
+
+  it("纯上传配音混剪显示「来源：上传」（不误标混合生成），生成配音仍显示混合", async () => {
+    const { classifyRevisionSources } = await import("../src/client/agent/work-workbench-model.js");
+    const uploadSegRev: ArtifactRevision = {
+      artifactId: "art-up-1",
+      revisionId: "rev-up-1",
+      revisionNumber: 1,
+      baseRevisionId: null,
+      requestId: null,
+      runId: null,
+      digest: "sha256:aaa",
+      content: { format: "media", mimeType: "video/mp4", blobId: "blob-up-1", durationMs: 5000, sources: [uploadProv] },
+      createdAt: "2026-12-25T05:00:00.000Z",
+      creationBinding: null,
+    };
+    const cutRev: ArtifactRevision = {
+      artifactId: "art-cut-1",
+      revisionId: "rev-cut-1",
+      revisionNumber: 1,
+      baseRevisionId: null,
+      requestId: "req-cut-1",
+      runId: "run-cut-1",
+      digest: "sha256:bbb",
+      content: { format: "media", mimeType: "video/mp4", blobId: "blob-cut-1", durationMs: 5000 },
+      createdAt: "2026-12-25T05:10:00.000Z",
+      creationBinding: {
+        workId: "work-1",
+        groupId: "grp-1",
+        itemId: "item-1",
+        runId: "run-cut-1",
+        purpose: "draft",
+        reviewInputs: [],
+        inputSources: [{ kind: "artifact_revision", artifactId: "art-up-1", revisionId: "rev-up-1", digest: "sha256:aaa" }],
+      },
+    };
+    const baseRun: Run = {
+      id: "run-cut-1",
+      conversationId: "conv-s28-src",
+      workId: "work-1",
+      snapshotId: "snap-1",
+      title: "工厂宣传片",
+      state: "succeeded",
+      revision: 1,
+      finance: null,
+      inputRevisions: [{ artifactId: "art-up-1", revisionId: "rev-up-1" }],
+      origin: { kind: "local_request", requestId: "req-cut-1" },
+      createdAt: "2026-12-25T05:08:00.000Z",
+      updatedAt: "2026-12-25T05:10:00.000Z",
+      operations: [{ operationId: "op_1", kind: "render", state: "succeeded", media: null }],
+      outputRevisions: [{ artifactId: "art-cut-1", revisionId: "rev-cut-1" }],
+      segments: [],
+      audioSummary: {
+        original: [],
+        music: null,
+        narration: {
+          text: null,
+          providerName: null,
+          modelName: null,
+          voiceName: null,
+          timelineStartMs: 0,
+          gain: 1,
+        },
+      },
+      issue: null,
+    };
+
+    const uploadedNarSummary = classifyRevisionSources(cutRev, {
+      run: baseRun,
+      revisions: { "art-up-1:rev-up-1": uploadSegRev },
+    });
+    expect(uploadedNarSummary?.label).toBe("上传");
+    expect(uploadedNarSummary?.mixed).toBe(false);
+
+    const generatedNarSummary = classifyRevisionSources(cutRev, {
+      run: {
+        ...baseRun,
+        audioSummary: {
+          ...baseRun.audioSummary!,
+          narration: {
+            text: "欢迎来到工厂",
+            providerName: "edge",
+            modelName: "edge-tts",
+            voiceName: "zh-CN-XiaoxiaoNeural",
+            timelineStartMs: 0,
+            gain: 1,
+          },
+        },
+      },
+      revisions: { "art-up-1:rev-up-1": uploadSegRev },
+    });
+    expect(generatedNarSummary?.label).toBe("混合（上传 + 生成）");
+    expect(generatedNarSummary?.mixed).toBe(true);
+  });
+
+  it("其他制作记录胶囊显示 vN · HH:mm · title，版本选择器直达所有已缓存历史版，且复校多行通知启用 pre-line", async () => {
+    const { formatRunHistoryChipLabel } = await import("../src/client/agent/WorkStageSurface.js");
+    const conv = conversationFixture("conv-s28-ui", "S28 UI 体验");
+    const mkRev = (n: number, baseId: string | null): ArtifactRevision => ({
+      artifactId: "art-v",
+      revisionId: `rev-v${n}`,
+      revisionNumber: n,
+      baseRevisionId: baseId,
+      requestId: `req-v${n}`,
+      runId: `run-v${n}`,
+      digest: `sha256:v${n}`,
+      content: { format: "media", mimeType: "video/mp4", blobId: `blob-v${n}`, durationMs: 5000, sources: [uploadProv] },
+      createdAt: `2026-12-25T0${4 + n}:05:00.000Z`,
+      creationBinding: null,
+    });
+    const rev1 = mkRev(1, null);
+    const rev2 = mkRev(2, "rev-v1");
+    const rev3 = mkRev(3, "rev-v2");
+    const mkRun = (n: number): Run => ({
+      id: `run-v${n}`,
+      conversationId: conv.id,
+      workId: "work-s28",
+      snapshotId: `snap-v${n}`,
+      title: "产线成片",
+      state: "succeeded",
+      revision: 1,
+      finance: null,
+      inputRevisions: [],
+      origin: { kind: "local_request", requestId: `req-v${n}` },
+      createdAt: `2026-12-25T0${4 + n}:00:00.000Z`,
+      updatedAt: `2026-12-25T0${4 + n}:05:00.000Z`,
+      operations: [{ operationId: "op_1", kind: "render", state: "succeeded", media: null }],
+      outputRevisions: [{ artifactId: "art-v", revisionId: `rev-v${n}` }],
+      segments: [],
+      issue: null,
+    });
+    const runs = [mkRun(3), mkRun(2), mkRun(1)];
+    const cache = { "art-v:rev-v1": rev1, "art-v:rev-v2": rev2, "art-v:rev-v3": rev3 };
+    const chipLabel = formatRunHistoryChipLabel(runs[2]!, cache, runs);
+    expect(chipLabel).toMatch(/^v1 · \d{2}:\d{2} · 产线成片$/u);
+    // P2-5 分页未尽（runCursor !== null / hasMoreRuns=true）且缓存未命中 revisionNumber 时，绝不用局部数组长度误推 vN
+    const uncachedPaginatedLabel = formatRunHistoryChipLabel(runs[2]!, {}, runs, true);
+    expect(uncachedPaginatedLabel).toMatch(/^\d{2}:\d{2} · 产线成片$/u);
+    expect(uncachedPaginatedLabel).not.toMatch(/^v\d+/u);
+    // 分页未尽但 revisionCache 已命中精确 revisionNumber 时，仍显示精确 vN
+    const cachedPaginatedLabel = formatRunHistoryChipLabel(runs[2]!, cache, runs, true);
+    expect(cachedPaginatedLabel).toMatch(/^v1 · \d{2}:\d{2} · 产线成片$/u);
+
+    const multilineNotice = "推荐 v3。整体口型与画面衔接稳定。\n仍待核实（2 项）：\n- 未听审实际音频读音\n- 请抽查片尾字幕位置";
+    const work: Work = {
+      id: "work-s28",
+      title: "产线成片",
+      revision: 1,
+      createdAt: "2026-12-25T05:00:00.000Z",
+      updatedAt: "2026-12-25T07:05:00.000Z",
+      reviewGroups: [{
+        id: "grp-cut",
+        title: "视频成片",
+        revision: 1,
+        nextIntent: null,
+        items: [{
+          id: "item-cut",
+          label: "主成片",
+          role: "video",
+          required: true,
+          draft: { kind: "artifact_revision", artifactId: "art-v", revisionId: "rev-v3", digest: "sha256:v3" },
+          approved: null,
+          approvedAt: null,
+          confirmationId: null,
+          finalizedSource: null,
+        }],
+      }],
+    };
+    const head: ArtifactHead = {
+      id: "art-v",
+      workId: "work-s28",
+      title: "产线成片",
+      kind: "video",
+      revisionId: "rev-v3",
+      revisionNumber: 3,
+      updatedAt: "2026-12-25T07:05:00.000Z",
+    };
+    const decisionNotice = messageFixture({
+      id: "msg-notice-s28",
+      requestId: null,
+      role: "system_notice",
+      kind: "notice",
+      state: "completed",
+      text: multilineNotice,
+      references: {
+        artifacts: [{ artifactId: "art-v", revisionId: "rev-v3" }],
+        proposalIds: [],
+        runIds: ["run-v3"],
+        materialBatchIds: [],
+      },
+    });
+    const snap: Snapshot = {
+      ...snapshotFixture(conv, { messages: [decisionNotice], artifacts: [head] }),
+      works: [work],
+      runs: { items: runs, nextCursor: null, watermark: "wm-1" },
+    };
+    const revById: Record<string, ArtifactRevision> = { "rev-v1": rev1, "rev-v2": rev2, "rev-v3": rev3 };
+    installWorkbenchRoutes({
+      conversations: [conv],
+      snapshots: { [conv.id]: snap },
+      onRequest: url => {
+        for (const [rid, rev] of Object.entries(revById)) {
+          if (url.endsWith(`/revisions/${rid}`)) return { status: 200, body: rev };
+        }
+        return null;
+      },
+    });
+
+    renderAt(`/agent/${conv.id}`);
+    await userEvent.click(await screen.findByRole("button", { name: "查看最新成片 v3" }));
+    const noticeParagraph = await screen.findByText(/仍待核实（2 项）/, { selector: "p.agent-stage-muted" });
+    expect(noticeParagraph).toHaveStyle({ whiteSpace: "pre-line" });
+    expect(noticeParagraph.textContent).toContain("推荐 v3");
+    expect(noticeParagraph.textContent).toContain("- 未听审实际音频读音");
+  });
+});

@@ -147,6 +147,8 @@ export interface ContinuationDeliveryQcState {
   inspectedFrameTimesByRun?: Record<string, number[]>;
   /** 旧记录仅证明工具准备过帧。新回执由接收事件绑定到实际修订。 */
   receivedRevisionByRun?: Record<string, string>;
+  /** 各运行最近一次经 recordReceivedDeliveryFrames 落库的请求 ID，用于限定同请求收图合并。 */
+  receivedRequestByRun?: Record<string, string>;
   lastPatchedDefectRanges?: TimeRangeMs[];
   nextInspectTimesMs?: number[];
   supplementRoundsOnRun?: number;
@@ -3077,7 +3079,69 @@ function collectDeliveryQcSameArtifactLineageRunIds(
   }
   if (cont.run_id) seeds.add(cont.run_id);
 
-  for (const seedId of seeds) {
+  const runSeeds = new Set<string>(seeds);
+
+  // 同步沿同构件 artifact_revisions.base_revision_id 追溯 render 成功历史版（打通 render_project 迭代血缘）。
+  const currentArtifactId = delegation.deliveryQc?.currentArtifactId;
+  if (currentArtifactId) {
+    const revSeeds = new Set<string>();
+    if (delegation.deliveryQc?.currentRevisionId) revSeeds.add(delegation.deliveryQc.currentRevisionId);
+    if (
+      delegation.deliveryQc?.lastUsableVersion?.artifactId === currentArtifactId
+      && delegation.deliveryQc.lastUsableVersion.revisionId
+    ) {
+      revSeeds.add(delegation.deliveryQc.lastUsableVersion.revisionId);
+    }
+    for (const h of delegation.deliveryQc?.runHistory ?? []) {
+      if (h.artifactId === currentArtifactId && h.revisionId) revSeeds.add(h.revisionId);
+    }
+    for (const seedRevId of revSeeds) {
+      let curRevId: string | null = seedRevId;
+      const seenRevs = new Set<string>();
+      for (let depth = 0; depth < 32 && curRevId && !seenRevs.has(curRevId); depth++) {
+        seenRevs.add(curRevId);
+        const revRow = stmt(db, `
+          SELECT r.id, r.base_revision_id, r.run_id, a.owner_id, a.conversation_id, a.work_id
+          FROM artifact_revisions r
+          JOIN artifacts a ON a.id = r.artifact_id
+          WHERE r.id = ? AND r.artifact_id = ?
+        `).get(curRevId, currentArtifactId) as {
+          id: string;
+          base_revision_id: string | null;
+          run_id: string | null;
+          owner_id: string;
+          conversation_id: string;
+          work_id: string | null;
+        } | undefined;
+        if (!revRow) break;
+        if (
+          (cont.owner_id && revRow.owner_id !== cont.owner_id)
+          || (cont.conversation_id && revRow.conversation_id !== cont.conversation_id)
+          || (cont.work_id && revRow.work_id !== null && revRow.work_id !== cont.work_id)
+        ) {
+          break;
+        }
+        if (revRow.run_id) {
+          const renderRunHit = stmt(db, `
+            SELECT r.id
+            FROM production_runs r
+            WHERE r.id = ? AND r.state = 'succeeded'
+              AND EXISTS (
+                SELECT 1 FROM production_operations o
+                WHERE o.run_id = r.id AND o.state = 'succeeded'
+                  AND json_extract(o.spec_json, '$.kind') = 'render'
+              )
+          `).get(revRow.run_id) as { id: string } | undefined;
+          if (renderRunHit?.id) {
+            runSeeds.add(renderRunHit.id);
+          }
+        }
+        curRevId = revRow.base_revision_id ?? null;
+      }
+    }
+  }
+
+  for (const seedId of runSeeds) {
     let curId: string | null = seedId;
     const seen = new Set<string>();
     for (let depth = 0; depth < 32 && curId && !seen.has(curId); depth++) {
@@ -4274,8 +4338,22 @@ export function recordDeliveryDecision(
     syncDeliveryQcSelectedRevision(db, now, requestId, { artifactId: input.artifactId, ...target });
     return null;
   }
-  const hasImage = req.media_outbound_policy === "allow_bound_model" && visualAllowed
-    && !constraints.ambiguousVisualTime && receivedRevisionIds.includes(target.revisionId);
+  const visualReceiptAllowed = req.media_outbound_policy === "allow_bound_model" && visualAllowed
+    && !constraints.ambiguousVisualTime;
+  const hasPersistedRevisionImage = (revId: string): boolean => {
+    if (!qc.receivedRevisionByRun || !qc.inspectedFrameTimesByRun) return false;
+    for (const [runId, storedRevId] of Object.entries(qc.receivedRevisionByRun)) {
+      if (storedRevId !== revId) continue;
+      if ((qc.inspectedFrameTimesByRun[runId]?.length ?? 0) === 0) continue;
+      const storedReqId = qc.receivedRequestByRun?.[runId];
+      if (!storedReqId || storedReqId !== requestId) continue;
+      return true;
+    }
+    return false;
+  };
+  const hasRevisionImage = (revId: string): boolean =>
+    visualReceiptAllowed && (receivedRevisionIds.includes(revId) || hasPersistedRevisionImage(revId));
+  const hasImage = hasRevisionImage(target.revisionId);
   if (verdict === "recommend" && !hasImage) {
     throw new AgentToolError("INVALID_INPUT", "尚无该修订的授权画面接收证据，不能推荐。可按授权核看，或说明无法核实的范围。");
   }
@@ -4286,7 +4364,7 @@ export function recordDeliveryDecision(
     throw new AgentToolError("INVALID_INPUT", "返修选版须核对另一版并提供对应的 comparedRevisionId。");
   }
   if (compared !== undefined) {
-    if (!hasImage || compared === target.revisionId || !receivedRevisionIds.includes(compared)) {
+    if (!hasImage || compared === target.revisionId || !hasRevisionImage(compared)) {
       throw new AgentToolError("INVALID_INPUT", "比较须有本次请求中两个不同修订的画面接收证据。");
     }
     if (compared !== current.revisionId) cut(compared);
@@ -4315,10 +4393,11 @@ export function recordDeliveryDecision(
   });
   stmt(db, "UPDATE requests SET delivery_closed = 1, updated_at = ? WHERE id = ?").run(now, requestId);
   const label = verdict === "reject" ? "暂无推荐版本，已保留原稿" : `推荐 v${target.revisionNumber}`;
-  const issues = decision.unresolved.length
-    ? `。仍待核实：${decision.unresolved.map(item => item.replace(/[。；;]+$/u, "")).join("；")}。` : "";
-  insertDeliveryNotice(db, now, cont, target.runId, [{ artifactId: input.artifactId, revisionId: target.revisionId }],
-    `${label}。${issues ? reason.replace(/[。；;]+$/u, "") : reason}${issues}`);
+  const cleanReason = reason.replace(/[。；;]+$/u, "");
+  const noticeText = decision.unresolved.length
+    ? `${label}。${cleanReason}。\n仍待核实（${decision.unresolved.length} 项）：\n${decision.unresolved.map(item => `- ${item.replace(/[。；;]+$/u, "")}`).join("\n")}`
+    : `${label}。${reason}`;
+  insertDeliveryNotice(db, now, cont, target.runId, [{ artifactId: input.artifactId, revisionId: target.revisionId }], noticeText);
   return decision;
 }
 
@@ -4810,6 +4889,7 @@ export function recordReceivedDeliveryFrames(
     const previous = receivedFrameTimes(qc, runId, revisionId);
     qc.visualInspectedRunIds = [...new Set([...(qc.visualInspectedRunIds ?? []), runId])];
     qc.receivedRevisionByRun = { ...qc.receivedRevisionByRun, [runId]: revisionId };
+    qc.receivedRequestByRun = { ...qc.receivedRequestByRun, [runId]: requestId };
     qc.inspectedFrameTimesByRun = {
       ...qc.inspectedFrameTimesByRun, [runId]: [...new Set([...previous, ...allowed])].sort((a, b) => a - b),
     };
@@ -5681,6 +5761,39 @@ function findParentDeliveryCutRevisionId(
     const h = qc.runHistory[i]!;
     if (h.runId !== run.id && h.artifactId === currentArtifactId && h.revisionId && h.revisionId !== currentRevisionId) {
       return h.revisionId;
+    }
+  }
+  if (currentRevisionId) {
+    let curRevId: string | null = currentRevisionId;
+    const seen = new Set<string>();
+    for (let depth = 0; depth < 32 && curRevId && !seen.has(curRevId); depth++) {
+      seen.add(curRevId);
+      const rev = stmt(db, `
+        SELECT base_revision_id
+        FROM artifact_revisions
+        WHERE id = ? AND artifact_id = ?
+      `).get(curRevId, currentArtifactId) as { base_revision_id: string | null } | undefined;
+      const baseRevId = rev?.base_revision_id ?? null;
+      if (!baseRevId) break;
+      const baseRow = stmt(db, `
+        SELECT r.id, r.run_id
+        FROM artifact_revisions r
+        JOIN production_runs pr ON pr.id = r.run_id
+        WHERE r.id = ? AND r.artifact_id = ?
+          AND pr.owner_id = ? AND pr.conversation_id = ? AND pr.work_id = ?
+          AND pr.state = 'succeeded'
+          AND pr.id <> ?
+          AND EXISTS (
+            SELECT 1 FROM production_operations o
+            WHERE o.run_id = pr.id AND o.state = 'succeeded'
+              AND json_extract(o.spec_json, '$.kind') = 'render'
+          )
+      `).get(baseRevId, currentArtifactId, run.owner_id, run.conversation_id, run.work_id, run.id) as {
+        id: string;
+        run_id: string | null;
+      } | undefined;
+      if (baseRow?.id) return baseRow.id;
+      curRevId = baseRevId;
     }
   }
   return null;

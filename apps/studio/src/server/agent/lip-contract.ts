@@ -32,6 +32,9 @@ export interface LipSyncDirective {
   inputSlot: number;
   corpusFilePath: string;
   corpusCenterMs: number;
+  explicitSegmentTargeted: boolean;
+  sourceStartMs: number;
+  sourceDurationMs: number;
   identityReferencePath?: string;
   startFrame: number;
   endFrame: number;
@@ -85,6 +88,7 @@ export interface LipSyncSkippedSegment {
     | "NO_NARRATION_OVERLAP"
     | "AUDIO_PROTECTION_ACTIVE"
     | "MISSING_SOURCE_FILE"
+    | "NON_SPEAKER_BROLL"
     | "SPEAKER_IDENTITY_UNVERIFIED"
     | "SPEAKER_IDENTITY_AMBIGUOUS"
     | "MULTI_SPEAKER_SLOT_UNVERIFIED";
@@ -119,6 +123,8 @@ export interface PersistedLipSyncSegmentAudit {
   meanOpenVoicedPx?: number;
   meanOpenSilentPx?: number;
   mouthRoi?: PersistedLipMouthRoi;
+  /** 段内 0-based 半开帧区间 [startOffset, endOffset)，表示持续静音期原片自然闭唇回归段与余弦斜坡过渡帧。 */
+  naturalRestRanges?: Array<[number, number]>;
 }
 
 export interface PersistedLipSyncAudit {
@@ -156,6 +162,41 @@ export function sanitizePersistedMouthRoi(
     if (x + width > frameWidth || y + height > frameHeight) return undefined;
   }
   return { x, y, width, height };
+}
+
+/** 严格校验并归一化段内自然闭唇静息区间（每项须为合法整数 [s, e) 且 0 <= s < e <= totalFrames，排序合并去重）。 */
+export function sanitizeNaturalRestRanges(
+  raw: unknown,
+  totalFrames?: number,
+): Array<[number, number]> | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const hasMax = totalFrames !== undefined;
+  if (hasMax && (!Number.isSafeInteger(totalFrames) || totalFrames <= 0)) return undefined;
+  const parsed: Array<[number, number]> = [];
+  for (const item of raw) {
+    if (!Array.isArray(item) || item.length !== 2) return undefined;
+    const [s, e] = item as [unknown, unknown];
+    if (
+      typeof s !== "number" || !Number.isSafeInteger(s)
+      || typeof e !== "number" || !Number.isSafeInteger(e)
+      || s < 0 || s >= e
+      || (hasMax && e > totalFrames)
+    ) {
+      return undefined;
+    }
+    parsed.push([s, e]);
+  }
+  parsed.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [];
+  for (const [s, e] of parsed) {
+    const prev = merged.at(-1);
+    if (prev && s <= prev[1]) {
+      prev[1] = Math.max(prev[1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  return merged.length > 0 ? merged : undefined;
 }
 
 /** 规范化显式结构化 lipSync 字段（接受布尔或结构化对象，忽略非法值）。 */
@@ -197,10 +238,60 @@ function isLipCandidate(segment: Extract<RenderParameters, { assembly: "mixed_co
     && (!segment.pictureSource || segment.pictureSource.inputSlot === segment.inputSlot);
 }
 
+const IMPLICIT_SKIPPABLE_LIP_REASONS = new Set([
+  "NON_SPEAKER_BROLL",
+  "NO_NARRATION_OVERLAP",
+  "NON_VIDEO",
+]);
+
+/** 读取父版已落盘的 finishing_qc.lipSync 回执中已确认可豁免的非说话人/无旁白分段下标（用于隐式全片口型在 patch/recut 投影时不误把旧 B-roll 固化进显式 segmentIndices）。 */
+export function readSkippedImplicitLipSegmentIndices(
+  db: AgentDatabase,
+  runId: string,
+): ReadonlySet<number> | undefined {
+  const row = db.prepare(
+    `SELECT o.detail
+     FROM production_attempt_outputs o
+     JOIN production_attempts a ON a.id = o.attempt_id
+     WHERE a.run_id = ? AND o.exit_kind = 'completed' AND o.detail IS NOT NULL
+     ORDER BY a.ordinal DESC, o.created_at DESC
+     LIMIT 1`,
+  ).get(runId) as { detail: string } | undefined;
+  if (!row?.detail) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.detail);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const obj = parsed as { kind?: unknown; lipSync?: unknown };
+  if (obj.kind !== "finishing_qc" || !obj.lipSync || typeof obj.lipSync !== "object") return undefined;
+  const lip = obj.lipSync as { authorized?: unknown; segments?: unknown };
+  if (lip.authorized !== true || !Array.isArray(lip.segments)) return undefined;
+  const skipped = new Set<number>();
+  for (const item of lip.segments) {
+    if (!item || typeof item !== "object") continue;
+    const seg = item as { segmentIndex?: unknown; status?: unknown; reasonCode?: unknown };
+    if (
+      typeof seg.segmentIndex === "number"
+      && Number.isInteger(seg.segmentIndex)
+      && seg.segmentIndex >= 0
+      && seg.status === "skipped"
+      && typeof seg.reasonCode === "string"
+      && IMPLICIT_SKIPPABLE_LIP_REASONS.has(seg.reasonCode)
+    ) {
+      skipped.add(seg.segmentIndex);
+    }
+  }
+  return skipped.size > 0 ? skipped : undefined;
+}
+
 // 父镜头 ID 跟随切片移动。新插入或换源的画面没有可继承的同人证据，绝不沿用旧下标。
 export function projectLipSync(
   parent: Pick<Extract<RenderParameters, { assembly: "mixed_concat" }>, "segmentIds" | "segments" | "lipSync">,
   sourceIds: readonly (string | null)[],
+  options?: { excludedParentSegmentIndices?: ReadonlySet<number> | undefined },
 ): MixedConcatLipSync | undefined {
   const config = parent.lipSync;
   if (!config || (typeof config === "object" && !config.enabled)) return config;
@@ -211,9 +302,10 @@ export function projectLipSync(
     throw new AgentToolError("INVALID_INPUT", "口型目标无法唯一定位到原视频镜头。");
   }
   if (!explicit && sourceIds.every(id => id !== null && origins.has(id))) return config;
+  const excluded = !explicit ? options?.excludedParentSegmentIndices : undefined;
   const targets = new Set(explicit
     ? explicit.map(i => parent.segmentIds[i]!)
-    : parent.segmentIds.filter((_, i) => isLipCandidate(parent.segments[i]!)));
+    : parent.segmentIds.filter((_, i) => isLipCandidate(parent.segments[i]!) && !excluded?.has(i)));
   const indices = sourceIds.flatMap((id, i) => id !== null && targets.has(id) ? [i] : []);
   // 空数组不符合契约，省略 segmentIndices 又会扩大到所有镜头。
   if (!indices.length) return false;
@@ -789,12 +881,22 @@ export function planMixedConcatLipDirectives(args: {
   parameters: Extract<RenderParameters, { assembly: "mixed_concat" }>;
   auth: LipSyncAuthorizationResult;
   videoFilePathsBySlot: ReadonlyMap<number, string>;
+  videoAudioFactsBySlot?: ReadonlyMap<number, { hasAudio: boolean }>;
   videoBlobIdsBySlot?: ReadonlyMap<number, string>;
   speakerEvidence?: AuthorizedSpeakerEvidence;
   narrationFilePath: string | null;
   narrationDurationMs: number;
 }): LipSyncPlanResult {
-  const { parameters, auth, videoFilePathsBySlot, videoBlobIdsBySlot, speakerEvidence, narrationFilePath, narrationDurationMs } = args;
+  const {
+    parameters,
+    auth,
+    videoFilePathsBySlot,
+    videoAudioFactsBySlot,
+    videoBlobIdsBySlot,
+    speakerEvidence,
+    narrationFilePath,
+    narrationDurationMs,
+  } = args;
   const clock = cutClock(parameters.segments, parameters.fps);
   const identityConstraint: LipIdentityConstraintMode = speakerEvidence?.constraintMode ?? "none";
 
@@ -879,6 +981,19 @@ export function planMixedConcatLipDirectives(args: {
       skipped.push({ segmentIndex, startMs: segStartMs, endMs: segEndMs, protectedFrames: entry.frames, code: "MISSING_SOURCE_FILE", message: `第 ${segmentIndex + 1} 段源视频文件不可用，跳过口型替换。` });
       continue;
     }
+    const explicitSegmentTargeted = Boolean(auth.segmentIndices?.length);
+    // 隐式全片混剪下物理无音轨空镜不可能是口播语料，直接豁免，零切片零引擎开销；显式 segmentIndices 绝不豁免。
+    if (!explicitSegmentTargeted && videoAudioFactsBySlot?.get(segment.inputSlot)?.hasAudio === false) {
+      skipped.push({
+        segmentIndex,
+        startMs: segStartMs,
+        endMs: segEndMs,
+        protectedFrames: entry.frames,
+        code: "NON_SPEAKER_BROLL",
+        message: `第 ${segmentIndex + 1} 段为无原声空镜/B-roll，已自动豁免口型替换。`,
+      });
+      continue;
+    }
     if (speakerEvidence?.allowedBlobIds && videoBlobIdsBySlot) {
       const bid = videoBlobIdsBySlot.get(segment.inputSlot);
       if (!bid || !speakerEvidence.allowedBlobIds.has(bid)) {
@@ -899,13 +1014,28 @@ export function planMixedConcatLipDirectives(args: {
       continue;
     }
 
+    const baseSourceStartMs = segment.pictureSource?.startMs ?? segment.startMs;
+    const relStartMs = Math.max(0, overlapStartMs - segStartMs);
+    const relEndMs = Math.max(relStartMs, Math.min(segment.durationMs, overlapEndMs - segStartMs));
+    const mappedStartOffsetMs = segment.timeAnchors
+      ? Math.round(mapTargetMsToSourceMs(segment.timeAnchors, relStartMs))
+      : Math.round(relStartMs);
+    const mappedEndOffsetMs = segment.timeAnchors
+      ? Math.round(mapTargetMsToSourceMs(segment.timeAnchors, relEndMs))
+      : Math.round(relEndMs);
+    const sourceStartMs = Math.max(0, baseSourceStartMs + mappedStartOffsetMs);
+    const sourceDurationMs = Math.max(1, mappedEndOffsetMs - mappedStartOffsetMs);
+
     directives.push({
       segmentIndex,
       inputSlot: segment.inputSlot,
       corpusFilePath,
-      corpusCenterMs: (segment.pictureSource?.startMs ?? segment.startMs) + Math.round(segment.timeAnchors
+      corpusCenterMs: baseSourceStartMs + Math.round(segment.timeAnchors
         ? mapTargetMsToSourceMs(segment.timeAnchors, segment.durationMs / 2)
         : segment.durationMs / 2),
+      explicitSegmentTargeted,
+      sourceStartMs,
+      sourceDurationMs,
       ...(speakerEvidence?.identityReferencePath ? { identityReferencePath: speakerEvidence.identityReferencePath } : {}),
       startFrame,
       endFrame,
@@ -959,6 +1089,10 @@ export function enrichFinishingQcReceiptJson(
         identityConstraint: lipAudit.identityConstraint,
         segments: lipAudit.segments.map(seg => {
           const mouthRoi = sanitizePersistedMouthRoi(seg.mouthRoi, frameWidth, frameHeight);
+          const totalSegFrames = seg.activeFrames + seg.protectedFrames;
+          const naturalRestRanges = totalSegFrames > 0
+            ? sanitizeNaturalRestRanges(seg.naturalRestRanges, totalSegFrames)
+            : undefined;
           return {
             segmentIndex: seg.segmentIndex,
             status: seg.status,
@@ -973,6 +1107,7 @@ export function enrichFinishingQcReceiptJson(
             ...(seg.meanOpenVoicedPx !== undefined ? { meanOpenVoicedPx: seg.meanOpenVoicedPx } : {}),
             ...(seg.meanOpenSilentPx !== undefined ? { meanOpenSilentPx: seg.meanOpenSilentPx } : {}),
             ...(mouthRoi ? { mouthRoi } : {}),
+            ...(naturalRestRanges ? { naturalRestRanges } : {}),
           };
         }),
       };

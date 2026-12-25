@@ -16,7 +16,6 @@ import {
 } from "../local-media-scheduler.js";
 import { extractVideoFrames, probeVideoFile } from "../media-probe.js";
 import type { ProductionBlobs } from "../production-blobs.js";
-import { operationsFor } from "../production-store.js";
 import type { AgentClock } from "../util.js";
 import {
   assertContinuationToolAllowed,
@@ -34,7 +33,7 @@ import {
   type StoryboardShotItem,
   type StoryboardSequence,
 } from "../director/storyboard-sheet.js";
-import type { MediaContent, OperationSpec } from "../../../shared/agent/generated/contracts.js";
+import type { MediaContent } from "../../../shared/agent/generated/contracts.js";
 import type { PersistedLipMouthRoi } from "../lip-contract.js";
 import {
   extractTimelineForRunRevision,
@@ -955,49 +954,6 @@ export function resolveAuthorizedQcCandidateVideo(
     || !parsedContent.blobId
   ) {
     return null;
-  }
-
-  for (const runId of excludedRunIds) {
-    for (const opRow of operationsFor(params.db, runId)) {
-      let spec: OperationSpec;
-      try {
-        spec = JSON.parse(opRow.spec_json) as OperationSpec;
-      } catch {
-        return null;
-      }
-      if (!spec || typeof spec !== "object" || !Array.isArray(spec.inputs)) return null;
-      for (const inp of spec.inputs) {
-        if (!inp || typeof inp !== "object" || typeof inp.kind !== "string") return null;
-        if (inp.kind === "blob") {
-          if (typeof inp.blobId !== "string" || !inp.blobId || inp.blobId === parsedContent.blobId) return null;
-        } else if (inp.kind === "artifact_revision") {
-          if (
-            typeof inp.artifactId !== "string" || !inp.artifactId
-            || typeof inp.revisionId !== "string" || !inp.revisionId
-            || inp.revisionId === row.revision_id
-          ) {
-            return null;
-          }
-          const inputRev = getRevisionRow(params.db, inp.artifactId, inp.revisionId);
-          if (!inputRev) return null;
-          let inputContent: { format?: string; blobId?: string };
-          try {
-            inputContent = JSON.parse(inputRev.content_json) as { format?: string; blobId?: string };
-          } catch {
-            return null;
-          }
-          if (
-            !inputContent || typeof inputContent !== "object"
-            || (inputContent.format === "media" && (typeof inputContent.blobId !== "string" || !inputContent.blobId))
-            || inputContent.blobId === parsedContent.blobId
-          ) {
-            return null;
-          }
-        } else if (inp.kind !== "text" && inp.kind !== "operation_output" && inp.kind !== "project_revision") {
-          return null;
-        }
-      }
-    }
   }
 
   const frameAuth = resolveContinuationQcFrameAuth(params.db, cont);

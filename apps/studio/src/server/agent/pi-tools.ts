@@ -3776,10 +3776,109 @@ export function buildAgentTools(
             },
           };
         }
-        const qcFrame = await tools.inspectDeliveryQcArtifactMedia(context, input, signal);
+        const viewTier = input.viewMode === "storyboard" ? "storyboard_grid" : "standard_1280";
+        const authScope = JSON.stringify([
+          "read_artifact:delivery_qc",
+          input.viewMode ?? "frames",
+          input.sequence ?? null,
+        ]);
+        const qcEvidenceKeyFor = (artifactId: string, revisionId: string, timeMs: number, cropKey: string): string =>
+          hashVisualEvidenceKey({
+            actorId: context.actorId,
+            conversationId: context.conversationId,
+            requestId: context.requestId,
+            executionEpoch: context.executionEpoch,
+            sessionId: qcLivePi.sessionId,
+            actionSourceMessageId: context.actionSourceMessageId,
+            authScope,
+            artifactId,
+            revisionId,
+            blobId: revisionId,
+            blobDigest: revisionId,
+            baselineFingerprint: null,
+            timeMs: Math.round(timeMs),
+            resolutionTier: viewTier as Parameters<typeof hashVisualEvidenceKey>[0]["resolutionTier"],
+            cropKey,
+          });
+        const qcForceRefresh = isExplicitVisualReinspectText(tools.readActionSourceMessageText(context));
+        const liveQcKeys = !qcForceRefresh ? qcLivePi.liveContextVisualKeys : null;
+        let effectiveQcInput: ToolReadArtifact = input;
+        const reusedLiveTimesMs: number[] = [];
+        if (
+          input.viewMode !== "storyboard"
+          && Array.isArray(input.frameTimesMs)
+          && input.frameTimesMs.length > 0
+          && liveQcKeys
+          && liveQcKeys.size > 0
+        ) {
+          const missingTimesMs: number[] = [];
+          for (const t of input.frameTimesMs) {
+            if (!Number.isFinite(t) || t < 0) {
+              missingTimesMs.push(t);
+              continue;
+            }
+            const key = qcEvidenceKeyFor(input.artifactId, input.revisionId, t, "full");
+            if (liveQcKeys.has(key)) reusedLiveTimesMs.push(Math.round(t));
+            else missingTimesMs.push(t);
+          }
+          if (reusedLiveTimesMs.length > 0 && missingTimesMs.length === 0) {
+            return {
+              content: [{
+                type: "text" as const,
+                text: `交付前 QC 抽帧（artifactId=${input.artifactId}, revisionId=${input.revisionId}, t=${reusedLiveTimesMs.map(t => `${t}ms`).join(",")}）已在本请求当前上下文中，直接复用。`,
+              }],
+              details: {
+                visualRequestId: context.requestId,
+                privateEditMedia: false,
+                artifactId: input.artifactId,
+                revisionId: input.revisionId,
+                inspectedTimesMs: [],
+                preparedFrameTimesMs: [],
+              },
+            };
+          }
+          if (reusedLiveTimesMs.length > 0 && missingTimesMs.length > 0) {
+            effectiveQcInput = { ...input, frameTimesMs: missingTimesMs as [number, ...number[]] };
+          }
+        }
+        const qcFrame = await tools.inspectDeliveryQcArtifactMedia(context, effectiveQcInput, signal);
         if (qcFrame) {
+          const emittedVisualEvidence: ToolVisualEvidenceTag[] = [];
+          let imgOrdinal = 0;
+          let lastFullTimeMs: number | null = null;
+          let lastText = "";
+          for (const block of qcFrame.content) {
+            if (block.type === "text" && typeof block.text === "string") {
+              lastText = block.text;
+              continue;
+            }
+            if (block.type !== "image" || !block.data || !block.mimeType) continue;
+            const preparedTime = qcFrame.preparedFrameTimesMs?.[imgOrdinal] ?? null;
+            const isMouthCrop = preparedTime === null && /mouthRoi\(/u.test(lastText);
+            const effectiveTimeMs = preparedTime ?? lastFullTimeMs ?? imgOrdinal;
+            if (preparedTime !== null) lastFullTimeMs = preparedTime;
+            const digest = visualImageBlockDigest(block);
+            const cropKey = input.viewMode === "storyboard"
+              ? `page:${imgOrdinal}`
+              : isMouthCrop
+                ? `mouth_roi:${effectiveTimeMs}`
+                : "full";
+            const key = qcEvidenceKeyFor(qcFrame.artifactId, qcFrame.revisionId, effectiveTimeMs, cropKey);
+            emittedVisualEvidence.push({ k: key, d: digest });
+            imgOrdinal += 1;
+            lastText = "";
+          }
+          const finalContent = reusedLiveTimesMs.length > 0
+            ? [
+                {
+                  type: "text" as const,
+                  text: `以下时刻已在本请求当前上下文中，跳过重复抽帧直接复用：${reusedLiveTimesMs.map(t => `t=${t}ms`).join("、")}。`,
+                },
+                ...qcFrame.content,
+              ]
+            : qcFrame.content;
           return {
-            content: qcFrame.content,
+            content: finalContent,
             details: {
               visualRequestId: context.requestId,
               privateEditMedia: qcFrame.privateEditMedia,
@@ -3787,6 +3886,8 @@ export function buildAgentTools(
               revisionId: qcFrame.revisionId,
               inspectedTimesMs: qcFrame.inspectedTimesMs,
               preparedFrameTimesMs: qcFrame.preparedFrameTimesMs,
+              ...(emittedVisualEvidence.length ? { visualEvidence: emittedVisualEvidence } : {}),
+              ...(qcForceRefresh ? { visualForceRefresh: true } : {}),
             },
           };
         }
@@ -4082,7 +4183,7 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "免费本地渲染，draft 勿覆原片。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。单操作 mixed_concat 写 operations[0].target，可省 inputSources。换声/lipSync 设 originalGain:0，保留/混音设正值；可加 dataCards；直出字幕绑同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕。",
+    description: "免费本地渲染。purpose 仅限 draft|preview|production（无 final）：无已确认 reviewInputs 一律 draft（可省，勿覆原片），有认可 reviewInputs 才用 production。可见真帧后直调；outputSlot 为字符串（如 \"video\"）；单操作 mixed_concat 写 operations[0].target，可省 inputSources。换声/lipSync 设 originalGain:0 并传 lipSync.segmentIndices；保留原声设正值；可加 dataCards；直出字幕绑待审头版，禁覆已认可/手改字幕。",
     parameters: schemaOf("ToolRenderProject"),
     prepareArguments: prepareRenderProjectArguments,
     async execute(toolCallId, args, signal, _onUpdate, extCtx) {
