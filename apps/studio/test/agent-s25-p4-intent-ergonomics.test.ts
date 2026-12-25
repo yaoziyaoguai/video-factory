@@ -340,7 +340,7 @@ describe("S25-P4-A1: prepareRenderProjectArguments 样板派生与 RevisionRef �
 describe("S25-P4-A1: prepareEditVideoArguments 精确 InputRef->RevisionRef 规范化与 fail-closed", () => {
   test("正例：direct 与 patch 中所有 RevisionRef 槽位传精确 artifact_revision InputRef 均可规范化并通过 Schema", () => {
     const { editTool } = getToolPair();
-    assert.equal(editTool.prepareArguments, prepareEditVideoArguments);
+    assert.equal(typeof editTool.prepareArguments, "function");
 
     // 1) action: "direct"
     const directRaw = {
@@ -366,6 +366,7 @@ describe("S25-P4-A1: prepareEditVideoArguments 精确 InputRef->RevisionRef 规�
         },
       ],
     };
+    assert.deepEqual(editTool.prepareArguments!(directRaw), prepareEditVideoArguments(directRaw));
     const directValid = validateWithTool(editTool, directRaw) as {
       clips: Array<{ source: unknown }>;
       music: unknown;
@@ -439,6 +440,79 @@ describe("S25-P4-A1: prepareEditVideoArguments 精确 InputRef->RevisionRef 规�
       visualPatches: Array<{ image: unknown }>;
     };
     assert.deepEqual(preparedImageKey.visualPatches[0]!.image, { artifactId: "art_16", revisionId: "rev_16" });
+  });
+
+  test("组合规范化：真实 edit_video.prepareArguments 同时完成 InputRef 归一与同作品冗余 workId 消去，异作品/双来源/未知键仍 fail-closed", async (t: TestContext) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "s25-p4-patch-target-"));
+    const db = openAgentDatabase(dir);
+    t.after(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    insertConversation(db, NOW, { id: CONV_ID, ownerId: OWNER_ID, title: "patch target 归一", piSessionId: "pi-p4-pt", createdSeq: 1 });
+    const workA = createWork(db, NOW, { ownerId: OWNER_ID, conversationId: CONV_ID }, "作品A");
+    const workB = createWork(db, NOW, { ownerId: OWNER_ID, conversationId: CONV_ID }, "作品B");
+    db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)")
+      .run("snap-a", "{}", digestOf({ snap: "a" }), NOW);
+    db.prepare(`INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,title,state,revision,created_seq,created_at,updated_at)
+      VALUES(?,?,?,?,?,'底稿','succeeded',1,1,?,?)`)
+      .run("run-a", OWNER_ID, CONV_ID, workA.id, "snap-a", NOW, NOW);
+
+    const holder = {
+      current: {
+        actorId: OWNER_ID,
+        conversationId: CONV_ID,
+        requestId: "req-pt",
+        executionEpoch: 1,
+        target: null,
+        actionSourceMessageId: "msg-pt",
+      },
+    };
+    const tools = new BusinessTools(db, () => NOW, LOCAL_CATALOG);
+    const editTool = buildAgentTools(holder, tools).find(tool => tool.name === "edit_video")!;
+
+    // 1) 正例：已核实同作品 runId+baseRevisionId 附带冗余 workId + InputRef -> 组合归一并通过 Schema
+    const sameWorkValid = validateWithTool(editTool, {
+      action: "patch",
+      runId: "run-a",
+      baseRevisionId: "rev-a",
+      workId: workA.id,
+      pictureReplacements: [{ shotIndex: 1, source: makeInputRef(21) }],
+    }) as { runId: string; baseRevisionId: string; workId?: string; pictureReplacements: Array<{ source: unknown }> };
+    assert.equal(sameWorkValid.runId, "run-a");
+    assert.equal(sameWorkValid.baseRevisionId, "rev-a");
+    assert.equal("workId" in sameWorkValid, false);
+    assert.deepEqual(sameWorkValid.pictureReplacements[0]!.source, { artifactId: "art_21", revisionId: "rev_21" });
+
+    // 2) 反例：异作品 workId 绝不消去，Schema 严格拒绝
+    assert.throws(() => validateWithTool(editTool, {
+      action: "patch",
+      runId: "run-a",
+      baseRevisionId: "rev-a",
+      workId: workB.id,
+      pictureReplacements: [{ shotIndex: 1, source: makeInputRef(22) }],
+    }));
+
+    // 3) 反例：双来源（runId + sourceVideo）绝不消去，Schema 严格拒绝
+    assert.throws(() => validateWithTool(editTool, {
+      action: "patch",
+      runId: "run-a",
+      baseRevisionId: "rev-a",
+      workId: workA.id,
+      sourceVideo: makeInputRef(23),
+      pictureReplacements: [{ startMs: 0, endMs: 1000, source: makeInputRef(24) }],
+    }));
+
+    // 4) 反例：顶层未知键绝不放行，Schema 严格拒绝
+    assert.throws(() => validateWithTool(editTool, {
+      action: "patch",
+      runId: "run-a",
+      baseRevisionId: "rev-a",
+      workId: workA.id,
+      unexpectedRootFlag: true,
+      pictureReplacements: [{ shotIndex: 1, source: makeInputRef(25) }],
+    }));
   });
 
   test("反例 fail-closed：未知键、kind=blob、非法 digest 均不改写并被 Schema 拒绝；干净 RevisionRef 保持原引用", () => {

@@ -22,7 +22,11 @@ import { planShotSelectionFrames } from "../src/server/agent/director/frame-samp
 import { scanLocalMediaSignalsCached } from "../src/server/agent/director/media-review.js";
 import { inspectShotCandidates } from "../src/server/agent/director/shot-selection.js";
 import { getMediaSchedulerStats } from "../src/server/agent/local-media-scheduler.js";
-import { probeVideoFile } from "../src/server/agent/media-probe.js";
+import {
+  clearExtractedFrameCache,
+  EXTRACT_FRAME_BATCH_SIZE,
+  probeVideoFile,
+} from "../src/server/agent/media-probe.js";
 import { ProductionBlobs } from "../src/server/agent/production-blobs.js";
 import { canonicalJson, digestOf, newAgentId } from "../src/server/agent/util.js";
 import { seedConfirmedWork } from "./helpers/creative-work-fixture.js";
@@ -166,6 +170,10 @@ function makeSyntheticFrame(ptsSec: number, value = 128): DecodedScanFrame {
   };
 }
 
+function expectedExtractBatchRuns(frameCount: number): number {
+  return frameCount > 0 ? Math.ceil(frameCount / EXTRACT_FRAME_BATCH_SIZE) : 0;
+}
+
 test("1. 同候选全片短片（30fps 含末帧取整差）消除重复 boundary scan 且输出与 forceRefresh 完全一致", { timeout: 60_000 }, async (t: TestContext) => {
   const fx = await setupFixture(t, "frame-reuse-30fps-");
   const clipPath = path.join(fx.dir, "broll-30fps.mp4");
@@ -176,6 +184,7 @@ test("1. 同候选全片短片（30fps 含末帧取整差）消除重复 boundar
   const userText = "请看画面选镜，帮我挑这个空镜候选。";
   const ctx = fx.makeContext(userText);
 
+  clearExtractedFrameCache();
   const ffmpegBefore = getMediaSchedulerStats().ffmpeg.totalRun;
   const reusedRun = await inspectShotCandidates(
     fx.db,
@@ -190,15 +199,19 @@ test("1. 同候选全片短片（30fps 含末帧取整差）消除重复 boundar
   const cand = reusedRun.result.candidates[0]!;
   assert.equal(cand.visualSent, true);
   assert.ok(cand.sampledFrames.length >= 1 && cand.sampledFrames.length <= 2);
-  // 无音轨全片冷启动：scanBlackFreezeSilence(1) + 单次 boundary scan(1) + extractVideoFrames(sampledFrames.length)
-  const expectedFfmpegRuns = 1 + 1 + cand.sampledFrames.length;
+  // 无音轨全片冷启动：scanBlackFreezeSilence(1) + 单次 boundary scan(1) + extractVideoFrames 合并批抽帧(ceil(n/8))
+  const reusedExtractRuns = expectedExtractBatchRuns(cand.sampledFrames.length);
+  const expectedReusedRuns = 1 + 1 + reusedExtractRuns;
+  const actualReusedRuns = ffmpegAfter - ffmpegBefore;
   assert.equal(
-    ffmpegAfter - ffmpegBefore,
-    expectedFfmpegRuns,
-    `同候选短片全片扫描应只做 1 次 boundary scan（总 ffmpeg=${expectedFfmpegRuns}），实际 ${ffmpegAfter - ffmpegBefore}`,
+    actualReusedRuns,
+    expectedReusedRuns,
+    `同候选短片全片扫描应只做 1 次 boundary scan 且抽帧按批合并（总 ffmpeg=${expectedReusedRuns}），实际 ${actualReusedRuns}`,
   );
 
-  // forceRefresh: true 必须按原语义分别扫描，不做同次复用，且输出与复用版完全一致。
+  // forceRefresh: true 必须按原语义分别扫描，不做同次 boundary scan 复用，且输出与复用版完全一致。
+  // 先清空进程内帧缓存，确保两边均做冷抽帧以严格隔离 boundary scan 次数差。
+  clearExtractedFrameCache();
   const ctxFresh = fx.makeContext(userText);
   const freshBefore = getMediaSchedulerStats().ffmpeg.totalRun;
   const freshRun = await inspectShotCandidates(
@@ -211,16 +224,38 @@ test("1. 同候选全片短片（30fps 含末帧取整差）消除重复 boundar
   );
   const freshAfter = getMediaSchedulerStats().ffmpeg.totalRun;
   const freshCand = freshRun.result.candidates[0]!;
+  const expectedFreshRuns = 1 + 2 + expectedExtractBatchRuns(freshCand.sampledFrames.length);
+  const actualFreshRuns = freshAfter - freshBefore;
   assert.equal(
-    freshAfter - freshBefore,
-    1 + 2 + freshCand.sampledFrames.length,
-    "forceRefresh 必须走原语义双次扫描，不复用",
+    actualFreshRuns,
+    expectedFreshRuns,
+    `forceRefresh 必须走原语义双次扫描，不复用（期望 ${expectedFreshRuns}，实际 ${actualFreshRuns}）`,
   );
+  assert.equal(actualFreshRuns - actualReusedRuns, 1, "同候选短片复用相比 forceRefresh 必须严格消除 1 次 boundary scan");
   assert.deepEqual(cand.sampledFrames, freshCand.sampledFrames, "复用与原生扫描的关键帧结果必须完全一致");
   assert.deepEqual(cand.localSignals, freshCand.localSignals, "复用与原生扫描的本地信号必须完全一致");
   assert.equal(cand.deduplicatedFrameCount, freshCand.deduplicatedFrameCount);
   assert.equal(cand.suspectFrameCount, freshCand.suspectFrameCount);
   assert.deepEqual(reusedRun.result.continuityChecks, freshRun.result.continuityChecks);
+
+  // 帧缓存已热时再次 forceRefresh：仍重做信号扫描(1)+双次 boundary scan(2)，但复用不可变文件的进程内帧缓存(0 次抽帧 ffmpeg)。
+  const ctxFreshWarmFrame = fx.makeContext(userText);
+  const freshWarmBefore = getMediaSchedulerStats().ffmpeg.totalRun;
+  const freshWarmRun = await inspectShotCandidates(
+    fx.db,
+    fx.blobs,
+    nowIso,
+    ctxFreshWarmFrame,
+    { workId: fx.workId, candidates: [seeded.ref], includeDialogue: false, maxFramesPerCandidate: 2, forceRefresh: true },
+    { userText },
+  );
+  const freshWarmAfter = getMediaSchedulerStats().ffmpeg.totalRun;
+  assert.equal(
+    freshWarmAfter - freshWarmBefore,
+    1 + 2,
+    "帧缓存已热时 forceRefresh 仍应重做信号与双次 boundary scan，并复用不可变帧缓存",
+  );
+  assert.deepEqual(freshWarmRun.result.candidates[0]!.sampledFrames, freshCand.sampledFrames);
 
   // 确认磁盘缓存文件不落任何原始扫描帧数组。
   const cacheDir = path.join(path.dirname(fx.blobs.transferRoot), "director-shot-cache");
@@ -310,6 +345,7 @@ test("3. 信号缓存预热不全必须回退原语义且全局缓存不保存�
   assert.equal(warmSig.cacheHit, true);
   assert.equal(warmSig.reusableBoundaryScan, undefined, "全局信号缓存不得保存或返还原始解码帧");
 
+  clearExtractedFrameCache();
   const fullText = "请看画面选镜，帮我挑候选。";
   const ctxWarm = fx.makeContext(fullText);
   const warmBefore = getMediaSchedulerStats().ffmpeg.totalRun;
@@ -324,11 +360,12 @@ test("3. 信号缓存预热不全必须回退原语义且全局缓存不保存�
   const warmAfter = getMediaSchedulerStats().ffmpeg.totalRun;
   const warmCand = warmRes.result.candidates[0]!;
   assert.equal(warmRes.result.cacheStats.signalCacheHits, 1, "应命中信号缓存");
-  // sigHit=true（0 次信号 ffmpeg）+ planShotSelectionFrames 原生 boundary scan(1) + extractVideoFrames(n)
+  // sigHit=true（0 次信号 ffmpeg）+ planShotSelectionFrames 原生 boundary scan(1) + extractVideoFrames 合并批抽帧(ceil(n/8))
+  const expectedWarmRuns = 1 + expectedExtractBatchRuns(warmCand.sampledFrames.length);
   assert.equal(
     warmAfter - warmBefore,
-    1 + warmCand.sampledFrames.length,
-    "信号缓存命中但无瞬态帧时必须回退原生 boundary scan",
+    expectedWarmRuns,
+    `信号缓存命中但无瞬态帧时必须回退原生 boundary scan（期望 ${expectedWarmRuns}，实际 ${warmAfter - warmBefore}）`,
   );
   const expectedPlan = await planShotSelectionFrames(warmFile, warmFacts, {
     suspectRangesMs: warmCand.localSignals.suspectRangesMs,

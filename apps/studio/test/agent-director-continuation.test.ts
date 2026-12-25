@@ -1123,20 +1123,23 @@ test("Pi 接续回合收窄原生工具集并屏蔽 creativeRunner/web_search；
   };
 
   // 先建立同会话的作品 B（用于验证跨作品隔离）和作品 A 的一条冻结音频素材与一条未认可私有草稿
-  let normalToolsTurn1: string[] = [];
+  let unboundNormalToolsTurn1: string[] = [];
+  let boundNormalToolsTurn1: string[] = [];
+  let closedNormalToolsTurn1: string[] = [];
   let workAId = "";
   let workBId = "";
   let workBRevId = "";
   let workBArtId = "";
   runtime.host.faux!.setResponses([
     ctx => {
-      normalToolsTurn1 = activeToolNamesNow(ctx);
+      unboundNormalToolsTurn1 = activeToolNamesNow(ctx);
       return fauxAssistantMessage([
         fauxToolCall("start_work", { title: "作品A" }),
         fauxToolCall("start_work", { title: "作品B" }),
       ]);
     },
     ctx => {
+      boundNormalToolsTurn1 = activeToolNamesNow(ctx);
       const works = parseFrameState(ctx)!.works as { id: string; title: string }[];
       workAId = works.find(w => w.title === "作品A")!.id;
       workBId = works.find(w => w.title === "作品B")!.id;
@@ -1150,6 +1153,7 @@ test("Pi 接续回合收窄原生工具集并屏蔽 creativeRunner/web_search；
       }))]);
     },
     ctx => {
+      closedNormalToolsTurn1 = activeToolNamesNow(ctx);
       const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
       const receipt = JSON.parse((res.content[0] as { text: string }).text.replace(/^交付完成：/, "")) as {
         revisions: { artifactId: string; revisionId: string }[];
@@ -1162,10 +1166,17 @@ test("Pi 接续回合收窄原生工具集并屏蔽 creativeRunner/web_search；
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("帮我建作品A和作品B，先给作品B出个脚本草稿"));
   await waitIdle(runtime, conv.id);
 
-  // 确认普通回合工具集完整包含业务工具与 creativeRunner 原生工具
-  for (const name of ["prepare_production", "deliver_artifacts", "publish_project", "confirm_review", "list_production", ...CREATIVE_TOOL_NAMES]) {
-    assert.ok(normalToolsTurn1.includes(name), `普通回合应包含工具 ${name}`);
+  // 确认普通回合工具门禁与绑定态契约：未绑定仅开放业务工具与原生 read，绑定作品后开放全部 creativeRunner 工具，交付关闭后收回写入/命令工具
+  for (const name of ["prepare_production", "deliver_artifacts", "publish_project", "confirm_review", "list_production", "read"]) {
+    assert.ok(unboundNormalToolsTurn1.includes(name), `未绑定普通回合应包含工具 ${name}`);
   }
+  for (const name of ["write", "edit", "bash"]) {
+    assert.equal(unboundNormalToolsTurn1.includes(name), false, `未绑定普通回合不得提前暴露工具 ${name}`);
+  }
+  for (const name of ["prepare_production", "deliver_artifacts", "publish_project", "confirm_review", "list_production", ...CREATIVE_TOOL_NAMES]) {
+    assert.ok(boundNormalToolsTurn1.includes(name), `绑定作品后的普通回合应包含工具 ${name}`);
+  }
+  assert.deepEqual(closedNormalToolsTurn1, unboundNormalToolsTurn1, "交付关闭后应收回工作区写入/命令工具并保留其余普通工具");
 
   // 给作品 A 通过真实内核写入一条已认可脚本修订（进入委托冻结白名单），再插入一条同作品未认可私有草稿（严禁读取或混入）
   const confirmedA = seedConfirmedWork(runtime.database, clock(), { ownerId, conversationId: conv.id }, "作品A已认可稿");
@@ -1330,17 +1341,24 @@ test("Pi 接续回合收窄原生工具集并屏蔽 creativeRunner/web_search；
   assert.equal(cutRun1.state, "succeeded");
   assert.equal((await probeVideoFile(runtime.service.readBlob(ownerId, cutRun1.operations[0]!.media!.blobId).path)).videoDurationMs, 20000);
 
-  // —— 验证续剪成功后，同一复用会话的下一轮普通对话恢复完整工具集并可正常交付草稿 ——
-  let restoredAfterSuccess: string[] = [];
+  // —— 验证续剪成功后，同一复用会话的下一轮普通对话恢复完整普通策略（未绑定含业务工具+read，激活作品后恢复全部 creativeRunner 工具）并可正常交付草稿 ——
+  let restoredAfterSuccessUnbound: string[] = [];
+  let restoredAfterSuccessBound: string[] = [];
+  let restoredAfterSuccessClosed: string[] = [];
   let normalDeliverOk = false;
   runtime.host.faux!.setResponses([
     ctx => {
-      restoredAfterSuccess = activeToolNamesNow(ctx);
+      restoredAfterSuccessUnbound = activeToolNamesNow(ctx);
+      return fauxAssistantMessage([fauxToolCall("read_work", { workId: workAId, activate: true })]);
+    },
+    ctx => {
+      restoredAfterSuccessBound = activeToolNamesNow(ctx);
       return fauxAssistantMessage([fauxToolCall("deliver_artifacts", asJsonArgs({
         items: [{ mode: "create", title: "续剪后新脚本", kind: "script", content: { format: "markdown", text: "恢复正常后的草稿" } }],
       }))]);
     },
     ctx => {
+      restoredAfterSuccessClosed = activeToolNamesNow(ctx);
       const res = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
       normalDeliverOk = res.isError === false;
       return fauxAssistantMessage("普通对话工具已恢复。");
@@ -1348,10 +1366,12 @@ test("Pi 接续回合收窄原生工具集并屏蔽 creativeRunner/web_search；
   ]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("给我写一段新的开场脚本草稿"));
   await waitIdle(runtime, conv.id);
-  assert.deepEqual(restoredAfterSuccess, normalToolsTurn1, "续剪完成后复用会话必须完整恢复普通工具集");
+  assert.deepEqual(restoredAfterSuccessUnbound, unboundNormalToolsTurn1, "续剪完成后复用会话未绑定态必须恢复业务工具与原生 read");
+  assert.deepEqual(restoredAfterSuccessBound, boundNormalToolsTurn1, "续剪完成后复用会话绑定作品必须完整恢复全部普通工具（含 creativeRunner）");
+  assert.deepEqual(restoredAfterSuccessClosed, unboundNormalToolsTurn1, "续剪后普通回合交付关闭仍须收回工作区写入/命令工具");
   assert.equal(normalDeliverOk, true, "恢复后的普通回合必须能正常调用 deliver_artifacts");
 
-  // —— 子场景 2：续剪回合失败后，同一复用会话下一轮仍恢复全部普通工具 ——
+  // —— 子场景 2：续剪回合失败后，同一复用会话下一轮仍恢复全部普通工具（未绑定与绑定态） ——
   const prop2 = await prepareWorkAProposal("用 Flow 做20秒，出好后直接帮我合并成片，不用等我");
   const run2 = runtime.service.acceptProposal(ownerId, prop2.id, { commandId: cmd(), proposalDigest: prop2.digest }).run;
   let failedContTools: string[] = [];
@@ -1366,18 +1386,24 @@ test("Pi 接续回合收窄原生工具集并屏蔽 creativeRunner/web_search；
   assert.deepEqual(failedContTools, [...CONTINUATION_ACTIVE_TOOLS].sort());
   assert.equal(getContinuationForRun(runtime.database, run2.id)?.state, "failed");
 
-  let restoredAfterFail: string[] = [];
+  let restoredAfterFailUnbound: string[] = [];
+  let restoredAfterFailBound: string[] = [];
   runtime.host.faux!.setResponses([
     ctx => {
-      restoredAfterFail = activeToolNamesNow(ctx);
+      restoredAfterFailUnbound = activeToolNamesNow(ctx);
+      return fauxAssistantMessage([fauxToolCall("read_work", { workId: workAId, activate: true })]);
+    },
+    ctx => {
+      restoredAfterFailBound = activeToolNamesNow(ctx);
       return fauxAssistantMessage("失败后已恢复普通工具。");
     },
   ]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("聊聊下一条视频思路"));
   await waitIdle(runtime, conv.id);
-  assert.deepEqual(restoredAfterFail, normalToolsTurn1, "续剪失败后复用会话必须完整恢复普通工具集");
+  assert.deepEqual(restoredAfterFailUnbound, unboundNormalToolsTurn1, "续剪失败后复用会话未绑定态必须恢复业务工具与原生 read");
+  assert.deepEqual(restoredAfterFailBound, boundNormalToolsTurn1, "续剪失败后复用会话绑定作品必须完整恢复全部普通工具（含 creativeRunner）");
 
-  // —— 子场景 3：续剪回合被停止/取消后，同一复用会话下一轮仍恢复全部普通工具 ——
+  // —— 子场景 3：续剪回合被停止/取消后，同一复用会话下一轮仍恢复全部普通工具（含回合初显式绑定与未绑定态） ——
   const prop3 = await prepareWorkAProposal("用 Flow 做20秒，出好后直接帮我合并成片，不用等我");
   const run3 = runtime.service.acceptProposal(ownerId, prop3.id, { commandId: cmd(), proposalDigest: prop3.digest }).run;
   let stoppedContTools: string[] = [];
@@ -1395,16 +1421,29 @@ test("Pi 接续回合收窄原生工具集并屏蔽 creativeRunner/web_search；
   assert.deepEqual(stoppedContTools, [...CONTINUATION_ACTIVE_TOOLS].sort());
   assert.equal(getContinuationForRun(runtime.database, run3.id)?.state, "cancelled");
 
-  let restoredAfterCancel: string[] = [];
+  let restoredAfterCancelBound: string[] = [];
   runtime.host.faux!.setResponses([
     ctx => {
-      restoredAfterCancel = activeToolNamesNow(ctx);
-      return fauxAssistantMessage("取消后已恢复普通工具。");
+      restoredAfterCancelBound = activeToolNamesNow(ctx);
+      return fauxAssistantMessage("取消后显式绑定已恢复完整普通工具。");
+    },
+  ]);
+  await runtime.service.sendMessage(ownerId, conv.id, msgInput("继续处理作品A", {
+    reviewContext: { workId: confirmedA.workId, groupId: confirmedA.groupId },
+  }));
+  await waitIdle(runtime, conv.id);
+  assert.deepEqual(restoredAfterCancelBound, boundNormalToolsTurn1, "续剪停止/取消后复用会话显式绑定作品必须从首步即完整恢复全部普通工具（含 creativeRunner）");
+
+  let restoredAfterCancelUnbound: string[] = [];
+  runtime.host.faux!.setResponses([
+    ctx => {
+      restoredAfterCancelUnbound = activeToolNamesNow(ctx);
+      return fauxAssistantMessage("取消后未绑定态已恢复普通工具。");
     },
   ]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("继续普通对话"));
   await waitIdle(runtime, conv.id);
-  assert.deepEqual(restoredAfterCancel, normalToolsTurn1, "续剪停止/取消后复用会话必须完整恢复普通工具集");
+  assert.deepEqual(restoredAfterCancelUnbound, unboundNormalToolsTurn1, "续剪停止/取消后复用会话未绑定态必须恢复业务工具与原生 read");
   assert.equal(openSessionCount, 1, "全部正常回合与续剪回合必须复用同一个 Pi AgentSession");
 
   // —— 子场景 4：OpenAI Responses before_provider_request 在续剪回合跳过 web_search，普通回合照常注入 ——

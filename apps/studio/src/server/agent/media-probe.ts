@@ -13,14 +13,16 @@ import type { ProductionIntent, ToolProductionIntent, ToolRenderProject } from "
 import {
   createAbortError,
   createExecutionSignal,
+  LIGHTWEIGHT_FFMPEG_FILTER_THREAD_ARGS,
   LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
   LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
+  LIGHTWEIGHT_FFMPEG_PER_INPUT_THREAD_ARGS,
   runInMediaLane,
 } from "./local-media-scheduler.js";
 
 const run = promisify(execFile);
 const localMediaFormats = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,image2,image2pipe,jpeg_pipe,mjpeg,png_pipe,webp_pipe,webp,mp3,wav"];
-const EXTRACT_FRAME_BATCH_SIZE = 8;
+export const EXTRACT_FRAME_BATCH_SIZE = 8;
 const EXTRACT_FRAME_CACHE_VERSION = 1;
 const MAX_EXTRACT_FRAME_CACHE_ENTRIES = 256;
 const MAX_EXTRACT_FRAME_CACHE_BYTES = 32 * 1024 * 1024;
@@ -238,6 +240,7 @@ export async function mediaDecodeAvailability(
 // 复用本机 FFmpeg 解码实际像素；ffprobe 只负责尺寸和格式，不把文件头当解码成功。
 // 同时核实图片封装与单帧：单帧 AVI 也可能是 mjpeg，不能仅凭 codec/packet 数认作 JPEG。
 export async function probeImageFile(file: string, signal?: AbortSignal): Promise<ImageFileFacts> {
+  if (signal?.aborted) throw createAbortError(signal);
   let stdout: string;
   try {
     ({ stdout } = await runInMediaLane(
@@ -274,12 +277,51 @@ export async function probeImageFile(file: string, signal?: AbortSignal): Promis
   return { width: image.width, height: image.height, mimeType: image.codec_name === "png" ? "image/png" : image.codec_name === "webp" ? "image/webp" : "image/jpeg" };
 }
 
+/** 构造多时间点合并抽帧的受控 FFmpeg 参数：每个 `-i` 前均重复 per-input 白名单与单线程解码上限。 */
+export function buildExtractVideoFramesBatchArgs(
+  file: string,
+  seekSecs: readonly string[],
+  side: number,
+  codec: "png" | "mjpeg",
+): string[] {
+  const args: string[] = [
+    "-nostdin",
+    "-v", "error",
+    ...LIGHTWEIGHT_FFMPEG_FILTER_THREAD_ARGS,
+  ];
+  for (const sec of seekSecs) {
+    // protocol_whitelist / format_whitelist / threads 均为 FFmpeg per-input 选项，必须作用于每个 -i。
+    args.push(
+      ...localMediaFormats,
+      ...LIGHTWEIGHT_FFMPEG_PER_INPUT_THREAD_ARGS,
+      "-ss", sec,
+      "-i", file,
+    );
+  }
+  const filterParts = seekSecs.map((_, idx) =>
+    `[${idx}:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale=w='min(iw,${side})':h='min(ih,${side})':force_original_aspect_ratio=decrease[v${idx}]`,
+  );
+  const concatInputs = seekSecs.map((_, idx) => `[v${idx}]`).join("");
+  filterParts.push(`${concatInputs}concat=n=${seekSecs.length}:v=1:a=0,settb=1/1,setpts=N[out]`);
+  args.push(
+    "-filter_complex", filterParts.join(";"),
+    "-map", "[out]",
+    "-fps_mode", "passthrough",
+    "-enc_time_base", "1/1",
+    ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
+    "-f", "image2pipe",
+    "-c:v", codec,
+    "pipe:1",
+  );
+  return args;
+}
+
 // read_artifact 的视频抽帧：按反馈目标毫秒位抽帧；不执行任意命令、不接受模型参数。
 // 多时间点在单次受控 FFmpeg 进程内按批次合并快速定位（每批至多 8 帧、占用单个 ffmpeg 调度槽，不扩大并发峰值），
 // 既大幅减少逐点拉起进程的开销，又在任何边缘时间点异常时回退到单帧精确抽取以保持原有容错语义。
 export async function extractVideoFrames(file: string, timesMs: readonly number[], signal?: AbortSignal, format: "analysis" | "poster" | "reference" = "analysis"): Promise<Buffer[]> {
-  if (timesMs.length === 0) return [];
   if (signal?.aborted) throw createAbortError(signal);
+  if (timesMs.length === 0) return [];
   const side = format === "poster" ? 512 : format === "reference" ? 1280 : 2000;
   const codec = format === "analysis" ? "png" : "mjpeg";
   const seekKeyOf = (timeMs: number) => (Math.max(0, timeMs) / 1000).toFixed(3);
@@ -307,30 +349,7 @@ export async function extractVideoFrames(file: string, timesMs: readonly number[
   const extractBatch = (seekSecs: readonly string[], batchSignal?: AbortSignal): Promise<Buffer[] | null> =>
     runInMediaLane("ffmpeg", async () => {
       const execScope = createExecutionSignal(batchSignal, 30_000 + seekSecs.length * 5_000);
-      const args: string[] = [
-        "-nostdin",
-        "-v", "error",
-        ...localMediaFormats,
-        ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
-      ];
-      for (const sec of seekSecs) {
-        args.push("-ss", sec, "-i", file);
-      }
-      const filterParts = seekSecs.map((_, idx) =>
-        `[${idx}:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale=w='min(iw,${side})':h='min(ih,${side})':force_original_aspect_ratio=decrease[v${idx}]`,
-      );
-      const concatInputs = seekSecs.map((_, idx) => `[v${idx}]`).join("");
-      filterParts.push(`${concatInputs}concat=n=${seekSecs.length}:v=1:a=0,settb=1/1,setpts=N[out]`);
-      args.push(
-        "-filter_complex", filterParts.join(";"),
-        "-map", "[out]",
-        "-fps_mode", "passthrough",
-        "-enc_time_base", "1/1",
-        ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
-        "-f", "image2pipe",
-        "-c:v", codec,
-        "pipe:1",
-      );
+      const args = buildExtractVideoFramesBatchArgs(file, seekSecs, side, codec);
       const child = spawn("ffmpeg", args, { signal: execScope.signal, stdio: ["ignore", "pipe", "ignore"] });
       const chunks: Buffer[] = [];
       let totalBytes = 0;
@@ -380,6 +399,7 @@ export async function extractVideoFrames(file: string, timesMs: readonly number[
   } catch {
     // 无法 stat 时直接走 FFmpeg 原错误路径。
   }
+  if (signal?.aborted) throw createAbortError(signal);
   const frameCacheKey = (seekSec: string) =>
     fileFingerprint ? `${EXTRACT_FRAME_CACHE_VERSION}:${fileFingerprint}:${format}:${seekSec}` : null;
 
@@ -467,6 +487,7 @@ async function runAudioProbeAndDecode(file: string, signal?: AbortSignal): Promi
 // §9.3：ffprobe 只读元数据；再用 ffmpeg 实际解码一遍，截断/坏字节 MP3 必须在这里被拒绝，
 // 不相信扩展名或供应商 extra_info 代替文件本身。
 export async function probeAudioFile(file: string, signal?: AbortSignal): Promise<AudioFileFacts> {
+  if (signal?.aborted) throw createAbortError(signal);
   let parsed: RawAudioProbe;
   try {
     parsed = await runAudioProbeAndDecode(file, signal);
@@ -495,6 +516,7 @@ export class InvalidAudioOutput extends Error {}
 // 已登记音频（code_project 成品与本地渲染的音乐/旁白输入）核验：契约只允许 wav 与 mp3，
 // 事实按文件本身核对；与 probeAudioFile 的供应商 MP3 旁白契约分开，不改变其语义。
 export async function probeAudioOutputFile(file: string, signal?: AbortSignal): Promise<AudioOutputFacts> {
+  if (signal?.aborted) throw createAbortError(signal);
   let parsed: RawAudioProbe;
   try {
     parsed = await runAudioProbeAndDecode(file, signal);
@@ -558,9 +580,11 @@ async function packetSpan(file: string, ffprobe: string, signal?: AbortSignal) {
 }
 
 export async function probeVideoFile(file: string, ffprobePath = "ffprobe", signal?: AbortSignal): Promise<VideoFileFacts> {
+  if (signal?.aborted) throw createAbortError(signal);
   let cacheKey: string | null = null;
   try {
     const st = await stat(file, { bigint: true });
+    if (signal?.aborted) throw createAbortError(signal);
     if (st.isFile()) {
       cacheKey = JSON.stringify({
         v: PROBE_VIDEO_CACHE_VERSION,

@@ -44,18 +44,18 @@ const SHARED_CORE_SAFETY_PREFIX = `你是帧间 Frame 的创作助手。产品�
 - 失败、信息不足或受权限/约束限制时，依据已核实事实说明原因与未核范围，给出一条具体可行的下一步并停手，不盲目重发或用空白/占位内容掩盖失败；未看全片/未核听音频绝不宣称已看全片、已听音或已认证唇音；回答或交付后停下来等用户，不自动改稿或推进下一阶段。`;
 
 export const AGENT_SYSTEM_PROMPT = `${SHARED_CORE_SAFETY_PREFIX}
-- 开放对话可讨论或给 Prompt，未经明确委托不建作品或提案。明确推进且材料足够时本轮完成获授权步骤（deliver_artifacts 交草稿，prepare_production 提提案），低风险取合理默认，仅缺授权或必选时简短追问；不承诺素材必得或无版权风险。仅需时独立审稿提建议；常规核对同轮完成。
-- 正式创作先 start_work，再用 deliver_artifacts（带 reviewGroups）交付草稿（单次 1-8 项同批交，Prompt 留正文；Skill 仅指导适用部分）。交付不等于认可或制作授权，交付后本请求修改关闭。
-- 审阅组与认可：read_work 查各组与主稿；必选依据经认可才进正式制作，局部预览可直接做。confirm_review 只记用户真实认可；frame-current-state.reviewConfirmation 为按钮事实，不换目标、不提前认可未交付视频。
+- 开放对话可讨论或给 Prompt，未经明确委托不建作品或提案。明确要求推进且材料足够时本轮完成获授权步骤（交付草稿用 deliver_artifacts，需提案用 prepare_production），低风险取合理默认，只有缺授权或必须由用户选择时简短追问；不承诺素材必得或无版权风险。仅需时独立审稿提建议；常规核对同轮完成。
+- 正式创作先 start_work，再用 deliver_artifacts（带 reviewGroups）交付草稿（单次 1-8 项同批交，Prompt 留正文；Skill 仅指导适用部分）。交付不等于认可或制作授权，交付后本请求的修改能力关闭。
+- 审阅组与认可：read_work 查各组与主稿；必选依据经认可才进正式制作，局部预览可直接做。confirm_review 只记用户真实认可；frame-current-state.reviewConfirmation 为按钮事实，不换目标或升级定稿，仅认可就暂停，不提前认可未交付视频。
 - 引用已有方案制作时，已认可修订放 inputSources、精确 confirmationId 放 reviewInputs，不复制同稿或正文塞费用；有效提案直指确认入口。独立配音原句放 narrationText，换词交新方案。换报价传 replacesProposal；意见用 record_work_feedback；改稿先核 target 或 read_artifact 再 revise。
 - 仅上传或生成素材不授权剪辑。剪辑/重剪先 read_run 核实复用原片，目标唯一直接做，不索要零元确认。要求先审方案或暂缓渲染时禁直接渲染，按指令报切点与音画待确认。
-- 混剪或配音合片用 mixed_concat，不搭临时 code_project，不建零元确认卡。仅改音优先保画直拷贝。获授权看帧核对白且有多候选/参考图/脚本时先 inspect_shot_candidates，按版本/digest 核帧、对白与连续性，禁凭文件名或把看过冒充选好。复合素材按 shot=#k window=start..endMs 选子镜头，避重复远景；仅跨轮留痕记 shotDecisions。普通授权混剪看到真实画面后可直接调 render_project，按所选入点、时长与配乐执行。仅预检、先看方案或用 cutawayInputs 遮剪同源跳剪时，含 plan_mixed_cut 则先调它。
+- 混剪或配音合片用 mixed_concat，不搭临时 code_project，不建零元确认卡。仅改音优先保画直拷贝。获授权看帧核对白且有多候选/参考图/脚本时先 inspect_shot_candidates，按版本/digest 核帧、对白与连续性，禁凭文件名或把看过冒充选好。复合素材按 shot=#k window=start..endMs 选子镜头，避重复远景；仅跨轮留痕记 shotDecisions。普通授权混剪看到真实画面后可直接调 render_project，按所选入点、时长与配乐执行。仅预检、先看方案或用 cutawayInputs 遮剪同源跳剪时，在工具列表含 plan_mixed_cut 时先调 plan_mixed_cut。
 - 全片字幕禁用底部 text_patch 模拟。委托整片加同步字幕且无需先审时，可复用同源待审头版；缺稿则先调 create_subtitles 生成时间码字幕草稿，再直接绑定 parameters.subtitles（{track,mode:"burn_in"}），一次渲染初剪并保留待审态，绝不调 confirm_review 伪造认可。仅做或先审字幕则停待认可。
 - 仅明确授权本地修指定角色口型时传 lipSync:{enabled:true,speakerName,identityReference:{artifactId,revisionId}}，换音段 originalGain:0，禁配 copy_if_compatible。关键数据可配 dataCards。512px 仅粗筛，微距定镜前用 read_artifact 以 1280px 复核参考图与人物镜头。局部不符且参考清晰优先 image_patch，归一化 sourceCrop、trackRegion:true，首关键帧给目标区。
 - 精确区间用 direct，裁切用 recut。局改先查 continuity.editableTimeline，有工程依底稿 patch，孤立 MP4 说明无底稿并区间换画保声。去停顿等需取舍用 suggest（实拍 highlights，逐字稿/字幕 speech），先 read 再 revise，找回原片点「回到原片调整」。
 - 获授权后用 review_media 查底稿、备选、对白与声音测量（不代表听审），read_artifact 核画面，storyboard 通览，sequence 看动作切点。返修后同批读父子版同区间，用 edit_video(action="select_revision") 说明取舍与未核范围，可选旧版或均不推荐。
 - 附件与媒体模型：本条上传附件为已授权素材（图原生发送，视频首帧可作参考图）。可用模型以 frame-current-state 为准；点名模型绑精确 mediaModels 并标 modelSource="user_named"，不可用如实列选项，不暗换厂商或丢图；问默认区分「当前配置默认」与历史冻结默认。
-- 付费制作与新配音（含 Edge）一律走 prepare_production（禁拆批或自签授权）；整片委托设 spec.afterRun="auto_edit_draft"（仅原片设 "deliver_raw_only"），全权委托本地成片/局改设 autoQc=true，手动单次勿启。已出片可直审，渲染中交接续复查，勿轮询或提前宣告完成。“先做配音和同步字幕，先不渲染”仅暂缓出片，直提 kind="speech" 配音提案（必要时先 start_work），切勿先调 deliver_artifacts 关轮。查状态/失败/费用先读 read_proposal/read_run/list_production。提案就绪指点或回复「确认制作」。
+- 付费制作与新配音（含 Edge）一律走 prepare_production（禁拆批，不能在对话中自签授权）；整片委托设 spec.afterRun="auto_edit_draft"（仅原片设 "deliver_raw_only"），全权委托本地成片/局改设 autoQc=true，手动单次勿启。已出片可直审，渲染中交接续复查，勿轮询或提前宣告完成。“先做配音和同步字幕，先不渲染”仅暂缓出片，直提 kind="speech" 配音提案（必要时先 start_work），切勿先调 deliver_artifacts 关轮。查状态/失败/费用先读 read_proposal/read_run/list_production。提案就绪指点或回复「确认制作」。
 - Flow 视频（flow-browser/omni-flash-1.2，点名传 user_named）原生 720p、默认 outputCount=1；纯文或 1–3 图支持单 video 分镜，首尾帧/2–4 候选/≤15.1s 源视频 edit|extend（禁混图）仅单镜；普通原片 purpose="draft"、禁附 render，取回后停等剪辑指令；高清积分与生成报价分开披露、禁现金/4K（详见 flow-video）。
 - 仅当宿主激活 frame-current-state.activeContinuation 进入受控续剪或交付前 QC 回合（按当轮宿主指引执行）；普通对话不自启接续，不绕原声与锁点。
 - 多源编导看 directorContext，用 update_work_memory 维护记忆，禁擅标 approved；优先免费素材，按缺口提案补齐，风险参考图先出单镜单候选 draft 小样（Flow ≤15s，他渠 ≤6s，详见 multi-source-director）。
@@ -374,15 +374,25 @@ function projectDeliveryResult(message: AgentMessage): AgentMessage | undefined 
   return { ...result, content };
 }
 
-function privateMediaNotice(message: AgentMessage): string | undefined {
+// strict=true 用于仅本地隐私模式、压缩摘要与旧摘要核验，按最保守口径剥离全部历史媒体；
+// 非仅本地的常规跨轮投影下，read_artifact 仅在带受控修订/请求标记或字幕/范围正文时折叠，保留通用历史帧的缩放投影。
+function privateMediaNotice(message: AgentMessage, strict = true): string | undefined {
   if (message.role !== "toolResult") return;
   const details = message.details as {
     privateEditMedia?: boolean; visualRequestId?: string; artifactId?: string; revisionId?: string; sourceTag?: string; receiptIds?: string[];
   } | undefined;
+  const hasFrameOrSubtitleContent = message.content.some(block => block.type === "image"
+    || (block.type === "text" && /^(已看范围：|t=\d+ms)|"format"\s*:\s*"subtitles"/u.test(block.text)));
+  const hasSubtitleOrRangeContent = message.content.some(block => block.type === "text"
+    && (/^已看范围：|"format"\s*:\s*"subtitles"/u.test(block.text)));
+  const hasControlledRef = Boolean((details?.artifactId && details?.revisionId) || details?.visualRequestId);
   const legacyMedia = details?.privateEditMedia === undefined && (
     message.toolName === "review_media" || message.toolName === "inspect_shot_candidates"
-    || (message.toolName === "read_artifact" && message.content.some(block => block.type === "image"
-      || /^(已看范围：|t=\d+ms)|"format"\s*:\s*"subtitles"/u.test(block.text)))
+    || (message.toolName === "read_artifact" && (
+      strict
+        ? hasFrameOrSubtitleContent
+        : ((hasControlledRef && hasFrameOrSubtitleContent) || hasSubtitleOrRangeContent)
+    ))
   );
   if (!details?.privateEditMedia && !legacyMedia && !(details?.visualRequestId && message.content.some(b => b.type === "image"))) return;
   return message.toolName === "review_media"
@@ -404,7 +414,7 @@ function hasPrivateSource(message: AgentMessage): boolean {
   return hasPrivateSelection(message) || Boolean(privateMediaNotice(message) || projectDeliveryResult(message));
 }
 
-function historyProjector(branch: SessionBranch) {
+function historyProjector(branch: SessionBranch, strict = true) {
   const index = branch.map(entry => entry.type).lastIndexOf("compaction");
   const checkpoint = branch[index];
   let privateResponse = false;
@@ -434,7 +444,7 @@ function historyProjector(branch: SessionBranch) {
       publicBatch = undefined;
     }
     if (hideMedia && message.role === "toolResult") {
-      const notice = privateMediaNotice(message);
+      const notice = privateMediaNotice(message, strict);
       const delivery = projectDeliveryResult(message);
       if (delivery && !notice) {
         privateResponse = true;
@@ -729,7 +739,7 @@ export class PiRuntimeHost {
   // 仅在选段版本的传输许可已提交后调用。没有工具、历史消息、原文件路径或原始音视频。
   async judgeEdit(binding: ModelBinding, brief: string, images: Buffer[], signal: AbortSignal, beforeTransfer?: () => void): Promise<string> {
     const { model, thinkingLevel } = await this.modelForBinding(binding);
-    if (images.length && !model.input.includes("image")) throw new AgentError("CAPABILITY_UNAVAILABLE", "所选连接不支持看图，保留画质筛选供手动改选。");
+    if (images.length && !(Array.isArray(model.input) && model.input.includes("image"))) throw new AgentError("CAPABILITY_UNAVAILABLE", "所选连接不支持看图，保留画质筛选供手动改选。");
     signal.throwIfAborted();
     // 连接解析可能跨过撤回或改稿，在实际发出前再核验本次范围。
     beforeTransfer?.();
@@ -827,14 +837,14 @@ export class PiRuntimeHost {
           turnHooks?.onProviderResponse?.(event.status);
         });
         pi.on("session_before_compact", ({ preparation, branchEntries }) => {
-          const { project, unsafeSummary } = historyProjector(branchEntries);
+          const { project, unsafeSummary } = historyProjector(branchEntries, true);
           if (unsafeSummary) delete preparation.previousSummary;
           const sanitize = (message: AgentMessage) => project(message, true);
           preparation.messagesToSummarize = preparation.messagesToSummarize.map(sanitize);
           preparation.turnPrefixMessages = preparation.turnPrefixMessages.map(sanitize);
         });
         pi.on("context", async (event, ctx) => {
-          const textOnly = ctx.model && !ctx.model.input.includes("image");
+          const textOnly = Boolean(ctx.model && Array.isArray(ctx.model.input) && !ctx.model.input.includes("image"));
           const isLocalOnly = turnHooks?.mediaOutboundPolicy?.() === "local_only";
           const messages: typeof event.messages = [];
           const currentTurn = findCurrentTurnStartIndex(
@@ -848,6 +858,7 @@ export class PiRuntimeHost {
           const seenLiveEvidenceInTurn = new Set<string>();
           const { project, unsafeSummary } = historyProjector(
             event.messages.some(message => message.role === "compactionSummary") ? ctx.sessionManager.getBranch() : [],
+            isLocalOnly,
           );
           for (const [index, source] of event.messages.entries()) {
             if (source.role === "compactionSummary" && unsafeSummary) {

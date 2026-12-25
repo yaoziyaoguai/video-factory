@@ -2600,7 +2600,7 @@ export class BusinessTools implements PiBusinessTools {
     if (request.state !== "running" || request.execution_epoch !== context.executionEpoch
       || request.stop_requested || request.delivery_closed) return;
     const now = this.clock();
-    const exact = frames.flatMap(({ revisionId, timeMs }) => timeMs == null ? [] : [{ revisionId, timeMs }]);
+    const exact = frames.flatMap(({ revisionId, timeMs }) => revisionId && timeMs != null ? [{ revisionId, timeMs }] : []);
     if (exact.length) {
       if (qc) recordReceivedQcFrames(this.db, now, context.requestId, exact);
       else recordReceivedDeliveryFrames(this.db, now, context.requestId, exact[0]!.revisionId, exact.map(frame => frame.timeMs));
@@ -3971,8 +3971,9 @@ export function buildAgentTools(
   const readMissingFrames = async (
     error: unknown, toolCallId: string, signal: AbortSignal | undefined, extCtx: ExtensionToolContext,
   ) => {
+    // 任何后台接续回合（普通自动续剪及交付 QC）均不得走自动代抽补帧，原样抛错要求显式 read_artifact。
     if (!(error instanceof MissingShotFrames) || !media || !(tools instanceof BusinessTools)
-      || !extCtx?.model?.input.includes("image") || isDeliveryQcContinuation(holder.current?.continuation)) throw error;
+      || !extCtx?.model?.input?.includes("image") || Boolean(holder.current?.continuation)) throw error;
     // 在单轮 ≤8 帧预算内按修订分组跨素材合并补读，共享同一确认上下文，全部经 read_artifact 授权、版本和送达核验。
     const grouped = new Map<string, { artifactId: string; revisionId: string; frameTimesMs: number[] }>();
     let budget = 8;
@@ -4081,7 +4082,7 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "免费本地渲染，draft 勿覆原片。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。单操作 mixed_concat 写 operations[0].target，可省 inputSources。换声/lipSync 设 originalGain:0，保留/混音设正值；可加 dataCards；直出字幕绑待审头版，禁覆已认可/手改版。",
+    description: "免费本地渲染，draft 勿覆原片。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。单操作 mixed_concat 写 operations[0].target，可省 inputSources。换声/lipSync 设 originalGain:0，保留/混音设正值；可加 dataCards；直出字幕绑同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕。",
     parameters: schemaOf("ToolRenderProject"),
     prepareArguments: prepareRenderProjectArguments,
     async execute(toolCallId, args, signal, _onUpdate, extCtx) {
@@ -4952,7 +4953,7 @@ export function buildAgentTools(
         const input = args as InspectShotCandidatesInput;
         const { result, blocks, privateEditMedia, emittedVisualEvidence, forceRefreshApplied } = await tools.inspectShotCandidates(
           context,
-          extCtx?.model && !extCtx.model.input.includes("image") ? { ...input, includeVisualFrames: false } : input,
+          extCtx?.model && !extCtx.model.input?.includes("image") ? { ...input, includeVisualFrames: false } : input,
           signal,
           {
             sessionId: livePi.sessionId,

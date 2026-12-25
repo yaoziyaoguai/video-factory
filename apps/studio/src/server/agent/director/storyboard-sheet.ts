@@ -5,8 +5,10 @@ import { AgentToolError } from "../errors.js";
 import {
   createAbortError,
   createExecutionSignal,
+  LIGHTWEIGHT_FFMPEG_FILTER_THREAD_ARGS,
   LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
   LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
+  LIGHTWEIGHT_FFMPEG_PER_INPUT_THREAD_ARGS,
   LOCAL_AV_MEDIA_FORMATS,
   runInMediaLane,
 } from "../local-media-scheduler.js";
@@ -346,6 +348,46 @@ async function decodeTiles(
   }, signal);
 }
 
+/** 构造故事板多镜格批量解码的受控 FFmpeg 参数：每个 `-i` 前均重复 per-input 白名单与单线程解码上限。 */
+export function buildDecodeTilesBatchArgs(
+  videoPath: string,
+  shots: readonly Pick<StoryboardShotItem, "sampleTimeMs">[],
+  tileW: number,
+  tileH: number,
+): string[] {
+  const args: string[] = [
+    "-nostdin",
+    "-v", "info", "-hide_banner", "-nostats",
+    "-copyts", "-start_at_zero",
+    ...LIGHTWEIGHT_FFMPEG_FILTER_THREAD_ARGS,
+  ];
+  for (const shot of shots) {
+    // protocol_whitelist / format_whitelist / threads 均为 FFmpeg per-input 选项，必须作用于每个 -i。
+    args.push(
+      ...LOCAL_AV_MEDIA_FORMATS,
+      ...LIGHTWEIGHT_FFMPEG_PER_INPUT_THREAD_ARGS,
+      "-ss", (Math.max(0, shot.sampleTimeMs) / 1000).toFixed(3),
+      "-i", videoPath,
+    );
+  }
+  const filterParts = shots.map((shot, idx) =>
+    `[${idx}:v]settb=AVTB,trim=start_pts=${shot.sampleTimeMs * 1000},trim=end_frame=1,scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2:color=0x141418,format=rgb24,showinfo@tile${idx}=checksum=0,setpts=PTS-STARTPTS[t${idx}]`,
+  );
+  const concatInputs = shots.map((_, idx) => `[t${idx}]`).join("");
+  filterParts.push(`${concatInputs}concat=n=${shots.length}:v=1:a=0[out]`);
+  args.push(
+    "-filter_complex", filterParts.join(";"),
+    "-map", "[out]",
+    "-an",
+    "-fps_mode", "passthrough",
+    ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
+    "-f", "rawvideo",
+    "-pix_fmt", "rgb24",
+    "pipe:1",
+  );
+  return args;
+}
+
 /** 单次 FFmpeg 进程合并解码一批离散镜格（最多 9 格/页），用命名 showinfo 核对每格真实 PTS；遇异常回退逐格解码。 */
 async function decodeTilesBatch(
   videoPath: string,
@@ -358,34 +400,7 @@ async function decodeTilesBatch(
   const expectedBytes = tileW * tileH * 3;
   return runInMediaLane("ffmpeg", async () => {
     const execScope = createExecutionSignal(signal, FFMPEG_TILE_TIMEOUT_MS + shots.length * 4_000);
-    const args: string[] = [
-      "-nostdin",
-      "-v", "info", "-hide_banner", "-nostats",
-      ...LOCAL_AV_MEDIA_FORMATS,
-      ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
-    ];
-    for (const shot of shots) {
-      args.push(
-        "-copyts", "-start_at_zero",
-        "-ss", (Math.max(0, shot.sampleTimeMs) / 1000).toFixed(3),
-        "-i", videoPath,
-      );
-    }
-    const filterParts = shots.map((shot, idx) =>
-      `[${idx}:v]settb=AVTB,trim=start_pts=${shot.sampleTimeMs * 1000},trim=end_frame=1,scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2:color=0x141418,format=rgb24,showinfo@tile${idx}=checksum=0,setpts=PTS-STARTPTS[t${idx}]`,
-    );
-    const concatInputs = shots.map((_, idx) => `[t${idx}]`).join("");
-    filterParts.push(`${concatInputs}concat=n=${shots.length}:v=1:a=0[out]`);
-    args.push(
-      "-filter_complex", filterParts.join(";"),
-      "-map", "[out]",
-      "-an",
-      "-fps_mode", "passthrough",
-      ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
-      "-f", "rawvideo",
-      "-pix_fmt", "rgb24",
-      "pipe:1",
-    );
+    const args = buildDecodeTilesBatchArgs(videoPath, shots, tileW, tileH);
     const child = spawn("ffmpeg", args, { signal: execScope.signal, stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
     const chunks: Buffer[] = [];

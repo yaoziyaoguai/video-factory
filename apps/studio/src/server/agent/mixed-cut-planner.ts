@@ -1421,6 +1421,11 @@ function resolveProjectFutureVideoSlots(
 }
 
 /** 按需探测单个已核验输入槽的媒体元数据（命中现成 probes 时零 ffprobe 调用）。 */
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw signal.reason instanceof Error ? signal.reason : createAbortError(signal);
+}
+
 async function probeSlotOnDemand(
   slot: number,
   verified: ReadonlyMap<number, VerifiedSlotRef>,
@@ -1429,6 +1434,7 @@ async function probeSlotOnDemand(
   probes?: ReadonlyMap<string, RenderFileProbe>,
   signal?: AbortSignal,
 ): Promise<ResolvedSlotMedia | null> {
+  throwIfAborted(signal);
   const existing = cache.get(slot);
   if (existing) return existing;
   const info = verified.get(slot);
@@ -1448,6 +1454,7 @@ async function probeSlotOnDemand(
   let resolved: ResolvedSlotMedia;
   if (info.mimeType.startsWith("video/")) {
     const facts = await probeVideoFile(info.filePath, undefined, signal);
+    throwIfAborted(signal);
     resolved = {
       ...info,
       kind: "video",
@@ -1457,6 +1464,7 @@ async function probeSlotOnDemand(
     };
   } else if (info.mimeType.startsWith("audio/")) {
     const facts = await probeAudioOutputFile(info.filePath, signal);
+    throwIfAborted(signal);
     resolved = {
       ...info,
       kind: "audio",
@@ -1466,6 +1474,7 @@ async function probeSlotOnDemand(
     };
   } else if (info.mimeType.startsWith("image/")) {
     await probeImageFile(info.filePath, signal);
+    throwIfAborted(signal);
     resolved = {
       ...info,
       kind: "image",
@@ -1485,6 +1494,7 @@ async function ensureActivity(
   cacheByBlob: Map<string, AudioSpeechActivity>,
   signal?: AbortSignal,
 ): Promise<AudioSpeechActivity> {
+  throwIfAborted(signal);
   const cached = cacheByBlob.get(media.blobId);
   if (cached) {
     media.activity = cached;
@@ -1519,6 +1529,7 @@ async function measureJumpCutVisualDelta(
   sourceDurationMs: number,
   signal?: AbortSignal,
 ): Promise<number | null> {
+  throwIfAborted(signal);
   const t1 = Math.max(0, Math.min(sourceDurationMs - 100, prevEndMs - 80));
   const t2 = Math.max(0, Math.min(sourceDurationMs - 100, nextStartMs));
   try {
@@ -1762,6 +1773,8 @@ export async function scanSilentBrollVisualProfile(
   } = {},
 ): Promise<SilentBrollVisualProfile> {
   const { signal, decodeFrames = decodeScanFrames } = options;
+  // 命中缓存前优先响应外部取消，避免热缓存掩盖中止信号；保留调用方显式 Error reason。
+  throwIfAborted(signal);
   const key = `${media.digest}:${media.durationMs}`;
   const cached = brollVisualProfileCache.get(key);
   if (cached) {
@@ -2232,6 +2245,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
   narrationDurationMs: number | null;
   changed: boolean;
 }> {
+  throwIfAborted(ctx.signal);
   const futureVideoSlots = ctx.futureVideoSlots ?? new Set<number>();
   const verifiedSlots = verifyInputSlots(ctx.db, ctx.blobs, ctx.scope, ctx.workId, ctx.inputs, futureVideoSlots);
   const slotCache = new Map<number, ResolvedSlotMedia>();
@@ -3758,6 +3772,7 @@ export async function planMixedCut(
     signal?: AbortSignal;
   } = {},
 ): Promise<PlanMixedCutResult> {
+  throwIfAborted(options.signal);
   requireWork(db, scope.ownerId, scope.conversationId, input.workId);
   if (!input.segments.length || input.segments.length > MAX_MIXED_SEGMENTS) {
     throw new AgentToolError("INVALID_INPUT", `镜头段数须在 1–${MAX_MIXED_SEGMENTS} 之间。`);
@@ -3939,6 +3954,7 @@ export async function refineMixedConcatForRender(
     signal?: AbortSignal;
   } = {},
 ): Promise<ToolRenderProject> {
+  throwIfAborted(options.signal);
   if (options.parent) return input;
 
   const cutConstraints = options.cutConstraints ?? aggregateExplicitCutConstraints(options.requestText ? [options.requestText] : []);

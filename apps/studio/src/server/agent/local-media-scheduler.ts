@@ -17,11 +17,21 @@ export interface MediaLaneStats {
 
 export type MediaSchedulerStats = Record<MediaLane, MediaLaneStats>;
 
-/** 轻量级本机媒体抽帧、解码校验与审片扫描的统一 FFmpeg 线程与滤镜并发预算。 */
-export const LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS = [
-  "-threads", "1",
+/** FFmpeg 全局滤镜线程预算（多输入命令置于命令行前部，作用于整条滤镜图）。 */
+export const LIGHTWEIGHT_FFMPEG_FILTER_THREAD_ARGS = [
   "-filter_threads", "1",
   "-filter_complex_threads", "1",
+] as const;
+
+/** FFmpeg 单输入解码线程预算（per-input 选项，多 `-i` 命令必须放在每个 `-i` 之前）。 */
+export const LIGHTWEIGHT_FFMPEG_PER_INPUT_THREAD_ARGS = [
+  "-threads", "1",
+] as const;
+
+/** 轻量级本机媒体抽帧、解码校验与审片扫描的统一 FFmpeg 线程与滤镜并发预算（单输入命令直接展开）。 */
+export const LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS = [
+  ...LIGHTWEIGHT_FFMPEG_PER_INPUT_THREAD_ARGS,
+  ...LIGHTWEIGHT_FFMPEG_FILTER_THREAD_ARGS,
 ] as const;
 
 export const LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS = [

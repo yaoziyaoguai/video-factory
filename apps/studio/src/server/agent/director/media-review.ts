@@ -34,7 +34,7 @@ import { isUnverifiedRecoveryQcReceipt, parseFinishingQcReceipt } from "../finis
 import { resolveRunFinalOutput, runRow } from "../production-store.js";
 import type { EffectVerification } from "../qc/effect-verification.js";
 import type { ProductionBlobs } from "../production-blobs.js";
-import { scopedRevision, transcribeSource } from "../subtitle-service.js";
+import { ASR_CACHE_VERSION, scopedRevision, transcribeSource } from "../subtitle-service.js";
 import type { SpeechTiming } from "../subtitle-track.js";
 import {
   grayFrameMad,
@@ -1280,6 +1280,7 @@ export async function scanLocalMediaSignalsCached(
     signal?: AbortSignal;
   },
 ): Promise<{ signals: CachedLocalMediaSignals; cacheHit: boolean; reusableBoundaryScan?: ReusableBoundaryScan }> {
+  if (options.signal?.aborted) throw createAbortError(options.signal);
   const key = buildSignalCacheKey(blobDigest, durationMs, options);
   const diskPath = options.diskCacheDir ? signalDiskCachePath(options.diskCacheDir, key) : null;
   if (!options.forceRefresh) {
@@ -1392,6 +1393,7 @@ export async function runLocalMediaReview(
     turnMediaGate?: TurnMediaOutboundGate;
   } = {},
 ): Promise<{ result: ReviewMediaResult; privateEditMedia: boolean }> {
+  if (options.signal?.aborted) throw createAbortError(options.signal);
   const scope = { ownerId: context.actorId, conversationId: context.conversationId };
   const sourceMessageId = options.activeContinuation
     ? options.activeContinuation.source_message_id
@@ -1732,13 +1734,21 @@ export async function runLocalMediaReview(
             }
             engineKey = `custom:${id}`;
           }
+          if (options.signal?.aborted) throw createAbortError(options.signal);
           const asrCacheKey = JSON.stringify({
             v: REVIEW_ASR_CACHE_VERSION,
+            asrCacheVersion: ASR_CACHE_VERSION,
             root: blobs.transferRoot,
             blobDigest: blob.digest,
             durationMs,
             audioLeadMs: videoFacts?.audioLeadMs ?? 0,
             engine: engineKey,
+            asrHome: process.env.FRAME_ASR_HOME ?? "/opt/frame-asr",
+            asrModelId: process.env.FRAME_ASR_MODEL_ID ?? "Systran/faster-whisper-base",
+            asrModelRevision: process.env.FRAME_ASR_MODEL_REVISION ?? "default",
+            asrLanguage: process.env.FRAME_ASR_LANGUAGE ?? "auto",
+            ...(process.env.FRAME_TEST_ASR_STUB_MODE !== undefined ? { stubMode: process.env.FRAME_TEST_ASR_STUB_MODE } : {}),
+            ...(process.env.FRAME_TEST_ASR_STUB_DIR !== undefined ? { stubDir: process.env.FRAME_TEST_ASR_STUB_DIR } : {}),
           });
           const cachedAsr = reviewAsrCache.get(asrCacheKey);
           if (cachedAsr) {

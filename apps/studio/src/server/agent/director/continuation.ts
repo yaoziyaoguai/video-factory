@@ -4939,10 +4939,13 @@ export function enqueueDeliveryQcOnRunTerminal(
   sourceModelHasImages?: boolean,
 ): DeliveryQcTerminalOutcome {
   if (!hasContinuationTable(db)) return { enqueued: null };
-  // unknown 状态绝不重发或自动触发续校
+  // unknown 状态绝不重发或自动触发续校；用户主动停止已收敛为 cancelled 时不压制终态与待对账通知，
+  // 仍向下清理可能关联的待接续；非 cancelled 终态若存在未决 unknown 尝试则继续压制完成通知。
   if (run.state === "unknown") return { enqueued: null };
   const attempts = attemptsFor(db, run.id);
-  if (attempts.some(a => a.state === "unknown")) return { enqueued: null, suppressCompletion: true };
+  if (run.state !== "cancelled" && attempts.some(a => a.state === "unknown")) {
+    return { enqueued: null, suppressCompletion: true };
+  }
 
   const cont = findDeliveryQcContinuationForRun(db, run.id);
   if (!cont) return { enqueued: null };

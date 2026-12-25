@@ -10,7 +10,7 @@ import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assem
 import { FAUX_PROVIDER, FAUX_TEXT_MODEL, defaultSkillsRoot } from "../src/server/agent/offline.js";
 import { isMatchingFrameRate, LocalRenderPort, localRenderAvailability } from "../src/server/agent/local-render.js";
 import { realRenderValidator } from "../src/server/agent/media-config.js";
-import { probeVideoFile } from "../src/server/agent/media-probe.js";
+import { clearProbeVideoCache, probeVideoFile } from "../src/server/agent/media-probe.js";
 import { blobSources, recordBlobSources } from "../src/server/agent/material-store.js";
 import { attemptsFor } from "../src/server/agent/production-store.js";
 import { canonicalJson, digestOf, newAgentId } from "../src/server/agent/util.js";
@@ -233,17 +233,24 @@ it("C1-04：不同帧率输入按声明顺序拼接并归一到冻结规格（A�
     const work = stageWork(runtime, conversation.id, "顺序验证视频");
     const clipA = mediaRevision(runtime, conversation.id, assets.clipA, 1200);
     const clipB = mediaRevision(runtime, conversation.id, assets.clipB, 800);
-    const cases: { order: ("a" | "b")[]; expectMs: number; checks: [number, (rgb: [number, number, number]) => boolean][] }[] = [
-      { order: ["a", "b"], expectMs: 2000, checks: [[0.2, isRed], [1.8, isBlue]] },
-      { order: ["b", "a"], expectMs: 2000, checks: [[0.2, isBlue], [1.8, isRed]] },
-      { order: ["a", "b", "a"], expectMs: 3200, checks: [[0.2, isRed], [1.6, isBlue], [3.0, isRed]] },
+    const cases: { order: ("a" | "b")[]; expectMs: number; coldProbe: boolean; checks: [number, (rgb: [number, number, number]) => boolean][] }[] = [
+      { order: ["a", "b"], expectMs: 2000, coldProbe: true, checks: [[0.2, isRed], [1.8, isBlue]] },
+      { order: ["b", "a"], expectMs: 2000, coldProbe: false, checks: [[0.2, isBlue], [1.8, isRed]] },
+      { order: ["a", "b", "a"], expectMs: 3200, coldProbe: true, checks: [[0.2, isRed], [1.6, isBlue], [3.0, isRed]] },
     ];
     for (const [index, testcase] of cases.entries()) {
       const runId = await acceptRender(runtime, conversation.id, renderIntent(work, testcase.order.map(key => key === "a" ? clipA : clipB)));
+      if (testcase.coldProbe) clearProbeVideoCache();
       writeFileSync(probeTrace, "");
       for (let i = 0; i < 5; i++) await runtime.worker!.pollOnce();
-      assert.equal(readFileSync(probeTrace, "utf8").trim().split("\n").length, new Set(testcase.order).size + 1,
-        "同次提交每个不同输入只探测一次，另探测一次输出；播放顺序不去重");
+      const expectedProbes = testcase.coldProbe ? new Set(testcase.order).size + 1 : 1;
+      assert.equal(
+        readFileSync(probeTrace, "utf8").trim().split("\n").length,
+        expectedProbes,
+        testcase.coldProbe
+          ? "冷态同次提交每个不同输入只探测一次，另探测一次输出；播放顺序不去重"
+          : "热态跨请求应复用已验证同文件探测缓存，仅对新成片输出执行一次探测",
+      );
       const result = runtime.service.getRun("local-owner", runId);
       assert.equal(result.state, "succeeded", `顺序 ${testcase.order.join("→")} 应成功`);
       assert.equal(result.outputRevisions.length, 1);

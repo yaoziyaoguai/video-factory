@@ -9,7 +9,13 @@ import { promisify } from "node:util";
 import { openAgentDatabase, type AgentDatabase } from "../src/server/agent/db.js";
 import { nextQueueSeq, nextSeq } from "../src/server/agent/conversation-store.js";
 import { planRangeRepresentativeFrames } from "../src/server/agent/director/frame-sampling.js";
-import { runLocalMediaReview } from "../src/server/agent/director/media-review.js";
+import {
+  clearLocalSignalCache,
+  clearReviewAsrCache,
+  runLocalMediaReview,
+  scanLocalMediaSignalsCached,
+} from "../src/server/agent/director/media-review.js";
+import { buildDecodeTilesBatchArgs } from "../src/server/agent/director/storyboard-sheet.js";
 import { AgentError } from "../src/server/agent/errors.js";
 import {
   createExecutionSignal,
@@ -20,6 +26,10 @@ import {
   withMediaLaneLimits,
 } from "../src/server/agent/local-media-scheduler.js";
 import {
+  buildExtractVideoFramesBatchArgs,
+  clearExtractedFrameCache,
+  clearProbeVideoCache,
+  EXTRACT_FRAME_BATCH_SIZE,
   extractVideoFrames,
   InvalidVideoFile,
   probeAudioOutputFile,
@@ -336,13 +346,24 @@ test("2. 复合流程零死锁（最严 1/1/1 并发）、多帧顺序/质量保
 
 test("3. review_media 并发识音排队：多路同启有序串行全部转写、不静默 busy 漏台词，且排队取消可立即生效", async (t) => {
   const fixture = await setupReviewFixture(t, "vf-media-sched-asr-");
-  const videoFile = path.join(fixture.dir, "speech-clip.mp4");
-  await synthMultiShotVideo(videoFile, { width: 320, height: 180, fps: 24, segSec: 0.8 });
+  clearLocalSignalCache();
+  clearReviewAsrCache();
+  clearProbeVideoCache();
+  // 为 5 路并发识音准备各自独立的视频内容（不同 blobDigest），消除同片 ASR 缓存导致的并发竞态。
+  const clipFiles = Array.from({ length: 5 }, (_, idx) => path.join(fixture.dir, `speech-clip-${idx + 1}.mp4`));
+  await Promise.all(
+    clipFiles.map((file, idx) =>
+      synthMultiShotVideo(file, { width: 320, height: 180, fps: 24, segSec: 0.7 + idx * 0.1 }),
+    ),
+  );
 
   const convA = fixture.createConversation("并发审片会话A");
   const convB = fixture.createConversation("并发审片会话B");
-  const vidA = await convA.seedVideo(videoFile, 2400, "口播片A");
-  const vidB = await convB.seedVideo(videoFile, 2400, "口播片B");
+  const vidA1 = await convA.seedVideo(clipFiles[0]!, 2100, "口播片A1");
+  const vidB1 = await convB.seedVideo(clipFiles[1]!, 2400, "口播片B1");
+  const vidA2 = await convA.seedVideo(clipFiles[2]!, 2700, "口播片A2");
+  const vidB2 = await convB.seedVideo(clipFiles[3]!, 3000, "口播片B2");
+  const vidA3 = await convA.seedVideo(clipFiles[4]!, 3300, "口播片A3");
 
   // 模拟与 subtitle-service 等价的单并发约束：若同时进入 > 1 个则抛 QUEUE_FULL
   let activeAsr = 0;
@@ -384,29 +405,29 @@ test("3. review_media 并发识音排队：多路同启有序串行全部转写�
   const calls = [
     runLocalMediaReview(
       fixture.db, fixture.blobs, convA.makeContext("请核对这段口播台词有没有漏读"),
-      { artifactId: vidA.artifactId, revisionId: vidA.revisionId, includeAsr: true },
+      { artifactId: vidA1.artifactId, revisionId: vidA1.revisionId, includeAsr: true },
       { transcribe: strictSingleAsr },
     ),
     runLocalMediaReview(
       fixture.db, fixture.blobs, convB.makeContext("请核对这段口播台词有没有漏读"),
-      { artifactId: vidB.artifactId, revisionId: vidB.revisionId, includeAsr: true },
+      { artifactId: vidB1.artifactId, revisionId: vidB1.revisionId, includeAsr: true },
       { transcribe: strictSingleAsr },
     ),
     runLocalMediaReview(
       fixture.db, fixture.blobs, convA.makeContext("请核对这段口播台词有没有漏读"),
-      { artifactId: vidA.artifactId, revisionId: vidA.revisionId, includeAsr: true },
+      { artifactId: vidA2.artifactId, revisionId: vidA2.revisionId, includeAsr: true },
       { transcribe: strictSingleAsr },
     ),
     runLocalMediaReview(
       fixture.db, fixture.blobs, convB.makeContext("请核对这段口播台词有没有漏读"),
-      { artifactId: vidB.artifactId, revisionId: vidB.revisionId, includeAsr: true },
+      { artifactId: vidB2.artifactId, revisionId: vidB2.revisionId, includeAsr: true },
       { transcribe: strictSingleAsr },
     ),
   ];
   const fifthRejected = assert.rejects(
     runLocalMediaReview(
       fixture.db, fixture.blobs, convA.makeContext("请核对这段口播台词有没有漏读"),
-      { artifactId: vidA.artifactId, revisionId: vidA.revisionId, includeAsr: true },
+      { artifactId: vidA3.artifactId, revisionId: vidA3.revisionId, includeAsr: true },
       { transcribe: strictSingleAsr, signal: cancelFifth.signal },
     ),
     { name: "AbortError" },
@@ -473,6 +494,9 @@ test("4. 真实 FFmpeg 分级并发压测：先小规模 4x3+2 审片，再扩�
   const hdA = await convA.seedVideo(hdFile, 4200, "1080p主样片A");
   const hdB = await convB.seedVideo(hdFile, 4200, "1080p主样片B");
 
+  clearExtractedFrameCache();
+  clearLocalSignalCache();
+  clearProbeVideoCache();
   resetMediaSchedulerStats();
   const startedAt = Date.now();
   const [extractBatches, reviewResults] = await Promise.all([
@@ -515,8 +539,20 @@ test("4. 真实 FFmpeg 分级并发压测：先小规模 4x3+2 审片，再扩�
   }
 
   assert.ok(statsHd.ffmpeg.peakActive <= DEFAULT_MEDIA_LANE_LIMITS.ffmpeg, `13x3+6 压测 ffmpeg 并发超限: ${statsHd.ffmpeg.peakActive}`);
+  assert.equal(statsHd.ffmpeg.peakActive, DEFAULT_MEDIA_LANE_LIMITS.ffmpeg, `13x3+6 压测应打满受控 ffmpeg 并发上限 ${DEFAULT_MEDIA_LANE_LIMITS.ffmpeg}`);
   assert.ok(statsHd.probe.peakActive <= DEFAULT_MEDIA_LANE_LIMITS.probe, `13x3+6 压测 probe 并发超限: ${statsHd.probe.peakActive}`);
-  assert.ok(statsHd.ffmpeg.totalRun >= 39 + 6 * 3, `应统一调度全部抽帧与审片 FFmpeg 任务，实际 ${statsHd.ffmpeg.totalRun}`);
+  // 13 路各 3 帧按批合并抽帧（每路 ceil(3/EXTRACT_FRAME_BATCH_SIZE)=1 次 FFmpeg）+ 6 路并发审片冷扫描（每路 3 次 FFmpeg）= 31 次；
+  // 下界证明全部抽帧与审片 FFmpeg 任务均经统一调度器无绕过，上界证明多点抽帧未退回 39 次逐帧拉起进程。
+  const expectedExtractBatchRuns = 13 * Math.ceil(3 / EXTRACT_FRAME_BATCH_SIZE);
+  const expectedReviewSignalRuns = 6 * 3;
+  assert.ok(
+    statsHd.ffmpeg.totalRun >= expectedExtractBatchRuns + expectedReviewSignalRuns,
+    `应统一调度全部批抽帧与审片 FFmpeg 任务（下界 ${expectedExtractBatchRuns + expectedReviewSignalRuns}），实际 ${statsHd.ffmpeg.totalRun}`,
+  );
+  assert.ok(
+    statsHd.ffmpeg.totalRun < 39 + expectedReviewSignalRuns,
+    `多点抽帧应保持单进程批合并，不应退回逐帧拉起 39 次进程（实际 ${statsHd.ffmpeg.totalRun}）`,
+  );
   assert.equal(statsHd.ffmpeg.active, 0);
   assert.equal(statsHd.ffmpeg.queued, 0);
   assert.equal(statsHd.probe.active, 0);
@@ -540,4 +576,99 @@ test("5. 生产 Compose 主站资源与安全契约：主站 app 无硬内存/CP
   assert.match(compose, /^\s*cap_drop:\s*\[ALL\]\s*$/m, "应保留 cap_drop: [ALL]");
   assert.match(compose, /^\s*security_opt:\s*\[no-new-privileges:true\]\s*$/m, "应保留 no-new-privileges");
   assert.match(compose, /flow_api:\/run\/frame-flow-api:ro/, "应保留 Flow 侧车只读 UDS 卷挂载");
+});
+
+test("6. 多输入批处理 FFmpeg 安全与并发预算契约：每个 -i 均独立携带协议/封装白名单与单线程解码上限", () => {
+  const assertEveryInputBounded = (args: readonly string[], label: string) => {
+    assert.ok(args.includes("-filter_threads") && args[args.indexOf("-filter_threads") + 1] === "1", `${label} 应全局限制 -filter_threads 1`);
+    assert.ok(args.includes("-filter_complex_threads") && args[args.indexOf("-filter_complex_threads") + 1] === "1", `${label} 应全局限制 -filter_complex_threads 1`);
+
+    const inputIndices: number[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "-i") inputIndices.push(i);
+    }
+    assert.ok(inputIndices.length >= 3, `${label} 应包含全部批量输入`);
+
+    for (let k = 0; k < inputIndices.length; k++) {
+      const prevEnd = k === 0 ? 0 : inputIndices[k - 1]! + 2;
+      const slice = args.slice(prevEnd, inputIndices[k]!);
+      const protoIdx = slice.indexOf("-protocol_whitelist");
+      const fmtIdx = slice.indexOf("-format_whitelist");
+      const threadsIdx = slice.indexOf("-threads");
+      assert.ok(protoIdx >= 0 && slice[protoIdx + 1] === "file,pipe", `${label} 第 ${k + 1} 个 -i 前必须设置 -protocol_whitelist file,pipe`);
+      assert.ok(fmtIdx >= 0 && Boolean(slice[fmtIdx + 1]), `${label} 第 ${k + 1} 个 -i 前必须设置 -format_whitelist`);
+      assert.ok(threadsIdx >= 0 && slice[threadsIdx + 1] === "1", `${label} 第 ${k + 1} 个 -i 前必须设置 -threads 1`);
+    }
+  };
+
+  const extractArgs = buildExtractVideoFramesBatchArgs("/tmp/sample.mp4", ["0.200", "1.400", "2.600"], 2000, "png");
+  assertEveryInputBounded(extractArgs, "extractVideoFrames(batch)");
+
+  const storyboardArgs = buildDecodeTilesBatchArgs(
+    "/tmp/sample.mp4",
+    [{ sampleTimeMs: 300 }, { sampleTimeMs: 1500 }, { sampleTimeMs: 2700 }],
+    426,
+    240,
+  );
+  assertEveryInputBounded(storyboardArgs, "storyboard decodeTilesBatch");
+});
+
+test("7. 缓存热态严守 AbortSignal：probeVideoFile / extractVideoFrames / scanLocalMediaSignalsCached / runLocalMediaReview 命中缓存前必先抛 AbortError", async (t) => {
+  const fixture = await setupReviewFixture(t, "vf-media-abort-hot-");
+  const videoFile = path.join(fixture.dir, "hot.mp4");
+  await synthMultiShotVideo(videoFile, { width: 320, height: 180, fps: 24, segSec: 0.8 });
+  const conv = fixture.createConversation("热缓存取消校验");
+  const seeded = await conv.seedVideo(videoFile, 2400, "热缓存样片");
+  const blobFile = fixture.blobs.filePath(
+    fixture.blobs.get("owner-media-scheduler", (JSON.parse(
+      (fixture.db.prepare("SELECT content_json FROM artifact_revisions WHERE id = ?").get(seeded.revisionId) as { content_json: string }).content_json,
+    ) as { blobId: string }).blobId).digest,
+  );
+  const blobDigest = fixture.blobs.get("owner-media-scheduler", (JSON.parse(
+    (fixture.db.prepare("SELECT content_json FROM artifact_revisions WHERE id = ?").get(seeded.revisionId) as { content_json: string }).content_json,
+  ) as { blobId: string }).blobId).digest;
+
+  // 预热全部内存缓存
+  const facts = await probeVideoFile(blobFile);
+  await extractVideoFrames(blobFile, [200, 1200], undefined, "analysis");
+  await scanLocalMediaSignalsCached(blobDigest, blobFile, facts.videoDurationMs, {
+    isVideo: true,
+    hasAudio: facts.hasAudio,
+    scope: { startMs: 0, endMs: facts.videoDurationMs },
+    isScoped: false,
+    frameRate: facts.nominalFrameRate ?? facts.frameRate,
+  });
+  await runLocalMediaReview(
+    fixture.db,
+    fixture.blobs,
+    conv.makeContext("预热审片缓存"),
+    { artifactId: seeded.artifactId, revisionId: seeded.revisionId },
+  );
+
+  // 已取消信号进入热缓存路径：必须立即抛 AbortError，绝不吞信号返回缓存
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(probeVideoFile(blobFile, "ffprobe", aborted.signal), { name: "AbortError" });
+  await assert.rejects(extractVideoFrames(blobFile, [200, 1200], aborted.signal, "analysis"), { name: "AbortError" });
+  await assert.rejects(
+    scanLocalMediaSignalsCached(blobDigest, blobFile, facts.videoDurationMs, {
+      isVideo: true,
+      hasAudio: facts.hasAudio,
+      scope: { startMs: 0, endMs: facts.videoDurationMs },
+      isScoped: false,
+      frameRate: facts.nominalFrameRate ?? facts.frameRate,
+      signal: aborted.signal,
+    }),
+    { name: "AbortError" },
+  );
+  await assert.rejects(
+    runLocalMediaReview(
+      fixture.db,
+      fixture.blobs,
+      conv.makeContext("已取消请求不得返回热缓存"),
+      { artifactId: seeded.artifactId, revisionId: seeded.revisionId },
+      { signal: aborted.signal },
+    ),
+    { name: "AbortError" },
+  );
 });

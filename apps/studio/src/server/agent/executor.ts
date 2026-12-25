@@ -3274,8 +3274,9 @@ export class ConversationRunner {
       markRequestTerminal(this.options.db, now, request, outcome, completionReason);
       finalizeRequestMessages(this.options.db, now, request, outcome);
       finishContinuationTurn(this.options.db, now, request.id, outcome, abortReason ?? undefined);
+      const sessionModelInput = this.session?.model?.input;
       recheckContinuationsAfterRequestTerminal(this.options.db, now, this.conversationId, request.owner_id, request.id,
-        this.session?.model?.input.includes("image"));
+        Array.isArray(sessionModelInput) ? sessionModelInput.includes("image") : undefined);
       const baseNotice = silentContinuationStopped && outcome === "stopped"
         ? null
         : failureNotice ?? noticeFor(outcome, abortReason, this.assistantEnd?.errorMessage, this.assistantEnd?.stopReason, responseStatus, toolLoopContext) ?? (this.compactionFailed ? "上下文整理未完成；本回合已完成的答复和成果保留，可以继续讨论。" : null);
