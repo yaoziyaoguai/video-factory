@@ -4183,7 +4183,7 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "免费本地渲染。purpose 仅限 draft|preview|production（无 final）：无已确认 reviewInputs 一律 draft（可省，勿覆原片），有认可 reviewInputs 才用 production。可见真帧后直调；outputSlot 为字符串（如 \"video\"）；单操作 mixed_concat 写 operations[0].target，可省 inputSources。换声/lipSync 设 originalGain:0 并传 lipSync.segmentIndices；保留原声设正值；可加 dataCards；直出字幕绑待审头版，禁覆已认可/手改字幕。",
+    description: "免费本地渲染，draft 勿覆原片。purpose 仅限 draft|preview|production（无 final）：无已确认 reviewInputs 一律 draft（可省），有认可 reviewInputs 才用 production。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。单操作 mixed_concat 写 operations[0].target，可省 inputSources。换声/lipSync 设 originalGain:0 并传 lipSync.segmentIndices，保留/混音设正值；可加 dataCards；直出字幕绑同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕。",
     parameters: schemaOf("ToolRenderProject"),
     prepareArguments: prepareRenderProjectArguments,
     async execute(toolCallId, args, signal, _onUpdate, extCtx) {

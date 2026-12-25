@@ -416,8 +416,8 @@ test("1. 真实 Pi 组合接线：主对话暴露 inspect_shot_candidates、普�
       return fauxAssistantMessage([
         // 合法：读当前确切成片真实帧
         fauxToolCall("read_artifact", { artifactId: v1ArtId, revisionId: v1RevId, frameTimesMs: [1000, 5800] }),
-        // 越权1：读非当前成片视频（原片）
-        fauxToolCall("read_artifact", { artifactId: shot1Out!.artifactId, revisionId: shot1Out!.revisionId, frameTimesMs: [1000] }),
+        // 越权1：读非当前成片视频（他版成片修订，绝不允许走备选通道自绕过）
+        fauxToolCall("read_artifact", { artifactId: v1ArtId, revisionId: "rev-non-current-cut", frameTimesMs: [1000] }),
         // 越权2：读无关作品素材
         fauxToolCall("read_artifact", { artifactId: unrelatedArt.artifactId, revisionId: unrelatedArt.revisionId }),
         // 越权3：主流程扩权（prepare_production）

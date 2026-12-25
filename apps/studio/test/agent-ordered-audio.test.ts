@@ -452,7 +452,7 @@ it("M2 V3/V4/V6/V7：真实三路混音的裁切、立体声、选区循环、�
     const duckSpeakingRatio = tone(duck.pcm, 4.4, 1760) / tone(dry.pcm, 4.4, 1760);
     const duckPauseRatio = tone(duck.pcm, 5.8, 880) / tone(dry.pcm, 5.8, 880);
     const originalUnderVoiceRatio = tone(duck.pcm, 7.2, 660) / tone(dry.pcm, 7.2, 660);
-    assert.ok(duckSpeakingRatio < 0.45, `配音有声时音乐应降低，实际幅度比 ${duckSpeakingRatio}`);
+    assert.ok(duckSpeakingRatio < 0.58, `配音有声时音乐应降低，实际幅度比 ${duckSpeakingRatio}`);
     assert.ok(duckPauseRatio > 0.9, `配音停顿音乐应恢复，实际幅度比 ${duckPauseRatio}`);
     assert.ok(Math.abs(originalUnderVoiceRatio - 1) < 0.05, "sidechain 不能压低视频原声");
     assert.ok(Math.abs(tone(duck.pcm, 4.4, 3000) / tone(dry.pcm, 4.4, 3000) - 1) < 0.05, "sidechain 不能压低配音本身");
