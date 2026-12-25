@@ -633,7 +633,9 @@ test("端到端自动混剪提交 + 真实渲染 + 授予/拒绝门禁 + 原声/
     const exportedStem = path.join(unzipDir, stemMatch![0]);
     const stemIntro = await measureBandRms(exportedStem, 0.5, 2.0, "bandpass=f=1100:width_type=h:w=180");
     const stemOutro = await measureBandRms(exportedStem, 9.2, 2.0, "bandpass=f=2500:width_type=h:w=220");
-    assert.ok(stemIntro > 0.025, `导出工程配乐轨必须包含片头旋律（1100Hz=${stemIntro.toFixed(4)}）`);
+    // 导出配乐 stem 与主渲染同源应用原声闪避（duckMusicUnderOriginal），对白期片头 1100Hz 旋律仍在且相对非对白尾段明显压低。
+    assert.ok(stemIntro > 0.010, `导出工程配乐轨必须包含片头旋律（1100Hz=${stemIntro.toFixed(4)}）`);
+    assert.ok(stemIntro < stemOutro * 0.78, `导出工程配乐轨在对白期应与主渲染一致受原声闪避压低（intro=${stemIntro.toFixed(4)} vs outro=${stemOutro.toFixed(4)}）`);
     assert.ok(stemOutro > 0.025, `导出工程配乐轨必须包含片尾旋律（2500Hz=${stemOutro.toFixed(4)}）`);
   }
 });

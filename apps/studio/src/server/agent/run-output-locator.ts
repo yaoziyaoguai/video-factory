@@ -381,7 +381,9 @@ function mergeWrappedLayers(
       a.duckThreshold === b.duckThreshold
       && a.duckRatio === b.duckRatio
       && a.duckAttackMs === b.duckAttackMs
-      && a.duckReleaseMs === b.duckReleaseMs;
+      && a.duckHoldMs === b.duckHoldMs
+      && a.duckReleaseMs === b.duckReleaseMs
+      && a.duckMix === b.duckMix;
     const upHasOrigAudio = upstream.segments.some(s => s.kind === "video" && (s.originalGain ?? 1) > 0);
     const upHasNar = Boolean(upNar && upNar.gain > 0);
     const upHasMusic = Boolean(upMusic && upMusic.gain > 0);

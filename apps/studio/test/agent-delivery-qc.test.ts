@@ -44,6 +44,10 @@ import { probeVideoFile } from "../src/server/agent/media-probe.js";
 import { defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
 import { attemptOutput, attemptsFor, operationsFor, runRow } from "../src/server/agent/production-store.js";
 import {
+  extractVisualBandFingerprint,
+  segmentVisualFingerprintsIntoSubShots,
+} from "../src/server/agent/director/visual-fingerprint.js";
+import {
   MAX_QC_INSPECT_FRAMES,
   computeDeliveryQcDefectSignature,
   evaluateDeliveryQcFrameVerification,
@@ -54,6 +58,7 @@ import {
   validateQcPatchRequest,
   type DeliveryQcConstraints,
   type DeliveryQcReport,
+  type DeliveryQcTimelineSegment,
 } from "../src/server/agent/qc/delivery-qc.js";
 import { inspectAuthorizedQcArtifactAndRecord, recordReceivedQcFrames } from "../src/server/agent/qc/frame-inspection.js";
 import { finalVideoTarget } from "./helpers/creative-work-fixture.js";
@@ -2163,4 +2168,358 @@ test("B3 QC 数字与时刻/单位归一回归：八点半=08:30≠8.5元、八�
     [{ id: "c1", startMs: 0, endMs: 3500, text: "第一趟车08:30发车，我们09:35出发，08:15见。" }],
   );
   assert.ok(badG3Time.defects.some(d => d.code === "subtitle_number_mismatch"), "错误时刻 09:35 对 九点二十五 必须被 QC 拦截");
+});
+
+test("S29 WP-B [P1-2]: 源内硬切子镜头分割 + 非相邻跨文件子镜头高置信重复画面检测（且快速横移 0 误切、无重复 0 误报）", async (t: TestContext) => {
+  // 1) segmentVisualFingerprintsIntoSubShots 纯函数单测：正常横移不切碎、显著源内硬切准确一分为二、边缘单帧抖动过滤
+  const makePatternRgb = (scene: "A" | "B", shiftX = 0): Buffer => {
+    const w = 64;
+    const h = 36;
+    const buf = Buffer.alloc(w * h * 3);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const sx = (x + shiftX + w) % w;
+        let r: number;
+        let g: number;
+        let b: number;
+        if (scene === "A") {
+          // 深蓝冷色调 + 左侧亮橙纵向结构
+          r = sx >= 8 && sx < 26 && y >= 8 && y < 26 ? 225 : 24 + (y % 5) * 4;
+          g = sx >= 8 && sx < 26 && y >= 8 && y < 26 ? 132 : 52 + (sx % 6) * 5;
+          b = sx >= 8 && sx < 26 && y >= 8 && y < 26 ? 38 : 148 + (y % 4) * 8;
+        } else {
+          // 浅暖白底 + 右侧深绿横带（与 A 明显不同场景）
+          r = sx >= 30 && sx < 58 && y >= 12 && y < 24 ? 32 : 210 + (sx % 4) * 5;
+          g = sx >= 30 && sx < 58 && y >= 12 && y < 24 ? 148 : 206 + (y % 4) * 4;
+          b = sx >= 30 && sx < 58 && y >= 12 && y < 24 ? 76 : 186;
+        }
+        const p = (y * w + x) * 3;
+        buf[p] = Math.max(0, Math.min(255, r));
+        buf[p + 1] = Math.max(0, Math.min(255, g));
+        buf[p + 2] = Math.max(0, Math.min(255, b));
+      }
+    }
+    return buf;
+  };
+
+  // (1a) 连续平移镜头（每 250ms 平移 1px）保持 1 个完整子镜头
+  const smoothPanFrames = Array.from({ length: 10 }, (_, i) => ({
+    timeMs: i * 250,
+    fingerprint: extractVisualBandFingerprint(makePatternRgb("A", i), 64, 36),
+  }));
+  const smoothSubs = segmentVisualFingerprintsIntoSubShots(smoothPanFrames, 0, 2500);
+  assert.equal(smoothSubs.length, 1, "连续横移镜头不应被误切碎");
+  assert.equal(smoothSubs[0]!.startMs, 0);
+  assert.equal(smoothSubs[0]!.endMs, 2500);
+
+  // (1b) 切片内含 1 处显著硬切（0..1.5s 场景 A -> 1.5..3.5s 场景 B）拆成 2 个有效子镜头
+  const mixedFrames = [
+    ...Array.from({ length: 6 }, (_, i) => ({
+      timeMs: 1000 + i * 250,
+      fingerprint: extractVisualBandFingerprint(makePatternRgb("A", i), 64, 36),
+    })),
+    ...Array.from({ length: 8 }, (_, i) => ({
+      timeMs: 2500 + i * 250,
+      fingerprint: extractVisualBandFingerprint(makePatternRgb("B", i), 64, 36),
+    })),
+  ];
+  const splitSubs = segmentVisualFingerprintsIntoSubShots(mixedFrames, 1000, 4500);
+  assert.equal(splitSubs.length, 2, "跨源内硬切切片必须准确拆分为 2 个原子子镜头");
+  assert.equal(splitSubs[0]!.subShotIndex, 1);
+  assert.equal(splitSubs[1]!.subShotIndex, 2);
+  assert.ok(splitSubs[0]!.durationMs >= 700 && splitSubs[1]!.durationMs >= 700);
+  assert.ok(splitSubs[1]!.startMs >= 2250 && splitSubs[1]!.startMs <= 2500);
+
+  // (1c) 切片开头 1 帧边缘抖动（<700ms 且仅 1 帧）被过滤，不产生伪子镜头
+  const edgeGlitchFrames = [
+    { timeMs: 0, fingerprint: extractVisualBandFingerprint(makePatternRgb("A", 0), 64, 36) },
+    ...Array.from({ length: 7 }, (_, i) => ({
+      timeMs: 250 + i * 250,
+      fingerprint: extractVisualBandFingerprint(makePatternRgb("B", i), 64, 36),
+    })),
+  ];
+  const glitchSubs = segmentVisualFingerprintsIntoSubShots(edgeGlitchFrames, 0, 2000);
+  assert.equal(glitchSubs.length, 1, "单帧切点边缘残留必须被过滤，不形成无效子镜头");
+
+  // 2) 真实 FFmpeg 解码端到端测试：
+  //    #1 (0..4.0s) 为单一时间线切片但内部 1.8s 含源内硬切（前 1.8s 场景 A，后 2.2s 场景 B 快速横移）；
+  //    #2 (4.0..5.6s) 独立场景 C；
+  //    #3 (5.6..7.8s) 跨文件重播场景 B（叠加顶角卡与底字幕）。
+  //    预期：子镜头分割后精准检出 #1 子镜头 #2 与 #3 重复，进入 actionableDefects 且携带精准子镜头时段与修补建议。
+  const dir = await mkdtemp(path.join(tmpdir(), "delivery-qc-s29-subshot-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+  const repeatVideo = path.join(dir, "subshot-crossfile-repeat.mp4");
+  const sceneA = "color=c=0x1e3a8a:s=480x180:r=24:d=1.8,drawbox=x=50:y=42:w=96:h=96:color=0xf97316:t=fill,drawbox=x=210:y=56:w=110:h=68:color=0xfacc15:t=fill,crop=320:180:x='min(120,t*48)':y=0";
+  const sceneB = "color=c=0xcbd5e1:s=440x180:r=24:d=2.2,drawbox=x=70:y=48:w=78:h=86:color=0x0f766e:t=fill,drawbox=x=180:y=44:w=88:h=90:color=0x1d4ed8:t=fill,drawbox=x=305:y=52:w=80:h=78:color=0x15803d:t=fill,crop=320:180:x='min(100,t*42)':y=0";
+  const sceneC = "color=c=0x3b0764:s=480x180:r=24:d=1.6,drawbox=x=110:y=38:w=140:h=102:color=0xec4899:t=fill,crop=320:180:x='max(0,120-t*50)':y=0";
+  const sceneBWithOverlay = `${sceneB},drawbox=x=10:y=8:w=88:h=34:color=0x09090b:t=fill,drawbox=x=20:y=146:w=280:h=26:color=0xffffff:t=fill`;
+  await exec("ffmpeg", [
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", sceneA,
+    "-f", "lavfi", "-i", sceneB,
+    "-f", "lavfi", "-i", sceneC,
+    "-f", "lavfi", "-i", sceneBWithOverlay,
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=7.8",
+    "-filter_complex", "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0[v]",
+    "-map", "[v]", "-map", "4:a",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest",
+    repeatVideo,
+  ]);
+  const repeatFacts = await probeVideoFile(repeatVideo);
+  const constraints: DeliveryQcConstraints = {
+    visualFramesAllowed: false,
+    transcriptAllowed: false,
+    outboundRestricted: false,
+    explicitVisualReviewRequested: false,
+    ambiguousVisualTime: false,
+    allowedFrameTimesMs: [],
+    allowedFrameRangesMs: [],
+    forbidsLocalCheck: false,
+    watchOnly: false,
+    confirmFirst: false,
+    preserveOriginalAudio: false,
+    lockedShotIndices: [],
+    lockedRangesMs: [],
+    lockedSegmentIds: [],
+    reason: "s29_subshot_repeat_test",
+  };
+  const repeatReport = await inspectDecodedFinalCut({
+    filePath: repeatVideo,
+    runId: "run-s29-subshot-repeat",
+    facts: repeatFacts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    timelineSegments: [
+      { shotIndex: 1, segmentId: "seg-1-composite", kind: "video", timelineStartMs: 0, timelineEndMs: 4000, durationMs: 4000, inputSlot: 0, sourceStartMs: 0, sourceBlobDigest: "blob-composite", originalGain: 0, sourceHasAudio: false },
+      { shotIndex: 2, segmentId: "seg-2-cutaway", kind: "video", timelineStartMs: 4000, timelineEndMs: 5600, durationMs: 1600, inputSlot: 1, sourceStartMs: 0, sourceBlobDigest: "blob-c", originalGain: 0, sourceHasAudio: false },
+      { shotIndex: 3, segmentId: "seg-3-replay", kind: "video", timelineStartMs: 5600, timelineEndMs: 7800, durationMs: 2200, inputSlot: 2, sourceStartMs: 0, sourceBlobDigest: "blob-b-single", originalGain: 0, sourceHasAudio: false },
+    ],
+    constraints,
+  });
+  const subRepeat = repeatReport.defects.find(d => d.code === "repeated_visual");
+  assert.ok(subRepeat, `跨越源内硬切后的跨文件子镜头重播必须检出 repeated_visual，实际: ${JSON.stringify(repeatReport.defects)}`);
+  assert.equal(subRepeat.shotIndex, 3);
+  assert.equal(subRepeat.severity, "warning");
+  assert.equal(subRepeat.fixability, "free_patch");
+  assert.ok(repeatReport.actionableDefects.some(d => d.code === "repeated_visual"), "子镜头重复必须进入 actionableDefects 触发自动返修提醒");
+  assert.match(subRepeat.evidence, /firstShot=1,firstSub=\d+-\d+ms,secondShot=3,secondSub=\d+-\d+ms/);
+  assert.match(subRepeat.evidence, /subShotSplit=1/);
+  assert.match(subRepeat.evidence, /highConfidence=1/);
+  assert.match(subRepeat.message, /子镜头 #2/);
+  assert.match(subRepeat.suggestedAction ?? "", /截断前段第 1 镜|替换后段/);
+
+  // 3) 无重复对照：3 段完全不同场景（含快速横移）应 0 误报 repeated_visual
+  const cleanVideo = path.join(dir, "clean-distinct-three.mp4");
+  const sceneD = "color=c=0x064e3b:s=480x180:r=24:d=2.2,drawbox=x=40:y=60:w=160:h=60:color=0xfef08a:t=fill,crop=320:180:x='min(140,t*56)':y=0";
+  await exec("ffmpeg", [
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", sceneA,
+    "-f", "lavfi", "-i", sceneB,
+    "-f", "lavfi", "-i", sceneC,
+    "-f", "lavfi", "-i", sceneD,
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=7.8",
+    "-filter_complex", "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0[v]",
+    "-map", "[v]", "-map", "4:a",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest",
+    cleanVideo,
+  ]);
+  const cleanFacts = await probeVideoFile(cleanVideo);
+  const cleanReport = await inspectDecodedFinalCut({
+    filePath: cleanVideo,
+    runId: "run-s29-clean-distinct",
+    facts: cleanFacts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    timelineSegments: [
+      { shotIndex: 1, segmentId: "seg-1-ab", kind: "video", timelineStartMs: 0, timelineEndMs: 4000, durationMs: 4000, inputSlot: 0, sourceStartMs: 0, sourceBlobDigest: "blob-ab", originalGain: 0, sourceHasAudio: false },
+      { shotIndex: 2, segmentId: "seg-2-c", kind: "video", timelineStartMs: 4000, timelineEndMs: 5600, durationMs: 1600, inputSlot: 1, sourceStartMs: 0, sourceBlobDigest: "blob-c", originalGain: 0, sourceHasAudio: false },
+      { shotIndex: 3, segmentId: "seg-3-d", kind: "video", timelineStartMs: 5600, timelineEndMs: 7800, durationMs: 2200, inputSlot: 2, sourceStartMs: 0, sourceBlobDigest: "blob-d", originalGain: 0, sourceHasAudio: false },
+    ],
+    constraints,
+  });
+  assert.equal(
+    cleanReport.defects.some(d => d.code === "repeated_visual"),
+    false,
+    `无重复 3 段视频应 0 误报 repeated_visual，实际: ${JSON.stringify(cleanReport.defects)}`,
+  );
+});
+
+test("S29 WP-B Audit [P1-3 & P2-5]: 展平全局原子子镜头覆盖相邻切片 j=i+1 与同切片 A->B->A 重播，且 isLipSpeakerSegment 细化至子镜头粒度", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "delivery-qc-s29-audit-"));
+  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  const sceneA = "color=c=0x1e3a8a:s=480x180:r=24:d=2.0,drawbox=x=50:y=42:w=96:h=96:color=0xf97316:t=fill,drawbox=x=210:y=56:w=110:h=68:color=0xfacc15:t=fill,crop=320:180:x='min(120,t*45)':y=0";
+  const sceneB = "color=c=0xcbd5e1:s=440x180:r=24:d=2.0,drawbox=x=70:y=48:w=78:h=86:color=0x0f766e:t=fill,drawbox=x=180:y=44:w=88:h=90:color=0x1d4ed8:t=fill,drawbox=x=305:y=52:w=80:h=78:color=0x15803d:t=fill,crop=320:180:x='min(100,t*40)':y=0";
+  const sceneC = "color=c=0x3b0764:s=480x180:r=24:d=1.8,drawbox=x=110:y=38:w=140:h=102:color=0xec4899:t=fill,crop=320:180:x='max(0,120-t*48)':y=0";
+  const sceneAWithOverlay = `${sceneA},drawbox=x=10:y=8:w=84:h=32:color=0x09090b:t=fill,drawbox=x=20:y=146:w=280:h=26:color=0xffffff:t=fill`;
+  const sceneBWithOverlay = `${sceneB},drawbox=x=10:y=8:w=84:h=32:color=0x09090b:t=fill,drawbox=x=20:y=146:w=280:h=26:color=0xffffff:t=fill`;
+
+  const baseConstraints: DeliveryQcConstraints = {
+    visualFramesAllowed: false,
+    transcriptAllowed: false,
+    outboundRestricted: false,
+    explicitVisualReviewRequested: false,
+    ambiguousVisualTime: false,
+    allowedFrameTimesMs: [],
+    allowedFrameRangesMs: [],
+    forbidsLocalCheck: false,
+    watchOnly: false,
+    confirmFirst: false,
+    preserveOriginalAudio: false,
+    lockedShotIndices: [],
+    lockedRangesMs: [],
+    lockedSegmentIds: [],
+    reason: "s29_audit_subshot_aba_test",
+  };
+
+  // (1) [P1-3] 相邻时间线切片 j = i + 1：Seg #1 [A (0..2s), B (2..4s)] 后紧接 Seg #2 [A (4..6s)]，构成 A -> B -> A 跨文件隔镜重播
+  const adjAbaVideo = path.join(dir, "adj-composite-aba.mp4");
+  await exec("ffmpeg", [
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", sceneA,
+    "-f", "lavfi", "-i", sceneB,
+    "-f", "lavfi", "-i", sceneAWithOverlay,
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6.0",
+    "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+    "-map", "[v]", "-map", "3:a",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest",
+    adjAbaVideo,
+  ]);
+  const adjAbaFacts = await probeVideoFile(adjAbaVideo);
+  const adjAbaReport = await inspectDecodedFinalCut({
+    filePath: adjAbaVideo,
+    runId: "run-s29-adj-aba",
+    facts: adjAbaFacts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    timelineSegments: [
+      { shotIndex: 1, segmentId: "seg-1-ab", kind: "video", timelineStartMs: 0, timelineEndMs: 4000, durationMs: 4000, inputSlot: 0, sourceStartMs: 0, sourceBlobDigest: "blob-ab", originalGain: 0, sourceHasAudio: false },
+      { shotIndex: 2, segmentId: "seg-2-a-replay", kind: "video", timelineStartMs: 4000, timelineEndMs: 6000, durationMs: 2000, inputSlot: 1, sourceStartMs: 0, sourceBlobDigest: "blob-a-single", originalGain: 0, sourceHasAudio: false },
+    ],
+    constraints: baseConstraints,
+  });
+  const adjAbaRepeat = adjAbaReport.defects.find(d => d.code === "repeated_visual");
+  assert.ok(adjAbaRepeat, `相邻复合切片 j=i+1 构成 A->B->A 必须 100% 检出 repeated_visual，实际: ${JSON.stringify(adjAbaReport.defects)}`);
+  assert.equal(adjAbaRepeat.shotIndex, 2);
+  assert.match(adjAbaRepeat.evidence, /firstShot=1,firstSub=\d+-\d+ms,secondShot=2,secondSub=\d+-\d+ms/);
+  assert.match(adjAbaRepeat.evidence, /subShotSplit=1/);
+  assert.ok(adjAbaReport.actionableDefects.some(d => d.code === "repeated_visual"));
+
+  // (2) [P1-3] 同一复合切片 j === i 内部跨越两处硬切构成 A -> B -> A（单段 0..6s）
+  const intraAbaReport = await inspectDecodedFinalCut({
+    filePath: adjAbaVideo,
+    runId: "run-s29-intra-aba",
+    facts: adjAbaFacts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    timelineSegments: [
+      { shotIndex: 1, segmentId: "seg-1-aba", kind: "video", timelineStartMs: 0, timelineEndMs: 6000, durationMs: 6000, inputSlot: 0, sourceStartMs: 0, sourceBlobDigest: "blob-aba", originalGain: 0, sourceHasAudio: false },
+    ],
+    constraints: baseConstraints,
+  });
+  const intraAbaRepeat = intraAbaReport.defects.find(d => d.code === "repeated_visual");
+  assert.ok(intraAbaRepeat, `同一长切片内部 A->B->A 跨越两处源内硬切必须检出 repeated_visual，实际: ${JSON.stringify(intraAbaReport.defects)}`);
+  assert.equal(intraAbaRepeat.shotIndex, 1);
+  assert.match(intraAbaRepeat.evidence, /firstShot=1,firstSub=\d+-\d+ms,secondShot=1,secondSub=\d+-\d+ms/);
+  assert.ok(intraAbaRepeat.startMs >= 3700, `重复段起点应定位到子镜头 #3（约 4s），实际: ${intraAbaRepeat.startMs}`);
+
+  // (3) [P2-5] isLipSpeakerSegment 细化至子镜头粒度：
+  //     Seg #1 (0..4.0s) 前 2.0s 主讲人(sceneA) + 后 2.0s 越过源内硬切带出 B-roll(sceneB)；
+  //     Seg #2 (4.0..5.8s) 异景(sceneC)；
+  //     Seg #3 (5.8..7.8s) 独立 B-roll(sceneBWithOverlay，与 Seg #1 子镜头 #2 重复)；
+  //     Seg #4 (7.8..9.8s) 单镜主讲人(sceneA，含活跃 lipSync，不得与 Seg #1 主讲人误报重复)。
+  const lipSubVideo = path.join(dir, "lip-subshot-granularity.mp4");
+  await exec("ffmpeg", [
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", sceneA,
+    "-f", "lavfi", "-i", sceneB,
+    "-f", "lavfi", "-i", sceneC,
+    "-f", "lavfi", "-i", sceneBWithOverlay,
+    "-f", "lavfi", "-i", sceneA,
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=9.8",
+    "-filter_complex", "[0:v][1:v][2:v][3:v][4:v]concat=n=5:v=1:a=0[v]",
+    "-map", "[v]", "-map", "5:a",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest",
+    lipSubVideo,
+  ]);
+  const lipSubFacts = await probeVideoFile(lipSubVideo);
+  const lipTimeline: DeliveryQcTimelineSegment[] = [
+    { shotIndex: 1, segmentId: "seg-1-host-broll", kind: "video", timelineStartMs: 0, timelineEndMs: 4000, durationMs: 4000, inputSlot: 0, sourceStartMs: 0, sourceBlobDigest: "blob-host-broll", originalGain: 0, sourceHasAudio: false },
+    { shotIndex: 2, segmentId: "seg-2-cutaway", kind: "video", timelineStartMs: 4000, timelineEndMs: 5800, durationMs: 1800, inputSlot: 1, sourceStartMs: 0, sourceBlobDigest: "blob-c", originalGain: 0, sourceHasAudio: false },
+    { shotIndex: 3, segmentId: "seg-3-broll-dup", kind: "video", timelineStartMs: 5800, timelineEndMs: 7800, durationMs: 2000, inputSlot: 2, sourceStartMs: 0, sourceBlobDigest: "blob-b-dup", originalGain: 0, sourceHasAudio: false },
+    { shotIndex: 4, segmentId: "seg-4-host-end", kind: "video", timelineStartMs: 7800, timelineEndMs: 9800, durationMs: 2000, inputSlot: 3, sourceStartMs: 0, sourceBlobDigest: "blob-host-end", originalGain: 0, sourceHasAudio: false },
+  ];
+
+  // (3a) 活跃 lipSync 时间窗仅覆盖 Seg #1 前半主讲人子镜头（0..2000ms）与 Seg #4（7800..9800ms）
+  const narrowLipReport = await inspectDecodedFinalCut({
+    filePath: lipSubVideo,
+    runId: "run-s29-lip-subshot-narrow",
+    facts: lipSubFacts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    timelineSegments: lipTimeline,
+    lipSync: {
+      authorized: true,
+      authMode: "turn",
+      sourceMessageCount: 1,
+      identityConstraint: "reference_image",
+      segments: [
+        { segmentIndex: 0, status: "applied", startMs: 0, endMs: 2000, activeFrames: 48, protectedFrames: 0, mouthRoi: { x: 120, y: 90, width: 60, height: 40 } },
+        { segmentIndex: 3, status: "applied", startMs: 7800, endMs: 9800, activeFrames: 48, protectedFrames: 0, mouthRoi: { x: 120, y: 90, width: 60, height: 40 } },
+      ],
+    },
+    constraints: baseConstraints,
+  });
+  const narrowRepeats = narrowLipReport.defects.filter(d => d.code === "repeated_visual");
+  assert.equal(narrowRepeats.length, 1, `仅应检出越切 B-roll 重复（第 3 镜），且单镜主讲人（第 4 镜）必须继续豁免，实际: ${JSON.stringify(narrowRepeats)}`);
+  assert.equal(narrowRepeats[0]!.shotIndex, 3);
+  assert.match(narrowRepeats[0]!.evidence, /firstShot=1,firstSub=\d+-\d+ms,secondShot=3/);
+
+  // (3b) lipSync 回执按父切片覆盖整段 0..4000ms（partial_fallback，跨越源内硬切切出异景 B-roll）与 Seg #4（7800..9800ms）：
+  //      越切出的 B-roll 子镜头仍不得被父切片豁免掩盖，且单镜主讲人 Seg #4 仍保持豁免不误报。
+  const fullParentLipReport = await inspectDecodedFinalCut({
+    filePath: lipSubVideo,
+    runId: "run-s29-lip-subshot-full",
+    facts: lipSubFacts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    timelineSegments: lipTimeline,
+    lipSync: {
+      authorized: true,
+      authMode: "turn",
+      sourceMessageCount: 1,
+      identityConstraint: "reference_image",
+      segments: [
+        { segmentIndex: 0, status: "partial_fallback", startMs: 0, endMs: 4000, activeFrames: 48, protectedFrames: 48, mouthRoi: { x: 120, y: 90, width: 60, height: 40 } },
+        { segmentIndex: 3, status: "applied", startMs: 7800, endMs: 9800, activeFrames: 48, protectedFrames: 0, mouthRoi: { x: 120, y: 90, width: 60, height: 40 } },
+      ],
+    },
+    constraints: baseConstraints,
+  });
+  const fullParentRepeats = fullParentLipReport.defects.filter(d => d.code === "repeated_visual");
+  assert.equal(fullParentRepeats.length, 1, `父切片跨源内硬切含 B-roll 子镜头时，不得整段豁免导致漏检第 3 镜重复，实际: ${JSON.stringify(fullParentRepeats)}`);
+  assert.equal(fullParentRepeats[0]!.shotIndex, 3);
+  assert.match(fullParentRepeats[0]!.evidence, /firstShot=1,firstSub=\d+-\d+ms,secondShot=3/);
 });

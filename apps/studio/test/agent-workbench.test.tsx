@@ -6743,7 +6743,7 @@ describe("S28 WP-C 工作台来源分类、历史版本胶囊与复校通知排�
     acquiredAt: "2026-12-25T05:00:00.000Z",
   };
 
-  it("纯上传配音混剪显示「来源：上传」（不误标混合生成），生成配音仍显示混合", async () => {
+  it("纯上传配音混剪显示「来源：上传素材精剪」（不误标混合生成），原始上传仍显示「上传」，生成配音仍显示混合", async () => {
     const { classifyRevisionSources } = await import("../src/client/agent/work-workbench-model.js");
     const uploadSegRev: ArtifactRevision = {
       artifactId: "art-up-1",
@@ -6808,11 +6808,13 @@ describe("S28 WP-C 工作台来源分类、历史版本胶囊与复校通知排�
       issue: null,
     };
 
+    expect(classifyRevisionSources(uploadSegRev)?.label).toBe("上传");
+
     const uploadedNarSummary = classifyRevisionSources(cutRev, {
       run: baseRun,
       revisions: { "art-up-1:rev-up-1": uploadSegRev },
     });
-    expect(uploadedNarSummary?.label).toBe("上传");
+    expect(uploadedNarSummary?.label).toBe("上传素材精剪");
     expect(uploadedNarSummary?.mixed).toBe(false);
 
     const generatedNarSummary = classifyRevisionSources(cutRev, {

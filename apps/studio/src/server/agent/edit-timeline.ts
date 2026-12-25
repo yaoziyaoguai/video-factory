@@ -16,6 +16,7 @@ import type {
   SubtitleLayout,
 } from "../../shared/agent/generated/contracts.js";
 import { FRAMING_PRESETS, isFramingPreset } from "../../shared/agent/edit-assembly.js";
+import { buildSidechainHoldControlFilters, resolveAudioMixConfig } from "./finishing-rhythm.js";
 import { musicFilters, musicEnvelope, musicWindows } from "./music-timeline.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
@@ -772,11 +773,77 @@ async function musicStem(t: Timeline, plan: MixedConcatMusic) {
     const filters = musicFilters(plan, 0, t.duration / 1000);
     const args = ["-nostdin", "-v","error","-protocol_whitelist","file,pipe","-i",track.disk];
     let output = "[music]";
+    const mixConfig = resolveAudioMixConfig(t.audioMix);
     const voice = t.voice[0];
-    if (plan.duckUnderNarration && voice && voice.gain > 0) {
-      args.push("-protocol_whitelist","file,pipe","-i",voice.asset.disk);
-      filters.push(`[1:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${voice.gain},adelay=delays=${voice.at}:all=1,asetpts=N/SR/TB,apad=whole_dur=${t.duration/1000}[control]`,
-        "[music][control]sidechaincompress=threshold=0.02:ratio=8:attack=10:release=250:makeup=1[ducked]");
+    const duckByNarration = Boolean(plan.duckUnderNarration && voice && voice.gain > 0);
+    const originalAudioCuts = [
+      ...t.visual.filter((c) => c.gain > 0 && c.asset.audio && c.length > 0),
+      ...t.bridgeAudio.filter((c) => c.gain > 0 && c.asset.audio && c.length > 0),
+    ].sort((a, b) => a.at - b.at);
+    const duckByOriginal = Boolean(mixConfig.duckMusicUnderOriginal && originalAudioCuts.length > 0);
+    if (duckByNarration || duckByOriginal) {
+      const durationSec = t.duration / 1000;
+      const controlPadSec = durationSec + 1;
+      const lock48k = "aformat=sample_rates=48000:sample_fmts=fltp:channel_layouts=stereo";
+      const controlPadTail = `${lock48k},apad=whole_dur=${controlPadSec},atrim=duration=${controlPadSec},asetpts=N/SR/TB`;
+      // 与 local-render.ts 保持一致的对白清晰化与原声/旁白双控闪避链，避免导出配乐轨与成片避让深度漂移
+      const enhanceFilter = mixConfig.dialogueEnhance
+        ? ",highpass=f=85,acompressor=threshold=-20dB:ratio=2.5:attack=12:release=140:makeup=1.5"
+        : "";
+      const sidechainMix = mixConfig.duckMix < 1 ? `:mix=${mixConfig.duckMix}` : "";
+      let nextInputIndex = 1;
+      const inputIndexByDisk = new Map<string, number>();
+      const addInput = (disk: string): number => {
+        const existing = inputIndexByDisk.get(disk);
+        if (existing !== undefined) return existing;
+        const idx = nextInputIndex++;
+        inputIndexByDisk.set(disk, idx);
+        args.push("-protocol_whitelist", "file,pipe", "-i", disk);
+        return idx;
+      };
+
+      if (duckByOriginal) {
+        for (const [index, cut] of originalAudioCuts.entries()) {
+          const inIdx = addInput(cut.asset.disk);
+          const startSec = cut.start / 1000;
+          const endSec = (cut.start + cut.length) / 1000;
+          const lenSec = cut.length / 1000;
+          filters.push(
+            `[${inIdx}:a:0]atrim=start=${startSec}:end=${endSec},asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,${lock48k},volume=${cut.gain},apad=whole_dur=${lenSec},atrim=duration=${lenSec},adelay=delays=${cut.at}:all=1,asetpts=N/SR/TB[origCut${index}]`,
+          );
+        }
+        if (originalAudioCuts.length === 1) {
+          filters.push(
+            `[origCut0]${lock48k}${enhanceFilter},apad=whole_dur=${durationSec},atrim=duration=${durationSec},asetpts=N/SR/TB[origControl]`,
+          );
+        } else {
+          filters.push(
+            `${originalAudioCuts.map((_, index) => `[origCut${index}]`).join("")}amix=inputs=${originalAudioCuts.length}:duration=longest:normalize=0,${lock48k}${enhanceFilter},apad=whole_dur=${durationSec},atrim=duration=${durationSec},asetpts=N/SR/TB[origControl]`,
+          );
+        }
+      }
+
+      if (duckByNarration && voice) {
+        const narIdx = addInput(voice.asset.disk);
+        filters.push(
+          `[${narIdx}:a]asetpts=PTS-STARTPTS,aresample=48000,${lock48k}${enhanceFilter},volume=${voice.gain},adelay=delays=${voice.at}:all=1,asetpts=N/SR/TB,apad=whole_dur=${durationSec},atrim=duration=${durationSec},asetpts=N/SR/TB[narControl]`,
+        );
+      }
+
+      let controlRawLabel: string;
+      if (duckByNarration && duckByOriginal) {
+        filters.push("[origControl][narControl]amix=inputs=2:duration=first:normalize=0[controlRaw]");
+        controlRawLabel = "controlRaw";
+      } else if (duckByNarration) {
+        controlRawLabel = "narControl";
+      } else {
+        controlRawLabel = "origControl";
+      }
+
+      filters.push(
+        ...buildSidechainHoldControlFilters(controlRawLabel, "control", mixConfig.duckHoldMs, controlPadTail),
+        `[music][control]sidechaincompress=threshold=${mixConfig.duckThreshold}:ratio=${mixConfig.duckRatio}:attack=${mixConfig.duckAttackMs}:release=${mixConfig.duckReleaseMs}:makeup=1${sidechainMix},atrim=duration=${durationSec}[ducked]`,
+      );
       output = "[ducked]";
     }
     const { stdout } = await promisify(execFile)("ffmpeg", [...args, "-filter_complex", filters.join(";"), "-map", output,

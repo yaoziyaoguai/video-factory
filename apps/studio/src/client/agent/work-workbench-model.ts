@@ -18,6 +18,7 @@ import type {
   Work,
 } from "../../shared/agent/generated/contracts.js";
 import { formatDurationText } from "../../shared/agent/edit-presentation.js";
+import { dedupeUnresolvedItems } from "../../shared/agent/unresolved-dedup.js";
 import { MATERIAL_PROVIDER_LABELS } from "./material-labels.js";
 import { sameSource } from "./review-content.js";
 import type { ReviewBuffers } from "./review-edits.js";
@@ -26,7 +27,7 @@ import { runEnded } from "./workspace-state.js";
 // 工作台前端只读投影与对话引用构建：
 // 所有事实来自服务端契约（Work / Run / Proposal / ArtifactRevision），不猜未记录字段，也不触发任何制作或扣费。
 
-export type SourceCategory = "upload" | "free_material" | "generated";
+export type SourceCategory = "upload" | "free_material" | "generated" | "local_asr";
 
 export interface UnifiedSourceSummary {
   categories: SourceCategory[];
@@ -223,11 +224,12 @@ export type CoSourcedTtsResult =
       bothApproved: boolean;
     };
 
-const SOURCE_CATEGORY_ORDER: readonly SourceCategory[] = ["upload", "free_material", "generated"];
+const SOURCE_CATEGORY_ORDER: readonly SourceCategory[] = ["upload", "free_material", "generated", "local_asr"];
 const SOURCE_CATEGORY_LABELS: Record<SourceCategory, string> = {
   upload: "上传",
   free_material: "已采用免费",
   generated: "生成",
+  local_asr: "本地语音转写",
 };
 
 const FLOW_ORIGINAL_SECONDS = 15;
@@ -468,6 +470,23 @@ export function classifyRevisionSources(
     categories.add("generated");
   }
 
+  // 本地语音转写生成的字幕稿（alignment === "local_asr"）始终保持来源标签语义稳定为「本地语音转写」，
+  // 不因上游视频尚未载入或含生成片段而在加载前后跳变；上游未缓存时保底非空 categories。
+  if (
+    revision.content.format === "subtitles"
+    && revision.content.alignment === "local_asr"
+  ) {
+    const ordered = SOURCE_CATEGORY_ORDER.filter(category => categories.has(category));
+    const stableCategories: SourceCategory[] = ordered.length > 0 ? ordered : ["local_asr"];
+    const stableDetails = details.size > 0 ? [...details] : ["本地语音转写"];
+    return {
+      categories: stableCategories,
+      mixed: false,
+      label: "本地语音转写",
+      details: stableDetails,
+    };
+  }
+
   // 有制作运行且无任何上传/免费素材来源时，归为生成产出（如独立生成片段/配音/图片）。
   if (
     categories.size === 0
@@ -477,7 +496,23 @@ export function classifyRevisionSources(
     categories.add("generated");
   }
 
-  return buildSourceSummary(categories, details);
+  const summary = buildSourceSummary(categories, details);
+  if (
+    summary
+    && !summary.mixed
+    && summary.categories.length === 1
+    && summary.categories[0] === "upload"
+    && revision.content.format === "media"
+    && !revision.content.upload
+    && (revision.content.mimeType.startsWith("video/") || revision.content.mimeType.startsWith("audio/"))
+    && (revision.runId !== null || revision.creationBinding?.runId != null)
+  ) {
+    return {
+      ...summary,
+      label: "上传素材精剪",
+    };
+  }
+  return summary;
 }
 
 export function classifyMediaSources(
@@ -519,6 +554,7 @@ export function summarizeWorkSources(
     }
   }
 
+  let hasLocalAsrFallback = false;
   for (const group of work.reviewGroups) {
     for (const item of group.items) {
       const source = item.draft ?? item.approved;
@@ -530,10 +566,14 @@ export function summarizeWorkSources(
       const proposal = run?.origin.kind === "proposal" ? proposalById.get(run.origin.proposalId) ?? null : null;
       const classified = classifyRevisionSources(rev, { run, proposal, revisions });
       if (!classified) continue;
-      for (const category of classified.categories) categories.add(category);
+      for (const category of classified.categories) {
+        if (category === "local_asr") hasLocalAsrFallback = true;
+        else categories.add(category);
+      }
       for (const detail of classified.details) details.add(detail);
     }
   }
+  if (categories.size === 0 && hasLocalAsrFallback) categories.add("local_asr");
 
   return buildSourceSummary(categories, details);
 }
@@ -1048,9 +1088,25 @@ export function rankWorkVideoDeliveries(params: {
 }
 
 /**
- * 汇总当前作品主区的真实状态：准确已可播放数/总镜数、当前步骤、可点预览的就绪分镜、统一来源与已发现产物。
- * 绝不把 unknown 标为成功，也绝不在任务结束后残留排队态。
+ * 轻量前端去重「仍待核实」清单（复用 shared/agent/unresolved-dedup.ts 单一真源），
+ * 兼顾历史已落库复核通知的整洁展示。
  */
+export function dedupeUnresolvedDisplayItems(items: readonly string[]): string[] {
+  return dedupeUnresolvedItems(items);
+}
+
+/** 对历史已落库通知正文中的「仍待核实（N 项）」多行列表做展示态去重并同步项数。 */
+export function dedupeDeliveryNoticeText(text: string): string {
+  const match = text.match(/^(.*?\n)(仍待核实(?:（\d+\s*项）)?：)\n((?:[-*•·]\s+[^\n]+(?:\n|$))+)(.*)$/su);
+  if (!match) return text;
+  const [, prefix, , listBlock, suffix] = match;
+  const rawItems = listBlock!.trimEnd().split("\n").map(line => line.replace(/^[-*•·]\s+/u, ""));
+  const deduped = dedupeUnresolvedDisplayItems(rawItems);
+  if (deduped.length === rawItems.length) return text;
+  if (deduped.length === 0) return `${prefix!.trimEnd()}${suffix ?? ""}`;
+  return `${prefix}仍待核实（${deduped.length} 项）：\n${deduped.map(item => `- ${item}`).join("\n")}${suffix ? `\n${suffix}` : ""}`;
+}
+
 export function summarizeWorkStageStatus(params: {
   work: Work;
   runs: readonly Run[];
@@ -1351,8 +1407,8 @@ export function summarizeWorkStageStatus(params: {
           : " · 待复审"
     );
   } else if (reviewFinishingWithDecision && decisionNotice) {
-    deliveryNotice = finalized ? undefined : decisionNotice.text;
-    deliveryLabel = finalized ? "已定稿入库" : compactDeliveryLabel(decisionNotice.text, available);
+    deliveryNotice = finalized ? undefined : dedupeDeliveryNoticeText(decisionNotice.text);
+    deliveryLabel = finalized ? "已定稿入库" : compactDeliveryLabel(deliveryNotice ?? decisionNotice.text, available);
     stepLabel = deliveryLabel || available;
     stepTone = finalized ? "ready" : decisionIsReject ? "warning" : "ready";
   } else if (activeRun) {
@@ -1437,7 +1493,7 @@ export function summarizeWorkStageStatus(params: {
     stepLabel = "已定稿入库";
     stepTone = "ready";
   } else if (decisionNotice && !approvedCurrentVideo) {
-    deliveryNotice = decisionNotice.text;
+    deliveryNotice = dedupeDeliveryNoticeText(decisionNotice.text);
     deliveryLabel = compactDeliveryLabel(deliveryNotice, available);
     stepLabel = deliveryLabel || available;
     stepTone = decisionIsReject ? "warning" : "ready";

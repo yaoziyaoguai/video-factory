@@ -5,7 +5,7 @@ import type {
   LocalCreationReceipt, LocalCreationSpec, LocalRenderOperation, MessageInput, OperationRequest, RequestReceipt, Run,
   ToolRenderProject,
 } from "../../shared/agent/generated/contracts.js";
-import type { AgentDatabase } from "./db.js";
+import { stmt, type AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import { type EventHub, insertEvent } from "./event-log.js";
 import {
@@ -34,6 +34,164 @@ import { readRunContinuityDetail, type RunContinuityDetail } from "./director/ru
 
 export type ProductionCrashPoint = "before-admission-commit" | "after-admission-commit" | "after-attempt-prepared" | "after-submit-started" | "before-result-commit" | "after-result-commit";
 export type ProductionCrashHook = (point: ProductionCrashPoint) => void;
+
+const DEFAULT_UNTITLED_CONVERSATION_TITLE = "新的会话";
+const MEDIA_FILENAME_EXT_RE = /\.(?:mp4|mov|m4v|mkv|webm|avi|ts|mts|m2ts|png|jpe?g|webp|gif|bmp|heic|heif|wav|mp3|m4a|aac|flac|ogg|opus|srt|vtt|ass)$/iu;
+const SENTENCE_PUNCT_RE = /[。！？!?，,；;：:、\n\r]/u;
+const NATURAL_REQUEST_PREFIX_RE = /^(?:请|帮我|帮忙|麻烦|把|给|用|将|对|围绕|基于|我想|我要|能否|可以)/u;
+const NATURAL_REQUEST_VERB_RE = /(?:帮我|请帮|剪成|剪辑|制作|生成|分析|看看|处理|识别|转写|配音|字幕|换成|替换|改为|改成|修改|调整|合并|拼接|加上|去掉|删除|导出)/u;
+const CHINESE_IMPERATIVE_REQUEST_RE = /^(?:请帮我|请帮忙|帮我把|帮我|帮忙把|麻烦帮我|麻烦把|给我把|请把|能否帮我|可以帮我|我想把|我要把)/u;
+
+function sanitizeConversationTitle(text: string, maxChars = 64): string {
+  return [...text.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, " ").replace(/\s+/gu, " ").trim()]
+    .slice(0, maxChars)
+    .join("");
+}
+
+/** 判断标题是否明显是单个上传媒体/字幕文件名占位，避免误覆盖用户输入的自然语言需求。 */
+export function isMediaFilenamePlaceholderTitle(title: string): boolean {
+  const trimmed = title.trim();
+  if (!trimmed || trimmed.length > 120) return false;
+  if (!MEDIA_FILENAME_EXT_RE.test(trimmed)) return false;
+  if (SENTENCE_PUNCT_RE.test(trimmed)) return false;
+  // 中文自然语言祈使句通常不含空格（如“请帮我剪辑宣传片.mp4”“帮我把片头换成hostA.mp4”），无论有无空白均不视为文件名占位。
+  if (CHINESE_IMPERATIVE_REQUEST_RE.test(trimmed)) return false;
+  if (NATURAL_REQUEST_PREFIX_RE.test(trimmed) && NATURAL_REQUEST_VERB_RE.test(trimmed)) return false;
+  if (/\s/u.test(trimmed) && (NATURAL_REQUEST_PREFIX_RE.test(trimmed) || NATURAL_REQUEST_VERB_RE.test(trimmed))) {
+    return false;
+  }
+  return true;
+}
+
+interface ConversationTitleSyncRow {
+  id: string;
+  owner_id: string;
+  title: string;
+  revision: number;
+  archived_at?: string | null;
+}
+
+function isPlaceholderConversationTitle(
+  db: AgentDatabase,
+  ownerId: string,
+  conversationId: string,
+  currentTitle: string,
+): boolean {
+  if (currentTitle === DEFAULT_UNTITLED_CONVERSATION_TITLE) return true;
+  // 若与本会话任一上传附件原始文件名（含 32 字符截断形态）一致，视为上传文件名占位。
+  const uploadRows = stmt(
+    db,
+    `SELECT json_extract(r.content_json, '$.upload.fileName') AS file_name
+     FROM artifacts a
+     JOIN artifact_revisions r ON r.id = a.head_revision_id
+     WHERE a.conversation_id = ? AND a.owner_id = ?
+       AND json_extract(r.content_json, '$.upload.fileName') IS NOT NULL`,
+  ).all(conversationId, ownerId) as Array<{ file_name: string | null }>;
+  for (const row of uploadRows) {
+    if (!row.file_name) continue;
+    if (
+      currentTitle === sanitizeConversationTitle(row.file_name, 32)
+      || currentTitle === sanitizeConversationTitle(row.file_name, 64)
+    ) {
+      return true;
+    }
+  }
+  return isMediaFilenamePlaceholderTitle(currentTitle);
+}
+
+/** 纯只读判定当前会话是否需要将占位标题同步为首个作品标题；无须更新时返回 null。 */
+function findPendingFirstWorkTitleSync(
+  db: AgentDatabase,
+  conv: ConversationTitleSyncRow,
+  workTitleOverride?: string,
+): string | null {
+  if (conv.archived_at) return null;
+
+  // 若用户曾显式重命名过会话，严禁自动覆盖。
+  const renamed = stmt(
+    db,
+    "SELECT 1 FROM command_receipts WHERE owner_id = ? AND target_id = ? AND operation = 'renameConversation' LIMIT 1",
+  ).get(conv.owner_id, conv.id);
+  if (renamed) return null;
+
+  const firstWork = stmt(
+    db,
+    "SELECT title FROM works WHERE conversation_id = ? AND owner_id = ? ORDER BY rowid ASC LIMIT 1",
+  ).get(conv.id, conv.owner_id) as { title: string } | undefined;
+  const rawWorkTitle = firstWork?.title ?? workTitleOverride ?? "";
+  const nextTitle = sanitizeConversationTitle(rawWorkTitle, 64);
+  if (!nextTitle || nextTitle === DEFAULT_UNTITLED_CONVERSATION_TITLE || nextTitle === conv.title) {
+    return null;
+  }
+  if (isMediaFilenamePlaceholderTitle(nextTitle)) return null;
+  if (!isPlaceholderConversationTitle(db, conv.owner_id, conv.id, conv.title)) return null;
+  return nextTitle;
+}
+
+/**
+ * 首个作品定名后联动更新“默认/文件名占位”会话标题（供已处于写事务内的调用点直接调用）：
+ * - 仅当会话未归档、从未调用过 renameConversation、当前标题仍为「新的会话」或上传文件名占位时生效；
+ * - 始终锚定本会话首个有意义的作品标题，递增 conversations.revision 并写入 conversation.changed 事件；
+ * - 绝不覆盖用户手工重命名或有意义首句需求形成的会话标题。
+ */
+export function syncConversationTitleFromFirstWork(
+  db: AgentDatabase,
+  now: string,
+  ownerId: string,
+  conversationId: string,
+  workTitleOverride?: string,
+): boolean {
+  const conv = stmt(
+    db,
+    "SELECT id, owner_id, title, revision, archived_at FROM conversations WHERE id = ? AND owner_id = ?",
+  ).get(conversationId, ownerId) as ConversationTitleSyncRow | undefined;
+  if (!conv) return false;
+
+  const nextTitle = findPendingFirstWorkTitleSync(db, conv, workTitleOverride);
+  if (!nextTitle) return false;
+
+  const info = stmt(
+    db,
+    `UPDATE conversations
+     SET title = ?, revision = revision + 1, updated_at = ?
+     WHERE id = ? AND owner_id = ? AND revision = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM command_receipts
+         WHERE owner_id = ? AND target_id = ? AND operation = 'renameConversation'
+       )`,
+  ).run(nextTitle, now, conversationId, ownerId, conv.revision, ownerId, conversationId);
+  if (info.changes !== 1) return false;
+
+  insertEvent(db, now, {
+    ownerId,
+    conversationId,
+    kind: "conversation.changed",
+    entityId: conversationId,
+    entityVersion: conv.revision + 1,
+  });
+  return true;
+}
+
+/**
+ * 按需同步占位会话标题：先执行纯只读 SELECT 快速短路（零写锁、零 BEGIN IMMEDIATE），
+ * 仅确认确需更新时才开启 .immediate() 写事务复核并原子更新与发事件。
+ */
+export function syncConversationTitleForFirstWorkIfNeeded(
+  db: AgentDatabase,
+  clock: AgentClock,
+  conversationId: string,
+): boolean {
+  if (!db.open || db.inTransaction) return false;
+  const conv = stmt(
+    db,
+    "SELECT id, owner_id, title, revision, archived_at FROM conversations WHERE id = ?",
+  ).get(conversationId) as ConversationTitleSyncRow | undefined;
+  if (!conv) return false;
+  if (!findPendingFirstWorkTitleSync(db, conv)) return false;
+  return db.transaction(() =>
+    syncConversationTitleFromFirstWork(db, clock(), conv.owner_id, conversationId),
+  ).immediate();
+}
 
 export class ProductionService extends EventEmitter<{ work: [] }> {
   constructor(private readonly db: AgentDatabase, private readonly clock: AgentClock, private readonly hub: EventHub,
@@ -151,8 +309,11 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
     if (finalIsVideo && spec.workId === null) throw new AgentError("PROPOSAL_STALE", "视频制作必须关联已正式开始的视频创作，请重新准备提案。");
     // 独立图片/配音只保留既有运行归属，不创建审阅事项。
     const workId = spec.workId ?? newAgentId("work");
-    if (!spec.workId) this.db.prepare("INSERT INTO works(id,owner_id,conversation_id,title,created_at,updated_at) VALUES(?,?,?,?,?,?)")
-      .run(workId, ownerId, proposal.conversation_id, spec.title, now, now);
+    if (!spec.workId) {
+      this.db.prepare("INSERT INTO works(id,owner_id,conversation_id,title,created_at,updated_at) VALUES(?,?,?,?,?,?)")
+        .run(workId, ownerId, proposal.conversation_id, spec.title, now, now);
+      syncConversationTitleFromFirstWork(this.db, now, ownerId, proposal.conversation_id, spec.title);
+    }
     let frozenTarget: FrozenReviewTarget | null = null;
     if (spec.workId) {
       const work = requireWork(this.db, ownerId, proposal.conversation_id, workId);
@@ -373,6 +534,7 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
     for (const changed of metadataChanged) changed.revision += 1;
     writeWorkState(this.db, this.clock(), work, state);
     const now = this.clock();
+    syncConversationTitleFromFirstWork(this.db, now, ownerId, conversationId, work.title);
     const runId = newAgentId("run"), snapshotId = newAgentId("snp");
     this.db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)").run(snapshotId, canonicalJson(spec), digestOf(spec), now);
     const seq = (this.db.prepare("SELECT COALESCE(MAX(created_seq),0)+1 AS n FROM production_runs WHERE conversation_id=?").get(conversationId) as { n: number }).n;

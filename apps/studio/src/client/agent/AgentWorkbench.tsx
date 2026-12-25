@@ -15,6 +15,7 @@ import {
   mergeDraftFrames, resolveTerminalRequestIds, runEnded, sanitizeDraftState, saveComposerDraft, savePanelLayout, saveReadingView, type DraftState, type PanelLayout, type ReadingView,
 } from "./workspace-state.js";
 import {
+  dedupeDeliveryNoticeText,
   isRevisionCurrentHead,
   resolvePausedAnchorChipState,
   resolvePausedAnchorOnSend,
@@ -3725,8 +3726,20 @@ function areMessageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): 
   return messageRowSignature(prev) === messageRowSignature(next);
 }
 
+/** 判断左侧对话流中的 system_notice 是否需要渲染为左对齐卡片（多行/清单/交付复核/较长文案）。 */
+export function isStructuredSystemNotice(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("\n")) return true;
+  if (/^\s*(?:[-•*]|\d+\.)\s+/mu.test(trimmed)) return true;
+  if (/(?:仍待核实|推荐\s*v\d+|暂无推荐版本|终剪检查)/u.test(trimmed)) return true;
+  return [...trimmed].length > 64;
+}
+
 export const MessageRow = memo(function MessageRow({ works, message, budgetRemaining, poolModels, onRebind, onClearRebindError, onReconcileRebind, onOpenModelsSettings, providerRecoveryHint, requestRecovery, canManage, onPrefillSwitchModel, canRetryTurn, onRetryTurn, onReconcileTurnRetry, anchored, collapsedProposalKey = "", stageProposalKey = "", proposalDrafts, requestEnded = false, onOpenArtifact, artifacts, proposals, runs, onOpenRun, onOpenBatch, materialBatches, onAccept, onReply, onLocateProposal, accepting, rebindingIds, revisions, originalLabels, errors, onRetry }: MessageRowProps) {
   const isUser = message.role === "user", notice = message.role === "system_notice";
+  const displayText = notice ? dedupeDeliveryNoticeText(message.text) : message.text;
+  const noticeCard = notice && isStructuredSystemNotice(displayText);
   const collapsedProposals = collapsedProposalKey ? new Set(collapsedProposalKey.split(",")) : null;
   const stageProposals = stageProposalKey ? new Set(stageProposalKey.split(",")) : null;
   const locatePrimaryProposal = (id: string) => {
@@ -3751,13 +3764,13 @@ export const MessageRow = memo(function MessageRow({ works, message, budgetRemai
   const unavailable = (key: string, label: string) => <div className="agent-reference-error" key={key}>
     <span>{label} · {errors[key] ? "暂不可读" : "正在读取"}</span><button type="button" onClick={onRetry}>重试读取</button>
   </div>;
-  return <div className={`agent-message ${notice ? "notice" : isUser ? "user" : "assistant"}`} data-message-id={message.id} data-state={message.state} data-kind={message.kind} data-anchor={anchored || undefined}>
+  return <div className={`agent-message ${notice ? (noticeCard ? "notice notice-card" : "notice") : isUser ? "user" : "assistant"}`} data-message-id={message.id} data-state={message.state} data-kind={message.kind} data-notice-layout={notice ? (noticeCard ? "card" : "inline") : undefined} data-anchor={anchored || undefined}>
     {!isUser && !notice ? <span className="agent-assistant-avatar">F</span> : null}
     <div className="agent-message-content">
       {!isUser && !notice ? <span className="agent-author">Frame</span> : null}
       {message.feedback ? <span className="agent-feedback-tag">{message.feedback.disposition === "next_version" ? "意见（留给下一版）" : "修改意见"}</span> : null}
       {targetTitle ? <span className="agent-message-target">针对：{targetTitle}{segment ? ` · 片段「${segmentTitle ?? "已不在当前版本"}」` : ""}</span> : null}
-      <MarkdownText text={message.text} />
+      <MarkdownText text={displayText} />
       {isTurnFailureNotice && requestRecovery ? <>
         <p className="agent-config-note" role="status">{requestRecovery.label}</p>
         {(requestRecovery.runId || requestRecovery.proposalId || requestRecovery.artifact || requestRecovery.pendingRetryStatus) ? <div className="agent-notice-actions">

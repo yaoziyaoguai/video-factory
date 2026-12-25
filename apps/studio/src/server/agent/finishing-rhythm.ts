@@ -12,7 +12,9 @@ export interface ResolvedAudioMixConfig {
   duckThreshold: number;
   duckRatio: number;
   duckAttackMs: number;
+  duckHoldMs: number;
   duckReleaseMs: number;
+  duckMix: number;
   dialogueEnhance: boolean;
   cutCrossfadeMs: number;
   targetLufs: number | null;
@@ -24,7 +26,9 @@ const PRESET_DEFAULTS: Record<NonNullable<MixedConcatAudioMix["preset"]>, Omit<R
     duckThreshold: 0.045,
     duckRatio: 3.5,
     duckAttackMs: 18,
+    duckHoldMs: 420,
     duckReleaseMs: 620,
+    duckMix: 1,
     dialogueEnhance: false,
     cutCrossfadeMs: 0,
     targetLufs: null,
@@ -32,9 +36,13 @@ const PRESET_DEFAULTS: Record<NonNullable<MixedConcatAudioMix["preset"]>, Omit<R
   dialogue_first: {
     duckMusicUnderOriginal: true,
     duckThreshold: 0.015,
-    duckRatio: 10,
-    duckAttackMs: 8,
-    duckReleaseMs: 260,
+    duckRatio: 7,
+    duckAttackMs: 14,
+    // 320ms 零延迟 Hold + 140ms 缓释：稳住 0.30–0.35s 短气口不抽吸（<=3.5 dB），同时让句尾淡出段在人声结束后及时回升不截零。
+    duckHoldMs: 320,
+    duckReleaseMs: 140,
+    // 并行保留 24% 干声铺底（最大避让深度约 -12.4 dB），强于 balanced 且高增益配乐也能压稳人声，同时防止句尾淡出期配乐被压至静音。
+    duckMix: 0.76,
     dialogueEnhance: true,
     cutCrossfadeMs: 18,
     targetLufs: -16,
@@ -43,8 +51,10 @@ const PRESET_DEFAULTS: Record<NonNullable<MixedConcatAudioMix["preset"]>, Omit<R
     duckMusicUnderOriginal: true,
     duckThreshold: 0.022,
     duckRatio: 6,
-    duckAttackMs: 6,
-    duckReleaseMs: 160,
+    duckAttackMs: 8,
+    duckHoldMs: 220,
+    duckReleaseMs: 360,
+    duckMix: 1,
     dialogueEnhance: true,
     cutCrossfadeMs: 12,
     targetLufs: -14,
@@ -54,12 +64,46 @@ const PRESET_DEFAULTS: Record<NonNullable<MixedConcatAudioMix["preset"]>, Omit<R
     duckThreshold: 0.025,
     duckRatio: 5,
     duckAttackMs: 18,
-    duckReleaseMs: 360,
+    duckHoldMs: 480,
+    duckReleaseMs: 820,
+    duckMix: 1,
     dialogueEnhance: false,
     cutCrossfadeMs: 25,
     targetLufs: -18,
   },
 };
+
+/**
+ * 构建零延迟、零相位干涉且稳态增益守恒的侧链控制支路滤镜（含人声带通 + 可选 Hold 保持包络）：
+ * - 仅作用于 sidechaincompress 的控制支路 [control]，绝不触碰可听人声/旁白主轨；
+ * - holdMs > 0 时先单声道带通降至 12kHz、全波整流低通求平滑包络（×1.32 对齐原始交流 RMS 量纲），
+ *   再经 5 抽头零延迟 max(E(t), E(t-0.25H), ..., E(t-H)) 保持约 holdMs 毫秒后自然交由 sidechaincompress 缓释，
+ *   杜绝 0.25–0.65s 句间短气口配乐骤弹抽吸，同时对纯正弦/人声均无相位抵消与稳态增益漂移。
+ */
+export function buildSidechainHoldControlFilters(
+  inputLabel: string,
+  outputLabel: string,
+  holdMs: number,
+  tailFilter: string,
+): string[] {
+  const roundedHold = Math.max(0, Math.round(holdMs));
+  if (roundedHold <= 0) {
+    return [`[${inputLabel}]highpass=f=140,lowpass=f=4500,${tailFilter}[${outputLabel}]`];
+  }
+  const d1 = Math.max(1, Math.round(roundedHold * 0.25));
+  const d2 = Math.max(d1 + 1, Math.round(roundedHold * 0.50));
+  const d3 = Math.max(d2 + 1, Math.round(roundedHold * 0.75));
+  const d4 = Math.max(d3 + 1, roundedHold);
+  const prefix = `${outputLabel}_h`;
+  return [
+    `[${inputLabel}]pan=mono|c0=0.5*c0+0.5*c1,highpass=f=140,lowpass=f=4500,aresample=12000,aeval=abs(val(0)):c=same,lowpass=f=28,volume=1.32,aformat=sample_rates=12000:sample_fmts=fltp:channel_layouts=mono,asplit=5[${prefix}0][${prefix}1][${prefix}2][${prefix}3][${prefix}4]`,
+    `[${prefix}1]adelay=delays=${d1}:all=1[${prefix}d1]`,
+    `[${prefix}2]adelay=delays=${d2}:all=1[${prefix}d2]`,
+    `[${prefix}3]adelay=delays=${d3}:all=1[${prefix}d3]`,
+    `[${prefix}4]adelay=delays=${d4}:all=1[${prefix}d4]`,
+    `[${prefix}0][${prefix}d1][${prefix}d2][${prefix}d3][${prefix}d4]amerge=inputs=5,aeval='max(max(max(val(0),val(1)),max(val(2),val(3))),val(4))':c=mono,aresample=48000,pan=stereo|c0=c0|c1=c0,${tailFilter}[${outputLabel}]`,
+  ];
+}
 
 /** 将混音预设与显式覆写折叠为受控的 FFmpeg DSP 参数；未传 audioMix 时严格维持历史行为。 */
 export function resolveAudioMixConfig(audioMix?: MixedConcatAudioMix): ResolvedAudioMixConfig {
@@ -76,13 +120,16 @@ export function resolveAudioMixConfig(audioMix?: MixedConcatAudioMix): ResolvedA
   const duckThreshold = depthDb !== undefined
     ? Number(Math.max(0.008, Math.min(0.05, 0.032 - (depthDb - 2) * 0.0013)).toFixed(4))
     : base.duckThreshold;
+  const duckMix = depthDb !== undefined ? 1 : base.duckMix;
   return {
     preset,
     duckMusicUnderOriginal: audioMix.duckMusicUnderOriginal ?? base.duckMusicUnderOriginal,
     duckThreshold,
     duckRatio,
     duckAttackMs: base.duckAttackMs,
+    duckHoldMs: base.duckHoldMs,
     duckReleaseMs: base.duckReleaseMs,
+    duckMix,
     dialogueEnhance: audioMix.dialogueEnhance ?? base.dialogueEnhance,
     cutCrossfadeMs: audioMix.cutCrossfadeMs ?? base.cutCrossfadeMs,
     targetLufs: audioMix.targetLufs ?? base.targetLufs,

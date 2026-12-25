@@ -17,8 +17,14 @@ import {
   resolveRealUserLipAuthorization,
   validateMixedConcatLipSyncContract,
 } from "../src/server/agent/lip-contract.js";
+import { cutClock, frame } from "../src/server/agent/cut-clock.js";
 import { parseFinishingQcReceipt } from "../src/server/agent/finishing-qc.js";
-import { buildLipSyncOverlayFilters, prepareLipSyncOverlay } from "../src/server/agent/lip-sync.js";
+import {
+  alignLipDirectiveTailToSegmentBoundary,
+  buildLipSyncOverlayFilters,
+  LIP_TAIL_SNAP_MARGIN_MS,
+  prepareLipSyncOverlay,
+} from "../src/server/agent/lip-sync.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { ProductionBlobs } from "../src/server/agent/production-blobs.js";
 import { attemptOutput } from "../src/server/agent/production-store.js";
@@ -994,6 +1000,247 @@ describe("LocalRenderPort 真口型自动锚点接线与保守回退集成", () 
       const explicitProjected = projectLipSync(explicitParent, ["host-0", "broll-1", null, "host-3"], { excludedParentSegmentIndices: skipped });
       assert.deepEqual(explicitProjected, explicitParent.lipSync);
     } finally {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("S29 P1-1b: alignLipDirectiveTailToSegmentBoundary 尾端 <=120ms 量化余量平滑延伸至切片末帧且严守不串镜", () => {
+    // 1) 复现 R6 第 15 镜：切片 [53917, 59958]（145 帧 @ 24fps），旁白 59856ms（差 102ms / 2 帧）
+    const r6Params: Extract<RenderParameters, { assembly: "mixed_concat" }> = {
+      format: "mp4",
+      width: 1920,
+      height: 1080,
+      fps: 24,
+      assembly: "mixed_concat",
+      segments: [
+        { kind: "video", inputSlot: 0, startMs: 0, durationMs: 53917, originalGain: 1 },
+        { kind: "video", inputSlot: 1, startMs: 1100, durationMs: 6041, originalGain: 0 },
+      ],
+      segmentIds: ["s01-prev", "s15-hostD-end"],
+      narration: { inputSlot: 2, timelineStartMs: 0, gain: 1 },
+    };
+    const r6Clock = cutClock(r6Params.segments, 24);
+    const plan = planMixedConcatLipDirectives({
+      parameters: r6Params,
+      auth: { authorized: true, mode: "turn", sourceMessageIds: ["m1"] },
+      videoFilePathsBySlot: new Map([[0, "/tmp/v0.mp4"], [1, "/tmp/hostD.mp4"]]),
+      narrationFilePath: "/tmp/voice.mp3",
+      narrationDurationMs: 59856,
+    });
+    assert.equal(plan.directives.length, 1);
+    const rawDir = plan.directives[0]!;
+    // 修复前 rawDir 仅覆盖 143 帧 [1294, 1437)
+    assert.equal(rawDir.startFrame, 1294);
+    assert.equal(rawDir.endFrame, 1437);
+    assert.equal(rawDir.activeFrames, 143);
+
+    const aligned = alignLipDirectiveTailToSegmentBoundary(
+      rawDir,
+      r6Params.segments[1],
+      r6Clock[1],
+      24,
+    );
+    const segEndFrame = frame(r6Clock[1]!.start, 24) + r6Clock[1]!.frames;
+    assert.equal(segEndFrame, 1439);
+    assert.equal(aligned.startFrame, 1294);
+    assert.equal(aligned.endFrame, 1439);
+    assert.equal(aligned.activeFrames, 145);
+    assert.equal(aligned.endMs, 59958);
+    // 严格满足 effect-verification 帧边界等式：frame(audit.endMs, fps) === overlay.endFrame
+    assert.equal(frame(aligned.endMs, 24), aligned.endFrame);
+    assert.ok(Math.abs(aligned.narrationSliceDurationMs - (145 * 1000) / 24) < 1e-6);
+
+    // 2) 多镜防串镜红线：中间切片 [0, 3000] 后接切片 [3000, 6000]，旁白止于 2920ms（差 80ms <= 120ms）
+    //    仅延伸至第 0 镜末帧 72，绝不越界到第 1 镜！
+    const multiParams: Extract<RenderParameters, { assembly: "mixed_concat" }> = {
+      ...r6Params,
+      segments: [
+        { kind: "video", inputSlot: 1, startMs: 0, durationMs: 3000, originalGain: 0 },
+        { kind: "video", inputSlot: 0, startMs: 0, durationMs: 3000, originalGain: 0 },
+      ],
+      segmentIds: ["mid-0", "next-1"],
+    };
+    const multiClock = cutClock(multiParams.segments, 24);
+    const multiPlan = planMixedConcatLipDirectives({
+      parameters: multiParams,
+      auth: { authorized: true, mode: "turn", sourceMessageIds: ["m1"] },
+      videoFilePathsBySlot: new Map([[0, "/tmp/v0.mp4"], [1, "/tmp/v1.mp4"]]),
+      narrationFilePath: "/tmp/voice.mp3",
+      narrationDurationMs: 2920,
+    });
+    assert.equal(multiPlan.directives.length, 1);
+    const snappedMid = alignLipDirectiveTailToSegmentBoundary(
+      multiPlan.directives[0]!,
+      multiParams.segments[0],
+      multiClock[0],
+      24,
+    );
+    assert.equal(snappedMid.endFrame, 72);
+    assert.equal(snappedMid.activeFrames, 72);
+
+    // 3) 旁白远早于切片结尾（差 300ms > LIP_TAIL_SNAP_MARGIN_MS=120ms）-> 绝不强行拉长
+    assert.equal(LIP_TAIL_SNAP_MARGIN_MS, 120);
+    const shortNarPlan = planMixedConcatLipDirectives({
+      parameters: multiParams,
+      auth: { authorized: true, mode: "turn", sourceMessageIds: ["m1"] },
+      videoFilePathsBySlot: new Map([[0, "/tmp/v0.mp4"], [1, "/tmp/v1.mp4"]]),
+      narrationFilePath: "/tmp/voice.mp3",
+      narrationDurationMs: 2700,
+    });
+    const notSnapped = alignLipDirectiveTailToSegmentBoundary(
+      shortNarPlan.directives[0]!,
+      multiParams.segments[0],
+      multiClock[0],
+      24,
+    );
+    assert.equal(notSnapped.endFrame, shortNarPlan.directives[0]!.endFrame);
+    assert.equal(notSnapped.activeFrames, 65);
+  });
+
+  it("S29 P1-1b: LocalRenderPort 尾镜配音短 100ms 仍完整覆盖全 48 帧且兼容 naturalRestRanges 与 effect-verification", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "frame-lip-tail-"));
+    const db = openAgentDatabase(dir);
+    const prevScript = process.env.FRAME_LIP_SCRIPT;
+    try {
+      const vid = path.join(dir, "clip.mp4");
+      const aud = path.join(dir, "nar.wav");
+      // 2.0s 视频（48 帧 @ 24fps）+ 1.9s 旁白（比切片尾短 100ms <= 120ms）
+      await run("ffmpeg", [
+        "-y", "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-f", "lavfi", "-i", "color=c=#303030:s=320x180:r=24:d=2.0",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.0",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", vid,
+      ]);
+      await run("ffmpeg", [
+        "-y", "-hide_banner", "-loglevel", "error", "-threads", "1",
+        "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=48000:duration=1.9",
+        "-c:a", "pcm_s16le", aud,
+      ]);
+
+      // 构造生成真实 48 帧 PNG RGBA overlay（帧 0..39 活跃改像素、帧 40..47 全透明自然闭唇回归）的桩脚本
+      const stubScript = path.join(dir, "stub-tail-lip.py");
+      await writeFile(
+        stubScript,
+        `import json, subprocess, sys
+args = sys.argv[1:]
+target_vid = args[args.index('--target-video') + 1]
+overlay_out = args[args.index('--overlay-out') + 1]
+ff = args[args.index('--ffmpeg') + 1]
+p = subprocess.check_output(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', target_vid]).decode().strip()
+total = int(p)
+roi_w, roi_h = 80, 48
+cmd = [ff, '-y', '-hide_banner', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', f'{roi_w}x{roi_h}', '-r', '24', '-i', 'pipe:0', '-c:v', 'png', '-pix_fmt', 'rgba', '-f', 'mov', overlay_out]
+proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+# 仅中心 40x24 不透明，边缘留透明背景满足 effect-verification 检查
+active_frame = bytearray(roi_w * roi_h * 4)
+for y in range(12, 36):
+    for x in range(20, 60):
+        off = (y * roi_w + x) * 4
+        active_frame[off:off+4] = bytes([235, 235, 235, 255])
+empty_frame = bytes(roi_w * roi_h * 4)
+for i in range(total):
+    proc.stdin.write(active_frame if i < total - 8 else empty_frame)
+proc.stdin.close()
+assert proc.wait() == 0
+print(json.dumps({
+    'applied': True,
+    'status': 'applied',
+    'roi': {'x': 120, 'y': 70, 'width': roi_w, 'height': roi_h},
+    'natural_rest_ranges': [[total - 8, total]],
+    'frame_stats': {'total': total, 'active': total, 'fallback': 0, 'multi_face': 0, 'occluded': 0},
+    'qc': {'mean_seam_l1': 4.2},
+    'warnings': [],
+}))
+`,
+        "utf-8",
+      );
+      process.env.FRAME_LIP_SCRIPT = stubScript;
+
+      const clock = () => "2026-12-26T00:00:00.000Z";
+      const blobs = new ProductionBlobs(db, path.join(dir, "blobs"), clock);
+      const renderPort = new LocalRenderPort(db, blobs, clock, {
+        workRoot: path.join(dir, "work"),
+        ffmpegThreads: 1,
+      });
+
+      const ownerId = "owner-tail";
+      const convId = newAgentId("conv");
+      const reqId = newAgentId("req");
+      const msgId = newAgentId("msg");
+      seedConversationAndRequest(db, { ownerId, conversationId: convId, requestId: reqId, messageId: msgId, text: "口型尾帧对齐测试" });
+      const vBlob = await blobs.persistFromFileAsync(ownerId, convId, vid, "video/mp4", 2000);
+      const aBlob = await blobs.persistFromFileAsync(ownerId, convId, aud, "audio/wav", 1900);
+
+      const runId = newAgentId("run");
+      const snapId = newAgentId("snap");
+      const opId = newAgentId("op");
+      const attId = newAgentId("att");
+      const params: Extract<RenderParameters, { assembly: "mixed_concat" }> = {
+        format: "mp4",
+        width: 320,
+        height: 180,
+        fps: 24,
+        assembly: "mixed_concat",
+        segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 0 }],
+        segmentIds: ["tail-seg"],
+        narration: { inputSlot: 1, timelineStartMs: 0, gain: 1 },
+        lipSync: { enabled: true, segmentIndices: [0] },
+      };
+      seedRenderRunRow(db, {
+        ownerId, conversationId: convId, workId: "w-tail", requestId: reqId,
+        runId, snapshotId: snapId, operationId: opId, attemptId: attId,
+        snapshotSpecJson: JSON.stringify({ lipSync: { enabled: true, segmentIndices: [0] } }),
+      });
+
+      const execInput: ExecutionInput = {
+        runId,
+        snapshotId: snapId,
+        operationId: opId,
+        attemptId: attId,
+        requestIdentity: `id-${attId}`,
+        operation: {
+          operationId: opId,
+          outputSlot: "final",
+          kind: "render",
+          model: null,
+          priceKind: "bounded",
+          quotePerAttempt: { currency: "CNY", amountMinor: 0 },
+          inputs: [
+            { kind: "blob", blobId: vBlob.id, digest: vBlob.digest },
+            { kind: "blob", blobId: aBlob.id, digest: aBlob.digest },
+          ],
+          parameters: params,
+          maxCreateAttempts: 1,
+        },
+        resolvedInputs: [
+          { slot: 0, blobId: vBlob.id, digest: vBlob.digest },
+          { slot: 1, blobId: aBlob.id, digest: aBlob.digest },
+        ],
+      };
+
+      const obs = await renderPort.submit(execInput, issueSubmitPermit(attId, 0));
+      assert.equal(obs.state, "succeeded", JSON.stringify(obs));
+      const detailRaw = attemptOutput(db, attId)?.detail;
+      assert.ok(detailRaw);
+      const parsed = JSON.parse(detailRaw) as {
+        lipSync?: { segments?: Array<{ startMs: number; endMs: number; activeFrames: number; naturalRestRanges?: Array<[number, number]> }> };
+        effectVerification?: { effects?: Array<{ kind: string; requested: [number, number]; decoded: Array<[number, number]>; unverified: Array<[number, number]> }> };
+      };
+      const segAudit = parsed.lipSync?.segments?.[0];
+      assert.ok(segAudit, detailRaw);
+      assert.equal(segAudit.endMs, 2000, "口型尾窗应平滑延伸覆盖至切片尾 2000ms（48 帧）");
+      assert.equal(segAudit.activeFrames, 48);
+      assert.deepEqual(segAudit.naturalRestRanges, [[40, 48]]);
+      const lipEffect = parsed.effectVerification?.effects?.find(e => e.kind === "lip");
+      assert.ok(lipEffect, detailRaw);
+      assert.deepEqual(lipEffect.requested, [0, 48]);
+      assert.deepEqual(lipEffect.decoded, [[0, 48]]);
+      assert.deepEqual(lipEffect.unverified, []);
+      await renderPort.close();
+    } finally {
+      if (prevScript === undefined) delete process.env.FRAME_LIP_SCRIPT;
+      else process.env.FRAME_LIP_SCRIPT = prevScript;
       db.close();
       await rm(dir, { recursive: true, force: true });
     }

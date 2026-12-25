@@ -81,7 +81,7 @@ import {
 import type { PiRuntimeHost } from "./pi-runtime.js";
 import type { SkillPackages } from "./skill-packages.js";
 import type { CrashPointHook } from "./pi-tools.js";
-import type { ProductionService } from "./production-service.js";
+import { type ProductionService, syncConversationTitleForFirstWorkIfNeeded } from "./production-service.js";
 import { readUserProfile, saveUserProfile as saveUserProfileRow } from "./text-model-settings.js";
 import {
   freeServiceIdOf, readFreeServiceSettings, readFreeServiceSettingsDirectory, saveKeyedServiceSettings, saveKeylessServiceSettings,
@@ -99,6 +99,13 @@ const QUEUE_LIMIT = 20;
 type SendResult = { status: 202; receipt: RequestReceipt };
 const PAGE_SIZE = 50;
 const CONFIRMATION_PHRASES = ["开始制作", "按这份开始", "确认制作"] as const;
+const HUB_TITLE_SYNC_STATE = Symbol("frame.agent.hubTitleSyncState");
+
+type TitleSyncWrappedHub = EventHub & {
+  [HUB_TITLE_SYNC_STATE]?: {
+    sync: (conversationId: string) => void;
+  };
+};
 
 // 精确确认解析：NFKC → 去首尾空白 → 至多剥一个结尾句号/小数点 → 与白名单全等比较。
 export function isExactConfirmation(text: string): boolean {
@@ -150,6 +157,28 @@ export class AgentService {
   constructor(private readonly options: AgentServiceOptions) {
     this.accounts=new StudioAccountsStore(options.db,options.clock);
     this.crashPoint = options.crashPoint ?? (() => {});
+    // start_work 等工具提交新作品后，在广播 SSE 事件前按需同步更新默认/文件名占位会话标题，
+    // 确保前端在同一次事件推送中实时收到 conversation.changed；通过符号幂等标记避免重复叠套包装，
+    // 并隔离同步异常防止中断主推送链。
+    const wrappedHub = options.hub as TitleSyncWrappedHub;
+    const syncHook = (conversationId: string) => {
+      syncConversationTitleForFirstWorkIfNeeded(this.options.db, this.options.clock, conversationId);
+    };
+    if (wrappedHub[HUB_TITLE_SYNC_STATE]) {
+      wrappedHub[HUB_TITLE_SYNC_STATE].sync = syncHook;
+    } else {
+      const state = { sync: syncHook };
+      wrappedHub[HUB_TITLE_SYNC_STATE] = state;
+      const origNotifyCommitted = options.hub.notifyCommitted.bind(options.hub);
+      options.hub.notifyCommitted = (conversationId: string) => {
+        try {
+          state.sync(conversationId);
+        } catch (error) {
+          console.warn("[agent-service] syncConversationTitleForFirstWorkIfNeeded failed:", error);
+        }
+        origNotifyCommitted(conversationId);
+      };
+    }
   }
 
   async health(): Promise<FrameHealth> {

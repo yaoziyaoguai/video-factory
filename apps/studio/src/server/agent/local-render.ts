@@ -34,7 +34,7 @@ import {
   renderDataCardImages,
   resolveDataCardLayout,
 } from "./finishing-cards.js";
-import { resolveAudioMixConfig } from "./finishing-rhythm.js";
+import { buildSidechainHoldControlFilters, resolveAudioMixConfig } from "./finishing-rhythm.js";
 import {
   inspectFinalCut,
   parseFinishingQcReceipt,
@@ -68,6 +68,7 @@ import {
 } from "./lip-contract.js";
 import { cleanOrphanEffectCacheRoot, RenderEffectPool, RenderEffects } from "./local-render-effects.js";
 import {
+  alignLipDirectiveTailToSegmentBoundary,
   buildLipSyncOverlayFilters,
   LipEngineSession,
   prepareLipSyncOverlay,
@@ -1467,6 +1468,10 @@ export class LocalRenderPort implements MediaExecutionPort {
         narrationFilePath: narration?.path ?? null,
         narrationDurationMs: narration?.durationMs ?? 0,
       });
+      // 对距离切片尾端 <= 120ms 量化/收尾余量的口型段平滑延伸至该切片最后一帧，消除末尾 1–2 帧回退露齿跳变且严守不越界串镜。
+      const alignedLipDirectives = lipPlan.directives.map(d =>
+        alignLipDirectiveTailToSegmentBoundary(d, parameters.segments[d.segmentIndex], clock[d.segmentIndex], parameters.fps),
+      );
       trackedWarnings.push(...lipPlan.warnings);
       const lipSegmentAudits: PersistedLipSyncSegmentAudit[] = lipPlan.skipped.map(s => ({
         segmentIndex: s.segmentIndex,
@@ -1480,7 +1485,7 @@ export class LocalRenderPort implements MediaExecutionPort {
       const session = new LipEngineSession();
       let probeSupported = true;
       try {
-        for (const directive of lipPlan.directives) {
+        for (const directive of alignedLipDirectives) {
           if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
           const localInputArgs: string[] = [];
           const subFilters: string[] = [];
@@ -2081,24 +2086,25 @@ export class LocalRenderPort implements MediaExecutionPort {
           filter.push(`[${narrationInputIndex}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo${hasAudibleNarration ? enhanceFilter : ""},volume=${plan.gain},adelay=delays=${plan.timelineStartMs}:all=1,asetpts=N/SR/TB,${exactTrackTail}[narration]`);
         }
 
-        const sidechain = `sidechaincompress=threshold=${mixConfig.duckThreshold}:ratio=${mixConfig.duckRatio}:attack=${mixConfig.duckAttackMs}:release=${mixConfig.duckReleaseMs}:makeup=1`;
-        // 仅对侧链控制支路施加人声带通过滤，抑制低频风噪/底噪误压音乐，原声与旁白主轨保持原貌。
-        const voiceSidechainFilter = "highpass=f=140,lowpass=f=4500";
+        const sidechainMix = mixConfig.duckMix < 1 ? `:mix=${mixConfig.duckMix}` : "";
+        const sidechain = `sidechaincompress=threshold=${mixConfig.duckThreshold}:ratio=${mixConfig.duckRatio}:attack=${mixConfig.duckAttackMs}:release=${mixConfig.duckReleaseMs}:makeup=1${sidechainMix}`;
+        // 仅对侧链控制支路施加人声带通与 Hold 保持包络，原声与旁白主轨保持原貌。
         const mix: string[] = [];
         if (duckByNarration && duckByOriginal) {
           filter.push("[original]asplit=2[originalMix][originalControl]");
           filter.push("[narration]asplit=2[narrationMix][narrationControl]");
-          filter.push(`[originalControl][narrationControl]amix=inputs=2:duration=first:normalize=0,${voiceSidechainFilter},${sidechainControlPad}[voiceControl]`);
+          filter.push("[originalControl][narrationControl]amix=inputs=2:duration=first:normalize=0[voiceControlRaw]");
+          filter.push(...buildSidechainHoldControlFilters("voiceControlRaw", "voiceControl", mixConfig.duckHoldMs, sidechainControlPad));
           filter.push(`[music][voiceControl]${sidechain},${exactTrackTail}[duckedMusic]`);
           mix.push("[originalMix]", "[duckedMusic]", "[narrationMix]");
         } else if (duckByNarration) {
           filter.push("[narration]asplit=2[narrationMix][narrationControlRaw]");
-          filter.push(`[narrationControlRaw]${voiceSidechainFilter},${sidechainControlPad}[narrationControl]`);
+          filter.push(...buildSidechainHoldControlFilters("narrationControlRaw", "narrationControl", mixConfig.duckHoldMs, sidechainControlPad));
           filter.push(`[music][narrationControl]${sidechain},${exactTrackTail}[duckedMusic]`);
           mix.push("[original]", "[duckedMusic]", "[narrationMix]");
         } else if (duckByOriginal) {
           filter.push("[original]asplit=2[originalMix][originalControlRaw]");
-          filter.push(`[originalControlRaw]${voiceSidechainFilter},${sidechainControlPad}[originalControl]`);
+          filter.push(...buildSidechainHoldControlFilters("originalControlRaw", "originalControl", mixConfig.duckHoldMs, sidechainControlPad));
           filter.push(`[music][originalControl]${sidechain},${exactTrackTail}[duckedMusic]`);
           mix.push("[originalMix]", "[duckedMusic]");
           if (narration && parameters.narration) mix.push("[narration]");

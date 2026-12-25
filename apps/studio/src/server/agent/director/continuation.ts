@@ -66,6 +66,9 @@ import {
   sourceWindowsOverlap,
 } from "./shot-evidence-scope.js";
 import { readWorkDirectorMemoryRow, type DirectorWorkMemoryPatch } from "./work-memory.js";
+import { dedupeUnresolvedItems } from "../../../shared/agent/unresolved-dedup.js";
+
+export { dedupeUnresolvedItems };
 
 // 明确全权委托完整成片的持久主动接续状态机。
 // 原则：
@@ -4369,16 +4372,21 @@ export function recordDeliveryDecision(
     }
     if (compared !== current.revisionId) cut(compared);
   }
-  const unresolved = new Set(input.unresolved ?? []);
-  if (!hasImage) unresolved.add("本轮未取得该版画面接收证据");
-  if (!target.canRecommend) unresolved.add("本机终剪检查未通过");
+  const rawUnresolved: string[] = [...(input.unresolved ?? [])];
+  if (!hasImage) rawUnresolved.push("本轮未取得该版画面接收证据");
+  if (!target.canRecommend) rawUnresolved.push("本机终剪检查未通过");
+  let hasConcreteBlockingDefects = false;
   for (const issue of [...target.report.actionableDefects, ...target.report.blockedDefects]) {
-    if (issue.severity === "blocking" || issue.blockedReason) unresolved.add(issue.message);
+    if (issue.severity === "blocking" || issue.blockedReason) {
+      hasConcreteBlockingDefects = true;
+      rawUnresolved.push(issue.message);
+    }
   }
-  for (const check of target.report.unverifiedChecks) unresolved.add(check.reason);
+  for (const check of target.report.unverifiedChecks) rawUnresolved.push(check.reason);
+  const unresolved = dedupeUnresolvedItems(rawUnresolved, { hasConcreteBlockingDefects });
   const decision: DeliveryDecision = {
     verdict, revisionId: verdict === "reject" ? null : target.revisionId, reason,
-    ...(compared ? { comparedRevisionId: compared } : {}), unresolved: [...unresolved],
+    ...(compared ? { comparedRevisionId: compared } : {}), unresolved,
   };
   del.deliveryQc = {
     ...qc, active: false, phase: "done", decision,

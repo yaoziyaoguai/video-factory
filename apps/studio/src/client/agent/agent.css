@@ -496,6 +496,50 @@ html[data-theme="light"] .agent-root .agent-conversation-confirm-yes { color: #f
   text-align: center;
   padding: 6px 10px;
 }
+/* 多行或含核验清单的系统通知使用柔和左对齐卡片，避免左侧窄对话流中圆点居中散落 */
+.agent-message.notice.notice-card {
+  text-align: left;
+  padding: 0;
+}
+.agent-message.notice.notice-card > .agent-message-content {
+  background: var(--frame-surface);
+  border: 1px solid var(--frame-line);
+  border-radius: var(--radius-md);
+  padding: 11px 14px;
+  font-size: 12px;
+  line-height: 1.62;
+  color: var(--frame-muted);
+  box-shadow: var(--frame-top-highlight);
+}
+.agent-message.notice.notice-card > .agent-message-content > p:first-child {
+  color: var(--frame-ink);
+}
+.agent-message.notice.notice-card > .agent-message-content p {
+  margin: 0 0 6px;
+  text-align: left;
+}
+.agent-message.notice.notice-card > .agent-message-content p:last-child {
+  margin-bottom: 0;
+}
+.agent-message.notice.notice-card > .agent-message-content ul,
+.agent-message.notice.notice-card > .agent-message-content ol {
+  margin: 4px 0 0;
+  padding-left: 1.3em;
+  text-align: left;
+  list-style-position: outside;
+}
+.agent-message.notice.notice-card > .agent-message-content li {
+  margin: 3px 0;
+  padding-left: 2px;
+  line-height: 1.55;
+  color: var(--frame-muted);
+}
+.agent-message.notice.notice-card > .agent-message-content li:last-child {
+  margin-bottom: 0;
+}
+.agent-message.notice.notice-card .agent-notice-actions {
+  justify-content: flex-start;
+}
 .agent-notice-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .agent-root .agent-notice-actions button {
   padding: 4px 11px;

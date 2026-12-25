@@ -297,6 +297,7 @@ class LipSession:
         self.whisper = lru_cache(maxsize=1)(PHON.load_whisper_model)
         self.features: dict[tuple, tuple[dict, int]] = {}
         self.identity_refs: dict[tuple, tuple[Any, Any, str]] = {}
+        self.framing_refs: dict[tuple, dict[str, Any] | None] = {}
         # mouth_bank 挂载在同一 corpus_track_cache 中，切换语料/锚点清空 pass2 时同步清空，避免新旧说话人标准脸重叠驻留。
         self.corpus_mouth_cache: dict[tuple, tuple[Any, list[int], list[Any], dict[str, Any] | None]] = {}
         self.corpus_track_cache: dict[str, Any] = {
@@ -319,6 +320,60 @@ class LipSession:
                 self.identity_refs.pop(next(iter(self.identity_refs)))
             self.identity_refs[key] = res
         return res
+
+    def reference_framing_features(self, ref_path: str, detector: Any) -> dict[str, Any] | None:
+        fstamp = _file_stamp(ref_path)
+        key = (fstamp, VIS._detector_cache_key(detector)) if fstamp is not None else None
+        if key is not None and key in self.framing_refs:
+            return self.framing_refs[key]
+        ref_rgb = VIS.load_reference_rgb_frame(ref_path)
+        feat: dict[str, Any] | None = None
+        if ref_rgb is not None:
+            ref_ds = VIS.filter_inanimate_false_positive_detections(ref_rgb, detector.detect(ref_rgb))
+            if len(ref_ds) == 1:
+                r0 = ref_ds[0]
+                if r0.iod >= 18.0 and abs(r0.roll_deg) <= 25.0 and r0.yaw_ratio <= 0.45:
+                    ref_can64 = VIS.warp_canonical(ref_rgb, r0.left_eye, r0.right_eye, size=64)
+                    ref_upper_y = (
+                        0.299 * ref_can64[8:38, 10:54, 0]
+                        + 0.587 * ref_can64[8:38, 10:54, 1]
+                        + 0.114 * ref_can64[8:38, 10:54, 2]
+                    ).astype(np.float32)
+                    ref_cheek = np.mean(
+                        np.concatenate(
+                            [ref_can64[32:44, 10:22].reshape(-1, 3), ref_can64[32:44, 42:54].reshape(-1, 3)],
+                            axis=0,
+                        ),
+                        axis=0,
+                    ).astype(np.float32)
+                    ref_emx = 0.5 * (float(r0.left_eye[0]) + float(r0.right_eye[0]))
+                    ref_emy = 0.5 * (float(r0.left_eye[1]) + float(r0.right_eye[1]))
+                    ref_up_rgb, ref_up_gray, ref_up_vis, ref_up_valid = VIS.extract_chest_roi_48(
+                        ref_rgb, ref_emx, ref_emy, float(r0.iod),
+                        y_start_iod=1.8, y_end_iod=4.5, x_half_iod=1.25,
+                    )
+                    ref_badge_rgb, ref_badge_gray, ref_badge_vis, ref_badge_valid = VIS.extract_chest_roi_48(
+                        ref_rgb, ref_emx, ref_emy, float(r0.iod),
+                        y_start_iod=4.5, y_end_iod=8.3, x_half_iod=1.25,
+                    )
+                    feat = {
+                        "upper_y": ref_upper_y,
+                        "cheek_rgb": ref_cheek,
+                        "upper_chest_rgb": ref_up_rgb,
+                        "upper_chest_gray": ref_up_gray,
+                        "upper_chest_vis": ref_up_vis,
+                        "upper_chest_valid": ref_up_valid,
+                        "badge_rgb": ref_badge_rgb,
+                        "badge_gray": ref_badge_gray,
+                        "badge_vis": ref_badge_vis,
+                        "badge_valid": ref_badge_valid,
+                    }
+                    _freeze_arrays(feat)
+        if key is not None:
+            if len(self.framing_refs) >= 8:
+                self.framing_refs.pop(next(iter(self.framing_refs)))
+            self.framing_refs[key] = feat
+        return feat
 
     def build_corpus_mouth_bank(
         self,
@@ -545,15 +600,17 @@ def probe_framing_at_ms(
     *,
     target_video: str,
     probe_ms: float,
+    reference_image: str | None = None,
     yunet_onnx_path: str | None = None,
     yunet_sha256: str | None = None,
     threads: int = 2,
     session: LipSession | None = None,
 ) -> dict[str, Any]:
     """
-    单帧构图几何探测（纯 onnxruntime + numpy，零 cv2，零全片重编码）：
+    单帧构图几何与可选参考图同人/胸前工牌匹配探测（纯 onnxruntime + numpy，零 cv2，零全片重编码）：
       - 经已校验 YUNET_SHA256 的 YuNetOnnxDetector 与流式单帧跳解检测单人正脸；
-      - 返回 iod、mouth_y 与 frame_height，供镜头景别与下三分之一字幕安全区重叠评估。
+      - 返回 iod、mouth_y、frame_height、frame_width、eye_mid_x、eye_mid_y 与 chest_badge_bottom_ratio；
+      - 当传入 --reference-image 且参考图检出单一正脸时，附加结构上半脸/肤色与 48×48 胸前 ROI 一致性指标。
     """
     def _fail(code: str) -> dict[str, Any]:
         return {
@@ -599,15 +656,83 @@ def probe_framing_at_ms(
     if d0.iod < 18.0 or abs(d0.roll_deg) > 25.0 or d0.yaw_ratio > 0.45:
         return _fail("POSE_OUT_OF_RANGE")
 
+    frame_h = int(rgb.shape[0])
+    frame_w = int(rgb.shape[1])
+    eye_mid_x = 0.5 * (float(d0.left_eye[0]) + float(d0.right_eye[0]))
+    eye_mid_y = 0.5 * (float(d0.left_eye[1]) + float(d0.right_eye[1]))
     mouth_y = 0.5 * (float(d0.mouth_left[1]) + float(d0.mouth_right[1]))
-    return {
+    # 按真实挂绳工牌下沿物理标尺计算（7.4*iod），使中景安全 <0.80 而近景压字幕/裁牌 >=0.80
+    chest_badge_bottom_ratio = min(1.0, (eye_mid_y + 7.4 * float(d0.iod)) / max(float(frame_h), 1.0))
+
+    res: dict[str, Any] = {
         "probe_framing": True,
         "has_single_frontal_face": True,
         "iod": round(float(d0.iod), 2),
         "mouth_y": round(mouth_y, 2),
-        "frame_height": int(rgb.shape[0]),
+        "frame_height": frame_h,
+        "frame_width": frame_w,
+        "eye_mid_x": round(eye_mid_x, 2),
+        "eye_mid_y": round(eye_mid_y, 2),
+        "chest_badge_bottom_ratio": round(chest_badge_bottom_ratio, 4),
         "reason_code": "OK",
     }
+
+    if reference_image:
+        ref_feat = session.reference_framing_features(reference_image, detector)
+        if ref_feat is not None:
+            target_can192 = np.clip(
+                np.round(VIS.warp_canonical(rgb, d0.left_eye, d0.right_eye, size=VIS.CANON_SIZE)),
+                0,
+                255,
+            ).astype(np.uint8)
+            id_info = VIS.verify_multiframe_upper_face_identity(
+                [target_can192],
+                ref_feat["upper_y"],
+                ref_feat["cheek_rgb"],
+                max_samples=1,
+                search_px=1.0,
+                allow_scale=False,
+            )
+            t_up_rgb, t_up_gray, t_up_vis, t_up_valid = VIS.extract_chest_roi_48(
+                rgb, eye_mid_x, eye_mid_y, float(d0.iod),
+                y_start_iod=1.8, y_end_iod=4.5, x_half_iod=1.25,
+            )
+            t_badge_rgb, t_badge_gray, t_badge_vis, t_badge_valid = VIS.extract_chest_roi_48(
+                rgb, eye_mid_x, eye_mid_y, float(d0.iod),
+                y_start_iod=4.5, y_end_iod=8.3, x_half_iod=1.25,
+            )
+            upper_ncc, upper_l1 = (None, None)
+            if t_up_vis >= 0.25 and ref_feat["upper_chest_vis"] >= 0.25:
+                upper_ncc, upper_l1 = VIS.compare_chest_roi_48(
+                    t_up_rgb, t_up_gray, t_up_valid,
+                    ref_feat["upper_chest_rgb"], ref_feat["upper_chest_gray"], ref_feat["upper_chest_valid"],
+                    allow_shift=False,
+                )
+            badge_ncc, badge_l1 = (None, None)
+            if t_badge_vis >= 0.25 and ref_feat["badge_vis"] >= 0.25:
+                badge_ncc, badge_l1 = VIS.compare_chest_roi_48(
+                    t_badge_rgb, t_badge_gray, t_badge_valid,
+                    ref_feat["badge_rgb"], ref_feat["badge_gray"], ref_feat["badge_valid"],
+                    allow_shift=True,
+                )
+
+            res["ref_match_checked"] = True
+            res["ref_upper_face_ncc"] = round(float(id_info["struct_ncc_p50"]), 4)
+            res["ref_upper_face_chroma_dist"] = round(float(id_info["chroma_delta"]), 2)
+            res["ref_badge_zone_visible_ratio"] = round(float(t_badge_vis), 4)
+            if badge_ncc is not None and badge_l1 is not None:
+                res["ref_badge_zone_ncc"] = round(float(badge_ncc), 4)
+                res["ref_badge_zone_chroma_l1"] = round(float(badge_l1), 2)
+
+            # ref_chest_* 取上胸衣领区与中下胸挂绳工牌区中风险更高（更差）的一侧，避免相同衣领淹没工牌差异
+            ncc_vals = [v for v in (upper_ncc, badge_ncc) if v is not None]
+            l1_vals = [v for v in (upper_l1, badge_l1) if v is not None]
+            if ncc_vals:
+                res["ref_chest_ncc"] = round(float(min(ncc_vals)), 4)
+            if l1_vals:
+                res["ref_chest_chroma_l1"] = round(float(max(l1_vals)), 2)
+
+    return res
 
 
 def run_lip_sync(
@@ -880,8 +1005,14 @@ def run_lip_sync(
             },
         }
 
-    # 4) 提取目标新配音与源片音轨的词界 + 频谱共振峰视素轨迹（严格有界时长，不解码长素材尾部）
-    dur_sec = (audio_duration_ms / 1000.0) if audio_duration_ms is not None else (T / max(t_fps, 1.0))
+    # 4) 提取目标新配音与源片音轨的词界 + 频谱共振峰视素轨迹（严格有界时长，不解码长素材尾部；允许 <=125ms 尾帧量化对齐切片全长）
+    video_dur_sec = T / max(t_fps, 1.0)
+    if audio_duration_ms is not None:
+        dur_sec = audio_duration_ms / 1000.0
+        if 0.0 < (video_dur_sec - dur_sec) <= 0.125:
+            dur_sec = video_dur_sec
+    else:
+        dur_sec = video_dur_sec
     model_dir = None if skip_asr else (asr_model_dir or PHON.resolve_default_asr_model_dir())
     speaker = (corpus_video, identity_reference)
     target_feat, target_word_count = session.audio(
@@ -1027,10 +1158,13 @@ def run_lip_sync(
         target_valid_mask=valid_mask,
     )
 
-    # 7) 紧凑偶数对齐 ROI 框（保证口外严格不触碰）
+    # 7) 紧凑偶数对齐 ROI 框（覆盖默认掩膜与大幅闭唇上唇柔化掩膜并集，保证口外严格不触碰）
     min_x, min_y = float(t_w), float(t_h)
     max_x, max_y = 0.0, 0.0
-    m_ys, m_xs = np.nonzero(calib.synth_mask > 0.01)
+    roi_union_mask = calib.synth_mask > 0.01
+    if calib.upper_soft_mask is not None:
+        roi_union_mask = roi_union_mask | (calib.upper_soft_mask > 0.01)
+    m_ys, m_xs = np.nonzero(roi_union_mask)
     c_corners_x = np.array([m_xs.min(), m_xs.max(), m_xs.min(), m_xs.max()], dtype=np.float32)
     c_corners_y = np.array([m_ys.min(), m_ys.min(), m_ys.max(), m_ys.max()], dtype=np.float32)
     for i in range(T):
@@ -1059,6 +1193,7 @@ def run_lip_sync(
     synth_aspect_series: list[float] = []
     selected_orig_frames: list[int] = []
     jump_blend_flags: list[float] = []
+    compression_strengths: list[float] = []
     prev_pos: int | None = None
 
     for i in range(T):
@@ -1068,6 +1203,7 @@ def run_lip_sync(
         if not valid_mask[i] or target_canon_all[i] is None:
             prev_pos = None
             jump_blend_flags.append(0.0)
+            compression_strengths.append(0.0)
             synth_open_series.append(0.0)
             synth_width_series.append(0.0)
             synth_aspect_series.append(0.0)
@@ -1080,6 +1216,7 @@ def run_lip_sync(
             # 持续静音期自然闭唇原片回归帧：直接保留原生闭唇画面并实测开口度
             prev_pos = None
             jump_blend_flags.append(0.0)
+            compression_strengths.append(0.0)
             out_desc = VIS.extract_mouth_descriptor(t_can, calib, track=target_tracks[i])
             synth_open_series.append(float(out_desc["inner_h"]))
             synth_width_series.append(float(out_desc["lip_w"]))
@@ -1095,6 +1232,12 @@ def run_lip_sync(
                 jb = 0.14
         jump_blend_flags.append(jb)
 
+        # 原片张口度显著大于目标闭唇/小口型时计算上唇柔化强度 [0..1]
+        t_desc_pre = VIS.extract_mouth_descriptor(t_can, calib, track=target_tracks[i])
+        donor_open_px = float(corpus_geom["raw_inner_h"][d_pos])
+        comp_s = float(np.clip((float(t_desc_pre["inner_h"]) - donor_open_px - 2.0) / 5.5, 0.0, 1.0))
+        compression_strengths.append(comp_s)
+
         layer, alpha, seam_l1 = VIS.prepare_mouth_layer(
             target_canon=t_can,
             donor_canon=clean_canon_u8[d_pos],
@@ -1103,6 +1246,7 @@ def run_lip_sync(
             keep_map=None,
             prev_donor_canon=clean_canon_u8[prev_pos] if (prev_pos is not None and jb > 0.0) else None,
             jump_blend=jb,
+            compression_strength=comp_s,
         )
         prev_pos = d_pos
         seam_errors.append(seam_l1)
@@ -1214,6 +1358,7 @@ def run_lip_sync(
                 keep_map=None,
                 prev_donor_canon=clean_canon_u8[prev_pos_stream] if (prev_pos_stream is not None and jb > 0.0) else None,
                 jump_blend=jb,
+                compression_strength=compression_strengths[i],
             )
             prev_pos_stream = d_pos
             rgba = VIS.project_canonical_mouth_to_roi(
@@ -1323,6 +1468,7 @@ def main(argv: list[str] | None = None, session: LipSession | None = None) -> in
     ap = argparse.ArgumentParser(description="Frame 本地流式低内存真口型检索与局部合成")
     ap.add_argument("--probe-speaker-only", action="store_true")
     ap.add_argument("--probe-framing-ms", type=float, default=None)
+    ap.add_argument("--reference-image", default=None)
     ap.add_argument("--target-video", required=True)
     ap.add_argument("--corpus-video", default=None)
     ap.add_argument("--target-audio", default=None)
@@ -1351,6 +1497,7 @@ def main(argv: list[str] | None = None, session: LipSession | None = None) -> in
         res = probe_framing_at_ms(
             target_video=args.target_video,
             probe_ms=args.probe_framing_ms,
+            reference_image=args.reference_image,
             yunet_onnx_path=args.yunet_onnx,
             yunet_sha256=args.yunet_sha256,
             threads=args.threads,

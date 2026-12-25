@@ -1924,6 +1924,10 @@ class TestFrameLipPureNumpyRegressions(unittest.TestCase):
                     "iod": 62.4,
                     "mouth_y": 318.5,
                     "frame_height": 1080,
+                    "frame_width": 1920,
+                    "eye_mid_x": 960.0,
+                    "eye_mid_y": 250.0,
+                    "chest_badge_bottom_ratio": round(min(1.0, (250.0 + 7.4 * 62.4) / 1080.0), 4),
                     "reason_code": "OK",
                 },
             )
@@ -1974,6 +1978,308 @@ class TestFrameLipPureNumpyRegressions(unittest.TestCase):
                     "reason_code": "DETECTOR_UNAVAILABLE",
                 },
             )
+        finally:
+            VIS.YuNetOnnxDetector = orig_det
+            VIS.sample_video_frames_at_ms = orig_sample
+
+    def test_s29_chest_badge_and_red_background_fp_vs_bystander_redline(self):
+        """S29 目标 1：胸口挂绳证件照工牌（含下胸 7.5*iod）与虚焦高饱和红橙背景物过滤 vs 侧方/远景/红灯下真人类旁人 100% 保留红线。"""
+        W, H = 960, 720
+        fx, fy, fiod = 480.0, 140.0, 64.0
+        base = _synth_face_frame(W, H, fx, fy, fiod, 0.05, 0.95, False)
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        d0 = self._make_det(fx, fy, fiod, score=0.95)
+
+        # 1) 规则 1：主讲人胸口挂绳工牌证件照（分别测上胸 dy=3.2*iod 与中下胸 dy=7.4*iod，微偏右 dx=+0.45*iod，iod=0.33*iod0，即使高分 0.89 且肤色也过滤）
+        badge_upper = self._make_det(fx + 0.45 * fiod, fy + 3.2 * fiod, 0.33 * fiod, score=0.89)
+        badge_lanyard = self._make_det(fx - 0.18 * fiod, fy + 7.4 * fiod, 0.32 * fiod, score=0.87)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(base, [d0, badge_upper])), 1)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(base, [d0, badge_lanyard])), 1)
+
+        # 反例 A：肩外侧方小脸旁人（|dx| = 1.65*iod0 > 1.05*iod0，同胸高 dy=3.0*iod0，低分 0.65 且为真肤色）-> 必须 100% 保留！
+        bx_side, by_side, biod = fx + 1.65 * fiod, fy + 3.0 * fiod, 0.32 * fiod
+        side_scene = base.copy()
+        disc_side = np.hypot((xx - bx_side) / (biod * 1.15), (yy - (by_side + biod * 0.45)) / (biod * 1.48)) <= 1.0
+        side_scene[disc_side] = np.array([200, 174, 156], dtype=np.uint8)
+        bystander_side = self._make_det(bx_side, by_side, biod, score=0.65)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(side_scene, [d0, bystander_side])), 2)
+
+        # 反例 B：前景躯干正前方同景深儿童/蹲姿真人（头尺寸 d.iod=0.52*iod0 > 0.35*iod0）-> 必须 100% 保留！
+        child_front = self._make_det(fx, fy + 4.2 * fiod, 0.52 * fiod, score=0.85)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(base, [d0, child_front])), 2)
+
+        # 2) 规则 2：右侧远景虚焦高饱和红橙包装袋伪框（复现 hostD.mp4 实测 RGB≈(175,108,79) -> Cb≈102, Cr≈164, Cr-Cb≈62, score=0.64）-> 准确剔除
+        rx_fp, ry_fp, riod = 910.0, 230.0, 18.0
+        red_bag_scene = base.copy()
+        disc_r = np.hypot((xx - rx_fp) / (riod * 1.2), (yy - (ry_fp + riod * 0.45)) / (riod * 1.5)) <= 1.0
+        red_bag_scene[disc_r] = np.array([175, 108, 79], dtype=np.uint8)
+        red_bag_det = self._make_det(rx_fp, ry_fp, riod, score=0.64)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(red_bag_scene, [d0, red_bag_det])), 1)
+
+        # 反例 C：同样右侧位置、同样小尺寸、同样低分 0.64，但为多种真实人类肤色（偏暖黄/小麦色/深棕肤色）-> 100% 保留触发 multi_face！
+        for skin_rgb in ((200, 174, 156), (188, 142, 112), (142, 100, 76), (92, 64, 48)):
+            real_far = base.copy()
+            real_far[disc_r] = np.array(skin_rgb, dtype=np.uint8)
+            self.assertEqual(
+                len(VIS.filter_inanimate_false_positive_detections(real_far, [d0, red_bag_det])),
+                2,
+                f"真实人类肤色 {skin_rgb} 绝不能被过滤",
+            )
+
+        # 反例 D：同位置高分红橙物（score=0.74 >= 0.72 硬红线）-> 绝不剔除
+        self.assertEqual(
+            len(VIS.filter_inanimate_false_positive_detections(red_bag_scene, [d0, self._make_det(rx_fp, ry_fp, riod, score=0.74)])),
+            2,
+        )
+
+        # 反例 E：红色舞台灯场景（主讲人自身也偏红 RGB=(190,115,85)）下同灯旁人 -> 场景自适应放宽红橙上限，100% 保留！
+        red_stage = base.copy()
+        face0_mask = np.hypot((xx - fx) / (fiod * 1.15), (yy - (fy + fiod * 0.45)) / (fiod * 1.48)) <= 1.0
+        red_stage[face0_mask] = np.array([190, 115, 85], dtype=np.uint8)
+        red_stage[disc_r] = np.array([175, 108, 79], dtype=np.uint8)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(red_stage, [d0, red_bag_det])), 2)
+
+        # 3) 审计项 [P2-3] 深下胸区（dy > 5.2*iod）分屏 / 画中画真脸防误滤守卫：
+        # 3a) 上下分屏硬边（y=360 横贯全幅的深蓝下屏）下的下方真人（即便 score=0.80 < 0.88 且落在躯干柱内）-> 绝不误滤，保留触发 multi_face！
+        split_scene = base.copy()
+        split_y = int(fy + 3.4 * fiod)
+        split_scene[split_y:, :] = np.array([28, 52, 88], dtype=np.uint8)
+        sub_y_split = fy + 6.3 * fiod
+        sub_iod = 0.30 * fiod
+        split_face_mask = np.hypot((xx - fx) / (sub_iod * 1.15), (yy - (sub_y_split + sub_iod * 0.45)) / (sub_iod * 1.48)) <= 1.0
+        split_scene[split_face_mask] = np.array([204, 172, 152], dtype=np.uint8)
+        split_det = self._make_det(fx, sub_y_split, sub_iod, score=0.80)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(split_scene, [d0, split_det])), 2)
+
+        # 3b) 下方画中画（PiP）清晰矩形小窗中的真人（窗宽 2.6*fiod，深色背景 + 亮边框，即便 score=0.78）-> 绝不误滤，保留触发 multi_face！
+        pip_scene = base.copy()
+        pip_cx, pip_cy = fx + 0.1 * fiod, fy + 6.6 * fiod
+        pip_x0, pip_x1 = int(pip_cx - 1.3 * fiod), int(pip_cx + 1.3 * fiod)
+        pip_y0, pip_y1 = int(pip_cy - 1.0 * fiod), int(min(H - 1, pip_cy + 1.2 * fiod))
+        pip_scene[pip_y0:pip_y1, pip_x0:pip_x1] = np.array([34, 48, 62], dtype=np.uint8)
+        pip_scene[pip_y0:pip_y0 + 2, pip_x0:pip_x1] = np.array([245, 245, 245], dtype=np.uint8)
+        pip_scene[pip_y0:pip_y1, pip_x0:pip_x0 + 2] = np.array([245, 245, 245], dtype=np.uint8)
+        pip_scene[pip_y0:pip_y1, pip_x1 - 2:pip_x1] = np.array([245, 245, 245], dtype=np.uint8)
+        pip_face_mask = np.hypot((xx - pip_cx) / (sub_iod * 1.15), (yy - (pip_cy + sub_iod * 0.45)) / (sub_iod * 1.48)) <= 1.0
+        pip_scene[pip_face_mask] = np.array([206, 174, 154], dtype=np.uint8)
+        pip_det = self._make_det(pip_cx, pip_cy, sub_iod, score=0.78)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(pip_scene, [d0, pip_det])), 2)
+
+        # 3c) 无硬边框但高置信（score=0.91）且双侧背景与主讲人上胸浅衣颜色显著断层且无小工牌卡片的深区真人 -> 绝不误滤！
+        soft_pip_scene = base.copy()
+        grad_y0 = int(fy + 5.2 * fiod)
+        # 用柔和渐变避免触发水平硬边，仅靠高置信 + 连续异色背景断层守卫保护
+        for ry in range(grad_y0, H):
+            alpha = min(1.0, (ry - grad_y0) / 48.0)
+            soft_pip_scene[ry, :] = np.clip(
+                soft_pip_scene[ry, :].astype(np.float32) * (1.0 - alpha) + np.array([26.0, 68.0, 52.0]) * alpha,
+                0, 255,
+            ).astype(np.uint8)
+        soft_det = self._make_det(fx, fy + 6.8 * fiod, sub_iod, score=0.91)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(soft_pip_scene, [d0, soft_det])), 2)
+
+        # 3d) 连续同色上衣上的真实挂绳工牌卡片（宽 ~1.0*fiod，即使 score=0.90）-> 仍精准剔除，保持 multi_face==0！
+        real_badge_scene = base.copy()
+        bcx, bcy = fx, fy + 7.2 * fiod
+        real_badge_scene[int(bcy - 0.55 * fiod):int(min(H, bcy + 0.65 * fiod)), int(bcx - 0.48 * fiod):int(bcx + 0.48 * fiod)] = np.array([68, 128, 188], dtype=np.uint8)
+        high_badge_det = self._make_det(bcx, bcy, 0.28 * fiod, score=0.90)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(real_badge_scene, [d0, high_badge_det])), 1)
+
+        # 3e) 审计回归 [NEW-P1-1]：左/右贴边画中画小窗（xl<=2 或 xr>=W-3）绝不抛 ValueError 且准确保留触发 multi_face！
+        W_e, H_e = 640, 560
+        fiod_e = 56.0
+        for edge_side in ("left", "right"):
+            edge_scene = np.full((H_e, W_e, 3), (222, 218, 210), dtype=np.uint8)
+            fx_e = 130.0 if edge_side == "left" else 510.0
+            fy_e = 100.0
+            d0_e = self._make_det(fx_e, fy_e, fiod_e, score=0.94)
+            pip_y0_e = int(fy_e + 5.5 * fiod_e)
+            pip_y1_e = int(min(H_e, fy_e + 7.8 * fiod_e))
+            if edge_side == "left":
+                edge_scene[pip_y0_e:pip_y1_e, 0:260] = np.array([32, 50, 72], dtype=np.uint8)
+                edge_scene[pip_y0_e:pip_y0_e + 2, 0:260] = np.array([245, 245, 245], dtype=np.uint8)
+                edge_scene[pip_y0_e:pip_y1_e, 258:260] = np.array([245, 245, 245], dtype=np.uint8)
+            else:
+                edge_scene[pip_y0_e:pip_y1_e, 380:W_e] = np.array([32, 50, 72], dtype=np.uint8)
+                edge_scene[pip_y0_e:pip_y0_e + 2, 380:W_e] = np.array([245, 245, 245], dtype=np.uint8)
+                edge_scene[pip_y0_e:pip_y1_e, 380:382] = np.array([245, 245, 245], dtype=np.uint8)
+            sub_e = self._make_det(fx_e, fy_e + 6.5 * fiod_e, 0.28 * fiod_e, score=0.80)
+            kept_edge = VIS.filter_inanimate_false_positive_detections(edge_scene, [d0_e, sub_e])
+            self.assertEqual(len(kept_edge), 2, f"{edge_side} 贴边画中画真脸不应崩溃且须触发 multi_face")
+
+        # 3f) 审计回归 [NEW-P1-1]：居中单人挂绳工牌 + 左贴边扁平人名条（x=0..360 < 60% 画幅）绝不崩溃且不把挂绳工牌误放行成 multi_face！
+        lt_scene = np.full((H_e, W_e, 3), (222, 218, 210), dtype=np.uint8)
+        fx_lt, fy_lt = 320.0, 96.0
+        d0_lt = self._make_det(fx_lt, fy_lt, fiod_e, score=0.94)
+        # 在 d 上方叠加左贴边扁平人名条横幅（高 24px，未纵向包覆下方挂绳工牌）
+        bar_y0 = int(fy_lt + 5.4 * fiod_e)
+        lt_scene[bar_y0:bar_y0 + 24, 0:360] = np.array([24, 42, 76], dtype=np.uint8)
+        lt_badge_y = fy_lt + 7.2 * fiod_e
+        lt_scene[int(lt_badge_y - 0.55 * fiod_e):int(min(H_e, lt_badge_y + 0.65 * fiod_e)), int(fx_lt - 0.45 * fiod_e):int(fx_lt + 0.45 * fiod_e)] = np.array([68, 128, 188], dtype=np.uint8)
+        lt_badge_det = self._make_det(fx_lt, lt_badge_y, 0.26 * fiod_e, score=0.85)
+        self.assertEqual(len(VIS.filter_inanimate_false_positive_detections(lt_scene, [d0_lt, lt_badge_det])), 1)
+
+    def test_s29_upper_lip_compression_feather_softening(self):
+        """S29 目标 3：大张嘴压成闭唇帧时，上唇-人中过渡带消除上唇残线、严守鼻孔下方、且不降低口内有效像素差值。"""
+        W, H = 480, 320
+        fx, fy, fiod = 240.0, 108.0, 66.0
+        le, re = (fx - 0.5 * fiod, fy), (fx + 0.5 * fiod, fy)
+        tr = self._make_track(fx, fy, fiod)
+
+        closed_can = np.clip(np.round(VIS.warp_canonical(_synth_face_frame(W, H, fx, fy, fiod, 0.04, 0.95, False), le, re)), 0, 255).astype(np.uint8)
+        open_can = np.clip(np.round(VIS.warp_canonical(_synth_face_frame(W, H, fx, fy, fiod, 0.92, 1.15, True), le, re)), 0, 255).astype(np.uint8)
+        calib = VIS.calibrate_canonical_mouth([closed_can, closed_can, open_can], [tr, tr, tr])
+        self.assertIsNotNone(calib.upper_soft_mask)
+        # 严格保护鼻孔以上区域（gy <= nose_y + 7.2 处 alpha 必须严格为 0）
+        nose_cut = int(np.floor(calib.nose_y + 7.2))
+        self.assertEqual(float(calib.upper_soft_mask[:nose_cut, :].max()), 0.0)
+
+        # 构造上抬大笑目标帧（在旧上羽化带内绘制上抬红唇与暗腔边线）
+        raised_smile = open_can.copy().astype(np.float32)
+        yy, xx = np.mgrid[0:VIS.CANON_SIZE, 0:VIS.CANON_SIZE].astype(np.float32)
+        upper_ghost_band = (yy >= calib.cy - calib.ry_up * 0.92) & (yy <= calib.cy - calib.ry_up * 0.72) & (np.abs(xx - calib.cx) <= 22.0)
+        raised_smile[upper_ghost_band] = np.array([175.0, 60.0, 68.0], dtype=np.float32)
+        raised_u8 = np.clip(np.round(raised_smile), 0, 255).astype(np.uint8)
+
+        layer0, alpha0, _ = VIS.prepare_mouth_layer(raised_u8, closed_can, calib, 1.0, compression_strength=0.0)
+        layer1, alpha1, _ = VIS.prepare_mouth_layer(raised_u8, closed_can, calib, 1.0, compression_strength=1.0)
+        comp0 = raised_smile * (1.0 - alpha0[..., None]) + layer0 * alpha0[..., None]
+        comp1 = raised_smile * (1.0 - alpha1[..., None]) + layer1 * alpha1[..., None]
+
+        # 1) 上抬残线处（upper_ghost_band）新合成应显著更贴近闭唇供体肤色（减少残线残留）
+        err0 = float(np.mean(np.abs(comp0[upper_ghost_band] - closed_can.astype(np.float32)[upper_ghost_band])))
+        err1 = float(np.mean(np.abs(comp1[upper_ghost_band] - closed_can.astype(np.float32)[upper_ghost_band])))
+        self.assertLess(err1, err0 * 0.65, f"上唇残线误差应显著降低: old={err0:.2f}, new={err1:.2f}")
+
+        # 2) 口内有效口型差值不得下降（保障 effect-verification）
+        in_diff0 = float(np.mean(np.abs(comp0[calib.inner_mask] - raised_smile[calib.inner_mask])))
+        in_diff1 = float(np.mean(np.abs(comp1[calib.inner_mask] - raised_smile[calib.inner_mask])))
+        self.assertGreaterEqual(in_diff1, in_diff0 - 0.5)
+
+    def test_s29_probe_framing_reference_image_contract(self):
+        """S29 跨包冻结契约：--probe-framing-ms --reference-image（7.4*iod 标尺、中下胸工牌区 ref_badge_zone_*、衣领同但工牌异、裁切边界与 --session）。"""
+        W, H = 960, 720
+        fx, fy, fiod = 480.0, 110.0, 56.0
+        # 构造带真实中下胸挂绳工牌图案（[4.5..8.3*iod]）的参考图与同人同牌目标图
+        ref_rgb = _synth_face_frame(W, H, fx, fy, fiod, 0.05, 0.95, False)
+        by0, by1 = int(fy + 5.2 * fiod), int(fy + 7.6 * fiod)
+        bx0, bx1 = int(fx - 0.55 * fiod), int(fx + 0.55 * fiod)
+        # 参考工牌：蓝顶 + 明黄圆徽 + 浅白底
+        ref_rgb[by0:by1, bx0:bx1] = np.array([235, 238, 242], dtype=np.uint8)
+        ref_rgb[by0:by0 + int(0.6 * fiod), bx0:bx1] = np.array([58, 128, 196], dtype=np.uint8)
+        ref_rgb[by0 + int(0.4 * fiod):by0 + int(1.0 * fiod), int(fx - 0.25 * fiod):int(fx + 0.25 * fiod)] = np.array([242, 198, 42], dtype=np.uint8)
+        same_rgb = ref_rgb.copy()
+
+        # 仅换错版深色证件照工牌（上胸衣领 [1.8..4.5*iod] 100% 完全相同，验证 ref_chest_* 不被相同衣领淹没！）
+        wrong_badge_rgb = ref_rgb.copy()
+        wrong_badge_rgb[by0:by1, bx0:bx1] = np.array([42, 66, 118], dtype=np.uint8)
+        wrong_badge_rgb[by0 + int(0.9 * fiod):by1 - int(0.3 * fiod), int(fx - 0.35 * fiod):int(fx + 0.35 * fiod)] = np.array([24, 24, 28], dtype=np.uint8)
+
+        # 异人异装目标图
+        diff_rgb = wrong_badge_rgb.copy()
+        diff_rgb[int(fy - 16):int(fy + 16), int(fx - 50):int(fx + 50)] = np.array([28, 32, 38], dtype=np.uint8)
+        diff_rgb[int(fy + 1.8 * fiod):int(fy + 4.5 * fiod), int(fx - 1.25 * fiod):int(fx + 1.25 * fiod)] = np.array([30, 165, 95], dtype=np.uint8)
+
+        # 近景压牌/裁牌目标图（画幅底边截断工牌区至 visible_ratio < 0.55，且 chest_badge_bottom_ratio >= 0.80）
+        crop_mid_h = int(fy + 6.1 * fiod)  # visible_ratio ≈ (6.1 - 4.5) / 3.8 ≈ 0.421
+        crop_mid_rgb = ref_rgb[:crop_mid_h, :].copy()
+        # 极近景重度裁牌（visible_ratio < 0.25 -> 不输出 ref_badge_zone_ncc / ref_badge_zone_chroma_l1）
+        crop_heavy_h = int(fy + 5.0 * fiod)  # visible_ratio ≈ (5.0 - 4.5) / 3.8 ≈ 0.132
+        crop_heavy_rgb = ref_rgb[:crop_heavy_h, :].copy()
+
+        noface_rgb = np.full((H, W, 3), 90, dtype=np.uint8)
+
+        orig_det = VIS.YuNetOnnxDetector
+        orig_sample = VIS.sample_video_frames_at_ms
+
+        class _RefFramingDet:
+            def __init__(self, *a, **kw):
+                self.active = True
+                self.status_note = "active"
+                self.model_sha256 = "ref_framing_stub"
+
+            def detect(self, rgb, score_threshold=None):
+                if float(np.std(rgb)) < 3.0:
+                    return []
+                return [TestFrameLipPureNumpyRegressions._make_det(fx, fy, fiod, score=0.96)]
+
+        mapping = {
+            "same": [same_rgb],
+            "wrong_badge": [wrong_badge_rgb],
+            "diff": [diff_rgb],
+            "crop_mid": [crop_mid_rgb],
+            "crop_heavy": [crop_heavy_rgb],
+            "ref": [ref_rgb],
+            "ref_noface": [noface_rgb],
+        }
+        VIS.YuNetOnnxDetector = _RefFramingDet
+        VIS.sample_video_frames_at_ms = lambda p, ts, **kw: mapping.get(p, [])
+        try:
+            # 1) 同人同牌 CLI 调用
+            buf1 = io.StringIO()
+            with contextlib.redirect_stdout(buf1):
+                rc1 = SYNC.main(["--target-video", "same", "--probe-framing-ms", "1000", "--reference-image", "ref"])
+            self.assertEqual(rc1, 0)
+            r_same = json.loads(buf1.getvalue().strip())
+            self.assertTrue(r_same["has_single_frontal_face"])
+            self.assertEqual(r_same["frame_width"], W)
+            self.assertEqual(r_same["frame_height"], H)
+            self.assertEqual(r_same["eye_mid_x"], fx)
+            self.assertEqual(r_same["eye_mid_y"], fy)
+            self.assertAlmostEqual(r_same["chest_badge_bottom_ratio"], min(1.0, (fy + 7.4 * fiod) / H), places=4)
+            self.assertLess(r_same["chest_badge_bottom_ratio"], 0.80)
+            self.assertTrue(r_same["ref_match_checked"])
+            self.assertGreater(r_same["ref_upper_face_ncc"], 0.95)
+            self.assertLess(r_same["ref_upper_face_chroma_dist"], 1.0)
+            self.assertAlmostEqual(r_same["ref_badge_zone_visible_ratio"], 1.0, places=4)
+            self.assertGreater(r_same["ref_badge_zone_ncc"], 0.95)
+            self.assertLess(r_same["ref_badge_zone_chroma_l1"], 1.0)
+            self.assertGreater(r_same["ref_chest_ncc"], 0.95)
+            self.assertLess(r_same["ref_chest_chroma_l1"], 1.0)
+
+            # 2) 上胸衣领 100% 相同但中下胸工牌错版 -> ref_badge_zone_* 与 ref_chest_*（最差侧）精准暴露工牌差异！
+            r_wb = SYNC.probe_framing_at_ms(target_video="wrong_badge", probe_ms=1000.0, reference_image="ref")
+            self.assertTrue(r_wb["ref_match_checked"])
+            self.assertGreater(r_wb["ref_upper_face_ncc"], 0.95)
+            self.assertLess(r_wb["ref_badge_zone_ncc"], 0.65)
+            self.assertGreater(r_wb["ref_badge_zone_chroma_l1"], 25.0)
+            self.assertEqual(r_wb["ref_chest_ncc"], r_wb["ref_badge_zone_ncc"])
+            self.assertEqual(r_wb["ref_chest_chroma_l1"], r_wb["ref_badge_zone_chroma_l1"])
+
+            # 3) 异人异装 --session 模式调用
+            sess = SYNC.LipSession()
+            sess.request = 9
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = SYNC.main(["--target-video", "diff", "--probe-framing-ms", "1000", "--reference-image", "ref"], session=sess)
+            self.assertEqual(rc2, 0)
+            p_diff = json.loads(buf2.getvalue().strip())
+            self.assertEqual(p_diff["request"], 9)
+            r_diff = p_diff["result"]
+            self.assertTrue(r_diff["ref_match_checked"])
+            self.assertLess(r_diff["ref_upper_face_ncc"], 0.40)
+            self.assertGreater(r_diff["ref_chest_chroma_l1"], 40.0)
+
+            # 4) 近景裁牌边界：visible_ratio ∈ [0.25, 0.55) 保留输出且 chest_badge_bottom_ratio >= 0.80；
+            #    visible_ratio < 0.25 时省略 ref_badge_zone_ncc / ref_badge_zone_chroma_l1 仅报告可见占比
+            r_cmid = SYNC.probe_framing_at_ms(target_video="crop_mid", probe_ms=1000.0, reference_image="ref")
+            self.assertGreaterEqual(r_cmid["chest_badge_bottom_ratio"], 0.80)
+            self.assertLess(r_cmid["ref_badge_zone_visible_ratio"], 0.55)
+            self.assertGreaterEqual(r_cmid["ref_badge_zone_visible_ratio"], 0.25)
+            self.assertIn("ref_badge_zone_ncc", r_cmid)
+            self.assertIn("ref_badge_zone_chroma_l1", r_cmid)
+
+            r_cheavy = SYNC.probe_framing_at_ms(target_video="crop_heavy", probe_ms=1000.0, reference_image="ref")
+            self.assertEqual(r_cheavy["chest_badge_bottom_ratio"], 1.0)
+            self.assertLess(r_cheavy["ref_badge_zone_visible_ratio"], 0.25)
+            self.assertNotIn("ref_badge_zone_ncc", r_cheavy)
+            self.assertNotIn("ref_badge_zone_chroma_l1", r_cheavy)
+            self.assertIn("ref_chest_ncc", r_cheavy)
+
+            # 5) 参考图无人脸：基础构图字段仍返回 OK，但不附加 ref_match_checked
+            r_no_ref = SYNC.probe_framing_at_ms(target_video="same", probe_ms=1000.0, reference_image="ref_noface")
+            self.assertTrue(r_no_ref["has_single_frontal_face"])
+            self.assertNotIn("ref_match_checked", r_no_ref)
         finally:
             VIS.YuNetOnnxDetector = orig_det
             VIS.sample_video_frames_at_ms = orig_sample

@@ -247,6 +247,8 @@ export interface InspectShotCandidatesInput {
   /** 单批最多核验候选数（1..12，缺省 12，支持更小低清批次控制上下文体积）。 */
   candidateLimit?: number;
   referenceInputs?: InputRef[];
+  /** 可选显式指定当前会话/作品内的参考人像图片 artifactId（用于单帧正脸与胸前服饰/工牌一致度探测）。 */
+  referenceArtifactId?: string;
   plannedSegments?: PlannedSelectionSegmentHint[];
   scriptText?: string;
   includeVisualFrames?: boolean;
@@ -291,6 +293,53 @@ export interface CandidateDialogueEvidence {
 export type { PortraitFramingGeometry };
 export { computePortraitFramingGeometry };
 
+export type CandidateReferenceRiskLevel = "low" | "medium" | "high";
+
+export interface CandidateReferenceMatch {
+  faceStructNcc: number | null;
+  chestNcc: number | null;
+  chestChromaL1: number | null;
+  badgeZoneNcc?: number | null;
+  badgeZoneChromaL1?: number | null;
+  badgeZoneVisibleRatio?: number | null;
+  badgeZoneClipped?: boolean;
+  identityDriftRisk: CandidateReferenceRiskLevel;
+  chestBadgeMismatchRisk: CandidateReferenceRiskLevel;
+}
+
+export interface CandidateReferenceRankingHints {
+  bestMatchedCandidateKey: string | null;
+  rankedCandidateKeys: string[];
+  summary: string;
+}
+
+export interface SingleFrontalFaceGeometryProbeResult {
+  iod: number;
+  mouthY: number;
+  frameHeight: number;
+  frameWidth?: number;
+  eyeMidX?: number;
+  eyeMidY?: number;
+  chestBadgeBottomRatio?: number;
+  refMatchChecked?: boolean;
+  refUpperFaceNcc?: number;
+  refUpperFaceChromaDist?: number;
+  refChestNcc?: number;
+  refChestChromaL1?: number;
+  refBadgeZoneNcc?: number;
+  refBadgeZoneChromaL1?: number;
+  refBadgeZoneVisibleRatio?: number;
+}
+
+/** 胸前工牌/标识下沿归一化 y 坐标压字幕/近底边裁切预警阈值。 */
+export const CHEST_SUBTITLE_OVERLAP_BOTTOM_RATIO = 0.80;
+/** 胸前挂绳工牌区画幅内可见占比裁切预警阈值（低于该值表示胸牌区已近底边被裁切）。 */
+export const CHEST_BADGE_ZONE_MIN_VISIBLE_RATIO = 0.55;
+const CHEST_BADGE_LOW_RISK_MIN_NCC = 0.65;
+const CHEST_BADGE_LOW_RISK_MAX_CHROMA_L1 = 22;
+const CHEST_BADGE_HIGH_RISK_MAX_NCC = 0.45;
+const CHEST_BADGE_HIGH_RISK_MIN_CHROMA_L1 = 38;
+
 export interface CandidateShotVisualOverlap {
   candidateIndex: number;
   shotIndex: number;
@@ -334,6 +383,9 @@ export interface InspectedCandidateReport {
     }>;
   };
   framingGeometry?: PortraitFramingGeometry;
+  referenceMatch?: CandidateReferenceMatch;
+  chestSubtitleOverlapRisk?: boolean;
+  warnings?: string[];
   visualOverlapWith?: CandidateShotVisualOverlap[];
   dialogueEvidence: CandidateDialogueEvidence;
   sampledFrames: SampledKeyframeReceiptEntry[];
@@ -394,6 +446,8 @@ export interface ShotSelectionInspectionResult {
   staleReferences: WorkSelectionBaseline["staleReferences"];
   candidatePagination: CandidateBatchPagination;
   candidates: InspectedCandidateReport[];
+  referenceRankingHints?: CandidateReferenceRankingHints;
+  warnings?: string[];
   continuityChecks: ContinuityBoundaryCheck[];
   replenishmentGuidance: ReplenishmentGuidance;
   unverifiableGaps: string[];
@@ -2540,6 +2594,7 @@ export function checkUploadVisualAccess(params: {
  * - 无合格候选时优先指引走原提案门（prepare_production）补缺或披露无法核验的实际缺项。
  */
 let framingProbeEnvUnavailable = false;
+let framingProbeRefArgUnsupported = false;
 
 interface FramingProbeJsonOutput {
   probe_framing?: boolean;
@@ -2547,12 +2602,146 @@ interface FramingProbeJsonOutput {
   iod?: number | null;
   mouth_y?: number | null;
   frame_height?: number | null;
+  frame_width?: number | null;
+  eye_mid_x?: number | null;
+  eye_mid_y?: number | null;
+  chest_badge_bottom_ratio?: number | null;
+  ref_match_checked?: boolean | null;
+  ref_upper_face_ncc?: number | null;
+  ref_upper_face_chroma_dist?: number | null;
+  ref_chest_ncc?: number | null;
+  ref_chest_chroma_l1?: number | null;
+  ref_badge_zone_ncc?: number | null;
+  ref_badge_zone_chroma_l1?: number | null;
+  ref_badge_zone_visible_ratio?: number | null;
   reason_code?: string;
 }
 
+function roundProbeMetric(value: number, digits: number): number {
+  const scale = 10 ** digits;
+  return Math.round(value * scale) / scale;
+}
+
 /**
- * 轻量单帧正脸几何探针：
- * - 统一复用 scripts/frame-lip-sync.py --probe-framing-ms（内置 YUNET_SHA256 校验与 PyAV/onnxruntime，零 cv2 依赖）；
+ * 依据真实单帧探针返回的人脸、上胸衣领与中下胸挂绳工牌区相似度指标，计算通用参考一致性风险评级（零特定项目/素材硬编码）。
+ * - 优先结合 refBadgeZoneNcc / refBadgeZoneChromaL1 / refBadgeZoneVisibleRatio（若存在）与 refChestNcc / refChestChromaL1 取风险更高一侧；
+ * - refBadgeZoneVisibleRatio < 0.55 时同步标出胸牌裁切风险，且工牌区未达到高相似或被裁切时绝不评为 "low"；
+ * - 仅在 refMatchChecked === true 且至少存在一项有效实测指标时返回结果，绝不编造评分。
+ */
+export function classifyPortraitReferenceMatch(
+  raw: SingleFrontalFaceGeometryProbeResult | null | undefined,
+): CandidateReferenceMatch | null {
+  if (!raw || raw.refMatchChecked !== true) return null;
+  const faceStructNcc = typeof raw.refUpperFaceNcc === "number" && Number.isFinite(raw.refUpperFaceNcc)
+    ? roundProbeMetric(raw.refUpperFaceNcc, 3)
+    : null;
+  const chestNcc = typeof raw.refChestNcc === "number" && Number.isFinite(raw.refChestNcc)
+    ? roundProbeMetric(raw.refChestNcc, 3)
+    : null;
+  const chestChromaL1 = typeof raw.refChestChromaL1 === "number" && Number.isFinite(raw.refChestChromaL1)
+    ? roundProbeMetric(raw.refChestChromaL1, 2)
+    : null;
+  const badgeZoneNcc = typeof raw.refBadgeZoneNcc === "number" && Number.isFinite(raw.refBadgeZoneNcc)
+    ? roundProbeMetric(raw.refBadgeZoneNcc, 3)
+    : undefined;
+  const badgeZoneChromaL1 = typeof raw.refBadgeZoneChromaL1 === "number" && Number.isFinite(raw.refBadgeZoneChromaL1)
+    ? roundProbeMetric(raw.refBadgeZoneChromaL1, 2)
+    : undefined;
+  const badgeZoneVisibleRatio = typeof raw.refBadgeZoneVisibleRatio === "number" && Number.isFinite(raw.refBadgeZoneVisibleRatio)
+    ? roundProbeMetric(raw.refBadgeZoneVisibleRatio, 3)
+    : undefined;
+  if (
+    faceStructNcc === null
+    && chestNcc === null
+    && chestChromaL1 === null
+    && badgeZoneNcc === undefined
+    && badgeZoneChromaL1 === undefined
+    && badgeZoneVisibleRatio === undefined
+  ) {
+    return null;
+  }
+
+  const identityDriftRisk: CandidateReferenceRiskLevel =
+    faceStructNcc === null
+      ? "medium"
+      : faceStructNcc < 0.55
+        ? "high"
+        : faceStructNcc < 0.72
+          ? "medium"
+          : "low";
+
+  const badgeZoneClipped = badgeZoneVisibleRatio !== undefined
+    && badgeZoneVisibleRatio < CHEST_BADGE_ZONE_MIN_VISIBLE_RATIO;
+  const worstChestNcc =
+    chestNcc !== null && badgeZoneNcc !== undefined
+      ? Math.min(chestNcc, badgeZoneNcc)
+      : badgeZoneNcc !== undefined
+        ? badgeZoneNcc
+        : chestNcc;
+  const worstChestChromaL1 =
+    chestChromaL1 !== null && badgeZoneChromaL1 !== undefined
+      ? Math.max(chestChromaL1, badgeZoneChromaL1)
+      : badgeZoneChromaL1 !== undefined
+        ? badgeZoneChromaL1
+        : chestChromaL1;
+
+  let chestBadgeMismatchRisk: CandidateReferenceRiskLevel;
+  if (worstChestNcc === null && worstChestChromaL1 === null) {
+    chestBadgeMismatchRisk = "medium";
+  } else if (
+    (worstChestNcc !== null && worstChestNcc < CHEST_BADGE_HIGH_RISK_MAX_NCC)
+    || (worstChestChromaL1 !== null && worstChestChromaL1 > CHEST_BADGE_HIGH_RISK_MIN_CHROMA_L1)
+  ) {
+    chestBadgeMismatchRisk = "high";
+  } else if (
+    badgeZoneClipped
+    || (worstChestNcc !== null && worstChestNcc < CHEST_BADGE_LOW_RISK_MIN_NCC)
+    || (worstChestChromaL1 !== null && worstChestChromaL1 > CHEST_BADGE_LOW_RISK_MAX_CHROMA_L1)
+  ) {
+    chestBadgeMismatchRisk = "medium";
+  } else {
+    chestBadgeMismatchRisk = "low";
+  }
+
+  return {
+    faceStructNcc,
+    chestNcc,
+    chestChromaL1,
+    ...(badgeZoneNcc !== undefined ? { badgeZoneNcc } : {}),
+    ...(badgeZoneChromaL1 !== undefined ? { badgeZoneChromaL1 } : {}),
+    ...(badgeZoneVisibleRatio !== undefined ? { badgeZoneVisibleRatio } : {}),
+    ...(badgeZoneClipped ? { badgeZoneClipped: true } : {}),
+    identityDriftRisk,
+    chestBadgeMismatchRisk,
+  };
+}
+
+function computeReferenceMatchCompositeScore(
+  match: CandidateReferenceMatch,
+  chestSubtitleOverlapRisk?: boolean,
+): number {
+  const faceScore = match.faceStructNcc ?? 0.5;
+  const effectiveChestNcc =
+    match.badgeZoneNcc !== undefined && match.badgeZoneNcc !== null
+      ? (match.chestNcc !== null ? Math.min(match.chestNcc, match.badgeZoneNcc) : match.badgeZoneNcc)
+      : match.chestNcc;
+  const effectiveChestChromaL1 =
+    match.badgeZoneChromaL1 !== undefined && match.badgeZoneChromaL1 !== null
+      ? (match.chestChromaL1 !== null ? Math.max(match.chestChromaL1, match.badgeZoneChromaL1) : match.badgeZoneChromaL1)
+      : match.chestChromaL1;
+  const chestStructScore = effectiveChestNcc ?? 0.5;
+  const chestColorScore = effectiveChestChromaL1 !== null
+    ? Math.max(0, 1 - effectiveChestChromaL1 / 60)
+    : 0.5;
+  const overlapPenalty = chestSubtitleOverlapRisk ? 0.05 : 0;
+  const clippedPenalty = match.badgeZoneClipped ? 0.05 : 0;
+  return 0.55 * faceScore + 0.30 * chestStructScore + 0.15 * chestColorScore - overlapPenalty - clippedPenalty;
+}
+
+/**
+ * 轻量单帧正脸几何与参考形象一致性探针：
+ * - 统一复用 scripts/frame-lip-sync.py --probe-framing-ms [--reference-image <refPath>]（内置 YUNET_SHA256 校验与 PyAV/onnxruntime，零 cv2 依赖）；
+ * - 若旧版脚本不识别 --reference-image（报 unrecognized arguments），自动回退为不带该参数的调用，绝不报错阻塞；
  * - 不向子进程 stdin 写缓冲，杜绝 EPIPE；仅在缺环境（ENOENT / DETECTOR_UNAVAILABLE / 缺 onnxruntime|av）安全降级，绝不吞 AbortError。
  */
 export async function probeSingleFrontalFaceGeometry(input: {
@@ -2560,10 +2749,11 @@ export async function probeSingleFrontalFaceGeometry(input: {
   timeMs: number;
   width: number;
   height: number;
+  referenceImagePath?: string;
   signal?: AbortSignal;
   pythonPath?: string;
   scriptPath?: string;
-}): Promise<{ iod: number; mouthY: number; frameHeight: number } | null> {
+}): Promise<SingleFrontalFaceGeometryProbeResult | null> {
   const usesDefaultRuntime = !input.pythonPath && !input.scriptPath;
   if (usesDefaultRuntime && framingProbeEnvUnavailable) return null;
   if (input.signal?.aborted) throw createAbortError(input.signal);
@@ -2576,10 +2766,17 @@ export async function probeSingleFrontalFaceGeometry(input: {
   }
 
   const probeMs = String(Math.max(0, Math.round(input.timeMs)));
-  return new Promise((resolve, reject) => {
+  const baseArgs = [script, "--probe-framing-ms", probeMs, "--target-video", input.filePath, "--threads", "2"];
+  const refPath = input.referenceImagePath?.trim() ? input.referenceImagePath.trim() : undefined;
+  const shouldTryRefArg = Boolean(refPath && (!usesDefaultRuntime || !framingProbeRefArgUnsupported));
+
+  const runProbeOnce = (args: string[]): Promise<{
+    result: SingleFrontalFaceGeometryProbeResult | null;
+    unrecognizedRefArg: boolean;
+  }> => new Promise((resolve, reject) => {
     execFile(
       python,
-      [script, "--probe-framing-ms", probeMs, "--target-video", input.filePath, "--threads", "2"],
+      args,
       { timeout: 10_000, maxBuffer: 256 * 1024, signal: input.signal },
       (err, stdout, stderr) => {
         if (input.signal?.aborted) {
@@ -2591,34 +2788,42 @@ export async function probeSingleFrontalFaceGeometry(input: {
             reject(createAbortError(input.signal));
             return;
           }
+          const stderrText = stderr ?? "";
+          if (
+            args.includes("--reference-image")
+            && /(?:unrecognized arguments|unknown option|no such option|invalid option|error:)[^\n]*--reference-image/i.test(stderrText)
+          ) {
+            resolve({ result: null, unrecognizedRefArg: true });
+            return;
+          }
           if (
             usesDefaultRuntime
             && (
               (err as NodeJS.ErrnoException).code === "ENOENT"
-              || /ModuleNotFoundError|No module named.*(?:onnxruntime|av)|DETECTOR_UNAVAILABLE/i.test(stderr ?? "")
+              || /ModuleNotFoundError|No module named.*(?:onnxruntime|av)|DETECTOR_UNAVAILABLE/i.test(stderrText)
             )
           ) {
             framingProbeEnvUnavailable = true;
           }
-          resolve(null);
+          resolve({ result: null, unrecognizedRefArg: false });
           return;
         }
         const trimmed = stdout.trim();
         if (!trimmed) {
-          resolve(null);
+          resolve({ result: null, unrecognizedRefArg: false });
           return;
         }
         const lines = trimmed.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
         const lastLine = lines.at(-1);
         if (!lastLine) {
-          resolve(null);
+          resolve({ result: null, unrecognizedRefArg: false });
           return;
         }
         try {
           const parsed = JSON.parse(lastLine) as FramingProbeJsonOutput | null;
           if (parsed?.reason_code === "DETECTOR_UNAVAILABLE" && usesDefaultRuntime) {
             framingProbeEnvUnavailable = true;
-            resolve(null);
+            resolve({ result: null, unrecognizedRefArg: false });
             return;
           }
           if (
@@ -2633,16 +2838,75 @@ export async function probeSingleFrontalFaceGeometry(input: {
             && Number.isFinite(parsed.frame_height)
             && parsed.frame_height > 0
           ) {
-            resolve({ iod: parsed.iod, mouthY: parsed.mouth_y, frameHeight: parsed.frame_height });
+            const out: SingleFrontalFaceGeometryProbeResult = {
+              iod: parsed.iod,
+              mouthY: parsed.mouth_y,
+              frameHeight: parsed.frame_height,
+            };
+            if (typeof parsed.frame_width === "number" && Number.isFinite(parsed.frame_width) && parsed.frame_width > 0) {
+              out.frameWidth = parsed.frame_width;
+            }
+            if (typeof parsed.eye_mid_x === "number" && Number.isFinite(parsed.eye_mid_x)) {
+              out.eyeMidX = parsed.eye_mid_x;
+            }
+            if (typeof parsed.eye_mid_y === "number" && Number.isFinite(parsed.eye_mid_y)) {
+              out.eyeMidY = parsed.eye_mid_y;
+            }
+            if (typeof parsed.chest_badge_bottom_ratio === "number" && Number.isFinite(parsed.chest_badge_bottom_ratio)) {
+              out.chestBadgeBottomRatio = parsed.chest_badge_bottom_ratio;
+            }
+            if (typeof parsed.ref_match_checked === "boolean") {
+              out.refMatchChecked = parsed.ref_match_checked;
+            }
+            if (typeof parsed.ref_upper_face_ncc === "number" && Number.isFinite(parsed.ref_upper_face_ncc)) {
+              out.refUpperFaceNcc = parsed.ref_upper_face_ncc;
+            }
+            if (typeof parsed.ref_upper_face_chroma_dist === "number" && Number.isFinite(parsed.ref_upper_face_chroma_dist)) {
+              out.refUpperFaceChromaDist = parsed.ref_upper_face_chroma_dist;
+            }
+            if (typeof parsed.ref_chest_ncc === "number" && Number.isFinite(parsed.ref_chest_ncc)) {
+              out.refChestNcc = parsed.ref_chest_ncc;
+            }
+            if (typeof parsed.ref_chest_chroma_l1 === "number" && Number.isFinite(parsed.ref_chest_chroma_l1)) {
+              out.refChestChromaL1 = parsed.ref_chest_chroma_l1;
+            }
+            if (typeof parsed.ref_badge_zone_ncc === "number" && Number.isFinite(parsed.ref_badge_zone_ncc)) {
+              out.refBadgeZoneNcc = parsed.ref_badge_zone_ncc;
+            }
+            if (typeof parsed.ref_badge_zone_chroma_l1 === "number" && Number.isFinite(parsed.ref_badge_zone_chroma_l1)) {
+              out.refBadgeZoneChromaL1 = parsed.ref_badge_zone_chroma_l1;
+            }
+            if (typeof parsed.ref_badge_zone_visible_ratio === "number" && Number.isFinite(parsed.ref_badge_zone_visible_ratio)) {
+              out.refBadgeZoneVisibleRatio = parsed.ref_badge_zone_visible_ratio;
+            }
+            resolve({ result: out, unrecognizedRefArg: false });
             return;
           }
         } catch {
           // 非法输出按未检出单人正脸安全降级
         }
-        resolve(null);
+        resolve({ result: null, unrecognizedRefArg: false });
       },
     );
   });
+
+  if (shouldTryRefArg && refPath) {
+    const withRefArgs = [
+      script, "--probe-framing-ms", probeMs,
+      "--target-video", input.filePath,
+      "--reference-image", refPath,
+      "--threads", "2",
+    ];
+    const first = await runProbeOnce(withRefArgs);
+    if (!first.unrecognizedRefArg) return first.result;
+    if (usesDefaultRuntime) framingProbeRefArgUnsupported = true;
+    if (input.signal?.aborted) throw createAbortError(input.signal);
+    const fallback = await runProbeOnce(baseArgs);
+    return fallback.result;
+  }
+
+  const single = await runProbeOnce(baseArgs);
+  return single.result;
 }
 
 export async function inspectShotCandidates(
@@ -2663,14 +2927,15 @@ export async function inspectShotCandidates(
     attachedPickerMessageText?: string;
     flowAuthorizedIds?: ReadonlySet<string>;
     transcribe?: typeof transcribeSource;
-    /** 可选单人正脸构图探测钩子（默认在本地已安装 YuNet/OpenCV 时按单帧轻量探测，不可用时安全返回 null）。 */
+    /** 可选单人正脸构图与参考形象一致性探测钩子（默认复用 scripts/frame-lip-sync.py --probe-framing-ms，不可用时安全返回 null）。 */
     probePortraitGeometry?: (input: {
       filePath: string;
       timeMs: number;
       width: number;
       height: number;
+      referenceImagePath?: string;
       signal?: AbortSignal;
-    }) => Promise<{ iod: number; mouthY: number; frameHeight: number } | null>;
+    }) => Promise<SingleFrontalFaceGeometryProbeResult | null>;
     deliveredFrameKeys?: Set<string>;
     sessionId?: string | null;
     /** 仅当运行于真实 Pi 会话中时由当下 sessionManager.buildSessionProjection() 算出：仅此集合中真实存活的画面允许去重。 */
@@ -2781,15 +3046,105 @@ export async function inspectShotCandidates(
     unverifiableGaps.add("transcript_not_authorized（当前请求处于 local_only 本地模式或受门禁限制，未启动识音且未暴露语音转写文本）");
   }
 
+  let explicitReferences: InputRef[] | undefined = input.referenceInputs?.length
+    ? [...input.referenceInputs]
+    : undefined;
+  if (input.referenceArtifactId?.trim()) {
+    const refArtId = input.referenceArtifactId.trim();
+    const refArtRow = stmt(db, `
+      SELECT a.id AS artifact_id, a.work_id, a.kind, a.head_revision_id, r.digest AS revision_digest
+      FROM artifacts a
+      LEFT JOIN artifact_revisions r ON r.id = a.head_revision_id
+      WHERE a.id = ? AND a.owner_id = ? AND a.conversation_id = ?
+    `).get(refArtId, scope.ownerId, scope.conversationId) as {
+      artifact_id: string;
+      work_id: string | null;
+      kind: string;
+      head_revision_id: string | null;
+      revision_digest: string | null;
+    } | undefined;
+    if (!refArtRow) {
+      throw new AgentToolError("INVALID_INPUT", "指定的参考人像图不存在或不属于当前会话。");
+    }
+    if (refArtRow.work_id !== null && refArtRow.work_id !== input.workId) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "指定的参考人像图属于其他作品，不能跨作品用于选镜比对。");
+    }
+    if (refArtRow.kind !== "image" || !refArtRow.head_revision_id || !refArtRow.revision_digest) {
+      throw new AgentToolError("INVALID_INPUT", "指定的 referenceArtifactId 必须为有效的静态参考图片资产。");
+    }
+    if (options.activeContinuation) {
+      const allowed = readContinuationAllowedAssets(db, options.activeContinuation);
+      const allowedRevIds = new Set(allowed.revisions.map(r => r.revisionId));
+      if (!allowedRevIds.has(refArtRow.head_revision_id)) {
+        throw new AgentToolError("AUTHORIZATION_REQUIRED", "自动接续禁止引用未冻结的参考人像图。");
+      }
+    }
+    const refFromId: InputRef = {
+      kind: "artifact_revision",
+      artifactId: refArtRow.artifact_id,
+      revisionId: refArtRow.head_revision_id,
+      digest: refArtRow.revision_digest,
+    };
+    explicitReferences = [
+      refFromId,
+      ...(explicitReferences ?? []).filter(
+        r => !(r.kind === "artifact_revision" && r.artifactId === refFromId.artifactId && r.revisionId === refFromId.revisionId),
+      ),
+    ];
+  }
+
   const baseline = resolveWorkSelectionBaseline(db, blobs, scope, input.workId, {
     ...(input.scriptText ? { explicitScriptText: input.scriptText } : {}),
-    ...(input.referenceInputs?.length ? { explicitReferences: input.referenceInputs } : {}),
+    ...(explicitReferences?.length ? { explicitReferences } : {}),
     userText: options.userText,
     context,
     ...(options.activeContinuation ? { activeContinuation: options.activeContinuation } : {}),
   });
   if (baseline.references.length === 0) {
     unverifiableGaps.add("no_reference_image（本作品未登记参考图，无法按参考图核对固定人物外观/衣着）");
+  }
+
+  // 解析用于单帧参考形象一致度探针（--reference-image）的唯一/首选参考图路径：
+  // 严格经 evaluateAssetOutboundAccess(artifactId, revisionId).visualAllowed 门禁校验，禁止将受限跨会话 library_import 参考图特征外泄至工具返回 JSON。
+  // 优先级：显式 referenceArtifactId > referenceInputs / 作品角色记忆参考图 / 作品绑定图 > 当前会话唯一上传图片。
+  let primaryReferenceImagePath: string | undefined;
+  const isRefVisualAllowed = (artifactId: string | null, revisionId: string | null): boolean => {
+    if (turnVisualBlocked) return false;
+    return evaluateAssetOutboundAccess(artifactId, revisionId).visualAllowed === true;
+  };
+  const explicitRefArtId = input.referenceArtifactId?.trim() || null;
+  if (explicitRefArtId) {
+    const explicitRef = baseline.references.find(r => r.artifactId === explicitRefArtId);
+    if (explicitRef && isRefVisualAllowed(explicitRef.artifactId || null, explicitRef.revisionId || null)) {
+      const candidateRefPath = blobs.filePath(explicitRef.blobDigest);
+      if (existsSync(candidateRefPath)) primaryReferenceImagePath = candidateRefPath;
+    }
+  } else if (baseline.references.length > 0) {
+    const allowedBaselineRefs = baseline.references.filter(
+      r => isRefVisualAllowed(r.artifactId || null, r.revisionId || null),
+    );
+    const preferredBaselineRef = allowedBaselineRefs.find(r => Boolean(r.characterName)) ?? allowedBaselineRefs[0];
+    if (preferredBaselineRef) {
+      const candidateRefPath = blobs.filePath(preferredBaselineRef.blobDigest);
+      if (existsSync(candidateRefPath)) primaryReferenceImagePath = candidateRefPath;
+    }
+  } else if (!options.activeContinuation) {
+    const uploadedImages = baseline.readySources.filter(
+      s => s.mediaKind === "image" && s.sourceKind === "user_upload",
+    );
+    if (uploadedImages.length === 1) {
+      const uploadedImg = uploadedImages[0]!;
+      if (isRefVisualAllowed(uploadedImg.artifactId ?? null, uploadedImg.revisionId ?? null)) {
+        try {
+          const refBlob = blobs.get(scope.ownerId, uploadedImg.blobId);
+          blobs.verify(refBlob);
+          const candidateRefPath = blobs.filePath(refBlob.digest);
+          if (existsSync(candidateRefPath)) primaryReferenceImagePath = candidateRefPath;
+        } catch {
+          // 参考图文件缺失或损坏时静默降级为无参考探针
+        }
+      }
+    }
   }
   if (!baseline.script.currentText) {
     unverifiableGaps.add("no_script_baseline（本作品暂无现行脚本文稿，无法对照检测旧台词/漏句）");
@@ -2916,6 +3271,11 @@ export async function inspectShotCandidates(
     const refFile = blobs.filePath(ref.blobDigest);
     const refAccess = evaluateAssetOutboundAccess(ref.artifactId || null, ref.revisionId || null);
     if (refAccess.visualAllowed) anyAssetVisualAllowed = true;
+    if (!refAccess.visualAllowed && refAccess.reason === "cross_session_library_import_unconfirmed") {
+      unverifiableGaps.add(
+        `cross_session_library_import_unconfirmed:${ref.referenceKey}（该参考图为跨会话引入的 library_import 且未经当轮 UI 选择器勾选，严禁向模型外发参考图或参考比对特征）`,
+      );
+    }
     const allowRefVisual = (input.includeVisualFrames ?? true) && refAccess.visualAllowed;
     let visualSent = false;
     let frameDigest = ref.blobDigest.slice(0, 16);
@@ -3929,25 +4289,178 @@ export async function inspectShotCandidates(
     }
     candidateShotFingerprints.set(candidateReports.length, shotFpsByShotIndex);
 
-    // 单人正脸纯几何构图探测（严格受 allowCandVisual 视觉门禁控制，local_only/无看画权限绝不触发，零特定物体硬编码）。
+    // 单人正脸纯几何构图 + 参考形象/工牌一致性探测（严格受 candAccess.visualAllowed 与 turnVisualBlocked 门禁控制，零特定物体硬编码）：
+    // 对时长 >= 2500ms 的候选区间额外加探尾段代表时刻（约 85% 处），综合取 max(chestBadgeBottomRatio) 与 min(refBadgeZoneVisibleRatio)，
+    // 捕获持续推近镜头在尾段压字幕或被底边裁切胸牌的风险。
     let framingGeometry: PortraitFramingGeometry | undefined;
+    let referenceMatch: CandidateReferenceMatch | undefined;
+    let chestSubtitleOverlapRisk: boolean | undefined;
+    const candidateWarnings: string[] = [];
     const frameW = facts.displayWidth ?? facts.width;
     const frameH = facts.displayHeight ?? facts.height;
-    if (frameW && frameH && (allowCandVisual || Boolean(options.probePortraitGeometry))) {
-      const probeTimeMs = detectedShots[0]?.anchorTimeMs
-        ?? sampledFrames[0]?.timeMs
-        ?? Math.round(durationMs / 2);
+    const allowGeometryProbe = candAccess.visualAllowed
+      && !turnVisualBlocked
+      && (allowCandVisual || Boolean(options.probePortraitGeometry));
+    if (frameW && frameH && allowGeometryProbe) {
+      const matchedPlanned = input.plannedSegments?.find(
+        seg => (cand.revisionId && seg.revisionId === cand.revisionId) || (seg.blobId && seg.blobId === cand.blob.id),
+      );
+      const maxValidMs = Math.max(0, durationMs - 1);
+      const hasPlannedWindow = Boolean(
+        matchedPlanned
+        && typeof matchedPlanned.startMs === "number"
+        && Number.isFinite(matchedPlanned.startMs)
+        && typeof matchedPlanned.durationMs === "number"
+        && Number.isFinite(matchedPlanned.durationMs)
+        && matchedPlanned.durationMs > 0,
+      );
+      const clipStartMs = hasPlannedWindow
+        ? Math.max(0, Math.min(maxValidMs, Math.round(matchedPlanned!.startMs!)))
+        : 0;
+      const clipEndMs = hasPlannedWindow
+        ? Math.max(clipStartMs, Math.min(durationMs, Math.round(matchedPlanned!.startMs! + matchedPlanned!.durationMs!)))
+        : durationMs;
+      const clipDurationMs = Math.max(0, clipEndMs - clipStartMs);
+      const plannedMidMs = hasPlannedWindow
+        ? Math.max(0, Math.min(maxValidMs, Math.round(clipStartMs + clipDurationMs / 2)))
+        : null;
+      const primaryProbeTimeMs = Math.max(
+        0,
+        Math.min(
+          maxValidMs,
+          plannedMidMs
+            ?? detectedShots[0]?.anchorTimeMs
+            ?? sampledFrames[0]?.timeMs
+            ?? Math.round(durationMs / 2),
+        ),
+      );
+      const probeTimesMs: number[] = [primaryProbeTimeMs];
+      if (clipDurationMs >= 2500) {
+        const tailProbeTimeMs = Math.max(0, Math.min(maxValidMs, clipStartMs + Math.round(clipDurationMs * 0.85)));
+        if (Math.abs(tailProbeTimeMs - primaryProbeTimeMs) >= 300) {
+          probeTimesMs.push(tailProbeTimeMs);
+        }
+      }
       const geometryProbe = options.probePortraitGeometry ?? probeSingleFrontalFaceGeometry;
       try {
-        const rawGeom = await geometryProbe({
-          filePath: file,
-          timeMs: probeTimeMs,
-          width: frameW,
-          height: frameH,
-          ...(options.signal ? { signal: options.signal } : {}),
-        });
-        const computed = rawGeom ? computePortraitFramingGeometry(rawGeom) : null;
-        if (computed) framingGeometry = computed;
+        const probeResults: SingleFrontalFaceGeometryProbeResult[] = [];
+        for (const tMs of probeTimesMs) {
+          if (options.signal?.aborted) throw createAbortError(options.signal);
+          const raw = await geometryProbe({
+            filePath: file,
+            timeMs: tMs,
+            width: frameW,
+            height: frameH,
+            ...(primaryReferenceImagePath ? { referenceImagePath: primaryReferenceImagePath } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+          });
+          if (raw) probeResults.push(raw);
+        }
+        if (probeResults.length > 0) {
+          const scaleRank: Record<PortraitFramingGeometry["shotScale"], number> = { wide: 0, medium: 1, close: 2 };
+          let mergedFraming: PortraitFramingGeometry | null = null;
+          for (const item of probeResults) {
+            const g = computePortraitFramingGeometry(item);
+            if (!g) continue;
+            if (!mergedFraming) {
+              mergedFraming = { ...g };
+            } else {
+              mergedFraming = {
+                shotScale: scaleRank[g.shotScale] > scaleRank[mergedFraming.shotScale] ? g.shotScale : mergedFraming.shotScale,
+                chestClippedAtBottom: mergedFraming.chestClippedAtBottom || g.chestClippedAtBottom,
+                overlapsBottomSubtitleSafeZone: mergedFraming.overlapsBottomSubtitleSafeZone || g.overlapsBottomSubtitleSafeZone,
+              };
+            }
+          }
+          if (mergedFraming) framingGeometry = mergedFraming;
+
+          let maxChestBadgeBottomRatio: number | undefined;
+          let minBadgeZoneVisibleRatio: number | undefined;
+          for (const item of probeResults) {
+            if (typeof item.chestBadgeBottomRatio === "number" && Number.isFinite(item.chestBadgeBottomRatio)) {
+              maxChestBadgeBottomRatio = maxChestBadgeBottomRatio === undefined
+                ? item.chestBadgeBottomRatio
+                : Math.max(maxChestBadgeBottomRatio, item.chestBadgeBottomRatio);
+            }
+            if (typeof item.refBadgeZoneVisibleRatio === "number" && Number.isFinite(item.refBadgeZoneVisibleRatio)) {
+              minBadgeZoneVisibleRatio = minBadgeZoneVisibleRatio === undefined
+                ? item.refBadgeZoneVisibleRatio
+                : Math.min(minBadgeZoneVisibleRatio, item.refBadgeZoneVisibleRatio);
+            }
+          }
+
+          const refCheckedProbes = probeResults.filter(r => r.refMatchChecked === true);
+          const baseRefProbe = refCheckedProbes[0];
+          const fallbackBadgeZoneNcc = baseRefProbe?.refBadgeZoneNcc === undefined
+            ? refCheckedProbes.find(r => typeof r.refBadgeZoneNcc === "number" && Number.isFinite(r.refBadgeZoneNcc))?.refBadgeZoneNcc
+            : undefined;
+          const fallbackBadgeZoneChromaL1 = baseRefProbe?.refBadgeZoneChromaL1 === undefined
+            ? refCheckedProbes.find(r => typeof r.refBadgeZoneChromaL1 === "number" && Number.isFinite(r.refBadgeZoneChromaL1))?.refBadgeZoneChromaL1
+            : undefined;
+          const mergedRefProbe: SingleFrontalFaceGeometryProbeResult | null = baseRefProbe
+            ? {
+                ...baseRefProbe,
+                ...(maxChestBadgeBottomRatio !== undefined ? { chestBadgeBottomRatio: maxChestBadgeBottomRatio } : {}),
+                ...(minBadgeZoneVisibleRatio !== undefined ? { refBadgeZoneVisibleRatio: minBadgeZoneVisibleRatio } : {}),
+                ...(fallbackBadgeZoneNcc !== undefined ? { refBadgeZoneNcc: fallbackBadgeZoneNcc } : {}),
+                ...(fallbackBadgeZoneChromaL1 !== undefined ? { refBadgeZoneChromaL1: fallbackBadgeZoneChromaL1 } : {}),
+              }
+            : null;
+          const matchedRef = classifyPortraitReferenceMatch(mergedRefProbe);
+          if (matchedRef) {
+            referenceMatch = matchedRef;
+            if (matchedRef.identityDriftRisk === "high") {
+              preliminaryFlags.push("identity_drift_high");
+              candidateWarnings.push(
+                `人脸刚性结构偏离参考图较高（faceStructNcc=${matchedRef.faceStructNcc?.toFixed(3) ?? "na"} < 0.55），存在明显跨人漂移风险，开场与核心口播段应回避。`,
+              );
+            }
+            if (matchedRef.chestBadgeMismatchRisk === "high") {
+              preliminaryFlags.push("chest_badge_mismatch_high");
+              const metrics: string[] = [];
+              if (matchedRef.chestNcc !== null) metrics.push(`chestNcc=${matchedRef.chestNcc.toFixed(3)}`);
+              if (matchedRef.chestChromaL1 !== null) metrics.push(`chestChromaL1=${matchedRef.chestChromaL1.toFixed(1)}`);
+              if (matchedRef.badgeZoneNcc !== undefined && matchedRef.badgeZoneNcc !== null) {
+                metrics.push(`badgeZoneNcc=${matchedRef.badgeZoneNcc.toFixed(3)}`);
+              }
+              if (matchedRef.badgeZoneChromaL1 !== undefined && matchedRef.badgeZoneChromaL1 !== null) {
+                metrics.push(`badgeZoneChromaL1=${matchedRef.badgeZoneChromaL1.toFixed(1)}`);
+              }
+              if (matchedRef.badgeZoneClipped && matchedRef.badgeZoneVisibleRatio !== undefined && matchedRef.badgeZoneVisibleRatio !== null) {
+                metrics.push(`badgeZoneVisibleRatio=${matchedRef.badgeZoneVisibleRatio.toFixed(2)}`);
+              }
+              candidateWarnings.push(
+                `胸前工牌/服饰区域与参考图差异明显（${metrics.join("，")}），选用前须结合 1280px 高清帧复核胸前标识与服饰一致性。`,
+              );
+            }
+          }
+          if (maxChestBadgeBottomRatio !== undefined || minBadgeZoneVisibleRatio !== undefined) {
+            const bottomOverlap =
+              maxChestBadgeBottomRatio !== undefined
+              && maxChestBadgeBottomRatio >= CHEST_SUBTITLE_OVERLAP_BOTTOM_RATIO;
+            const badgeZoneClipped =
+              minBadgeZoneVisibleRatio !== undefined
+              && minBadgeZoneVisibleRatio < CHEST_BADGE_ZONE_MIN_VISIBLE_RATIO;
+            chestSubtitleOverlapRisk = bottomOverlap || badgeZoneClipped;
+            if (chestSubtitleOverlapRisk) {
+              preliminaryFlags.push("chest_subtitle_overlap_risk");
+              const overlapMetrics: string[] = [];
+              if (maxChestBadgeBottomRatio !== undefined) {
+                overlapMetrics.push(
+                  `chestBadgeBottomRatio=${maxChestBadgeBottomRatio.toFixed(2)}${bottomOverlap ? ` >= ${CHEST_SUBTITLE_OVERLAP_BOTTOM_RATIO.toFixed(2)}` : ""}`,
+                );
+              }
+              if (badgeZoneClipped && minBadgeZoneVisibleRatio !== undefined) {
+                overlapMetrics.push(
+                  `refBadgeZoneVisibleRatio=${minBadgeZoneVisibleRatio.toFixed(2)} < ${CHEST_BADGE_ZONE_MIN_VISIBLE_RATIO.toFixed(2)}（胸牌区底边裁切风险）`,
+                );
+              }
+              candidateWarnings.push(
+                `近景胸前工牌/标识下沿偏低或存在裁切风险（${overlapMetrics.join("，")}），易与底部字幕重叠或被画面底边裁切，建议改选更稳中景或微调构图避让字幕。`,
+              );
+            }
+          }
+        }
       } catch (error) {
         if (options.signal?.aborted) throw createAbortError(options.signal);
       }
@@ -3983,6 +4496,9 @@ export async function inspectShotCandidates(
         detectedShots,
       },
       ...(framingGeometry ? { framingGeometry } : {}),
+      ...(referenceMatch ? { referenceMatch } : {}),
+      ...(chestSubtitleOverlapRisk !== undefined ? { chestSubtitleOverlapRisk } : {}),
+      ...(candidateWarnings.length > 0 ? { warnings: candidateWarnings } : {}),
       dialogueEvidence,
       sampledFrames,
       deduplicatedFrameCount,
@@ -4042,6 +4558,81 @@ export async function inspectShotCandidates(
         }
       }
     }
+  }
+
+  // 2.6) 同批次候选人像镜按参考形象/工牌一致性客观排序提示与风险汇总（仅在存在真实探针数据时输出，绝不编造）。
+  const refScoredCandidates = candidateReports
+    .filter((c): c is InspectedCandidateReport & { referenceMatch: CandidateReferenceMatch } => Boolean(c.referenceMatch))
+    .map(c => ({
+      cand: c,
+      score: computeReferenceMatchCompositeScore(c.referenceMatch, c.chestSubtitleOverlapRisk),
+    }))
+    .sort((a, b) => (b.score - a.score) || a.cand.candidateKey.localeCompare(b.cand.candidateKey));
+
+  const batchWarnings: string[] = [];
+  for (const cand of candidateReports) {
+    for (const w of cand.warnings ?? []) {
+      batchWarnings.push(`${cand.candidateKey}: ${w}`);
+    }
+  }
+
+  let referenceRankingHints: CandidateReferenceRankingHints | undefined;
+  if (refScoredCandidates.length > 0) {
+    const rankedCandidateKeys = refScoredCandidates.map(item => item.cand.candidateKey);
+    const top = refScoredCandidates[0]!;
+    const bestMatchedCandidateKey = top.cand.referenceMatch.identityDriftRisk !== "high"
+      ? top.cand.candidateKey
+      : null;
+    const itemSummaries = refScoredCandidates.map((item, idx) => {
+      const m = item.cand.referenceMatch;
+      const parts: string[] = [];
+      if (m.faceStructNcc !== null) parts.push(`faceStructNcc=${m.faceStructNcc.toFixed(3)}`);
+      if (m.chestNcc !== null) parts.push(`chestNcc=${m.chestNcc.toFixed(3)}`);
+      if (m.chestChromaL1 !== null) parts.push(`chestChromaL1=${m.chestChromaL1.toFixed(1)}`);
+      if (m.badgeZoneNcc !== undefined && m.badgeZoneNcc !== null) parts.push(`badgeZoneNcc=${m.badgeZoneNcc.toFixed(3)}`);
+      if (m.badgeZoneChromaL1 !== undefined && m.badgeZoneChromaL1 !== null) parts.push(`badgeZoneChromaL1=${m.badgeZoneChromaL1.toFixed(1)}`);
+      if (m.badgeZoneVisibleRatio !== undefined && m.badgeZoneVisibleRatio !== null) {
+        parts.push(`badgeZoneVisibleRatio=${m.badgeZoneVisibleRatio.toFixed(2)}`);
+      }
+      const tags: string[] = [];
+      const badgeZoneOk =
+        !m.badgeZoneClipped
+        && (m.badgeZoneNcc === undefined || m.badgeZoneNcc === null || m.badgeZoneNcc >= CHEST_BADGE_LOW_RISK_MIN_NCC)
+        && (m.badgeZoneChromaL1 === undefined || m.badgeZoneChromaL1 === null || m.badgeZoneChromaL1 <= CHEST_BADGE_LOW_RISK_MAX_CHROMA_L1);
+      if (idx === 0 && bestMatchedCandidateKey === item.cand.candidateKey) {
+        if (m.identityDriftRisk === "low" && m.chestBadgeMismatchRisk === "low" && badgeZoneOk) {
+          tags.push("脸型与胸前标识/服饰较贴合");
+        } else if (m.identityDriftRisk === "low") {
+          tags.push("脸型较贴合，但胸前服饰/工牌存在差异（须用 1280px 高清帧复核）");
+        } else if (m.chestBadgeMismatchRisk === "low" && badgeZoneOk) {
+          tags.push("脸型中等接近，胸前服饰/工牌较贴合（须用 1280px 高清帧复核）");
+        } else {
+          tags.push("脸型与胸前服饰/工牌均存在差异（须用 1280px 高清帧复核）");
+        }
+      }
+      if (m.identityDriftRisk === "high") tags.push("高跨人漂移风险");
+      if (m.chestBadgeMismatchRisk === "high") tags.push("胸区/工牌差异明显");
+      if (m.badgeZoneClipped) tags.push("胸牌区底边裁切风险");
+      if (item.cand.chestSubtitleOverlapRisk) tags.push("近景工牌压字幕/裁边风险");
+      return `${item.cand.candidateKey}（${[...parts, ...tags].join("，")}）`;
+    });
+    const topBadgeZoneOk =
+      !top.cand.referenceMatch.badgeZoneClipped
+      && (top.cand.referenceMatch.badgeZoneNcc === undefined || top.cand.referenceMatch.badgeZoneNcc === null || top.cand.referenceMatch.badgeZoneNcc >= CHEST_BADGE_LOW_RISK_MIN_NCC)
+      && (top.cand.referenceMatch.badgeZoneChromaL1 === undefined || top.cand.referenceMatch.badgeZoneChromaL1 === null || top.cand.referenceMatch.badgeZoneChromaL1 <= CHEST_BADGE_LOW_RISK_MAX_CHROMA_L1);
+    const topNeedsBadgeReview = top.cand.referenceMatch.chestBadgeMismatchRisk !== "low" || !topBadgeZoneOk;
+    const topFaceLowDrift = top.cand.referenceMatch.identityDriftRisk === "low";
+    referenceRankingHints = {
+      bestMatchedCandidateKey,
+      rankedCandidateKeys,
+      summary: bestMatchedCandidateKey
+        ? !topFaceLowDrift
+          ? `参考形象一致度排序（由高到低）：${itemSummaries.join(" > ")}；当前批次头名 ${bestMatchedCandidateKey} 仍存在一定脸型或胸前服饰/工牌差异，选用前须用 1280px 高清帧复核并回避高跨人漂移候选。`
+          : topNeedsBadgeReview
+            ? `参考形象一致度排序（由高到低）：${itemSummaries.join(" > ")}；${bestMatchedCandidateKey} 脸型较贴合但胸前服饰/工牌存在差异，选用前须用 1280px 高清帧复核并回避高跨人漂移候选。`
+            : `参考形象一致度排序（由高到低）：${itemSummaries.join(" > ")}；开场与核心口播段建议优先核选 ${bestMatchedCandidateKey} 并回避高跨人漂移候选。`
+        : `参考形象一致度排序（由高到低）：${itemSummaries.join(" > ")}；当前批次人像候选均存在较高跨人漂移风险，请结合 1280px 高清帧复核或补选贴合参考图的候选。`,
+    };
   }
 
   // 3) 跨镜切点动作/画面连续性本机比对（按 plannedSegments 或候选顺序相邻段实测首尾 32×18 RGB 视觉差）。
@@ -4230,6 +4821,8 @@ export async function inspectShotCandidates(
     staleReferences: baseline.staleReferences,
     candidatePagination,
     candidates: candidateReports,
+    ...(referenceRankingHints ? { referenceRankingHints } : {}),
+    ...(batchWarnings.length > 0 ? { warnings: batchWarnings } : {}),
     continuityChecks,
     replenishmentGuidance,
     unverifiableGaps: [...unverifiableGaps],

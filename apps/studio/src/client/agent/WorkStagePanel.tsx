@@ -75,6 +75,22 @@ export type AdoptPreview = (work: Work, group: ReviewGroup, item: ReviewItem, so
 
 const SEGMENT_STATE_LABEL = { pending: "等待中", running: "制作中", succeeded: "已生成", failed: "未完成", cancelled: "已停止" } as const;
 
+function formatCompareHourMinute(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+interface CompareVersionOption {
+  artifactId: string;
+  revisionId: string;
+  revisionNumber: number | null;
+  createdAt: string | null;
+  roleTag: string | null;
+  label: string;
+}
+
 // 认可按钮的 subject 只按输入合同组装：消息原文去掉服务端派生的 author 字段。
 export function contentSubjectInput(source: ContentSource): ContentSourceInput {
   return source.kind === "message_text"
@@ -792,7 +808,7 @@ export const WorkStagePanel = memo(function WorkStagePanel({
           hideReadySubtitleAction={viewingReadySubtitleItem}
         /> : null}
         {group && selectedItem ? <ReviewItemCard key={`${work.id}:${group.id}:${selectedItem.id}`} conversationId={conversationId} storageOwner={storageOwner} groupPicker={groupPicker} active={active} work={work} group={group} item={selectedItem}
-          workStatus={workStatus} videoPrefixes={videoPrefixes} proposals={proposals}
+          workStatus={workStatus} videoPrefixes={videoPrefixes} proposals={proposals} artifacts={artifacts}
           autoEditSubtitleRevisionId={autoEditSubtitleRef?.itemKey === itemKey ? autoEditSubtitleRef.revisionId : null}
           revisions={revisions} runs={runs} editJobs={editJobs} editBusyJobId={editBusyJobId} editErrors={editErrors} autoExpandRemixRevisionId={autoExpandRemixRevisionId} onOpenEditJob={onOpenEditJob} onPlayEditFinished={onPlayEditFinished} onDeriveEditJob={onDeriveEditJob} simulated={simulated} feedback={feedback} playbackPositions={playbackPositions.current} buffers={buffers} onOpenSource={onOpenSource}
           feedbackSegment={feedbackSegments[itemKey]} onPickSegment={segment => setFeedbackSegments(current => ({ ...current, [itemKey]: segment }))}
@@ -870,7 +886,7 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   </section>;
 });
 
-function ReviewItemCard({ conversationId, storageOwner, work, group, item, workStatus, videoPrefixes, proposals = [], autoEditSubtitleRevisionId = null, buffers, onOpenSource, groupPicker, revisions, runs, editJobs = [], editBusyJobId = null, editErrors = {}, autoExpandRemixRevisionId = null, onOpenEditJob, onPlayEditFinished, onDeriveEditJob, simulated, feedback, active, playbackPositions,
+function ReviewItemCard({ conversationId, storageOwner, work, group, item, workStatus, videoPrefixes, proposals = [], artifacts = [], autoEditSubtitleRevisionId = null, buffers, onOpenSource, groupPicker, revisions, runs, editJobs = [], editBusyJobId = null, editErrors = {}, autoExpandRemixRevisionId = null, onOpenEditJob, onPlayEditFinished, onDeriveEditJob, simulated, feedback, active, playbackPositions,
   feedbackSegment: selectedSegment, onPickSegment, referenceErrors, onEnsureRun, onOpenRun, onConfirmReview, onAdoptPreview, groupBusy, reviewBusyKeys = [],
   viewingRevision, onViewingRevision, onRevisionLoaded, onContinueReview, continueReconciliation = null, continueStorageVersion = 0, onReconcilePendingContinue, onViewContinueProgress, canContinueText, workExecution, onOpenProposals, queueHint, groupComplete, workFinalized, nextPendingEntry, onOpenItem, onOpenGroupItem, groupUnread, hasGroupEntries, groupExcludedEditCount = 0, onApproveGroup, onBindChatTarget, onComposeAction, onPlaybackAnchorChange }: {
   conversationId: string; storageOwner?: string | undefined;
@@ -879,6 +895,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
   workStatus: WorkStageStatusSummary;
   videoPrefixes: ReadonlyMap<string, string>;
   proposals?: Proposal[];
+  artifacts?: readonly ArtifactHead[];
   autoEditSubtitleRevisionId?: string | null | undefined;
   active: boolean;
   groupPicker: ReactNode;
@@ -1009,10 +1026,156 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
   const revision = read.revision;
   const viewingOld = Boolean(draft && viewingRevision && !sourceMatchesReading(draft, viewingRevision));
   const [compareOpen, setCompareOpen] = useState(false);
-  const compareTargetRef = viewingOld
+  const [selectedCompareRevisionId, setSelectedCompareRevisionId] = useState<string | null>(null);
+  const currentArtifactId = revision?.artifactId
+    ?? (displayedSource?.kind === "artifact_revision" ? displayedSource.artifactId : null)
+    ?? draftRef?.artifactId
+    ?? null;
+  const currentViewingRevisionId = revision?.revisionId
+    ?? (displayedSource?.kind === "artifact_revision" ? displayedSource.revisionId : null);
+  const artifactHead = currentArtifactId ? artifacts.find(entry => entry.id === currentArtifactId) ?? null : null;
+  const defaultCompareTargetRef = viewingOld
     ? (draftRef && (!revision || draftRef.revisionId !== revision.revisionId) ? draftRef : revision?.baseRevisionId ? { artifactId: revision.artifactId, revisionId: revision.baseRevisionId } : null)
     : revision?.baseRevisionId ? { artifactId: revision.artifactId, revisionId: revision.baseRevisionId } : null;
+  const compareVersionOptions = useMemo<CompareVersionOption[]>(() => {
+    if (!currentArtifactId) return [];
+    const candidates = new Map<string, {
+      revisionId: string;
+      revisionNumber: number | null;
+      createdAt: string | null;
+      titleHint: string | null;
+      orderHint: number;
+    }>();
+    let order = 0;
+    const upsert = (
+      revisionId: string,
+      patch: { revisionNumber?: number | null; createdAt?: string | null; titleHint?: string | null },
+    ) => {
+      const existing = candidates.get(revisionId);
+      if (!existing) {
+        candidates.set(revisionId, {
+          revisionId,
+          revisionNumber: patch.revisionNumber ?? null,
+          createdAt: patch.createdAt ?? null,
+          titleHint: patch.titleHint ?? null,
+          orderHint: order++,
+        });
+        return;
+      }
+      if (existing.revisionNumber == null && patch.revisionNumber != null) existing.revisionNumber = patch.revisionNumber;
+      if (!existing.createdAt && patch.createdAt) existing.createdAt = patch.createdAt;
+      if (!existing.titleHint && patch.titleHint) existing.titleHint = patch.titleHint;
+    };
+
+    // 1) 从已知修订缓存收集全部版本与已知父修订（不触发多余网络请求）。
+    const loadedForArtifact: ArtifactRevision[] = [];
+    for (const rev of Object.values(revisions)) {
+      if (rev.artifactId === currentArtifactId) loadedForArtifact.push(rev);
+    }
+    if (revision && revision.artifactId === currentArtifactId && !revisions[`${revision.artifactId}:${revision.revisionId}`]) {
+      loadedForArtifact.push(revision);
+    }
+    for (const rev of loadedForArtifact) {
+      upsert(rev.revisionId, { revisionNumber: rev.revisionNumber, createdAt: rev.createdAt });
+      if (rev.baseRevisionId) {
+        upsert(rev.baseRevisionId, {
+          revisionNumber: rev.revisionNumber === 2 ? 1 : null,
+        });
+      }
+    }
+
+    // 2) 从同一产物的制作记录收集历史输出修订；若条目数与 head.revisionNumber 严格一致则按时间升序精确映射 v1..vN。
+    const matchingRuns = runs
+      .filter(run => run.outputRevisions.some(out => out.artifactId === currentArtifactId))
+      .sort((a, b) => (a.createdAt || a.updatedAt).localeCompare(b.createdAt || b.updatedAt) || a.id.localeCompare(b.id));
+    const uniqueRunOutputs: Array<{ revisionId: string; createdAt: string; title: string }> = [];
+    const seenRunRevIds = new Set<string>();
+    for (const run of matchingRuns) {
+      for (const out of run.outputRevisions) {
+        if (out.artifactId !== currentArtifactId || seenRunRevIds.has(out.revisionId)) continue;
+        seenRunRevIds.add(out.revisionId);
+        uniqueRunOutputs.push({ revisionId: out.revisionId, createdAt: run.updatedAt || run.createdAt, title: run.title });
+      }
+    }
+    const maxKnownVersion = Math.max(
+      artifactHead?.revisionNumber ?? 0,
+      ...loadedForArtifact.map(rev => rev.revisionNumber),
+    );
+    const exactRunNumbering = maxKnownVersion >= 2 && uniqueRunOutputs.length === maxKnownVersion;
+    uniqueRunOutputs.forEach((entry, index) => {
+      upsert(entry.revisionId, {
+        revisionNumber: exactRunNumbering ? index + 1 : null,
+        createdAt: entry.createdAt,
+        titleHint: entry.title,
+      });
+    });
+
+    // 3) 补齐草稿、已认可、已定稿及默认对比引用。
+    const itemRefs = [item.draft, item.approved, item.finalizedSource];
+    for (const src of itemRefs) {
+      if (src?.kind === "artifact_revision" && src.artifactId === currentArtifactId) {
+        upsert(src.revisionId, {
+          revisionNumber: artifactHead && artifactHead.revisionId === src.revisionId ? artifactHead.revisionNumber : null,
+        });
+      }
+    }
+    if (defaultCompareTargetRef && defaultCompareTargetRef.artifactId === currentArtifactId) {
+      upsert(defaultCompareTargetRef.revisionId, {});
+    }
+
+    // 4) 排除当前查看侧并按版本倒序生成清晰选项文案。
+    const approvedRevId = item.approved?.kind === "artifact_revision" && item.approved.artifactId === currentArtifactId
+      ? item.approved.revisionId : null;
+    const finalizedRevId = item.finalizedSource?.kind === "artifact_revision" && item.finalizedSource.artifactId === currentArtifactId
+      ? item.finalizedSource.revisionId : null;
+
+    return [...candidates.values()]
+      .filter(entry => entry.revisionId !== currentViewingRevisionId)
+      .sort((a, b) => {
+        if (a.revisionNumber != null && b.revisionNumber != null && a.revisionNumber !== b.revisionNumber) {
+          return b.revisionNumber - a.revisionNumber;
+        }
+        if (a.revisionNumber != null && b.revisionNumber == null) return -1;
+        if (a.revisionNumber == null && b.revisionNumber != null) return 1;
+        if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) return b.createdAt.localeCompare(a.createdAt);
+        return b.orderHint - a.orderHint;
+      })
+      .map(entry => {
+        const roleTag = draftRef && entry.revisionId === draftRef.revisionId
+          ? "当前最新"
+          : revision?.baseRevisionId && entry.revisionId === revision.baseRevisionId
+            ? "上一版"
+            : finalizedRevId && entry.revisionId === finalizedRevId
+              ? "已定稿"
+              : approvedRevId && entry.revisionId === approvedRevId
+                ? "已认可"
+                : null;
+        const versionPart = entry.revisionNumber != null
+          ? `v${entry.revisionNumber}`
+          : (roleTag ? "" : (entry.titleHint || "历史版本"));
+        const tagPart = roleTag ? (versionPart ? `（${roleTag}）` : roleTag) : "";
+        const timePart = formatCompareHourMinute(entry.createdAt);
+        const label = `${versionPart}${tagPart}${timePart ? ` · ${timePart}` : ""}`;
+        return {
+          artifactId: currentArtifactId,
+          revisionId: entry.revisionId,
+          revisionNumber: entry.revisionNumber,
+          createdAt: entry.createdAt,
+          roleTag,
+          label,
+        };
+      });
+  }, [currentArtifactId, currentViewingRevisionId, revisions, revision, runs, artifactHead, item.draft, item.approved, item.finalizedSource, draftRef, defaultCompareTargetRef]);
+  const selectedCompareOption = selectedCompareRevisionId
+    ? compareVersionOptions.find(option => option.revisionId === selectedCompareRevisionId) ?? null
+    : null;
+  const compareTargetRef: RevisionRef | null = selectedCompareOption
+    ? { artifactId: selectedCompareOption.artifactId, revisionId: selectedCompareOption.revisionId }
+    : defaultCompareTargetRef
+      ?? (compareVersionOptions[0] ? { artifactId: compareVersionOptions[0].artifactId, revisionId: compareVersionOptions[0].revisionId } : null);
   const compareAgainstLatest = Boolean(viewingOld && draftRef && compareTargetRef?.revisionId === draftRef.revisionId);
+  const compareAgainstDirectBase = Boolean(revision?.baseRevisionId && compareTargetRef?.revisionId === revision.baseRevisionId);
+  const compareRoleLabel = compareAgainstLatest ? "当前最新" : compareAgainstDirectBase ? "上一版" : "对比版";
   const compareSource = compareOpen && compareTargetRef ? compareTargetRef : null;
   const previous = useStageRevision(compareSource, revisions, onRevisionLoaded, active);
   const latestDraftRevision = draftRef ? revisions[`${draftRef.artifactId}:${draftRef.revisionId}`] ?? null : null;
@@ -1046,6 +1209,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
   const feedbackInput = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     setCompareOpen(false);
+    setSelectedCompareRevisionId(null);
     setRestoreError("");
     setCoApprovalNotice("");
     setStep2Recovery(null);
@@ -1095,6 +1259,18 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
   const mediaKind = (r: ArtifactRevision | null | undefined) => r?.content.format === "media" ? r.content.mimeType.split("/")[0] : null;
   const kind = mediaKind(revision);
   const synced = compareOpen && !revision?.archivedAt && !previous.revision?.archivedAt && (kind === "audio" || kind === "video") && kind === mediaKind(previous.revision);
+  // 音视频切换到尚未缓存的同产物历史版本时，请求在途期间保持单栏播放器布局，
+  // 避免短暂切换为 .agent-version-comparison 双列 Grid 造成闪烁重排。
+  const sameArtifactMediaCompareLoading = Boolean(
+    compareOpen
+    && !revision?.archivedAt
+    && (kind === "audio" || kind === "video")
+    && compareTargetRef
+    && compareTargetRef.artifactId === revision?.artifactId
+    && !previous.revision
+    && !previous.error,
+  );
+  const showSplitComparison = compareOpen && !synced && !sameArtifactMediaCompareLoading;
   const hearingPrevious = synced && previousSelected;
   // UIUX-04 对比两版的可证差异：时长来自契约修订（上一版未加载时没有 metadata，不用播放器取值）；
   // runId 沿用 viewingRunId 的双重解析，双方都为 null 视为同源，不误报。
@@ -1133,6 +1309,13 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
     playbackPausedRef.current = false;
     onPlaybackAnchorChangeRef.current?.(null);
     setPreviousSelected(older);
+  };
+  const handleSelectCompareVersion = (nextRevisionId: string) => {
+    if (!nextRevisionId || nextRevisionId === currentViewingRevisionId) return;
+    if (hearingPrevious) switchCut(false);
+    setComparePreload(current => ({ ...current, previous: "none" }));
+    switchAt.current = null;
+    setSelectedCompareRevisionId(nextRevisionId);
   };
   const [approvalSettling, setApprovalSettling] = useState(false);
   const approvalCompletedAt = useRef(-Infinity);
@@ -1693,7 +1876,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
   let footerAction: ReactNode = null;
 
   if (hearingPrevious) {
-    footerStatusText = "对照试听上一版";
+    footerStatusText = `对照试听${compareRoleLabel}`;
     footerAction = <button type="button" className="agent-stage-primary" onClick={() => switchCut(false)}>回到 v{revision?.revisionNumber}</button>;
   } else if (viewingOld) {
     footerStatusText = "正在看历史版本";
@@ -1923,7 +2106,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
         ? <h4 title={itemDisplayLabel} data-has-slot-tag="true"><span className="agent-video-slot-tag">{videoPrefix}</span>{" "}<span className="agent-review-title-text">{item.label}</span></h4>
         : <h4>{item.label}</h4>}
       {displayedSource?.kind === "artifact_revision" ? <span className="agent-review-version">v{shown?.revisionNumber ?? "…"}</span> : null}
-      <span className="agent-stage-state">{hearingPrevious ? (compareAgainstLatest ? "当前最新 · 对照试听" : "上一版 · 对照试听") : statusLabel}</span>
+      <span className="agent-stage-state">{hearingPrevious ? `${compareRoleLabel} · 对照试听` : statusLabel}</span>
       {groupPicker}
       <div className="agent-review-header-tools">
         {canCompare ? <button type="button" className="agent-version-compare-toggle" aria-expanded={compareOpen} onClick={() => { if (hearingPrevious) switchCut(false); setCompareOpen(value => !value); }}><Columns2 />{compareOpen ? "收起对比" : "比较版本"}</button> : null}
@@ -2030,20 +2213,42 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
         {restoreError ? <p className="agent-field-error" role="alert">{restoreError}</p> : null}
       </div>
     ) : null}
-    <div className="agent-review-content agent-work-draft-scroll" data-synced={synced || undefined} data-history={viewingOld || undefined}>
+    <div className="agent-review-content agent-work-draft-scroll" data-synced={synced || sameArtifactMediaCompareLoading || undefined} data-history={viewingOld || undefined}>
     {!draft ? <div className="agent-stage-empty">等待 Frame 交付这份内容。</div> : <>
       {viewingOld ? <div className="agent-inline-note">{feedbackSegment ? "旧版画面不能认可；片段意见会记录到当前稿。" : "正在看旧版本，不能在这里确认；请回到最新稿。"}</div> : null}
       {displayedSource?.kind === "message_text" ? <div className="agent-stage-meta"><span>聊天原文 · {displayedSource.author === "user" ? "用户消息" : "Frame 消息"}</span></div> : null}
+      {compareOpen && compareVersionOptions.length >= 1 ? (
+        <div className="agent-compare-toolbar" role="region" aria-label="版本对比选择">
+          <label className="agent-compare-picker">
+            <span>对比版本</span>
+            <select
+              aria-label="选择对比版本"
+              value={compareTargetRef?.revisionId ?? ""}
+              onChange={event => handleSelectCompareVersion(event.target.value)}
+            >
+              {compareVersionOptions.map(option => (
+                <option key={option.revisionId} value={option.revisionId}>{option.label}</option>
+              ))}
+            </select>
+          </label>
+          {sameArtifactMediaCompareLoading ? (
+            <span className="agent-compare-status" role="status">正在读取{compareRoleLabel}…</span>
+          ) : null}
+          <span className="agent-compare-current-tag">
+            当前查看：{viewingOld ? "历史版" : "当前版"} v{revision?.revisionNumber ?? "…"}
+          </span>
+        </div>
+      ) : null}
       {synced ? <div className="agent-cut-switch" role="group" aria-label="在同一时间码比较版本">
         <span>同一时间码</span>
-        <button type="button" aria-pressed={hearingPrevious} onClick={() => { if (!hearingPrevious) switchCut(true); }}>{hearingPrevious ? <motion.span layoutId={`agent-cut-pill-${item.id}`} className="agent-cut-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}{compareAgainstLatest ? "当前最新" : "上一版"} v{previous.revision!.revisionNumber}（{cutDurationLabel(previous.revision)}）</button>
+        <button type="button" aria-pressed={hearingPrevious} onClick={() => { if (!hearingPrevious) switchCut(true); }}>{hearingPrevious ? <motion.span layoutId={`agent-cut-pill-${item.id}`} className="agent-cut-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}{compareRoleLabel} v{previous.revision!.revisionNumber}（{cutDurationLabel(previous.revision)}）</button>
         <button type="button" aria-pressed={!hearingPrevious} onClick={() => { if (hearingPrevious) switchCut(false); }}>{!hearingPrevious ? <motion.span layoutId={`agent-cut-pill-${item.id}`} className="agent-cut-pill" aria-hidden="true" transition={{ type: "spring", stiffness: 520, damping: 38 }} /> : null}{compareAgainstLatest ? "历史版" : "当前版"} v{revision!.revisionNumber}（{cutDurationLabel(revision)}）</button>
         {cutDurationDiff ? <span className="agent-cut-hint">两版片长有调整，同一时间码未必对应同一画面。</span>
           : cutRunDiff ? <span className="agent-cut-hint">两版由不同制作生成，同一时间码可能对应不同画面。</span> : null}
       </div> : null}
-      <div className={compareOpen && !synced ? "agent-version-comparison" : undefined}>
-      {compareOpen && !synced ? <section aria-label={compareAgainstLatest ? "当前最新内容" : "上一版内容"}><h5>{compareAgainstLatest ? "当前最新" : "上一版"} · v{previous.revision?.revisionNumber ?? "…"}</h5>{previous.revision ? <div className="agent-stage-body"><RevisionBody title={work.title} revision={previous.revision} simulated={simulated} /></div>
-        : previous.error ? <p role="status">{compareAgainstLatest ? "最新版本读取失败。" : "上一版读取失败。"}<button type="button" onClick={previous.retry}>重试对比</button></p> : <p>{compareAgainstLatest ? "正在读取最新版本…" : "正在读取上一版…"}</p>}</section> : null}
+      <div className={showSplitComparison ? "agent-version-comparison" : undefined}>
+      {showSplitComparison ? <section aria-label={`${compareRoleLabel}内容`}><h5>{compareRoleLabel} · v{previous.revision?.revisionNumber ?? "…"}</h5>{previous.revision ? <div className="agent-stage-body"><RevisionBody title={work.title} revision={previous.revision} simulated={simulated} /></div>
+        : previous.error ? <p role="status">{compareRoleLabel}读取失败。<button type="button" onClick={previous.retry}>重试对比</button></p> : <p>正在读取{compareRoleLabel}…</p>}</section> : null}
       <section key="current-player" ref={currentStage} aria-label={compareOpen ? "当前查看版本" : undefined}
         onLoadedMetadata={event => {
           const player = event.target, position = switchAt.current;
@@ -2052,7 +2257,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
             switchAt.current = null;
           }
         }}>
-      {compareOpen && !synced ? <h5>当前查看 · v{revision?.revisionNumber ?? "…"}</h5> : null}
+      {showSplitComparison ? <h5>当前查看 · v{revision?.revisionNumber ?? "…"}</h5> : null}
       {synced && previous.revision ? <div className="agent-stage-body" data-cut="previous" hidden={!hearingPrevious}>
         <RevisionBody title={work.title} key={previous.revision.revisionId} revision={previous.revision} simulated={simulated} hideDirectDownload={canTopDirectDownload} initialTime={playbackTime.current}
           preload={comparePreload.previous} eagerMedia={hearingPrevious}

@@ -2483,7 +2483,28 @@ export class BusinessTools implements PiBusinessTools {
     if (request.delivery_closed) {
       throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续执行选镜核验。");
     }
-    const inspectRefs = [...(input.candidates ?? []), ...(input.referenceInputs ?? [])];
+    const refArtifactRefs: NonNullable<InspectShotCandidatesInput["referenceInputs"]> = [];
+    if (input.referenceArtifactId?.trim()) {
+      const refRow = this.db.prepare(`
+        SELECT a.id AS artifact_id, a.head_revision_id, r.digest
+        FROM artifacts a
+        LEFT JOIN artifact_revisions r ON r.id = a.head_revision_id
+        WHERE a.id = ? AND a.owner_id = ? AND a.conversation_id = ?
+      `).get(input.referenceArtifactId.trim(), context.actorId, context.conversationId) as {
+        artifact_id: string;
+        head_revision_id: string | null;
+        digest: string | null;
+      } | undefined;
+      if (refRow?.head_revision_id && refRow.digest) {
+        refArtifactRefs.push({
+          kind: "artifact_revision",
+          artifactId: refRow.artifact_id,
+          revisionId: refRow.head_revision_id,
+          digest: refRow.digest,
+        });
+      }
+    }
+    const inspectRefs = [...(input.candidates ?? []), ...(input.referenceInputs ?? []), ...refArtifactRefs];
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "inspect_shot_candidates", {
       workId: input.workId,
       inputRevisionIds: [...new Set(inspectRefs.flatMap(ref => (ref.kind === "artifact_revision" ? [ref.revisionId] : [])))],
@@ -2494,7 +2515,7 @@ export class BusinessTools implements PiBusinessTools {
     }
     if (!activeContinuation) {
       this.assertPlanWorkTargetScope(context, input.workId);
-      const refs = [...(input.candidates ?? []), ...(input.referenceInputs ?? [])];
+      const refs = [...(input.candidates ?? []), ...(input.referenceInputs ?? []), ...refArtifactRefs];
       const revisions = refs.flatMap(ref =>
         ref.kind === "artifact_revision" ? [{ artifactId: ref.artifactId, revisionId: ref.revisionId }] : [],
       );
@@ -5031,6 +5052,7 @@ export function buildAgentTools(
         candidateOffset: Type.Optional(Type.Integer({ minimum: 0, maximum: 1000 })),
         candidateLimit: Type.Optional(Type.Integer({ minimum: 1, maximum: 12 })),
         referenceInputs: Type.Optional(Type.Array(shotSelectionInputRefSchema(), { minItems: 1, maxItems: 6 })),
+        referenceArtifactId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
         plannedSegments: Type.Optional(Type.Array(Type.Object({
           slotLabel: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
           artifactId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),

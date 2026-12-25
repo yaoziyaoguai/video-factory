@@ -67,6 +67,42 @@ export interface VisualSequenceMatchResult {
   meanMatchedChromaL1: number;
 }
 
+export interface TimedVisualBandFingerprint {
+  timeMs: number;
+  fingerprint: VisualBandFingerprint;
+}
+
+export interface VisualSubShotSegment {
+  /** 所属父切片内 1-based 原子子镜头序号。 */
+  subShotIndex: number;
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+  fingerprints: VisualBandFingerprint[];
+  timesMs: number[];
+}
+
+export interface SubShotSegmentationOptions {
+  /** 相邻有效帧源内硬切判定：trimmedNcc < cutMaxNcc 且 meanAbsDiff > cutMinMeanAbsDiff。 */
+  cutMaxNcc?: number;
+  cutMinMeanAbsDiff?: number;
+  /** 有效原子子镜头最小时长（毫秒），过滤切点边缘瞬态单帧或极短抖动。 */
+  minSubShotDurationMs?: number;
+  /** 有效原子子镜头最少有效纹理帧数。 */
+  minSubShotFrames?: number;
+  /** 单个原子子镜头保留的最大均匀采样帧数，防止长镜比对膨胀。 */
+  maxFingerprintsPerSubShot?: number;
+}
+
+/** 经实片 4fps 采样校准的源内硬切子镜头分割默认参数（避免正常快速横移镜头误切碎）。 */
+export const DEFAULT_SUB_SHOT_SEGMENTATION_OPTIONS: Readonly<Required<SubShotSegmentationOptions>> = {
+  cutMaxNcc: 0.55,
+  cutMinMeanAbsDiff: 24.0,
+  minSubShotDurationMs: 700,
+  minSubShotFrames: 2,
+  maxFingerprintsPerSubShot: 16,
+};
+
 export interface PortraitFramingGeometry {
   shotScale: "close" | "medium" | "wide";
   chestClippedAtBottom: boolean;
@@ -315,6 +351,89 @@ export function compareVisualFingerprints(
 
 export function isTexturedVisualFingerprint(fp: VisualBandFingerprint): boolean {
   return fp.meanLuma >= 14 && fp.lumaStd >= 6;
+}
+
+/**
+ * 源内硬切子镜头分割（Sub-Shot Segmentation）：
+ * - 对单个时间线视频切片的按时间升序采样帧序列，逐对计算 compareVisualFingerprints(f[k-1], f[k])；
+ * - 仅在出现显著源内硬切（默认 trimmedNcc < 0.55 且 meanAbsDiff > 24.0）处拆分为原子子镜头，
+ *   保留时长 >= minSubShotDurationMs（默认 700ms）且至少 minSubShotFrames（默认 2）帧的有效子镜头；
+ * - 在子镜头级别独立抽稀（最多 maxFingerprintsPerSubShot 帧），避免单一切片跨越源内硬切后稀释跨文件重复画面匹配。
+ */
+export function segmentVisualFingerprintsIntoSubShots(
+  frames: readonly TimedVisualBandFingerprint[],
+  segmentStartMs: number,
+  segmentEndMs: number,
+  options?: SubShotSegmentationOptions,
+): VisualSubShotSegment[] {
+  const cutMaxNcc = options?.cutMaxNcc ?? DEFAULT_SUB_SHOT_SEGMENTATION_OPTIONS.cutMaxNcc;
+  const cutMinMeanAbsDiff = options?.cutMinMeanAbsDiff ?? DEFAULT_SUB_SHOT_SEGMENTATION_OPTIONS.cutMinMeanAbsDiff;
+  const minSubShotDurationMs = options?.minSubShotDurationMs ?? DEFAULT_SUB_SHOT_SEGMENTATION_OPTIONS.minSubShotDurationMs;
+  const minSubShotFrames = Math.max(2, options?.minSubShotFrames ?? DEFAULT_SUB_SHOT_SEGMENTATION_OPTIONS.minSubShotFrames);
+  const maxFingerprintsPerSubShot = Math.max(
+    minSubShotFrames,
+    options?.maxFingerprintsPerSubShot ?? DEFAULT_SUB_SHOT_SEGMENTATION_OPTIONS.maxFingerprintsPerSubShot,
+  );
+
+  if (segmentEndMs - segmentStartMs < minSubShotDurationMs) return [];
+  const usable = frames.filter(f => isTexturedVisualFingerprint(f.fingerprint));
+  if (usable.length < minSubShotFrames) return [];
+
+  const cutIndices: number[] = [];
+  for (let k = 1; k < usable.length; k++) {
+    const cmp = compareVisualFingerprints(usable[k - 1]!.fingerprint, usable[k]!.fingerprint);
+    if (cmp.trimmedNcc < cutMaxNcc && cmp.meanAbsDiff > cutMinMeanAbsDiff) {
+      cutIndices.push(k);
+    }
+  }
+
+  const boundaries = [0, ...cutIndices, usable.length];
+  const subShots: VisualSubShotSegment[] = [];
+  for (let b = 0; b + 1 < boundaries.length; b++) {
+    const fromIdx = boundaries[b]!;
+    const toIdx = boundaries[b + 1]!;
+    const slice = usable.slice(fromIdx, toIdx);
+    if (slice.length < minSubShotFrames) continue;
+
+    const rawStartMs = fromIdx === 0
+      ? segmentStartMs
+      : Math.round((usable[fromIdx - 1]!.timeMs + slice[0]!.timeMs) / 2);
+    const rawEndMs = toIdx === usable.length
+      ? segmentEndMs
+      : Math.round((slice[slice.length - 1]!.timeMs + usable[toIdx]!.timeMs) / 2);
+    const startMs = Math.max(segmentStartMs, Math.min(segmentEndMs, rawStartMs));
+    const endMs = Math.max(startMs, Math.min(segmentEndMs, rawEndMs));
+    const durationMs = endMs - startMs;
+    if (durationMs < minSubShotDurationMs) continue;
+
+    const fingerprints: VisualBandFingerprint[] = [];
+    const timesMs: number[] = [];
+    if (slice.length <= maxFingerprintsPerSubShot) {
+      for (const item of slice) {
+        fingerprints.push(item.fingerprint);
+        timesMs.push(item.timeMs);
+      }
+    } else {
+      const lastIdx = slice.length - 1;
+      for (let k = 0; k < maxFingerprintsPerSubShot; k++) {
+        const idx = Math.round((k * lastIdx) / (maxFingerprintsPerSubShot - 1));
+        const item = slice[idx]!;
+        fingerprints.push(item.fingerprint);
+        timesMs.push(item.timeMs);
+      }
+    }
+
+    subShots.push({
+      subShotIndex: subShots.length + 1,
+      startMs,
+      endMs,
+      durationMs,
+      fingerprints,
+      timesMs,
+    });
+  }
+
+  return subShots;
 }
 
 /**

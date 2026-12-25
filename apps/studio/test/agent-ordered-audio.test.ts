@@ -7,6 +7,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { it } from "node:test";
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
+import { exportTimeline } from "../src/server/agent/edit-timeline.js";
+import { resolveAudioMixConfig } from "../src/server/agent/finishing-rhythm.js";
 import { FAUX_PROVIDER, FAUX_TEXT_MODEL, defaultSkillsRoot } from "../src/server/agent/offline.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { renderCatalogEntry } from "../src/server/agent/media-config.js";
@@ -570,4 +572,261 @@ it("M3-E2：音轨长于画面的有声 WebM 经本地受理→worker 真实拼�
     assert.ok(await bandVolumeDb(file, 2.3, 0.6, 440) > -35, "后段 MP4 的 440Hz 应在自己的窗口");
     assert.ok(await bandVolumeDb(file, 2.3, 0.6, 700) < -50, "WebM 的过长音轨不得渗进后段窗口");
   } finally { await runtime.close(); await rm(assets.directory, { recursive: true, force: true }); }
+});
+
+// —— S29 P2-1：配乐闪避 Hold 保持 + 平滑缓释（dialogue_first 0.35s 短气口 <= 4.0 dB，>= 1.5s 长停顿自然回升） ——
+
+it("S29 P2-1：resolveAudioMixConfig duckHoldMs 预设与 dialogue_first 0.35s 短气口防抽吸（<=4.0 dB）及长停顿自然回升", async () => {
+  const balanced = resolveAudioMixConfig({ preset: "balanced" });
+  const dialogue = resolveAudioMixConfig({ preset: "dialogue_first" });
+  const cinematic = resolveAudioMixConfig({ preset: "cinematic" });
+  const punch = resolveAudioMixConfig({ preset: "rhythm_punch" });
+  assert.equal(balanced.duckHoldMs, 420);
+  assert.equal(dialogue.duckHoldMs, 320);
+  assert.equal(dialogue.duckReleaseMs, 140);
+  assert.equal(dialogue.duckAttackMs, 14);
+  assert.equal(dialogue.duckMix, 0.76);
+  assert.ok(dialogue.duckRatio >= 6.5 && dialogue.duckRatio <= 7.5);
+  assert.equal(cinematic.duckHoldMs, 480);
+  assert.equal(cinematic.duckReleaseMs, 820);
+  assert.equal(punch.duckHoldMs, 220);
+  assert.equal(punch.duckReleaseMs, 360);
+
+  const directory = await mkdtemp(path.join(tmpdir(), "frame-s29-duck-hold-"));
+  const workRoot = path.join(directory, "media-work");
+  const db = openAgentDatabase(directory);
+  const blobs = new ProductionBlobs(db, directory, staticClock);
+  const port = new LocalRenderPort(db, blobs, staticClock, { workRoot, ffmpegThreads: 1 });
+  try {
+    const vid = path.join(directory, "base.mp4");
+    const bgm = path.join(directory, "bgm.wav");
+    const voice = path.join(directory, "voice.wav");
+    await makeToneClip(vid, "blue", 7.2, null);
+    // 稳态 880Hz 配乐（与 2400Hz 旁白严格频域正交）
+    await run("ffmpeg", ["-y", "-v", "error", "-f", "lavfi",
+      "-i", "aevalsrc=0.5*sin(2*PI*880*t)|0.5*sin(2*PI*880*t):s=48000:d=7.2",
+      "-ac", "2", "-ar", "48000", bgm]);
+    // [0.5, 2.5) 口播 -> [2.5, 2.85) 0.35s 短气口 -> [2.85, 4.85) 口播 -> [4.85, 7.2) 2.35s 长停顿
+    await run("ffmpeg", ["-y", "-v", "error", "-f", "lavfi",
+      "-i", "aevalsrc=0.145*sin(2*PI*2400*t)*(between(t\\,0.5\\,2.5)+between(t\\,2.85\\,4.85))|0.145*sin(2*PI*2400*t)*(between(t\\,0.5\\,2.5)+between(t\\,2.85\\,4.85)):s=48000:d=7.0",
+      "-ac", "2", "-ar", "48000", voice]);
+
+    db.prepare("INSERT INTO conversations(id,owner_id,title,created_seq,pi_session_id,created_at,updated_at) VALUES('mixed-conversation','local-owner','S29闪避保持',1,'s29-duck-session',?,?)").run(staticClock(), staticClock());
+    const inputs = [
+      blobs.persist("local-owner", "mixed-conversation", readFileSync(vid), "video/mp4", 7200),
+      blobs.persist("local-owner", "mixed-conversation", readFileSync(bgm), "audio/wav", 7200),
+      blobs.persist("local-owner", "mixed-conversation", readFileSync(voice), "audio/wav", 7000),
+    ];
+
+    const baseParams: MixedParameters = {
+      assembly: "mixed_concat",
+      format: "mp4",
+      width: 640,
+      height: 360,
+      fps: 24,
+      segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 7200, originalGain: 0 }],
+      segmentIds: ["shot-hold"],
+      music: {
+        inputSlot: 1,
+        sourceStartMs: 0,
+        sourceDurationMs: 7200,
+        timelineStartMs: 0,
+        playDurationMs: 7200,
+        repeat: false,
+        gain: 0.16,
+        fadeInMs: 0,
+        fadeOutMs: 0,
+        duckUnderNarration: true,
+      },
+      narration: { inputSlot: 2, timelineStartMs: 0, gain: 1.0 },
+      audioMix: { preset: "dialogue_first" },
+    };
+    const dryParams: MixedParameters = {
+      ...baseParams,
+      music: { ...baseParams.music!, duckUnderNarration: false },
+    };
+
+    const dryIn = mixedAttempt(db, inputs, dryParams, "s29-df-dry");
+    const duckIn = mixedAttempt(db, inputs, baseParams, "s29-df-duck");
+    const rDry = await port.submit(dryIn, issueSubmitPermit(dryIn.attemptId, 1));
+    const rDuck = await port.submit(duckIn, issueSubmitPermit(duckIn.attemptId, 1));
+    assert.equal(rDry.state, "succeeded", rDry.message ?? undefined);
+    assert.equal(rDuck.state, "succeeded", rDuck.message ?? undefined);
+
+    const dryPcm = await mixedPcm(blobs.filePath(attemptOutput(db, dryIn.attemptId)!.digest!));
+    const duckPcm = await mixedPcm(blobs.filePath(attemptOutput(db, duckIn.attemptId)!.digest!));
+    // 用 2400Hz 人声幅度归一 loudnorm 全局增益，测真实配乐相对压低比与短气口回弹幅度
+    const voiceNorm = mixedTone(duckPcm, 1.5, 0.4, 2400) / mixedTone(dryPcm, 1.5, 0.4, 2400);
+    assert.ok(voiceNorm > 0.7 && voiceNorm < 1.5, `可听人声应保持正常清晰电平，voiceNorm=${voiceNorm.toFixed(3)}`);
+    const musicAt = (start: number, dur: number) => mixedTone(duckPcm, start, dur, 880);
+    const speakMusic = 0.5 * (musicAt(1.3, 0.8) + musicAt(3.5, 0.8));
+    const drySpeakMusic = 0.5 * (mixedTone(dryPcm, 1.3, 0.8, 880) + mixedTone(dryPcm, 3.5, 0.8, 880));
+    const speakRatio = (speakMusic / voiceNorm) / drySpeakMusic;
+
+    // 1) 有人声期配乐稳定深度压低（dialogue_first duckMix=0.76，最大避让约 -12.4 dB，显著强于 balanced）
+    assert.ok(speakRatio < 0.42, `dialogue_first 有人声期配乐应显著压低（<0.42），实测比值 ${speakRatio.toFixed(3)}`);
+
+    // 2) 0.35s 短气口 [2.50, 2.85) 内全窗扫描最大回弹幅度 <= 3.5 dB（杜绝抽吸猛弹）
+    let maxGapJumpDb = -Infinity;
+    for (let t = 2.52; t <= 2.78; t += 0.04) {
+      const jumpDb = 20 * Math.log10(musicAt(t, 0.05) / speakMusic);
+      if (jumpDb > maxGapJumpDb) maxGapJumpDb = jumpDb;
+    }
+    assert.ok(maxGapJumpDb <= 3.5, `0.35s 短气口配乐最大回弹应 <= 3.5 dB，实测 +${maxGapJumpDb.toFixed(2)} dB`);
+
+    // 3) >= 1.5s 长停顿（6.45..6.95s，距人声停止 1.6s..2.1s）平滑回升，且无削波爆音
+    const longPauseMusic = musicAt(6.45, 0.5);
+    const longPauseRatio = (longPauseMusic / voiceNorm) / mixedTone(dryPcm, 6.45, 0.5, 880);
+    assert.ok(longPauseRatio > 0.78, `长停顿后配乐应平滑回升（>0.78），实测 ${longPauseRatio.toFixed(3)}`);
+    let maxAbs = 0;
+    for (let i = 0; i < duckPcm.length; i++) {
+      const v = Math.abs(duckPcm[i]!);
+      if (v > maxAbs) maxAbs = v;
+    }
+    assert.ok(maxAbs < 0.99, `混音成片不应发生削波爆音，maxAbs=${maxAbs.toFixed(4)}`);
+  } finally {
+    await port.close();
+    db.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("S29 P2-2：edit-timeline musicStem 对齐 dialogueEnhance 与原声/旁白双控闪避链且导出不回归", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "frame-s29-music-stem-"));
+  const workRoot = path.join(directory, "media-work");
+  const db = openAgentDatabase(directory);
+  const blobs = new ProductionBlobs(db, directory, staticClock);
+  const port = new LocalRenderPort(db, blobs, staticClock, { workRoot, ffmpegThreads: 1 });
+  try {
+    const vid = path.join(directory, "talk-orig.mp4");
+    const bgm = path.join(directory, "bgm.wav");
+    const voice = path.join(directory, "nar.wav");
+    // 原片 6.0s：前段 [0.3, 1.8)s 有 320Hz 原声口播，其余静音
+    await run("ffmpeg", [
+      "-y", "-v", "error",
+      "-f", "lavfi", "-i", "color=c=#223344:s=640x360:r=24:d=6.0",
+      "-f", "lavfi", "-i", "aevalsrc=0.35*sin(2*PI*320*t)*between(t\\,0.3\\,1.8)|0.35*sin(2*PI*320*t)*between(t\\,0.3\\,1.8):s=48000:d=6.0",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+      vid,
+    ]);
+    // 稳态 1100Hz 立体声配乐 6.0s
+    await run("ffmpeg", [
+      "-y", "-v", "error",
+      "-f", "lavfi", "-i", "aevalsrc=0.45*sin(2*PI*1100*t)|0.45*sin(2*PI*1100*t):s=48000:d=6.0",
+      "-ac", "2", "-ar", "48000", bgm,
+    ]);
+    // 独立旁白 6.0s：[3.0, 4.2)s 有 2400Hz 旁白，其余静音（末尾 [5.3, 5.75)s 留出恢复测点）
+    await run("ffmpeg", [
+      "-y", "-v", "error",
+      "-f", "lavfi", "-i", "aevalsrc=0.22*sin(2*PI*2400*t)*between(t\\,3.0\\,4.2)|0.22*sin(2*PI*2400*t)*between(t\\,3.0\\,4.2):s=48000:d=6.0",
+      "-ac", "2", "-ar", "48000", voice,
+    ]);
+
+    const now = staticClock();
+    db.prepare("INSERT INTO conversations(id,owner_id,title,created_seq,pi_session_id,created_at,updated_at) VALUES('stem-conv','local-owner','导出配乐控制链',1,'stem-session',?,?)").run(now, now);
+    const vBlob = blobs.persist("local-owner", "stem-conv", readFileSync(vid), "video/mp4", 6000);
+    const mBlob = blobs.persist("local-owner", "stem-conv", readFileSync(bgm), "audio/wav", 6000);
+    const nBlob = blobs.persist("local-owner", "stem-conv", readFileSync(voice), "audio/wav", 6000);
+
+    const params: MixedParameters = {
+      assembly: "mixed_concat",
+      format: "mp4",
+      width: 640,
+      height: 360,
+      fps: 24,
+      segments: [
+        { kind: "video", inputSlot: 0, startMs: 0, durationMs: 3000, originalGain: 1.0 },
+        { kind: "video", inputSlot: 0, startMs: 3000, durationMs: 3000, originalGain: 1.0 },
+      ],
+      segmentIds: ["s1", "s2"],
+      music: {
+        inputSlot: 1,
+        sourceStartMs: 0,
+        sourceDurationMs: 6000,
+        timelineStartMs: 0,
+        playDurationMs: 6000,
+        repeat: false,
+        gain: 0.4,
+        fadeInMs: 120,
+        fadeOutMs: 120,
+        duckUnderNarration: true,
+        windows: [{ offsetMs: 0, durationMs: 6000, timelineStartMs: 0 }],
+      },
+      narration: { inputSlot: 2, timelineStartMs: 0, gain: 1.0 },
+      audioMix: { preset: "dialogue_first", duckMusicUnderOriginal: true, dialogueEnhance: true },
+    };
+
+    const op: ExecutionInput["operation"] = {
+      operationId: "op-stem",
+      outputSlot: "final",
+      kind: "render",
+      model: null,
+      inputs: [
+        { kind: "blob", blobId: vBlob.id, digest: vBlob.digest },
+        { kind: "blob", blobId: mBlob.id, digest: mBlob.digest },
+        { kind: "blob", blobId: nBlob.id, digest: nBlob.digest },
+      ],
+      maxCreateAttempts: 1,
+      quotePerAttempt: { currency: "CNY", amountMinor: 0 },
+      priceKind: "bounded",
+      parameters: params,
+    };
+    const spec = {
+      version: 1,
+      operations: [op],
+      finalOutput: { operationId: "op-stem" },
+    };
+    db.prepare("INSERT INTO works(id,owner_id,conversation_id) VALUES('stem-work','local-owner','stem-conv')").run();
+    db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES('stem-snap',?,?,?)").run(JSON.stringify(spec), "dig-stem-snap", now);
+    db.prepare("INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,proposal_id,title,state,created_seq,created_at,updated_at) VALUES('stem-run','local-owner','stem-conv','stem-work','stem-snap',NULL,'导出配乐控制链','running',1,?,?)").run(now, now);
+    db.prepare("INSERT INTO production_operations(run_id,id,spec_json,state) VALUES('stem-run','op-stem',?,'running')").run(canonicalJson(op));
+    db.prepare("INSERT INTO production_attempts(id,run_id,operation_id,ordinal,request_identity,phase,state,reserve_minor) VALUES('att-stem','stem-run','op-stem',1,'req-att-stem','submit_started','running',0)").run();
+
+    const execIn: ExecutionInput = {
+      runId: "stem-run",
+      snapshotId: "stem-snap",
+      operationId: "op-stem",
+      attemptId: "att-stem",
+      requestIdentity: "req-att-stem",
+      operation: op,
+      resolvedInputs: [
+        { slot: 0, blobId: vBlob.id, digest: vBlob.digest },
+        { slot: 1, blobId: mBlob.id, digest: mBlob.digest },
+        { slot: 2, blobId: nBlob.id, digest: nBlob.digest },
+      ],
+    };
+    const rendered = await port.submit(execIn, issueSubmitPermit("att-stem", 1));
+    assert.equal(rendered.state, "succeeded", rendered.message ?? undefined);
+    const outBlobId = attemptOutput(db, "att-stem")!.blob_id!;
+    db.prepare("UPDATE production_operations SET state='succeeded', output_blob_id=? WHERE run_id='stem-run' AND id='op-stem'").run(outBlobId);
+
+    const zipStream = await exportTimeline(db, blobs, "local-owner", "stem-run", "otio");
+    const chunks: Buffer[] = [];
+    for await (const chunk of zipStream) chunks.push(Buffer.from(chunk));
+    const zipPath = path.join(directory, "stem-export.zip");
+    writeFileSync(zipPath, Buffer.concat(chunks));
+    const unzipDir = path.join(directory, "unzipped");
+    await run("unzip", ["-q", zipPath, "-d", unzipDir]);
+    const meta = JSON.parse(readFileSync(path.join(unzipDir, "Frame-timeline.json"), "utf8")) as { musicStem?: string };
+    assert.ok(meta.musicStem, "导出包应包含预渲染的配乐 stem WAV");
+    const stemPcm = await mixedPcm(path.join(unzipDir, meta.musicStem!));
+
+    const duringOriginal = mixedTone(stemPcm, 0.7, 0.8, 1100);
+    const duringNarration = mixedTone(stemPcm, 3.2, 0.8, 1100);
+    const quietTail = mixedTone(stemPcm, 5.45, 0.35, 1100);
+
+    assert.ok(quietTail > 0.08, `导出配乐轨静默段应自然回升，实测 ${quietTail.toFixed(4)}`);
+    assert.ok(
+      duringOriginal < quietTail * 0.50,
+      `导出配乐轨在原声对白期应同步触发 duckMusicUnderOriginal 避让（orig=${duringOriginal.toFixed(4)} vs quiet=${quietTail.toFixed(4)}）`,
+    );
+    assert.ok(
+      duringNarration < quietTail * 0.50,
+      `导出配乐轨在旁白期应触发 dialogueEnhance 控制避让（nar=${duringNarration.toFixed(4)} vs quiet=${quietTail.toFixed(4)}）`,
+    );
+  } finally {
+    await port.close();
+    db.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

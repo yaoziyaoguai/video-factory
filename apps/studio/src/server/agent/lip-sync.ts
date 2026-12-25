@@ -3,13 +3,67 @@ import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { timedOverlayInput } from "./finishing-transforms.js";
+import type { MixedConcatSegments } from "../../shared/agent/generated/contracts.js";
+import { frame } from "./cut-clock.js";
+import { mapTargetMsToSourceMs, timedOverlayInput } from "./finishing-transforms.js";
 import {
   sanitizeNaturalRestRanges,
   sanitizePersistedMouthRoi,
   type LipSyncDirective,
   type PersistedLipSyncSegmentAudit,
 } from "./lip-contract.js";
+
+/** 当口型段尾边界距离所属切片尾端不超过该量化/收尾余量时，平滑延伸至该切片最后一帧，消除尾端 1–2 帧露齿跳变。 */
+export const LIP_TAIL_SNAP_MARGIN_MS = 120;
+
+/**
+ * 将口型覆盖窗口尾边界对齐至所属视频切片末帧（严格受限于 <= segEndFrame，绝不越界串镜）：
+ * - 当旁白因 MP3 帧长或句尾静音比所属切片尾端短 <= 120ms（如 59.856s vs 59.958s 差 2 帧）时，
+ *   将 endFrame 延伸至 segEndFrame，并同步刷新 endMs / activeFrames / sourceDurationMs / narrationSliceDurationMs；
+ * - 若旁白远早于切片结尾结束（剩余 > marginMs），保持原重叠窗口不变。
+ */
+export function alignLipDirectiveTailToSegmentBoundary(
+  directive: LipSyncDirective,
+  segment: MixedConcatSegments[number] | undefined,
+  segmentClockEntry: { start: number; frames: number } | undefined,
+  fps: number,
+  marginMs: number = LIP_TAIL_SNAP_MARGIN_MS,
+): LipSyncDirective {
+  if (!segment || !segmentClockEntry || !Number.isFinite(fps) || fps <= 0) return directive;
+  const segStartFrame = frame(segmentClockEntry.start, fps);
+  const segEndFrame = segStartFrame + segmentClockEntry.frames;
+  if (directive.startFrame >= segEndFrame || directive.endFrame >= segEndFrame) {
+    return directive;
+  }
+  const tailGapFrames = segEndFrame - directive.endFrame;
+  const tailGapMs = (tailGapFrames * 1000) / fps;
+  if (tailGapFrames <= 0 || tailGapMs > marginMs + 1e-6) {
+    return directive;
+  }
+  const nextEndFrame = segEndFrame;
+  const nextActiveFrames = nextEndFrame - directive.startFrame;
+  const nextEndMs = Math.round((nextEndFrame * 1000) / fps);
+  const nextNarrationSliceDurationMs = (nextActiveFrames * 1000) / fps;
+  let nextSourceDurationMs = directive.sourceDurationMs;
+  if (segment.kind === "video") {
+    const baseSourceStartMs = segment.pictureSource?.startMs ?? segment.startMs;
+    const mappedEndOffsetMs = segment.timeAnchors
+      ? Math.round(mapTargetMsToSourceMs(segment.timeAnchors, segment.durationMs))
+      : Math.round(segment.durationMs);
+    nextSourceDurationMs = Math.max(
+      directive.sourceDurationMs,
+      Math.max(1, baseSourceStartMs + mappedEndOffsetMs - directive.sourceStartMs),
+    );
+  }
+  return {
+    ...directive,
+    endFrame: nextEndFrame,
+    endMs: nextEndMs,
+    activeFrames: nextActiveFrames,
+    narrationSliceDurationMs: nextNarrationSliceDurationMs,
+    sourceDurationMs: nextSourceDurationMs,
+  };
+}
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 

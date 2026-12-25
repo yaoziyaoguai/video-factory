@@ -653,15 +653,197 @@ class YuNetOnnxDetector:
         return dets
 
 
+def _has_deep_zone_separate_person_boundary(
+    rgb: np.ndarray,
+    d0: FaceDetection,
+    d: FaceDetection,
+    d0_mx: float,
+    d0_my: float,
+    d_mx: float,
+    d_my: float,
+) -> bool:
+    """
+    深下胸区（dy > 5.2 * d0.iod）分屏 / 画中画独立真人防误滤守卫（纯几何 + 图像边界/色度连续性）：
+      1) 水平分屏硬边：d0 下巴/领口下方至 d 顶部之间存在横贯 >=60% 画面宽度且贯穿主讲人躯干柱（>=55%）的垂直梯度突变行；
+      2) 画中画矩形边框：d 上方存在宽度 >= max(1.8*d0.iod, 4.5*d.iod) 的连续水平窗顶边，且两端对应向下的清晰垂直窗侧边；
+      3) 高置信深区真脸（score>=0.88）：d 两侧外围区域与主讲人上胸衣物同时存在显著色彩断层（min_side_l1>=38），
+         且 d 紧邻背景与外围背景同色连片（无小卡片边缘包裹特征）。
+    任一命中即判定为独立分屏/画中画真人，严禁按挂绳工牌剔除，必须保留触发 multi_face。
+    """
+    H, W = rgb.shape[:2]
+    if H < 16 or W < 16:
+        return False
+    arr = rgb.astype(np.float32)
+
+    d0_chin = max(d0.box[1] + d0.box[3], d0_my + 2.35 * d0.iod)
+    d_top = min(d.box[1], d_my - 0.5 * d.iod)
+    y_lo = max(2, int(np.ceil(d0_chin)))
+    y_hi = min(H - 2, int(np.floor(d_top)))
+
+    # 守卫 1：上下分屏横贯硬边（要求同时横跨 >=60% 全幅宽度与 >=55% 主讲人躯干柱宽度，避免背景墙踢脚线误报）
+    if y_hi - y_lo >= 4:
+        vdiff = np.mean(np.abs(arr[y_lo + 1:y_hi + 1] - arr[y_lo - 1:y_hi - 1]), axis=2)
+        full_fracs = np.mean(vdiff >= 22.0, axis=1)
+        tx0 = max(0, int(round(d0_mx - 0.9 * d0.iod)))
+        tx1 = min(W, int(round(d0_mx + 0.9 * d0.iod)))
+        if tx1 > tx0:
+            torso_fracs = np.mean(vdiff[:, tx0:tx1] >= 18.0, axis=1)
+            if bool(np.any((full_fracs >= 0.60) & (torso_fracs >= 0.55))):
+                return True
+
+        # 守卫 2：画中画（PiP）清晰矩形小窗边框（顶边宽度显著大于普通挂绳工牌卡宽，且两端具备向下垂直边框）
+        pip_y0 = max(y_lo, int(np.floor(d_top - 3.8 * d.iod)))
+        pip_y1 = min(H - 2, int(np.ceil(d_top + 2.0)))
+        min_pip_w = int(round(max(1.8 * d0.iod, 4.5 * d.iod)))
+        if pip_y1 - pip_y0 >= 2 and min_pip_w >= 24:
+            pip_vdiff = np.mean(np.abs(arr[pip_y0 + 1:pip_y1 + 1] - arr[pip_y0 - 1:pip_y1 - 1]), axis=2)
+            cx_i = int(np.clip(round(d_mx), 0, W - 1))
+            side_y1 = min(H - 1, int(round(d_my + 1.4 * d.iod)))
+            for r_idx in range(pip_vdiff.shape[0]):
+                row_edge = pip_vdiff[r_idx] >= 20.0
+                if not bool(row_edge[cx_i]):
+                    # 允许中心 2px 抖动
+                    lo_c, hi_c = max(0, cx_i - 2), min(W, cx_i + 3)
+                    if not bool(np.any(row_edge[lo_c:hi_c])):
+                        continue
+                # 从 d_mx 向左/右扫描连续顶边（容忍 <=2px 微断点）
+                xl = cx_i
+                gap = 0
+                while xl > 0:
+                    if row_edge[xl - 1]:
+                        xl -= 1
+                        gap = 0
+                    elif gap < 2:
+                        xl -= 1
+                        gap += 1
+                    else:
+                        break
+                while xl < cx_i and not row_edge[xl]:
+                    xl += 1
+                xr = cx_i
+                gap = 0
+                while xr < W - 1:
+                    if row_edge[xr + 1]:
+                        xr += 1
+                        gap = 0
+                    elif gap < 2:
+                        xr += 1
+                        gap += 1
+                    else:
+                        break
+                while xr > cx_i and not row_edge[xr]:
+                    xr -= 1
+                run_w = xr - xl + 1
+                if run_w < min_pip_w:
+                    continue
+                if xl >= int(d_mx - 0.65 * d0.iod) or xr <= int(d_mx + 0.65 * d0.iod):
+                    continue
+                top_y = pip_y0 + r_idx
+                vert_h = side_y1 - (top_y + 2)
+                if vert_h < max(8, int(round(1.5 * d.iod))):
+                    continue
+                # 校验顶边左右端点向下是否具备清晰垂直边框（两侧切片严格等宽且双边防负下标/越界）
+                def _has_vert_edge(x_col: int) -> bool:
+                    if W < 4:
+                        return False
+                    x0 = max(2, min(W - 1, int(x_col) - 1))
+                    x1 = min(W, x0 + 5)
+                    if x1 <= x0:
+                        return False
+                    band = np.abs(arr[top_y + 2:side_y1, x0:x1] - arr[top_y + 2:side_y1, x0 - 2:x1 - 2])
+                    hgrad = np.max(np.mean(band, axis=2), axis=1)
+                    return float(np.mean(hgrad >= 20.0)) >= 0.60
+
+                left_touches_edge = xl <= 2
+                right_touches_edge = xr >= W - 3
+                if not left_touches_edge and not right_touches_edge:
+                    if _has_vert_edge(xl) and _has_vert_edge(xr):
+                        return True
+                elif left_touches_edge ^ right_touches_edge:
+                    # 贴单侧画幅边缘的画中画小窗：要求内侧具清晰垂直边框且窗内区域与上胸衣物存在明显背景断层（避免左贴边扁平人名条误伤正常挂绳工牌）
+                    inner_edge_ok = _has_vert_edge(xr) if left_touches_edge else _has_vert_edge(xl)
+                    if inner_edge_ok:
+                        above_y0 = max(0, top_y - max(6, int(round(0.45 * d0.iod))))
+                        above_y1 = max(above_y0 + 1, top_y - 1)
+                        win_x0 = int(np.clip(xl + 2, 0, W))
+                        win_x1 = int(np.clip(xr - 2, 0, W))
+                        # 避开人脸本身，仅采样小窗左右背景与顶边上方主讲人背景比对
+                        bg_parts = []
+                        bx_l1 = int(np.clip(round(d_mx - 1.3 * d.iod), win_x0, win_x1))
+                        bx_r0 = int(np.clip(round(d_mx + 1.3 * d.iod), win_x0, win_x1))
+                        if bx_l1 > win_x0:
+                            bg_parts.append(arr[top_y + 2:side_y1, win_x0:bx_l1].reshape(-1, 3))
+                        if win_x1 > bx_r0:
+                            bg_parts.append(arr[top_y + 2:side_y1, bx_r0:win_x1].reshape(-1, 3))
+                        if bg_parts and win_x1 > win_x0 and above_y1 > above_y0:
+                            above_med = np.median(arr[above_y0:above_y1, win_x0:win_x1].reshape(-1, 3), axis=0)
+                            win_med = np.median(np.concatenate(bg_parts, axis=0), axis=0)
+                            if float(np.mean(np.abs(above_med - win_med))) >= 24.0:
+                                return True
+
+    # 守卫 3：高置信深区真脸（score>=0.88）+ 左右双侧外围与上胸衣物同时色彩断层 + 无小工牌卡片隔离
+    if d.score >= 0.88:
+        uy0 = int(np.clip(round(d0_my + 2.4 * d0.iod), 0, H))
+        uy1 = int(np.clip(round(d0_my + 4.2 * d0.iod), 0, H))
+        ux_l0 = int(np.clip(round(d0_mx - 1.45 * d0.iod), 0, W))
+        ux_l1 = int(np.clip(round(d0_mx - 0.75 * d0.iod), 0, W))
+        ux_r0 = int(np.clip(round(d0_mx + 0.75 * d0.iod), 0, W))
+        ux_r1 = int(np.clip(round(d0_mx + 1.45 * d0.iod), 0, W))
+        up_parts = []
+        if uy1 > uy0:
+            if ux_l1 > ux_l0:
+                up_parts.append(arr[uy0:uy1, ux_l0:ux_l1].reshape(-1, 3))
+            if ux_r1 > ux_r0:
+                up_parts.append(arr[uy0:uy1, ux_r0:ux_r1].reshape(-1, 3))
+
+        ly0 = int(np.clip(round(d_my - 0.8 * d.iod), 0, H))
+        ly1 = int(np.clip(round(d_my + 1.2 * d.iod), 0, H))
+        lx_l0 = int(np.clip(round(d_mx - 1.45 * d0.iod), 0, W))
+        lx_l1 = int(np.clip(round(d_mx - 0.75 * d0.iod), 0, W))
+        lx_r0 = int(np.clip(round(d_mx + 0.75 * d0.iod), 0, W))
+        lx_r1 = int(np.clip(round(d_mx + 1.45 * d0.iod), 0, W))
+        if up_parts and ly1 > ly0 and lx_l1 > lx_l0 and lx_r1 > lx_r0:
+            up_med = np.median(np.concatenate(up_parts, axis=0), axis=0)
+            left_out = arr[ly0:ly1, lx_l0:lx_l1].reshape(-1, 3)
+            right_out = arr[ly0:ly1, lx_r0:lx_r1].reshape(-1, 3)
+            left_med = np.median(left_out, axis=0)
+            right_med = np.median(right_out, axis=0)
+            left_l1 = float(np.mean(np.abs(up_med - left_med)))
+            right_l1 = float(np.mean(np.abs(up_med - right_med)))
+            # 要求左右两侧均与主讲人上胸衣物显著断层（避免主讲人单手举到工牌旁造成单侧断层误伤）
+            if min(left_l1, right_l1) >= 38.0:
+                # 校验 d 紧邻背景与外围背景连续同色（无挂绳小工牌白/蓝卡片边界包裹）
+                ix_l0 = int(np.clip(round(d_mx - 2.2 * d.iod), 0, W))
+                ix_l1 = int(np.clip(round(d_mx - 1.3 * d.iod), 0, W))
+                ix_r0 = int(np.clip(round(d_mx + 1.3 * d.iod), 0, W))
+                ix_r1 = int(np.clip(round(d_mx + 2.2 * d.iod), 0, W))
+                in_parts = []
+                if ix_l1 > ix_l0:
+                    in_parts.append(arr[ly0:ly1, ix_l0:ix_l1].reshape(-1, 3))
+                if ix_r1 > ix_r0:
+                    in_parts.append(arr[ly0:ly1, ix_r0:ix_r1].reshape(-1, 3))
+                if not in_parts:
+                    return True
+                in_med = np.median(np.concatenate(in_parts, axis=0), axis=0)
+                out_med = np.median(np.concatenate([left_out, right_out], axis=0), axis=0)
+                if float(np.mean(np.abs(in_med - out_med))) < 24.0:
+                    return True
+
+    return False
+
+
 def filter_inanimate_false_positive_detections(
     rgb: np.ndarray,
     dets: list[FaceDetection],
 ) -> list[FaceDetection]:
     """
     剔除两类纯几何/物理无机伪框：
-      1) 前景高分主讲人（score>=0.85, iod>=36）自身正下方躯干柱内的极小附属印刷图案（面积<=9%主脸，物理上不可能为同景深真人头部）；
-      2) 前景主脸旁远景低分非肤色无机圆物（如金属雕塑/圆灯）伪框。
-    同时 100% 保留任何主脸侧方/远景真实人类肤色域次级人脸（哪怕 score=0.65）以严守 multi_face 安全边界。
+      1) 前景高分主讲人（score>=0.85, iod>=36）自身正下方躯干柱内（含胸前挂绳证件照工牌与衣饰印花）极小附属印刷人像
+         （横向严格在躯干柱内 |dx|<=1.05*iod0，纵向落在下巴以下至胸腹区 1.80..8.8*iod0，且眼距 <=0.35*iod0；
+           对 dy > 5.2*iod0 深区附加分屏硬边/画中画矩形窗/高置信色彩断层守卫，严防误滤下方独立真人）；
+      2) 前景主脸旁远景低分（<0.72）、明显更小（<0.80*iod0）、空间分离（>2.2*iod0）且双颊落出人类肤色色度包络的无机背景物
+         （如金色向日葵雕塑、虚焦红橙包装袋/展板等）。
+    同时 100% 保留任何主脸两侧/后方/肩外真实人类肤色域次级人脸（哪怕 score=0.65）以严守 multi_face 安全边界。
     """
     if len(dets) <= 1:
         return list(dets)
@@ -672,17 +854,23 @@ def filter_inanimate_false_positive_detections(
 
     d0_mx = 0.5 * (d0.left_eye[0] + d0.right_eye[0])
     d0_my = 0.5 * (d0.left_eye[1] + d0.right_eye[1])
+    # 懒计算前景主讲人双颊色度，使规则 2 的红橙上限可随红色舞台灯等极端场景自适应，不误伤同灯下真旁人
+    d0_skin_ref: tuple[float, float] | None = None
     kept: list[FaceDetection] = [d0]
     for d in ordered[1:]:
         d_mx = 0.5 * (d.left_eye[0] + d.right_eye[0])
         d_my = 0.5 * (d.left_eye[1] + d.right_eye[1])
-        # 规则 1：前景主讲人自身正下方躯干柱内极小附属图案排除
+        dy_from_d0 = d_my - d0_my
+        # 规则 1：前景主讲人自身正下方躯干投影柱内极小附属印刷人像（胸前挂绳工牌证件照/胸口印花）排除
         if (
             d0.iod >= 36.0
-            and abs(d_mx - d0_mx) <= 0.90 * d0.iod
-            and (1.85 * d0.iod <= (d_my - d0_my) <= 5.2 * d0.iod)
-            and d.iod <= 0.30 * d0.iod
+            and abs(d_mx - d0_mx) <= 1.05 * d0.iod
+            and (1.80 * d0.iod <= dy_from_d0 <= 8.8 * d0.iod)
+            and d.iod <= 0.35 * d0.iod
         ):
+            if dy_from_d0 > 5.2 * d0.iod and _has_deep_zone_separate_person_boundary(rgb, d0, d, d0_mx, d0_my, d_mx, d_my):
+                kept.append(d)
+                continue
             continue
         # 规则 2 硬红线：只有同时满足低置信度、明显更小、空间分离且双颊非人类肤色全部 4 项才剔除，否则一律保留触发 multi_face
         if d.score >= 0.72:
@@ -694,6 +882,15 @@ def filter_inanimate_false_positive_detections(
         if float(np.hypot(d_mx - d0_mx, d_my - d0_my)) <= 2.2 * d0.iod:
             kept.append(d)
             continue
+        if d0_skin_ref is None:
+            can0 = warp_canonical(rgb, d0.left_eye, d0.right_eye, size=64)
+            cheek0 = np.concatenate(
+                [can0[32:44, 10:22].reshape(-1, 3), can0[32:44, 42:54].reshape(-1, 3)],
+                axis=0,
+            )
+            _, cb0, cr0 = rgb_to_ycbcr(cheek0)
+            d0_skin_ref = (float(np.mean(cb0)), float(np.mean(cr0)))
+        d0_cb, d0_cr = d0_skin_ref
         can = warp_canonical(rgb, d.left_eye, d.right_eye, size=64)
         cheek = np.concatenate(
             [can[32:44, 10:22].reshape(-1, 3), can[32:44, 42:54].reshape(-1, 3)],
@@ -702,10 +899,172 @@ def filter_inanimate_false_positive_detections(
         _, cb, cr = rgb_to_ycbcr(cheek)
         mean_cb = float(np.mean(cb))
         mean_cr = float(np.mean(cr))
-        in_skin_envelope = (96.0 <= mean_cb <= 136.0) and (130.0 <= mean_cr <= 176.0)
+        # 收紧高饱和红橙角（如虚焦红橙包装袋/海报 Cr>=160 且 Cr-Cb>=56），同时按前景主脸同棚光照保留红灯下真旁人
+        cr_max = min(176.0, max(159.5, d0_cr + 12.0))
+        cr_cb_max = min(72.0, max(55.5, (d0_cr - d0_cb) + 20.0))
+        in_skin_envelope = (
+            (96.0 <= mean_cb <= 136.0)
+            and (130.0 <= mean_cr <= cr_max)
+            and ((mean_cr - mean_cb) <= cr_cb_max)
+        )
         if in_skin_envelope:
             kept.append(d)
     return kept
+
+
+def load_reference_rgb_frame(ref_path: str) -> np.ndarray | None:
+    """读取单张参考图片或参考视频首帧 RGB（uint8）；静图优先 PIL，视频走流式采样。"""
+    p = Path(ref_path)
+    img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+    if p.is_file() and p.suffix.lower() in img_exts:
+        try:
+            from PIL import Image
+
+            with Image.open(p) as im:
+                return np.asarray(im.convert("RGB"), dtype=np.uint8)
+        except Exception:
+            pass
+    try:
+        frames = sample_video_frames_at_ms(ref_path, [0.0], max_tolerance_sec=1.0)
+        if frames:
+            return frames[0]
+    except Exception:
+        pass
+    try:
+        for _, rgb in iter_video_frames(ref_path, max_frames=1):
+            return rgb
+    except Exception:
+        pass
+    if p.is_file():
+        try:
+            from PIL import Image
+
+            with Image.open(p) as im:
+                return np.asarray(im.convert("RGB"), dtype=np.uint8)
+        except Exception:
+            pass
+    return None
+
+
+def extract_chest_roi_48(
+    rgb: np.ndarray,
+    eye_mid_x: float,
+    eye_mid_y: float,
+    iod: float,
+    *,
+    y_start_iod: float = 4.5,
+    y_end_iod: float = 8.3,
+    x_half_iod: float = 1.25,
+) -> tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+    """
+    双线性采样胸前挂绳工牌区（默认 [eye_mid_y + 4.5*iod .. eye_mid_y + 8.3*iod, eye_mid_x ± 1.25*iod]）
+    或上胸衣领辅助区（[1.8..4.5*iod, ±1.25*iod]）至 48×48 RGB 与灰度图。
+    裁切在图像有效纵域内并计算可见占比 visible_ratio = actual_h / ideal_h，同时返回 48 行有效布尔掩膜 valid_rows，
+    避免底边越界像素拉伸或重复填充污染 NCC 与色彩 L1 距离。
+    """
+    h = int(rgb.shape[0])
+    ideal_y0 = float(eye_mid_y) + float(y_start_iod) * float(iod)
+    ideal_y1 = float(eye_mid_y) + float(y_end_iod) * float(iod)
+    ideal_h = max(ideal_y1 - ideal_y0, 1e-6)
+    actual_y0 = max(0.0, ideal_y0)
+    actual_y1 = min(float(h), ideal_y1)
+    visible_ratio = float(np.clip(max(0.0, actual_y1 - actual_y0) / ideal_h, 0.0, 1.0))
+
+    ys = np.linspace(ideal_y0, ideal_y1, 48, dtype=np.float32)
+    valid_rows = (ys >= 0.0) & (ys <= float(max(h - 1, 0)))
+    xs = np.linspace(float(eye_mid_x) - float(x_half_iod) * float(iod), float(eye_mid_x) + float(x_half_iod) * float(iod), 48, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, np.clip(ys, 0.0, float(max(h - 1, 0))))
+    patch_rgb = sample_bilinear(rgb.astype(np.float32), gx, gy).astype(np.float32)
+    patch_gray = (
+        0.299 * patch_rgb[..., 0] + 0.587 * patch_rgb[..., 1] + 0.114 * patch_rgb[..., 2]
+    ).astype(np.float32)
+    return patch_rgb, patch_gray, visible_ratio, valid_rows
+
+
+def compare_chest_roi_48(
+    t_rgb: np.ndarray,
+    t_gray: np.ndarray,
+    t_valid: np.ndarray,
+    r_rgb: np.ndarray,
+    r_gray: np.ndarray,
+    r_valid: np.ndarray,
+    *,
+    allow_shift: bool = False,
+) -> tuple[float | None, float | None]:
+    """
+    在有效重叠行内比对 48×48 胸区 / 挂绳工牌区灰度结构 NCC 与 RGB L1 色彩距离：
+      - allow_shift=True（用于中下胸挂绳工牌区）：允许小幅 2D 平移微对齐（dx∈[-4..4], dy∈[-5..5]）容忍呼吸/点头/挂绳轻摆，
+        再叠加含纹理子窗（中下牌芯 + 左右胸标区）取最差侧指标，防止大面积相同衣料与挂绳淹没错版工牌/胸标差异。
+    """
+    H, W = t_gray.shape[:2]
+    if not allow_shift:
+        row_ok = t_valid & r_valid
+        if int(np.sum(row_ok)) < 8:
+            return None, None
+        return (
+            float(ncc(t_gray[row_ok], r_gray[row_ok])),
+            float(np.mean(np.abs(t_rgb[row_ok] - r_rgb[row_ok]))),
+        )
+
+    best_ncc = -2.0
+    best_shift = (0, 0)
+    found = False
+    for dy in range(-5, 6):
+        ty0, ty1 = max(0, dy), min(H, H + dy)
+        ry0, ry1 = max(0, -dy), min(H, H - dy)
+        row_ok = t_valid[ty0:ty1] & r_valid[ry0:ry1]
+        if int(np.sum(row_ok)) < 8:
+            continue
+        for dx in range(-4, 5):
+            tx0, tx1 = max(0, dx), min(W, W + dx)
+            rx0, rx1 = max(0, -dx), min(W, W - dx)
+            c = ncc(t_gray[ty0:ty1, tx0:tx1][row_ok], r_gray[ry0:ry1, rx0:rx1][row_ok])
+            if not found or c > best_ncc:
+                best_ncc = c
+                best_shift = (dx, dy)
+                found = True
+
+    if not found:
+        return None, None
+
+    dx, dy = best_shift
+    ty0, ty1 = max(0, dy), min(H, H + dy)
+    ry0, ry1 = max(0, -dy), min(H, H - dy)
+    tx0, tx1 = max(0, dx), min(W, W + dx)
+    rx0, rx1 = max(0, -dx), min(W, W - dx)
+    row_ok = t_valid[ty0:ty1] & r_valid[ry0:ry1]
+    t_al_g = t_gray[ty0:ty1, tx0:tx1]
+    r_al_g = r_gray[ry0:ry1, rx0:rx1]
+    t_al_rgb = t_rgb[ty0:ty1, tx0:tx1]
+    r_al_rgb = r_rgb[ry0:ry1, rx0:rx1]
+    worst_ncc = float(ncc(t_al_g[row_ok], r_al_g[row_ok]))
+    worst_l1 = float(np.mean(np.abs(t_al_rgb[row_ok] - r_al_rgb[row_ok])))
+
+    # 对齐后核查含纹理的局部胸标/工牌芯子窗（覆盖正中挂绳工牌与左右胸标，跳过纯色平滑衣料子窗）
+    for sr0, sr1, sc0, sc1 in ((12, 48, 8, 40), (8, 44, 0, 32), (8, 44, 16, 48)):
+        ir0, ir1 = max(ry0, sr0), min(ry1, sr1)
+        ic0, ic1 = max(rx0, sc0), min(rx1, sc1)
+        if ir1 - ir0 < 12 or ic1 - ic0 < 16:
+            continue
+        lr0, lr1 = ir0 - ry0, ir1 - ry0
+        lc0, lc1 = ic0 - rx0, ic1 - rx0
+        sub_ok = row_ok[lr0:lr1]
+        if int(np.sum(sub_ok)) < 10:
+            continue
+        rg_sub = r_al_g[lr0:lr1, lc0:lc1][sub_ok]
+        tg_sub = t_al_g[lr0:lr1, lc0:lc1][sub_ok]
+        if max(float(np.std(rg_sub)), float(np.std(tg_sub))) < 12.0:
+            continue
+        tr_sub = t_al_rgb[lr0:lr1, lc0:lc1][sub_ok]
+        rr_sub = r_al_rgb[lr0:lr1, lc0:lc1][sub_ok]
+        sncc = float(ncc(tg_sub, rg_sub))
+        sl1 = float(np.mean(np.abs(tr_sub - rr_sub)))
+        if sncc < worst_ncc:
+            worst_ncc = sncc
+        if sl1 > worst_l1:
+            worst_l1 = sl1
+
+    return worst_ncc, worst_l1
 
 
 def extract_reference_upper_face(
@@ -1597,6 +1956,7 @@ class MouthCalibration:
     grid_y_norm: np.ndarray       # [192, 192]
     ring_w: np.ndarray | None = None       # 预转 float32 边界环权重
     ring_w_blur: np.ndarray | None = None  # 预计算常量 sigma=16 边界环高斯权重
+    upper_soft_mask: np.ndarray | None = None  # 大幅闭唇/压唇压缩帧专用的上唇-人中柔化羽化掩膜（严格止于鼻孔下方）
 
 
 def calibrate_canonical_mouth(
@@ -1652,6 +2012,27 @@ def calibrate_canonical_mouth(
         np.where(rad_norm >= 1.0, 0.0, 0.5 * (1.0 + np.cos(np.pi * (rad_norm - 0.72) / 0.28))),
     ).astype(np.float32)
 
+    # 大幅闭唇/压唇压缩帧专用上唇柔化掩膜：仅向上扩充实心核并柔化上唇至人中过渡带，严守鼻孔下安全线且不模糊唇缘/牙齿
+    ry_up_ext = float(np.clip(min(ry_up + 4.5, my - (nose_y + 7.5)), ry_up, 22.5))
+    ry_eff_soft = np.where(dy < 0.0, ry_up_ext, ry_dn)
+    rad_soft = np.hypot(dx / rx, dy / ry_eff_soft)
+    core_soft = np.where(dy < 0.0, 0.74, 0.72)
+    upper_raw = np.where(
+        rad_soft <= core_soft,
+        1.0,
+        np.where(rad_soft >= 1.0, 0.0, 0.5 * (1.0 + np.cos(np.pi * (rad_soft - core_soft) / np.maximum(1.0 - core_soft, 1e-3)))),
+    ).astype(np.float32)
+    upper_blur = gaussian_blur_separable(upper_raw, 1.8)
+    upper_blend_w = np.clip((-dy) / max(ry_up * 0.45, 4.0), 0.0, 1.0)
+    upper_soft = np.where(
+        dy < 0.0,
+        np.maximum(upper_raw * (1.0 - 0.5 * upper_blend_w) + upper_blur * (0.5 * upper_blend_w), synth_mask),
+        synth_mask,
+    )
+    nose_guard = np.clip((gy - (nose_y + 7.2)) / 2.8, 0.0, 1.0)
+    upper_soft_mask = np.where(dy < 0.0, upper_soft * nose_guard, synth_mask)
+    upper_soft_mask = np.where(upper_soft_mask < 0.015, 0.0, np.clip(upper_soft_mask, 0.0, 1.0)).astype(np.float32)
+
     # 外围纯皮肤边界环（用于 2D 光照平面拟合与遮挡检测：落在脸颊、人中与下巴皮肤上）
     ring_mask = (
         (rad_norm >= 0.86)
@@ -1687,6 +2068,7 @@ def calibrate_canonical_mouth(
         grid_y_norm=gy_n,
         ring_w=ring_w,
         ring_w_blur=ring_w_blur,
+        upper_soft_mask=upper_soft_mask,
     )
 
 
@@ -1960,12 +2342,15 @@ def prepare_mouth_layer(
     keep_map: np.ndarray | None = None,
     prev_donor_canon: np.ndarray | None = None,
     jump_blend: float = 0.0,
+    compression_strength: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """
     YCbCr 2D 方向光照平面拟合 + 柔和低频边界补偿 + 单掩膜宽核无缝融合：
       - 杜绝高/低频掩膜错配引起的牙齿模糊缩团；
       - 杜绝跨帧大幅移位裁断嘴角引起的双嘴角残影；
-      - 精确匹配左右/上下方向性布光梯度，消除中段合成缝。
+      - 精确匹配左右/上下方向性布光梯度，消除中段合成缝；
+      - 当原片张口度显著大于目标闭唇/小口型（compression_strength > 0）时，
+        平滑启用上唇-人中柔化过渡带并剔除上环中侵入的抬升上唇像素对肤色残差的污染，消除上唇双线/浅凹痕。
     """
     target_f = target_canon.astype(np.float32)
     if frame_weight <= 1e-4:
@@ -1975,6 +2360,7 @@ def prepare_mouth_layer(
     if prev_donor_canon is not None and jump_blend > 1e-3:
         donor_f = (1.0 - jump_blend) * donor_f + jump_blend * prev_donor_canon.astype(np.float32)
 
+    comp_s = float(np.clip(compression_strength, 0.0, 1.0))
     ty, tcb, tcr = rgb_to_ycbcr(target_f)
     dy, dcb, dcr = rgb_to_ycbcr(donor_f)
     ring = calib.ring_mask
@@ -1982,6 +2368,18 @@ def prepare_mouth_layer(
     gx_n, gy_n = calib.grid_x_norm, calib.grid_y_norm
     ring_w = calib.ring_w if calib.ring_w is not None else ring.astype(np.float32)
     w_blur = calib.ring_w_blur if calib.ring_w_blur is not None else (gaussian_blur_separable(ring_w, 16.0) + 1e-5)
+
+    # 大幅闭唇压唇帧：若原片大笑抬升的上唇/暗腔侵入上边界环，剔除该局部污染像素再拟合光照平面与低频残差
+    if comp_s > 0.15:
+        lip_intrude = (gy_n < 0.0) & (((tcr - dcr) > 5.0) | ((dy - ty) > 18.0))
+        if np.any(lip_intrude & ring):
+            clean_ring = ring & (~lip_intrude)
+            if int(np.sum(clean_ring)) >= 40:
+                ring = clean_ring
+                ring_w = clean_ring.astype(np.float32)
+                w_blur = gaussian_blur_separable(ring_w, 16.0) + 1e-5
+                basis_c = np.stack([gx_n[clean_ring], gy_n[clean_ring], np.ones(int(np.sum(clean_ring)), dtype=np.float32)], axis=1)
+                pinv = np.linalg.pinv(basis_c).astype(np.float32)
 
     def match_channel(t_ch: np.ndarray, d_ch: np.ndarray, max_plane: float, max_res: float) -> np.ndarray:
         diff_r = t_ch[ring] - d_ch[ring]
@@ -1999,7 +2397,11 @@ def prepare_mouth_layer(
     mcr = match_channel(tcr, dcr, max_plane=14.0, max_res=6.0)
     donor_matched = ycbcr_to_rgb(my, mcb, mcr)
 
-    alpha = calib.synth_mask * float(frame_weight)
+    if comp_s > 1e-3 and calib.upper_soft_mask is not None:
+        base_mask = (1.0 - comp_s) * calib.synth_mask + comp_s * calib.upper_soft_mask
+    else:
+        base_mask = calib.synth_mask
+    alpha = base_mask * float(frame_weight)
     if keep_map is not None:
         alpha = alpha * keep_map
     alpha = np.clip(alpha, 0.0, 1.0).astype(np.float32)
