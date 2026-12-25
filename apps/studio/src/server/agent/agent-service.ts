@@ -169,14 +169,23 @@ export class AgentService {
     } else {
       const state = { sync: syncHook };
       wrappedHub[HUB_TITLE_SYNC_STATE] = state;
-      const origNotifyCommitted = options.hub.notifyCommitted.bind(options.hub);
+      const ownDescriptor = Object.getOwnPropertyDescriptor(options.hub, "notifyCommitted");
+      const ownNotifyCommitted = typeof ownDescriptor?.value === "function"
+        ? (ownDescriptor.value as (conversationId: string) => void).bind(options.hub)
+        : null;
       options.hub.notifyCommitted = (conversationId: string) => {
         try {
           state.sync(conversationId);
         } catch (error) {
           console.warn("[agent-service] syncConversationTitleForFirstWorkIfNeeded failed:", error);
         }
-        origNotifyCommitted(conversationId);
+        if (ownNotifyCommitted) {
+          ownNotifyCommitted(conversationId);
+          return;
+        }
+        // 动态委派给当前原型方法，避免实例自有属性遮蔽 EventHub.prototype.notifyCommitted 的运行时钩子与测试间谍。
+        const proto = Object.getPrototypeOf(options.hub) as { notifyCommitted?: (id: string) => void } | null;
+        proto?.notifyCommitted?.call(options.hub, conversationId);
       };
     }
   }
