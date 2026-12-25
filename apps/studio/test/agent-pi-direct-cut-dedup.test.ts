@@ -847,6 +847,66 @@ test("S22-2 2. 反例门禁守卫：看过不冒充选好（拒选与双向改�
   assert.equal(staleBlocked, true, "换参考图后未重看直接 render_project 必须拦截");
 });
 
+test("S27 R4：同版实发源窗只补第九镜，模型收到真帧并再次选择才受理", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "s27-selection-"));
+  const now = () => new Date().toISOString();
+  const owner = "local-owner";
+  const runtime = await createAgentRuntime({
+    dataDir: dir, skillsRoot: defaultSkillsRoot,
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_MODEL] } },
+    models: [FAUX_ENTRY], defaultModelId: FAUX_MODEL,
+    media: { autoStart: false, factory: (db, blobs) => ({
+      port: new LocalRenderPort(db, blobs, now, { workRoot: path.join(dir, "worker") }),
+      catalog: () => ({ [MIXED_CATALOG_KEY]: mixedRenderCatalogEntry() }), models: () => [],
+    }) },
+  });
+  t.after(async () => { await runtime.close(); await rm(dir, { recursive: true, force: true }); });
+  const convId = runtime.service.createConversation(owner, { commandId: newAgentId("cmd"), title: "分段选镜" }).conversation.id;
+  const work = createWork(runtime.database, now(), { ownerId: owner, conversationId: convId }, "选镜");
+  const clip = seedMedia(runtime, owner, convId, work.id, "素材", await makeSilentBroll(path.join(dir, "source.mp4"), 6), "video/mp4", 6000, now());
+  seedMedia(runtime, owner, convId, work.id, "参考", await makePng(path.join(dir, "ref.png"), "blue"), "image/png", null, now());
+  const segments = Array.from({ length: 9 }, (_, i) => ({
+    kind: "video", inputSlot: 0, startMs: i * 600, durationMs: 600, originalGain: 0,
+  }));
+  const render = () => fauxAssistantMessage([fauxToolCall("render_project", asJsonArgs({
+    workId: work.id, title: "分段", scope: "本地混剪", purpose: "draft", inputSources: [clip.ref], reviewInputs: [],
+    operations: [{ operationId: "assemble", outputSlot: "final", inputs: [clip.ref], target: finalVideoTarget("分段"),
+      parameters: { assembly: "mixed_concat", format: "mp4", width: 640, height: 360, fps: 24,
+        segmentIds: segments.map((_, i) => "shot-" + i), segments } }],
+  }))]);
+  const runCount = () => runtime.database.prepare("SELECT count(*) FROM production_runs WHERE conversation_id=?").pluck().get(convId);
+  let preview: ReturnType<typeof lastToolResult>, admitted: ReturnType<typeof lastToolResult>, before;
+  runtime.host.faux!.setResponses([
+    () => fauxAssistantMessage(fauxToolCall("read_artifact", {
+      artifactId: clip.artifactId, revisionId: clip.revisionId,
+      frameTimesMs: segments.slice(0, 8).map(seg => seg.startMs + 125),
+    })),
+    render,
+    ctx => {
+      preview = lastToolResult(ctx, "render_project");
+      before = runCount();
+      return render();
+    },
+    ctx => {
+      admitted = lastToolResult(ctx, "render_project");
+      return fauxAssistantMessage("已提交。");
+    },
+  ]);
+  await runtime.service.sendMessage(owner, convId, {
+    commandId: newAgentId("cmd"), text: "对照参考图选镜并混剪成片。", target: null, skillId: null,
+    proposalRef: null, mode: "new", steerRequestId: null,
+  });
+  await waitTurnIdle(runtime, owner, convId);
+  assert.equal(before, 0);
+  const textOf = (r: typeof preview) => r?.content.flatMap(b => b.type === "text" ? [b.text] : []).join(" ") ?? "";
+  assert.ok(preview && !preview.isError, textOf(preview));
+  assert.match(textOf(preview), /尚未受理.*"segmentIndex":8.*t=5100ms/);
+  assert.equal(preview.content.filter(block => block.type === "image").length, 1);
+  assert.ok(admitted && !admitted.isError, textOf(admitted));
+  assert.match(textOf(admitted), /"runId"/);
+  assert.equal(runCount(), 1);
+});
+
 test("S22-2 3. Pi 实时上下文画面去重：同请求省取图/传图、同批并行投影去重、高清补采/主动重看/换稿/裁剪/摘要/跨会话绝不误用且无隐私落盘", { timeout: 120_000 }, async (t: TestContext) => {
   const dir = await mkdtemp(path.join(tmpdir(), "frame-s22-dedup-"));
   let runtime: AgentRuntime | null = null;

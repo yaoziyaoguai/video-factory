@@ -2850,6 +2850,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     page,
     isOffline,
   ]);
+  const deliveryNotices = useMemo(() => view.messages.filter(message =>
+    message.role === "system_notice" && message.kind === "notice" && message.references.runIds.length && message.references.artifacts.length,
+  ), [view.messages]);
   const sortedMessages = useMemo(() => view.messages, [view.messages]);
 
   const openConversation = (id: string) => { abandonTransfer(); preloadWorkStageSurface(); setPage("chat"); setSidebarHidden(true); navigate(`/agent/${id}`); };
@@ -3540,6 +3543,7 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
               runCursor={view.runCursor}
               workCursor={view.workCursor}
               activeRequestId={view.activeRequestId}
+              notices={deliveryNotices}
               activeWorkId={activeWorkId}
               requestProgress={requestProgress}
               activeWork={activeWork}

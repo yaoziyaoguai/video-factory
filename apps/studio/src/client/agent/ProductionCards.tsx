@@ -17,7 +17,7 @@ import {
   type ProposalWithAutoEdit,
 } from "./work-workbench-model.js";
 import { runEnded } from "./workspace-state.js";
-import { blobUrl } from "./review-content.js";
+import { blobUrl, useNearViewport } from "./review-content.js";
 import {
   isRetryableRebindError,
   proposalDraftKey,
@@ -1952,24 +1952,29 @@ export interface MediaPlaybackState {
   event: "pause" | "play" | "seeked" | "timeupdate" | "metadata";
 }
 
-export function MediaPreview({ title, content, simulated, onTimeUpdate, onPlaybackChange, onDimensionsChange, initialTime, revision, finalized, mainProject, projects, hideDirectDownload = false }: {
+export function MediaPreview({ title, content, simulated, onTimeUpdate, onPlaybackChange, onDimensionsChange, initialTime, revision, finalized, mainProject, projects, hideDirectDownload = false, preload = "none", eagerMedia = false }: {
   title?: string | undefined; content: MediaContent; revision?: ArtifactRevision; finalized?: boolean; mainProject?: RevisionRef | null; projects?: RevisionRef[]; simulated: boolean;
   onTimeUpdate?: ((seconds: number) => void) | undefined;
   onPlaybackChange?: ((state: MediaPlaybackState) => void) | undefined;
   onDimensionsChange?: ((dims: { width: number; height: number; durationSec: number | null }) => void) | undefined;
   initialTime?: number | undefined;
   hideDirectDownload?: boolean | undefined;
+  preload?: "none" | "metadata" | undefined;
+  eagerMedia?: boolean | undefined;
 }) {
   const url = blobUrl(content.blobId);
+  const [container, visible] = useNearViewport<HTMLDivElement>();
+  const mediaVisible = eagerMedia || visible;
   const preview = content.upload?.previewBlobId ? blobUrl(content.upload.previewBlobId) : url;
+  const poster = content.upload?.firstFrame?.blobId ? blobUrl(content.upload.firstFrame.blobId) : blobUrl(content.blobId, "poster");
   const [dimensions, setDimensions] = useState<{ blobId: string; width: number; height: number } | null>(null);
   const size = dimensions?.blobId === content.blobId ? dimensions : null;
   const emitPlayback = (element: HTMLMediaElement, event: MediaPlaybackState["event"]) => {
     const duration = Number.isFinite(element.duration) && element.duration > 0 ? element.duration : null;
     onPlaybackChange?.({ currentTime: element.currentTime, duration, paused: element.paused, event });
   };
-  return <div className="agent-preview-media">
-    {content.mimeType.startsWith("video/") ? <video key={preview} controls playsInline preload="metadata" src={preview} poster={blobUrl(content.blobId, "poster")} aria-label={finalized ? "定稿视频" : "视频预览"}
+  return <div ref={container} className="agent-preview-media">
+    {content.mimeType.startsWith("video/") ? <video key={preview} controls playsInline preload={preload} src={mediaVisible ? preview : undefined} poster={mediaVisible ? poster : undefined} aria-label={finalized ? "定稿视频" : "视频预览"}
       onTimeUpdate={event => { onTimeUpdate?.(event.currentTarget.currentTime); emitPlayback(event.currentTarget, "timeupdate"); }}
       onPause={event => emitPlayback(event.currentTarget, "pause")}
       onPlay={event => emitPlayback(event.currentTarget, "play")}
@@ -1991,7 +1996,7 @@ export function MediaPreview({ title, content, simulated, onTimeUpdate, onPlayba
         const image = event.currentTarget;
         setDimensions({ blobId: content.blobId, width: image.naturalWidth, height: image.naturalHeight });
         if (image.naturalWidth && image.naturalHeight) onDimensionsChange?.({ width: image.naturalWidth, height: image.naturalHeight, durationSec: null });
-      }} /> : <audio key={url} controls preload="metadata" src={url} aria-label={content.dub ? "配音预览" : content.upload || !content.sources?.length ? "音频预览" : "音乐预览"}
+      }} /> : <audio key={url} controls preload={preload} src={mediaVisible ? url : undefined} aria-label={content.dub ? "配音预览" : content.upload || !content.sources?.length ? "音频预览" : "音乐预览"}
         onTimeUpdate={event => { onTimeUpdate?.(event.currentTarget.currentTime); emitPlayback(event.currentTarget, "timeupdate"); }}
         onPause={event => emitPlayback(event.currentTarget, "pause")}
         onPlay={event => emitPlayback(event.currentTarget, "play")}
@@ -2089,18 +2094,20 @@ export function ProjectPreview({ content, revision }: { content: CreativeProject
 }
 
 // 修订正文按 format 判别渲染；调用方只提供准确修订，不预读内容。
-export function RevisionBody({ title, revision, simulated, onTimeUpdate, onPlaybackChange, onDimensionsChange, initialTime, subtitleEditor, hideDirectDownload = false }: { title?: string; revision: ArtifactRevision; simulated: boolean;
+export function RevisionBody({ title, revision, simulated, onTimeUpdate, onPlaybackChange, onDimensionsChange, initialTime, subtitleEditor, hideDirectDownload = false, preload, eagerMedia }: { title?: string; revision: ArtifactRevision; simulated: boolean;
   onTimeUpdate?: ((seconds: number) => void) | undefined;
   onPlaybackChange?: ((state: MediaPlaybackState) => void) | undefined;
   onDimensionsChange?: ((dims: { width: number; height: number; durationSec: number | null }) => void) | undefined;
   initialTime?: number | undefined; subtitleEditor?: { buffers: ReviewBuffers; onSaved: (ref: RevisionRef) => void; onBufferChange?: (() => void) | undefined; autoEdit?: boolean | undefined } | undefined;
   hideDirectDownload?: boolean | undefined;
+  preload?: "none" | "metadata" | undefined;
+  eagerMedia?: boolean | undefined;
 }) {
   const { content, archivedAt } = revision;
   if (archivedAt) return <p className="agent-stage-muted" role="status">这份历史草稿的媒体已超过保留期，现已归档。定稿和已认可版本仍可查看。</p>;
   if (content.format === "subtitles") return <Suspense fallback={<p>正在读取字幕…</p>}><SubtitleTrackPanel key={revision.revisionId} track={content} revision={revision} editor={subtitleEditor} /></Suspense>;
   if (content.format === "markdown") return <MarkdownBody content={content} />;
-  if (content.format === "media") return <MediaPreview title={title} revision={revision} content={content} simulated={simulated} onTimeUpdate={onTimeUpdate} onPlaybackChange={onPlaybackChange} onDimensionsChange={onDimensionsChange} initialTime={initialTime} hideDirectDownload={hideDirectDownload} />;
+  if (content.format === "media") return <MediaPreview title={title} revision={revision} content={content} simulated={simulated} onTimeUpdate={onTimeUpdate} onPlaybackChange={onPlaybackChange} onDimensionsChange={onDimensionsChange} initialTime={initialTime} hideDirectDownload={hideDirectDownload} preload={preload} eagerMedia={eagerMedia} />;
   if (content.format === "file") return <FilePreview content={content} />;
   return <ProjectPreview content={content} revision={revision} />;
 }

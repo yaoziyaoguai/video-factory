@@ -139,10 +139,9 @@ export function useComposerUploads() {
       selection.push(nextJob);
     }
     publish();
-    const intents = new Map<string, HashedUploadIntent>();
-    for (const job of selection) {
+    const prepare = async (job: PendingUpload, draftId: string) => {
       const { controller } = job;
-      if (controller.signal.aborted || jobs.current.get(job.id)?.controller !== controller) continue;
+      if (controller.signal.aborted || jobs.current.get(job.id)?.controller !== controller) return;
       updateFor(job.id, controller, { stage: "preparing", progress: 0, loadedBytes: 0, totalBytes: job.file.size });
       let lastHashEmitAt = 0;
       try {
@@ -159,7 +158,7 @@ export function useComposerUploads() {
           });
         });
         controller.signal.throwIfAborted();
-        if (jobs.current.get(job.id)?.controller !== controller) continue;
+        if (jobs.current.get(job.id)?.controller !== controller) return;
         const intent: HashedUploadIntent = { ...metadata(job), digest,
           ...(job.expectedRevision !== undefined ? { expectedRevision: job.expectedRevision } : {}),
           ...(job.uploadSession ? { uploadId: job.uploadSession.uploadId } : {}),
@@ -167,45 +166,51 @@ export function useComposerUploads() {
           ...(job.confirmedChunks !== undefined ? { confirmedChunks: job.confirmedChunks } : {}),
           ...(job.totalChunks !== undefined ? { totalChunks: job.totalChunks } : {}),
         };
-        if (onIntent?.(job.owner, intent) === false) { deleteFor(job.id, controller); continue; }
-        intents.set(job.id, intent);
+        if (onIntent?.(draftId, intent) === false) { deleteFor(job.id, controller); return; }
         updateFor(job.id, controller, { stage: undefined, progress: null, loadedBytes: undefined });
+        return intent;
       } catch (error) {
         if (!controller.signal.aborted && jobs.current.get(job.id)?.controller === controller) {
           updateFor(job.id, controller, { phase: "failed", stage: undefined, progress: null, error: (error as Error).message });
         }
       }
-    }
-    if (!selection.some(job => intents.has(job.id) && !job.controller.signal.aborted && jobs.current.get(job.id)?.controller === job.controller)) return;
-    let conversation: Conversation;
-    try {
-      conversation = await getConversation();
-    } catch (error) {
-      for (const job of selection) {
-        if (job.controller.signal.aborted || jobs.current.get(job.id)?.controller !== job.controller) continue;
-        updateFor(job.id, job.controller, { phase: "failed", stage: undefined, error: (error as Error).message });
-        const intent = intents.get(job.id);
-        if (intent) onIntent?.(job.owner, { ...intent, error: (error as Error).message });
-      }
-      return;
-    }
-    if (owner === "new") {
-      for (const job of jobs.current.values()) if (job.owner === owner) update(job.id, { owner: conversation.id });
-    }
+    };
+    // 只提前校验下一件。首件建会话会迁移整批草稿，迁移后所有摘要写入新归属。
+    let conversation: Conversation | undefined;
+    let usedInitialConversation = false;
+    let preparing = prepare(selection[0]!, owner);
     for (const [index, job] of selection.entries()) {
       const { controller } = job;
       const { signal } = controller;
-      if (signal.aborted || jobs.current.get(job.id)?.controller !== controller) continue;
-      let intent = intents.get(job.id);
-      if (!intent) continue;
+      let intent = await preparing;
+      if (intent && !conversation && !signal.aborted && jobs.current.get(job.id)?.controller === controller) {
+        try {
+          conversation = await getConversation();
+        } catch (error) {
+          const message = (error as Error).message;
+          for (const pending of selection.slice(index)) {
+            updateFor(pending.id, pending.controller, { phase: "failed", stage: undefined, error: message });
+          }
+          if (!signal.aborted && jobs.current.get(job.id)?.controller === controller) onIntent?.(owner, { ...intent, error: message });
+          return;
+        }
+        if (owner === "new") {
+          for (const pending of jobs.current.values()) if (pending.owner === owner) update(pending.id, { owner: conversation.id });
+        }
+      }
+      const next = selection[index + 1];
+      if (next) preparing = prepare(next, conversation?.id ?? owner);
+      if (!conversation || !intent || signal.aborted || jobs.current.get(job.id)?.controller !== controller) continue;
+      const conversationId = conversation.id;
       let enteredCompletionVerify = false;
       try {
         // 前件回执可能是历史记录，取消也可能发生在提交后。后件首次绑定版本时以服务端当前会话为准。
         // 已尝试的命令保留原版本，直到服务端明确拒绝该版本。
         updateFor(job.id, controller, { phase: "uploading", stage: "preparing", startedAt: Date.now(), bytesPerSecond: null });
-        const expectedRevision = job.expectedRevision ?? (index === 0
+        const expectedRevision = job.expectedRevision ?? (!usedInitialConversation
           ? conversation.revision
-          : (await agentApi.readConversation(conversation.id, signal)).revision);
+          : (await agentApi.readConversation(conversationId, signal)).revision);
+        usedInitialConversation = true;
         signal.throwIfAborted();
         if (jobs.current.get(job.id)?.controller !== controller) continue;
         const isChunkedFile = job.file.size > CHUNK_UPLOAD_THRESHOLD_BYTES;
@@ -216,9 +221,9 @@ export function useComposerUploads() {
           ...(isChunkedFile ? {} : { uploadStage: "completing" as const }),
         };
         intent = bound;
-        if (onIntent?.(conversation.id, bound) === false) { deleteFor(job.id, controller); continue; }
+        if (onIntent?.(conversationId, bound) === false) { deleteFor(job.id, controller); continue; }
         updateFor(job.id, controller, { phase: "uploading", stage: "preparing", expectedRevision, bytesPerSecond: null });
-        const receipt = await agentApi.uploadFile(conversation.id, {
+        const receipt = await agentApi.uploadFile(conversationId, {
           commandId: job.id, expectedRevision, rights: bound.rights, file: job.file,
         }, signal, (progress, metrics?: UploadProgressMetrics) => {
           if (signal.aborted || jobs.current.get(job.id)?.controller !== controller) return;
@@ -242,7 +247,7 @@ export function useComposerUploads() {
               totalBytes: metrics.totalBytes,
               bytesPerSecond: metrics.bytesPerSecond,
               ...(metrics.uploadId
-                ? { uploadSession: { conversationId: conversation.id, uploadId: metrics.uploadId } }
+                ? { uploadSession: { conversationId, uploadId: metrics.uploadId } }
                 : progress === 1
                   ? { uploadSession: undefined }
                   : {}),
@@ -275,12 +280,12 @@ export function useComposerUploads() {
               ...(nextTotalChunks !== undefined ? { totalChunks: nextTotalChunks } : {}),
             };
             intent = bound;
-            onIntent?.(conversation.id, bound);
+            onIntent?.(conversationId, bound);
           }
         });
         activeSessionBound.current.delete(job.id);
         if (signal.aborted || jobs.current.get(job.id)?.controller !== controller) continue;
-        onReceipt(receipt, bound, conversation.id);
+        onReceipt(receipt, bound, conversationId);
         deleteFor(job.id, controller);
       } catch (error) {
         activeSessionBound.current.delete(job.id);
@@ -301,9 +306,9 @@ export function useComposerUploads() {
             retryAttempt: undefined,
           });
           try {
-            const recovered = await reconcileReceipt(conversation.id, intent, signal);
+            const recovered = await reconcileReceipt(conversationId, intent, signal);
             if (recovered && !signal.aborted && jobs.current.get(job.id)?.controller === controller) {
-              onReceipt(recovered, intent, conversation.id);
+              onReceipt(recovered, intent, conversationId);
               deleteFor(job.id, controller);
               continue;
             }
@@ -331,7 +336,7 @@ export function useComposerUploads() {
             delete nextFailedIntent.confirmedBytes;
             delete nextFailedIntent.confirmedChunks;
           }
-          onIntent?.(conversation.id, nextFailedIntent);
+          onIntent?.(conversationId, nextFailedIntent);
         }
       }
     }

@@ -263,6 +263,7 @@ export interface ReviewMediaResult {
     available: boolean;
     runId: string | null;
     reason?: string;
+    baseRevisionId?: string;
     overlappingShots?: Array<{ shotIndex: number; segmentId: string; timelineStartMs: number; timelineEndMs: number; label: string }>;
   };
   candidateAnchors: ReviewCandidateAnchor[];
@@ -1156,12 +1157,62 @@ export interface CachedLocalMediaSignals {
   shotBoundaryAnalysis?: ShotBoundaryAnalysis;
 }
 
+const SIGNAL_CACHE_VERSION = "v3";
 const MAX_SIGNAL_CACHE_ENTRIES = 96;
 const localSignalCache = new Map<string, CachedLocalMediaSignals>();
 let signalDiskTmpSeq = 0;
 
+const REVIEW_ASR_CACHE_VERSION = 1;
+const MAX_REVIEW_ASR_CACHE_ENTRIES = 32;
+const reviewAsrCache = new Map<string, { words: SpeechBoundary[]; uncertainMs?: number[] }>();
+const transcriberIdentityIds = new WeakMap<Function, number>();
+let nextTranscriberIdentityId = 1;
+
+function buildSignalCacheKey(
+  blobDigest: string,
+  durationMs: number,
+  options: {
+    isVideo: boolean;
+    hasAudio: boolean;
+    scope: TimeRangeMs;
+    isScoped: boolean;
+    frameRate: number | null;
+  },
+): string {
+  const fpsKey = options.frameRate !== null && Number.isFinite(options.frameRate) && options.frameRate > 0
+    ? options.frameRate.toFixed(3)
+    : "na";
+  return `${SIGNAL_CACHE_VERSION}:${blobDigest}:${durationMs}:${fpsKey}:${options.isVideo ? 1 : 0}:${options.hasAudio ? 1 : 0}:${options.scope.startMs}-${options.scope.endMs}:${options.isScoped ? 1 : 0}`;
+}
+
 export function clearLocalSignalCache(): void {
   localSignalCache.clear();
+  reviewAsrCache.clear();
+}
+
+export function clearReviewAsrCache(): void {
+  reviewAsrCache.clear();
+}
+
+/** 仅供同进程故事板在已验证同一素材版本/时长/帧率时复用全片切点扫描，不绕过任何权限或版本检查。 */
+export function getCachedFullVideoShotBoundaryAnalysis(
+  blobDigest: string,
+  durationMs: number,
+  frameRate: number | null,
+  hasAudio: boolean,
+): ShotBoundaryAnalysis | null {
+  const key = buildSignalCacheKey(blobDigest, durationMs, {
+    isVideo: true,
+    hasAudio,
+    scope: { startMs: 0, endMs: durationMs },
+    isScoped: false,
+    frameRate,
+  });
+  const hit = localSignalCache.get(key);
+  if (!hit?.shotBoundaryAnalysis) return null;
+  localSignalCache.delete(key);
+  localSignalCache.set(key, hit);
+  return structuredClone(hit.shotBoundaryAnalysis);
 }
 
 interface DiskLocalSignalPayload {
@@ -1229,7 +1280,7 @@ export async function scanLocalMediaSignalsCached(
     signal?: AbortSignal;
   },
 ): Promise<{ signals: CachedLocalMediaSignals; cacheHit: boolean; reusableBoundaryScan?: ReusableBoundaryScan }> {
-  const key = `v2:${blobDigest}:${options.isVideo ? 1 : 0}:${options.hasAudio ? 1 : 0}:${options.scope.startMs}-${options.scope.endMs}:${options.isScoped ? 1 : 0}`;
+  const key = buildSignalCacheKey(blobDigest, durationMs, options);
   const diskPath = options.diskCacheDir ? signalDiskCachePath(options.diskCacheDir, key) : null;
   if (!options.forceRefresh) {
     const hit = localSignalCache.get(key);
@@ -1603,6 +1654,7 @@ export async function runLocalMediaReview(
         editableDraft = {
           available: true,
           runId: continuity.editableTimeline.runId,
+          baseRevisionId: continuity.editableTimeline.baseRevision.revisionId,
           overlappingShots: overlapping.map(shot => ({
             shotIndex: shot.shotIndex,
             segmentId: shot.segmentId,
@@ -1619,7 +1671,7 @@ export async function runLocalMediaReview(
             segmentId: shot.segmentId,
             startMs: shot.timelineStartMs,
             endMs: shot.timelineEndMs,
-            note: `可基于原混剪底稿用 edit_video(action="patch", runId, baseRevisionId) 按第 ${shot.shotIndex} 镜或起止时码局部换画保原声。`,
+            note: `局改用 editableDraft 的 runId、baseRevisionId，换此镜仅传 segmentId 定位。`,
           });
         }
       } else {
@@ -1671,31 +1723,68 @@ export async function runLocalMediaReview(
           speechNote = "复用同源已有字幕时间边界进行比对与时码锚点提取（未重新启动识音进程）。";
         } else {
           const runAsr = options.transcribe ?? transcribeSource;
-          try {
-            // 并发 review_media(includeAsr=true) 通过进程级 asr 通道有序排队，避免互相撞上 QUEUE_FULL 静默漏掉台词；
-            // 若外部独立字幕任务已占用 subtitle-service 单并发锁，仍会如实返回 busy 而不启动第二进程。
-            const timing: SpeechTiming = await runInMediaLane(
-              "asr",
-              () => runAsr(file, options.signal, undefined, videoFacts?.audioLeadMs ?? 0),
-              options.signal,
-            );
-            words = timing.words;
-            uncertainMs = timing.uncertainMs;
+          let engineKey = "default";
+          if (options.transcribe) {
+            let id = transcriberIdentityIds.get(options.transcribe);
+            if (id === undefined) {
+              id = nextTranscriberIdentityId++;
+              transcriberIdentityIds.set(options.transcribe, id);
+            }
+            engineKey = `custom:${id}`;
+          }
+          const asrCacheKey = JSON.stringify({
+            v: REVIEW_ASR_CACHE_VERSION,
+            root: blobs.transferRoot,
+            blobDigest: blob.digest,
+            durationMs,
+            audioLeadMs: videoFacts?.audioLeadMs ?? 0,
+            engine: engineKey,
+          });
+          const cachedAsr = reviewAsrCache.get(asrCacheKey);
+          if (cachedAsr) {
+            reviewAsrCache.delete(asrCacheKey);
+            reviewAsrCache.set(asrCacheKey, cachedAsr);
+            words = structuredClone(cachedAsr.words);
+            uncertainMs = cachedAsr.uncertainMs ? [...cachedAsr.uncertainMs] : undefined;
             speechStatus = "transcribed";
             speechSourceKind = "asr";
-            speechNote = "已通过本机受控单并发识音服务提取词边界并完成范围比对。";
-          } catch (error) {
-            if (options.signal?.aborted) throw createAbortError(options.signal);
-            // ASR 错误严禁透传宿主路径、命令行或未解析转写原文，统一映射为受控固定说明。
-            if (error instanceof AgentError && error.code === "QUEUE_FULL") {
-              speechStatus = "busy";
-              speechNote = "当前已有本机语音识别任务正在进行，请稍后再试。";
-            } else if (error instanceof AgentError && error.code === "CAPABILITY_UNAVAILABLE") {
-              speechStatus = "unavailable";
-              speechNote = "本机语音识别服务未启用或模型未安装，无法执行按需识音。";
-            } else {
-              speechStatus = "failed";
-              speechNote = "本机语音识别执行失败，未返回可用词边界。";
+            speechNote = "已复用同版本同轨本机识音结果并按当前授权范围完成比对（已重新核验权限）。";
+          } else {
+            try {
+              // 并发 review_media(includeAsr=true) 通过进程级 asr 通道有序排队，避免互相撞上 QUEUE_FULL 静默漏掉台词；
+              // 若外部独立字幕任务已占用 subtitle-service 单并发锁，仍会如实返回 busy 而不启动第二进程。
+              const timing: SpeechTiming = await runInMediaLane(
+                "asr",
+                () => runAsr(file, options.signal, undefined, videoFacts?.audioLeadMs ?? 0),
+                options.signal,
+              );
+              words = timing.words;
+              uncertainMs = timing.uncertainMs;
+              reviewAsrCache.set(asrCacheKey, {
+                words: structuredClone(timing.words),
+                ...(timing.uncertainMs?.length ? { uncertainMs: [...timing.uncertainMs] } : {}),
+              });
+              while (reviewAsrCache.size > MAX_REVIEW_ASR_CACHE_ENTRIES) {
+                const oldest = reviewAsrCache.keys().next().value;
+                if (!oldest) break;
+                reviewAsrCache.delete(oldest);
+              }
+              speechStatus = "transcribed";
+              speechSourceKind = "asr";
+              speechNote = "已通过本机受控单并发识音服务提取词边界并完成范围比对。";
+            } catch (error) {
+              if (options.signal?.aborted) throw createAbortError(options.signal);
+              // ASR 错误严禁透传宿主路径、命令行或未解析转写原文，统一映射为受控固定说明。
+              if (error instanceof AgentError && error.code === "QUEUE_FULL") {
+                speechStatus = "busy";
+                speechNote = "当前已有本机语音识别任务正在进行，请稍后再试。";
+              } else if (error instanceof AgentError && error.code === "CAPABILITY_UNAVAILABLE") {
+                speechStatus = "unavailable";
+                speechNote = "本机语音识别服务未启用或模型未安装，无法执行按需识音。";
+              } else {
+                speechStatus = "failed";
+                speechNote = "本机语音识别执行失败，未返回可用词边界。";
+              }
             }
           }
         }

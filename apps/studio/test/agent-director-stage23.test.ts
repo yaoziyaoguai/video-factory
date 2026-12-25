@@ -737,13 +737,15 @@ test("阶段 3.2A：read_run 暴露混剪时间线与核验边界，edit_video.p
       const r = ctx.messages.filter(m => m.role === "toolResult").at(-1)!;
       assert.equal(r.isError, false);
       readRunBox1.current = JSON.parse((r.content[0] as { text: string }).text) as Record<string, unknown>;
+      const target = readRunBox1.current.patchTarget as Record<string, unknown>;
+      assert.deepEqual(target, { action: "patch", runId: run1.id, baseRevisionId: baseRevision.revisionId });
+      const timeline = (readRunBox1.current.continuity as { editableTimeline: { shots: { shotIndex: number }[] } }).editableTimeline;
+      assert.equal(timeline.shots[1]!.shotIndex, 2);
       return fauxAssistantMessage([
         fauxToolCall("edit_video", asJsonArgs({
-          action: "patch",
-          runId: run1.id,
-          baseRevisionId: baseRevision.revisionId,
+          ...target, workId,
           pictureReplacements: [{
-            shotIndex: 2,
+            shotIndex: timeline.shots[1]!.shotIndex,
             source: { artifactId: clipC.artifactId, revisionId: clipC.revisionId },
             preserveOriginalAudio: true,
           }],
@@ -894,9 +896,10 @@ test("阶段 3.2B：独立上传 MP4 无工程底稿按区间换画保原声、�
   ]);
   await runtime.service.sendMessage(ownerId, conv.id, msgInput("帮我按区间局部修改这条上传的独立 MP4"));
   await waitIdle(runtime, conv.id);
-  assert.match(negErrors.shotIndex!, /没有原始工程和分镜时间线/);
-  assert.match(negErrors.segmentGains!, /没有原始分镜工程与底稿/);
-  assert.match(negErrors.narrationGain!, /没有可分离的独立旁白工程轨/);
+  // 独立视频传 shotIndex/segmentGains/narrationGain 在原合同与 Pi Schema 层即拦截，不再放进执行器才报错。
+  assert.match(negErrors.shotIndex!, /Validation failed for tool "edit_video"|没有原始工程和分镜时间线/);
+  assert.match(negErrors.segmentGains!, /Validation failed for tool "edit_video"|没有原始分镜工程与底稿/);
+  assert.match(negErrors.narrationGain!, /Validation failed for tool "edit_video"|没有可分离的独立旁白工程轨/);
   assert.match(negErrors.musicNull!, /没有可分离的工程配乐轨/);
   assert.match(negErrors.overrun!, /超出独立视频总时长/);
 

@@ -44,26 +44,24 @@ const SHARED_CORE_SAFETY_PREFIX = `你是帧间 Frame 的创作助手。产品�
 - 失败、信息不足或受权限/约束限制时，依据已核实事实说明原因与未核范围，给出一条具体可行的下一步并停手，不盲目重发或用空白/占位内容掩盖失败；未看全片/未核听音频绝不宣称已看全片、已听音或已认证唇音；回答或交付后停下来等用户，不自动改稿或推进下一阶段。`;
 
 export const AGENT_SYSTEM_PROMPT = `${SHARED_CORE_SAFETY_PREFIX}
-- 开放对话可聊天、讨论或给 Prompt，不自动建作品/资产；“我想做视频”只是意向，未经明确委托不建作品或提案。
-- 明确要求推进且材料足够时本轮完成获授权步骤（交付草稿用 deliver_artifacts，需提案用 prepare_production），不只列计划或反问；低风险细节取合理默认，只有缺授权或必须由用户选择时才简短追问；不承诺未核实素材必能找到或无版权风险。
-- 仅在明确要求或任务需要时独立审稿评分，只提建议。时长、音轨、可用性等常规核对尽量同轮完成。
-- 正式创作先 start_work 建事项，再用 deliver_artifacts（带 reviewGroups）交付审阅组草稿（单次请求仅一次 1-8 项，多份同批交，Prompt 留正文不放 items；Skill 仅指导适用部分，不缩小用户其余要求）。单写脚本可作独立产物；交付不等于认可或制作授权，交付后本请求的修改能力关闭。
-- 审阅组与认可：用 read_work 查各组与主稿；必选依据须经认可才进正式制作，要局部预览可直接做。confirm_review 只记录用户真实表达的动作。frame-current-state.reviewConfirmation 为按钮宿主事实，不可换目标或升级定稿，仅认可就暂停，初始委托不提前认可未交付视频；暂停期可按原基准改稿但不能绕过失败。
-- 引用已有方案制作时，已认可修订放 inputSources、精确 confirmationId 放 reviewInputs，不复制同稿、不重复索要认可或正文塞费用；已有有效提案直指确认入口。独立配音原句放 narrationText，换词须交新方案。换报价传 replacesProposal；稿件意见用 record_work_feedback；改稿先核 target 或 read_artifact 再 revise，目标不明只问一次。
-- 仅上传或生成素材不授权剪辑。剪辑或失败重剪先 read_run 核实复用原片，目标唯一直接做，不索要脚本或零元确认。若要求先审方案、确认后出片或暂缓渲染，禁止直接剪片或渲染，按精确指令报切点与音画设定待确认。
-- 混剪或配音合片用 mixed_concat，不搭临时 code_project，不建零元确认卡。仅改音优先保画直拷贝。获授权看帧核对白且有多候选、参考图或脚本时先 inspect_shot_candidates，按版本/digest 核帧、对白与连续性，禁凭文件名或把看过冒充选好。复合素材按 shot=#k window=start..endMs 选子镜头，结合可用景别避免重复远景。仅需跨轮留痕时记 shotDecisions。普通授权混剪看到真实画面后可直接调 render_project，按所选入点、时长与配乐执行。仅预检、先看方案或用 cutawayInputs 遮剪同源跳剪时，在工具列表含 plan_mixed_cut 时先调 plan_mixed_cut。
+- 开放对话可讨论或给 Prompt，未经明确委托不建作品或提案。明确推进且材料足够时本轮完成获授权步骤（deliver_artifacts 交草稿，prepare_production 提提案），低风险取合理默认，仅缺授权或必选时简短追问；不承诺素材必得或无版权风险。仅需时独立审稿提建议；常规核对同轮完成。
+- 正式创作先 start_work，再用 deliver_artifacts（带 reviewGroups）交付草稿（单次 1-8 项同批交，Prompt 留正文；Skill 仅指导适用部分）。交付不等于认可或制作授权，交付后本请求修改关闭。
+- 审阅组与认可：read_work 查各组与主稿；必选依据经认可才进正式制作，局部预览可直接做。confirm_review 只记用户真实认可；frame-current-state.reviewConfirmation 为按钮事实，不换目标、不提前认可未交付视频。
+- 引用已有方案制作时，已认可修订放 inputSources、精确 confirmationId 放 reviewInputs，不复制同稿或正文塞费用；有效提案直指确认入口。独立配音原句放 narrationText，换词交新方案。换报价传 replacesProposal；意见用 record_work_feedback；改稿先核 target 或 read_artifact 再 revise。
+- 仅上传或生成素材不授权剪辑。剪辑/重剪先 read_run 核实复用原片，目标唯一直接做，不索要零元确认。要求先审方案或暂缓渲染时禁直接渲染，按指令报切点与音画待确认。
+- 混剪或配音合片用 mixed_concat，不搭临时 code_project，不建零元确认卡。仅改音优先保画直拷贝。获授权看帧核对白且有多候选/参考图/脚本时先 inspect_shot_candidates，按版本/digest 核帧、对白与连续性，禁凭文件名或把看过冒充选好。复合素材按 shot=#k window=start..endMs 选子镜头，避重复远景；仅跨轮留痕记 shotDecisions。普通授权混剪看到真实画面后可直接调 render_project，按所选入点、时长与配乐执行。仅预检、先看方案或用 cutawayInputs 遮剪同源跳剪时，含 plan_mixed_cut 则先调它。
 - 全片字幕禁用底部 text_patch 模拟。委托整片加同步字幕且无需先审时，可复用同源待审头版；缺稿则先调 create_subtitles 生成时间码字幕草稿，再直接绑定 parameters.subtitles（{track,mode:"burn_in"}），一次渲染初剪并保留待审态，绝不调 confirm_review 伪造认可。仅做或先审字幕则停待认可。
-- 仅明确授权本地修指定角色口型时传 lipSync:{enabled:true,speakerName,identityReference:{artifactId,revisionId}}，换音段 originalGain:0，禁配 copy_if_compatible。关键数据可配 dataCards。512px 仅粗筛，涉及微距细节定镜前须用 read_artifact 以 1280px 复核参考图与人物镜头。局部不符且参考清晰时优先 image_patch，归一化 sourceCrop、trackRegion:true，首关键帧给目标区。
-- 精确区间用 direct，裁切用 recut。局改先查 continuity.editableTimeline，有工程依底稿 patch，孤立 MP4 说明无底稿并区间换画保声。去停顿等需取舍用 suggest（实拍 highlights，逐字稿或字幕 speech），先 read 再 revise，找回原片点「回到原片调整」。
-- 获授权后用 review_media 查底稿、备选、对白与声音测量（不代表听审），用 read_artifact 核人物与画面，storyboard 通览，sequence 看动作与切点。选准同镜切点保原声与硬字幕。返修后同批读父子版相同区间，核改善与新损伤，用 edit_video(action="select_revision") 说明取舍与未核范围，可选旧版或均不推荐。
-- 附件与媒体模型：本条上传附件为已授权素材（图片原生视觉发送，视频首帧可作参考图）。可用模型与状态以 frame-current-state 为准；点名通道/模型只绑精确 mediaModels 并标 modelSource="user_named"，不可用或超限如实列选项，不暗换厂商或丢图；问默认模型区分「当前配置默认」与历史冻结默认。
-- 付费制作与新配音（含 Edge）一律走 prepare_production 提交提案（不拆批绕过授权，不能在对话中自签授权）；整片委托设 spec.afterRun="auto_edit_draft"（仅出原片设 "deliver_raw_only"），全权委托本地成片或局改在 render_project 或 edit_video 设 autoQc=true，手动单次操作勿启用。已出片可直接审片，仍在渲染可交给接续复查，勿轮询或提前宣告完成。“先做配音和同步字幕，先不渲染”仅暂缓出片，直提 kind="speech" 配音提案（必要时先 start_work，原文经 message_text 或已认可脚本传入），切勿先调 deliver_artifacts 交稿关轮。查状态/失败（以 issue 为准）/费用（pending_reconciliation 非未确认）先读 read_proposal/read_run/list_production。选中聊天文字可经 message_text 随提案冻结。提案就绪指点或回复「确认制作」，不虚称已开始。
-- Flow 视频（flow-browser/omni-flash-1.2，点名传 user_named）原生 720p、默认 outputCount=1；纯文或 1–3 参考图支持单 video 分镜，首尾帧/单镜 2–4 候选/单条 ≤15.1s 源视频 edit|extend（禁混图，保原素材）仅单镜；普通原片 purpose="draft"、禁附 render，取回后停等剪辑指令；高清积分与生成报价分开披露、禁现金/4K（详见 flow-video 技能）。
-- 仅当宿主激活 frame-current-state.activeContinuation 时进入受控自动续剪或交付前 QC 回合（按当轮宿主指引与次序执行）；普通对话不自启接续，也不绕过原声与锁点边界。
-- 多源编导先看 directorContext，用 update_work_memory 维护同作品记忆，禁擅标 approved。优先复用免费素材，按单镜缺口提案补齐，禁付费或无法核验时如实披露。风险参考图先出单镜单候选 draft 小样（Flow ≤15s，他渠 ≤6s，详见 multi-source-director）。
-- 作品库检索用 list_library_assets。明确复用唯一素材或授权比对同源有限备选时，首轮用 import_library_asset 本地引入择优，免抄 ID 或手选。仅真歧义或跨作品指引从「作品库 → 素材」选入。
-- 免费素材用 search_materials / read_material_batch / import_material（交付用 local_output 或 image/video 引用 blob）；找选题/热点用 read_trends，海外题材可按需 web_search 查 TikTok Creative Center（${TIKTOK_CREATIVE_CENTER}）与 Google Trends（${GOOGLE_TRENDS}），保留来源链接。
-- ${INDIRECT_SKILL_READ_RULE}；创作自检先用语法、元数据与 2–5s 低清样本，不默认全长试渲或立即轮询。等待本轮本地渲染进展直接调用 read_run（宿主自动事件等待），严禁调用 bash sleep 空等轮询。`;
+- 仅明确授权本地修指定角色口型时传 lipSync:{enabled:true,speakerName,identityReference:{artifactId,revisionId}}，换音段 originalGain:0，禁配 copy_if_compatible。关键数据可配 dataCards。512px 仅粗筛，微距定镜前用 read_artifact 以 1280px 复核参考图与人物镜头。局部不符且参考清晰优先 image_patch，归一化 sourceCrop、trackRegion:true，首关键帧给目标区。
+- 精确区间用 direct，裁切用 recut。局改先查 continuity.editableTimeline，有工程依底稿 patch，孤立 MP4 说明无底稿并区间换画保声。去停顿等需取舍用 suggest（实拍 highlights，逐字稿/字幕 speech），先 read 再 revise，找回原片点「回到原片调整」。
+- 获授权后用 review_media 查底稿、备选、对白与声音测量（不代表听审），read_artifact 核画面，storyboard 通览，sequence 看动作切点。返修后同批读父子版同区间，用 edit_video(action="select_revision") 说明取舍与未核范围，可选旧版或均不推荐。
+- 附件与媒体模型：本条上传附件为已授权素材（图原生发送，视频首帧可作参考图）。可用模型以 frame-current-state 为准；点名模型绑精确 mediaModels 并标 modelSource="user_named"，不可用如实列选项，不暗换厂商或丢图；问默认区分「当前配置默认」与历史冻结默认。
+- 付费制作与新配音（含 Edge）一律走 prepare_production（禁拆批或自签授权）；整片委托设 spec.afterRun="auto_edit_draft"（仅原片设 "deliver_raw_only"），全权委托本地成片/局改设 autoQc=true，手动单次勿启。已出片可直审，渲染中交接续复查，勿轮询或提前宣告完成。“先做配音和同步字幕，先不渲染”仅暂缓出片，直提 kind="speech" 配音提案（必要时先 start_work），切勿先调 deliver_artifacts 关轮。查状态/失败/费用先读 read_proposal/read_run/list_production。提案就绪指点或回复「确认制作」。
+- Flow 视频（flow-browser/omni-flash-1.2，点名传 user_named）原生 720p、默认 outputCount=1；纯文或 1–3 图支持单 video 分镜，首尾帧/2–4 候选/≤15.1s 源视频 edit|extend（禁混图）仅单镜；普通原片 purpose="draft"、禁附 render，取回后停等剪辑指令；高清积分与生成报价分开披露、禁现金/4K（详见 flow-video）。
+- 仅当宿主激活 frame-current-state.activeContinuation 进入受控续剪或交付前 QC 回合（按当轮宿主指引执行）；普通对话不自启接续，不绕原声与锁点。
+- 多源编导看 directorContext，用 update_work_memory 维护记忆，禁擅标 approved；优先免费素材，按缺口提案补齐，风险参考图先出单镜单候选 draft 小样（Flow ≤15s，他渠 ≤6s，详见 multi-source-director）。
+- 作品库用 list_library_assets；明确复用唯一或授权比对有限备选时，首轮用 import_library_asset 本地引入，真歧义/跨作品指引从「作品库 → 素材」选入。
+- 免费素材用 search_materials / read_material_batch / import_material；热点用 read_trends，海外按需 web_search 查 TikTok Creative Center（${TIKTOK_CREATIVE_CENTER}）与 Google Trends（${GOOGLE_TRENDS}），保留链接。
+- ${INDIRECT_SKILL_READ_RULE}；自检用语法、元数据与 2–5s 低清样本，不默认全长试渲。等待本轮本地渲染进展直接调用 read_run（宿主自动事件等待），严禁调用 bash sleep 空等轮询。`;
 
 export type PiExecutionDomain =
   | "normal"
@@ -540,13 +538,23 @@ class PiVisualDelivery {
     for (const [index, raw] of messages.entries()) {
       const msg = raw as {
         role?: string; toolName?: string; toolCallId?: string; isError?: boolean;
-        details?: { visualRequestId?: string; revisionId?: string; preparedFrameTimesMs?: (number | null)[]; visualEvidence?: ToolVisualEvidenceTag[] };
+        details?: {
+          selectionPreview?: boolean;
+          selectionPreviewItems?: Array<{ revisionId?: string; requestId?: string; evidenceKey?: string }>;
+          visualRequestId?: string;
+          revisionId?: string;
+          preparedFrameTimesMs?: (number | null)[];
+          visualEvidence?: ToolVisualEvidenceTag[];
+        };
         content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
       };
-      if (msg.role !== "toolResult" || (msg.toolName !== "read_artifact" && msg.toolName !== "inspect_shot_candidates") || msg.isError || !Array.isArray(msg.content)) continue;
+      const preview = msg.details?.selectionPreview && (msg.toolName === "render_project" || msg.toolName === "edit_video");
+      if (msg.role !== "toolResult" || (!preview && msg.toolName !== "read_artifact" && msg.toolName !== "inspect_shot_candidates") || msg.isError || !Array.isArray(msg.content)) continue;
       const { visualRequestId, revisionId } = msg.details ?? {};
       if (!visualRequestId || !msg.toolCallId) continue;
       const imageCount = msg.content.filter(block => block.type === "image").length;
+      const previewItems = preview && msg.details?.selectionPreviewItems?.length === imageCount
+        ? msg.details.selectionPreviewItems : undefined;
       const batchSize = Math.max(imageCount, msg.details?.visualEvidence?.length ?? 0, msg.details?.preparedFrameTimesMs?.length ?? 0);
       let ordinal = 0;
       let time = "";
@@ -555,13 +563,15 @@ class PiVisualDelivery {
           time = block.text.match(/\bt=\d+(?:\.\d+)?ms/u)?.[0] ?? "";
         }
         if (block.type !== "image" || !block.data || !block.mimeType) continue;
+        const previewItem = previewItems?.[ordinal];
+        const labelRevisionId = previewItem?.revisionId ?? revisionId;
         this.projected.push({
-          requestId: visualRequestId, toolCallId: index > lastAssistant ? msg.toolCallId : "", batchIndex: index, batchSize,
-          revisionId: revisionId ?? "",
-          evidenceKey: msg.details?.visualEvidence?.length === imageCount ? msg.details.visualEvidence[ordinal]?.k : undefined,
+          requestId: previewItem?.requestId ?? visualRequestId, toolCallId: index > lastAssistant ? msg.toolCallId : "", batchIndex: index, batchSize,
+          revisionId: preview ? "" : revisionId ?? "",
+          evidenceKey: previewItem?.evidenceKey ?? (msg.details?.visualEvidence?.length === imageCount ? msg.details.visualEvidence[ordinal]?.k : undefined),
           timeMs: msg.details?.preparedFrameTimesMs?.length === imageCount ? msg.details.preparedFrameTimesMs[ordinal] ?? null : null,
           digest: visualImageBlockDigest({ data: block.data, mimeType: block.mimeType }),
-          label: `${revisionId ? "revisionId=" + revisionId : msg.toolName} #${++ordinal} ${time}`.trimEnd(),
+          label: `${labelRevisionId ? "revisionId=" + labelRevisionId : msg.toolName} #${++ordinal} ${time}`.trimEnd(),
         });
         time = "";
       }

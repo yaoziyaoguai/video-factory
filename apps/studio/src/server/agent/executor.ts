@@ -1046,11 +1046,15 @@ export class ConversationRunner {
       .filter(name => !NARROW_DOMAIN_TOOL_NAMES.has(name));
     this.normalActiveToolNames = baseline;
 
-    // 所有非后台接续的普通用户回合 100% 运行在完整的 Pi normal 标准业务工具集下；
-    // 仅后台激活的 continuation 与 delivery_qc 两个受控域按白名单收窄工具集。
+    // 未绑定作品时仅开放原生 read 读取技能。工作区实际执行仍逐次复核绑定与交付状态。
+    const workspace = !isContinuation && baseline.some(name => NATIVE_CREATIVE_TOOL_NAMES.has(name) && name !== "read")
+      ? this.currentCreativeContext()
+      : null;
     const target: readonly string[] = isContinuation
       ? (isDeliveryQc ? QC_CONTINUATION_ACTIVE_TOOLS : CONTINUATION_ACTIVE_TOOLS).filter(name => baseline.includes(name))
-      : baseline;
+      : workspace?.workId && !workspace.deliveryClosed
+        ? baseline
+        : baseline.filter(name => !NATIVE_CREATIVE_TOOL_NAMES.has(name) || name === "read");
 
     const current = session.getActiveToolNames();
     if (current.length !== target.length || current.some((name, index) => name !== target[index])) {
@@ -1388,6 +1392,10 @@ export class ConversationRunner {
     const toolLabel = event.type === "tool_execution_start" || event.type === "tool_execution_end"
       ? (Object.hasOwn(TOOL_PROGRESS_LABELS, event.toolName) ? TOOL_PROGRESS_LABELS[event.toolName] : "处理创作步骤") : undefined;
     this.nativeTiming?.observe(event, toolLabel);
+    if (event.type === "tool_execution_end" && this.session && !this.holder.current?.continuation
+      && !NATIVE_CREATIVE_TOOL_NAMES.has(event.toolName)) {
+      this.applyTurnToolPolicy(this.session, false);
+    }
     // 最近事件仅用于告警定位；turn_end 等收尾事件无法确定失败发生在哪一层。
     if (event.type === "turn_start" || event.type === "turn_end" || event.type === "message_start"
       || event.type === "message_end" || event.type === "tool_execution_start" || event.type === "tool_execution_end"
@@ -1415,6 +1423,9 @@ export class ConversationRunner {
           : undefined;
         if (message && request && this.explicitWorkId(request, message, messageId) !== null) {
           delete this.holder.current.activatedWorkId;
+        }
+        if (this.session && !this.holder.current.continuation) {
+          this.applyTurnToolPolicy(this.session, false);
         }
       }
     }

@@ -513,7 +513,8 @@ test("4. 真实跨模块合流：buildAgentTools(edit_video/render_project) + Pi
   const renderProjectTool = builtTools.find(item => item.name === "render_project");
   assert.ok(editVideoTool, "buildAgentTools 必须注册真实 edit_video");
   assert.ok(renderProjectTool, "buildAgentTools 必须注册真实 render_project");
-  assert.equal(editVideoTool.prepareArguments, prepareEditVideoArguments, "真实 edit_video 必须挂载 prepareEditVideoArguments");
+  assert.equal(typeof editVideoTool.prepareArguments, "function", "真实 edit_video 必须挂载参数规范化（含 prepareEditVideoArguments 与同作品冗余 workId 归一）");
+  assert.deepEqual(editVideoTool.prepareArguments!({ action: "read", jobId: "j-1" }), prepareEditVideoArguments({ action: "read", jobId: "j-1" }));
   assert.equal(renderProjectTool.prepareArguments, prepareRenderProjectArguments, "真实 render_project 必须挂载 prepareRenderProjectArguments");
 
   const binding = {

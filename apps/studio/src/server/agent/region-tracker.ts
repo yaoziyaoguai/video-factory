@@ -1683,10 +1683,18 @@ export async function prepareTrackedImagePatchOverlay(
     );
   };
 
-  await runStreamSlice(anchorOffset, endOffset - anchorOffset, (frameRgb, localIdx) => {
-    const offset = anchorOffset + localIdx;
+  // 锚前最近一批与正向帧一次解码，仍先向前跟踪、再从锚点反向，至多暂存原有的 24 帧。
+  const chunkSize = 24;
+  const first = Math.max(startOffset, anchorOffset - chunkSize);
+  const batch: Uint8Array[] = [];
+  await runStreamSlice(first, endOffset - first, (frameRgb, localIdx) => {
+    const offset = first + localIdx;
+    if (offset < anchorOffset) {
+      batch.push(new Uint8Array(frameRgb));
+      return;
+    }
     const tlFrame = input.startFrame + offset;
-    states[offset] = localIdx === 0
+    states[offset] = offset === anchorOffset
       ? tracker.initAnchor(frameRgb, offset, tlFrame)
       : tracker.step(frameRgb, offset, tlFrame);
     return tracker.isAnchorValid();
@@ -1699,20 +1707,24 @@ export async function prepareTrackedImagePatchOverlay(
       anchorSimilarity: 0, cellCoverage: 0, peakMargin: 0, videoMeanY: 0,
     };
   }
+  if (!tracker.isAnchorValid()) {
+    // 锚点无效时立即释放暂存的锚前帧，避免高分辨率帧数组驻留。
+    batch.length = 0;
+  }
   if (tracker.isAnchorValid() && anchorOffset > startOffset) {
-    // 每批至多暂存 24 帧，逆向追踪至贴片起点。
     tracker.resetToAnchor();
-    const chunkSize = 24;
     for (let end = anchorOffset; end > startOffset; end -= chunkSize) {
       assertNotAborted(input.signal);
       const start = Math.max(startOffset, end - chunkSize);
-      const batch: Uint8Array[] = [];
-      await runStreamSlice(start, end - start, frameRgb => {
-        batch.push(new Uint8Array(frameRgb));
-      });
-      for (let k = batch.length - 1; k >= 0; k--) {
-        const offset = start + k;
-        states[offset] = tracker.step(batch[k]!, offset, input.startFrame + offset);
+      if (start < first) {
+        await runStreamSlice(start, end - start, frameRgb => {
+          batch.push(new Uint8Array(frameRgb));
+        });
+      }
+      while (batch.length) {
+        assertNotAborted(input.signal);
+        const offset = start + batch.length - 1;
+        states[offset] = tracker.step(batch.pop()!, offset, input.startFrame + offset);
       }
     }
   }

@@ -29,15 +29,17 @@ export function RevisionCover({ revision, source, unavailable = false, eager = f
   const media = content?.format === "media" ? content : null;
   const [failed, setFailed] = useState("");
   const isVideo = Boolean(media?.mimeType.startsWith("video/"));
-  const url = isVideo ? blobUrl(media!.blobId, "poster") : media?.mimeType.startsWith("image/") ? blobUrl(media.blobId) : "";
-  const liveVideoUrl = hoverPreview && isVideo && !revision?.archivedAt ? blobUrl(media!.blobId) : "";
+  const url = isVideo
+    ? (media!.upload?.firstFrame?.blobId ? blobUrl(media!.upload.firstFrame.blobId) : blobUrl(media!.blobId, "poster"))
+    : media?.mimeType.startsWith("image/") ? blobUrl(media.blobId) : "";
+  const liveVideoUrl = hoverPreview && isVideo && !revision?.archivedAt ? blobUrl(media!.upload?.previewBlobId ?? media!.blobId) : "";
   const excerpt = revisionExcerpt(revision, source);
   return <span ref={ref} className="agent-revision-cover">
     {url && failed !== url ? <img src={url} alt="" loading={eager ? "eager" : "lazy"} decoding="async" onError={() => setFailed(url)} />
       : media?.mimeType.startsWith("audio/") ? <span className="agent-cover-excerpt"><Music2 />音频</span>
       : excerpt ? <span className="agent-cover-excerpt"><FileText /><span>{excerpt.slice(0, 82)}</span></span>
       : <span className="agent-cover-placeholder">{Boolean(url && failed === url) || unavailable ? <><ImageOff />封面暂不可用</> : revision || !source ? <FileText /> : "读取中…"}</span>}
-    {liveVideoUrl ? <video className="agent-cover-hover-video" src={liveVideoUrl} muted loop playsInline autoPlay preload="metadata" aria-hidden="true" /> : null}
+    {liveVideoUrl ? <video className="agent-cover-hover-video" src={liveVideoUrl} muted loop playsInline autoPlay aria-hidden="true" /> : null}
     {media?.durationMs != null ? <small className="agent-cover-duration">{mediaDuration(media.durationMs)}</small> : null}
   </span>;
 }

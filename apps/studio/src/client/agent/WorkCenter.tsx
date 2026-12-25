@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, Check, ChevronRight, FileText, Search, X } from "lucide-react";
-import type { ArtifactHead, ArtifactRevision, ContentSource, EditJob, Proposal, RequestProgress, ReviewGroup, ReviewItem, ReviewRole, Run, Work } from "../../shared/agent/generated/contracts.js";
+import type { ArtifactHead, ArtifactRevision, ContentSource, EditJob, Proposal, Message, RequestProgress, ReviewGroup, ReviewItem, ReviewRole, Run, Work } from "../../shared/agent/generated/contracts.js";
 import { sameSource, useNearViewport, useStageRevision } from "./review-content.js";
 import { ReviewContentSummary } from "./ReviewContentSummary.js";
 import { RevisionCover } from "./RevisionCover.js";
@@ -32,12 +32,13 @@ function WorkRowCover({ source, revisions, onRevisionLoaded, active }: {
   return <RevisionCover ref={coverRef} revision={revision} source={source} unavailable={error} />;
 }
 
-export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSelectWork, onOpenReview, revisions, onRevisionLoaded, artifacts, onOpenArtifact, runs = [], proposals = [], editJobs = [], activeRequestId = null, requestProgress = null, activeWorkId = null, onOpenRun, onComposeAction, hasMoreArtifacts = false, onMoreArtifacts, hasMoreWorks = false, onMoreWorks, active = true, children, toolbar }: {
+export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSelectWork, onOpenReview, revisions, onRevisionLoaded, artifacts, onOpenArtifact, runs = [], proposals = [], editJobs = [], notices, activeRequestId = null, requestProgress = null, activeWorkId = null, onOpenRun, onComposeAction, hasMoreArtifacts = false, onMoreArtifacts, hasMoreWorks = false, onMoreWorks, active = true, children, toolbar }: {
   works: Work[]; selectedWorkId: string | null; onSelectWork: (id: string | null) => void;
   onOpenReview: (target: ReviewNavigation) => void; revisions: Record<string, ArtifactRevision>;
   onRevisionLoaded: (revision: ArtifactRevision) => void; artifacts: ArtifactHead[];
   onOpenArtifact: (id: string, revisionId?: string) => void;
   runs?: Run[]; proposals?: Proposal[]; editJobs?: readonly EditJob[] | undefined;
+  notices?: readonly Message[] | undefined;
   activeRequestId?: string | null; requestProgress?: RequestProgress | null; activeWorkId?: string | null;
   onOpenRun?: ((runId: string) => void) | undefined;
   onComposeAction?: ((action: StageComposeAction) => void) | undefined;
@@ -79,6 +80,7 @@ export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSe
       artifacts,
       revisions,
       editJobs,
+      notices,
       activeRequestId,
       requestProgress,
       activeWorkId,
@@ -136,7 +138,7 @@ export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSe
         }),
     };
     return { work, coverSource, progress, liveStatus, lanes, videoPrefixes };
-  }), [visible, countsByWork, runs, proposals, artifacts, revisions, editJobs, activeRequestId, requestProgress, activeWorkId]);
+  }), [visible, countsByWork, runs, proposals, artifacts, revisions, editJobs, notices, activeRequestId, requestProgress, activeWorkId]);
   const hasAnyLiveActivity = visibleRows.some(row => row.liveStatus.primaryRun !== null || row.liveStatus.totalShots > 0 || row.liveStatus.stepTone === "active" || row.liveStatus.isUnknown);
   const selected = works.find(work => work.id === selectedWorkId);
   const visited = useRef(false);
@@ -180,7 +182,7 @@ export const WorkCenter = memo(function WorkCenter({ works, selectedWorkId, onSe
         {visibleRows.map(({ work, coverSource, progress, liveStatus, lanes, videoPrefixes }) => {
           const rowProgressText = liveStatus.isUnknown
             ? `${liveStatus.stepLabel}${liveStatus.totalShots > 0 ? ` · 已可播放 ${liveStatus.playableShots}/${liveStatus.totalShots} 镜` : ""}`
-            : liveStatus.requestRenderedVideoTarget
+            : liveStatus.requestRenderedVideoTarget || liveStatus.deliveryLabel
               ? liveStatus.stepLabel
               : liveStatus.stepTone === "active" || liveStatus.stepTone === "danger"
                 ? `${liveStatus.stepLabel}${liveStatus.totalShots > 0 ? ` · 已可播放 ${liveStatus.playableShots}/${liveStatus.totalShots} 镜` : ""}`

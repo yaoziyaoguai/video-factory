@@ -10,8 +10,9 @@ import {
   LOCAL_AV_MEDIA_FORMATS,
   runInMediaLane,
 } from "../local-media-scheduler.js";
-import { probeVideoFile } from "../media-probe.js";
+import { probeVideoFile, type VideoFileFacts } from "../media-probe.js";
 import { scanShotBoundaries } from "./cut-boundaries.js";
+import { getCachedFullVideoShotBoundaryAnalysis } from "./media-review.js";
 
 export interface StoryboardShotItem {
   /** 1-based 成片镜头序号 */
@@ -34,6 +35,10 @@ export interface StoryboardSequence {
 
 export interface RenderStoryboardSheetsOptions {
   revisionId?: string;
+  /** 可选内容摘要，仅由已重验权限与版本的服务端调用方传入，用于内存故事板结果与切点扫描复用。 */
+  blobDigest?: string;
+  /** 可选已探测视频元数据，避免调用方刚探测后再次拉起 ffprobe。 */
+  probeFacts?: VideoFileFacts;
   sequence?: StoryboardSequence;
   /** 成片视频本地物理路径 */
   videoPath: string;
@@ -75,9 +80,53 @@ const MAX_STORYBOARD_PAGES = 3;
 const MAX_STORYBOARD_SHOTS = 27;
 const MAX_SHEET_WIDTH = 1280;
 const TILE_GAP_PX = 2;
+const STORYBOARD_DECODE_BATCH_SIZE = 9;
 const FFMPEG_TILE_TIMEOUT_MS = 30_000;
 const FFMPEG_ENCODE_TIMEOUT_MS = 30_000;
 const DEFAULT_ASPECT_RATIO = 16 / 9;
+
+const STORYBOARD_CACHE_VERSION = 1;
+const MAX_STORYBOARD_CACHE_ENTRIES = 16;
+const MAX_STORYBOARD_CACHE_BYTES = 12 * 1024 * 1024;
+const storyboardSheetCache = new Map<string, { result: RenderStoryboardSheetsResult; bytes: number }>();
+let storyboardSheetCacheBytes = 0;
+
+export function clearStoryboardSheetCache(): void {
+  storyboardSheetCache.clear();
+  storyboardSheetCacheBytes = 0;
+}
+
+function cloneStoryboardResult(source: RenderStoryboardSheetsResult): RenderStoryboardSheetsResult {
+  return {
+    totalShotCount: source.totalShotCount,
+    coveredShotCount: source.coveredShotCount,
+    summaryText: source.summaryText,
+    pages: source.pages.map(page => ({
+      ...page,
+      coveredShots: page.coveredShots.map(shot => ({ ...shot })),
+      bytes: Buffer.from(page.bytes),
+    })),
+  };
+}
+
+function writeStoryboardSheetCache(key: string, result: RenderStoryboardSheetsResult): void {
+  const bytes = result.pages.reduce((sum, page) => sum + page.bytes.length, 0);
+  if (bytes > MAX_STORYBOARD_CACHE_BYTES) return;
+  const existing = storyboardSheetCache.get(key);
+  if (existing) {
+    storyboardSheetCacheBytes -= existing.bytes;
+    storyboardSheetCache.delete(key);
+  }
+  storyboardSheetCache.set(key, { result: cloneStoryboardResult(result), bytes });
+  storyboardSheetCacheBytes += bytes;
+  while (storyboardSheetCache.size > MAX_STORYBOARD_CACHE_ENTRIES || storyboardSheetCacheBytes > MAX_STORYBOARD_CACHE_BYTES) {
+    const oldest = storyboardSheetCache.keys().next().value;
+    if (!oldest) break;
+    const evicted = storyboardSheetCache.get(oldest);
+    storyboardSheetCache.delete(oldest);
+    if (evicted) storyboardSheetCacheBytes -= evicted.bytes;
+  }
+}
 
 // 格间深灰分隔线与空余格深灰底色
 const GAP_RGB: readonly [number, number, number] = [28, 28, 32];
@@ -297,6 +346,91 @@ async function decodeTiles(
   }, signal);
 }
 
+/** 单次 FFmpeg 进程合并解码一批离散镜格（最多 9 格/页），用命名 showinfo 核对每格真实 PTS；遇异常回退逐格解码。 */
+async function decodeTilesBatch(
+  videoPath: string,
+  shots: readonly StoryboardShotItem[],
+  tileW: number,
+  tileH: number,
+  signal?: AbortSignal,
+): Promise<Array<{ ms: number; rgb: Buffer }> | null> {
+  if (shots.length < 2) return null;
+  const expectedBytes = tileW * tileH * 3;
+  return runInMediaLane("ffmpeg", async () => {
+    const execScope = createExecutionSignal(signal, FFMPEG_TILE_TIMEOUT_MS + shots.length * 4_000);
+    const args: string[] = [
+      "-nostdin",
+      "-v", "info", "-hide_banner", "-nostats",
+      ...LOCAL_AV_MEDIA_FORMATS,
+      ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+    ];
+    for (const shot of shots) {
+      args.push(
+        "-copyts", "-start_at_zero",
+        "-ss", (Math.max(0, shot.sampleTimeMs) / 1000).toFixed(3),
+        "-i", videoPath,
+      );
+    }
+    const filterParts = shots.map((shot, idx) =>
+      `[${idx}:v]settb=AVTB,trim=start_pts=${shot.sampleTimeMs * 1000},trim=end_frame=1,scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2:color=0x141418,format=rgb24,showinfo@tile${idx}=checksum=0,setpts=PTS-STARTPTS[t${idx}]`,
+    );
+    const concatInputs = shots.map((_, idx) => `[t${idx}]`).join("");
+    filterParts.push(`${concatInputs}concat=n=${shots.length}:v=1:a=0[out]`);
+    args.push(
+      "-filter_complex", filterParts.join(";"),
+      "-map", "[out]",
+      "-an",
+      "-fps_mode", "passthrough",
+      ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
+      "-f", "rawvideo",
+      "-pix_fmt", "rgb24",
+      "pipe:1",
+    );
+    const child = spawn("ffmpeg", args, { signal: execScope.signal, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    const chunks: Buffer[] = [];
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    const readStdout = async () => {
+      for await (const chunk of child.stdout) chunks.push(Buffer.from(chunk));
+    };
+    const readStderr = async () => {
+      for await (const chunk of child.stderr) {
+        if (stderr.length < 64 * 1024) stderr += chunk.toString("utf8");
+      }
+    };
+    try {
+      const [code] = await Promise.all([closed, readStdout(), readStderr()]);
+      if (signal?.aborted) throw createAbortError(signal);
+      if (execScope.timedOut() || code !== 0) return null;
+      const raw = Buffer.concat(chunks);
+      if (raw.length !== shots.length * expectedBytes) return null;
+      const timesByIndex = new Map<number, number>();
+      for (const match of stderr.matchAll(/\[showinfo@tile(\d+) @ [^\]]+\]\s+n:\s*\d+\s+pts:\s*(-?\d+)/g)) {
+        const idx = Number(match[1]);
+        const ms = Number(match[2]) / 1000;
+        if (!timesByIndex.has(idx)) timesByIndex.set(idx, ms);
+      }
+      if (timesByIndex.size !== shots.length) return null;
+      const out: Array<{ ms: number; rgb: Buffer }> = [];
+      for (let i = 0; i < shots.length; i++) {
+        const ms = timesByIndex.get(i);
+        if (ms === undefined || ms < shots[i]!.sampleTimeMs) return null;
+        out.push({ ms, rgb: raw.subarray(i * expectedBytes, (i + 1) * expectedBytes) });
+      }
+      return out;
+    } catch (error) {
+      if (signal?.aborted) throw createAbortError(signal);
+      return null;
+    } finally {
+      execScope.cleanup();
+      if (child.exitCode === null && !child.killed) child.kill();
+    }
+  }, signal);
+}
+
 async function encodeSheetRgb24ToJpeg(
   sheetRgb: Buffer,
   width: number,
@@ -409,18 +543,23 @@ async function detectAutoShots(
   videoPath: string,
   durationMs: number,
   frameRate: number | null | undefined,
+  blobDigest: string | undefined,
+  hasAudio: boolean,
   signal?: AbortSignal,
 ): Promise<StoryboardShotItem[]> {
   if (durationMs < 200) {
     return [normalizeShotItem({ shotIndex: 1, outputStartMs: 0, outputEndMs: durationMs, sampleTimeMs: Math.floor(durationMs / 2) }, 1, durationMs)];
   }
-  const { analysis } = await scanShotBoundaries(videoPath, { startMs: 0, endMs: durationMs }, durationMs, {
+  const cachedAnalysis = blobDigest
+    ? getCachedFullVideoShotBoundaryAnalysis(blobDigest, durationMs, frameRate ?? null, hasAudio)
+    : null;
+  const analysis = cachedAnalysis ?? (await scanShotBoundaries(videoPath, { startMs: 0, endMs: durationMs }, durationMs, {
     isScoped: false,
     frameRate: frameRate ?? null,
     padOutsideScope: false,
     maxCoarseFrames: 240,
     ...(signal ? { signal } : {}),
-  });
+  })).analysis;
   const insideCutTimes = analysis.cuts
     .filter(c => c.relation === "inside" && c.atMs > 0 && c.atMs < durationMs)
     .map(c => Math.round(c.atMs))
@@ -456,7 +595,7 @@ export async function renderStoryboardContactSheets(
   if (!options.videoPath?.trim()) {
     throw new AgentToolError("INVALID_INPUT", "renderStoryboardContactSheets 缺少有效的视频路径。");
   }
-  const probeFacts = await probeVideoFile(options.videoPath, undefined, options.signal);
+  const probeFacts = options.probeFacts ?? await probeVideoFile(options.videoPath, undefined, options.signal);
   const durationMs = Math.max(
     1,
     Math.round(
@@ -488,7 +627,14 @@ export async function renderStoryboardContactSheets(
       .sort((a, b) => (a.s.shotIndex - b.s.shotIndex) || (a.origIdx - b.origIdx))
       .map((entry, idx) => normalizeShotItem(entry.s, idx + 1, durationMs));
   } else {
-    normalizedShots = await detectAutoShots(options.videoPath, durationMs, probeFacts?.frameRate, options.signal);
+    normalizedShots = await detectAutoShots(
+      options.videoPath,
+      durationMs,
+      probeFacts?.nominalFrameRate ?? probeFacts?.frameRate,
+      options.blobDigest,
+      Boolean(probeFacts?.hasAudio),
+      options.signal,
+    );
   }
 
   const columns = sequence ? 3 : Math.max(1, Math.min(6, Math.round(options.columns ?? 3)));
@@ -512,14 +658,58 @@ export async function renderStoryboardContactSheets(
   const sheetW = columns * tileW + (columns - 1) * TILE_GAP_PX;
   const sheetH = rows * tileH + (rows - 1) * TILE_GAP_PX;
 
+  const sheetCacheKey = options.blobDigest
+    ? JSON.stringify({
+        v: STORYBOARD_CACHE_VERSION,
+        blobDigest: options.blobDigest,
+        revisionId: revisionId ?? null,
+        durationMs,
+        srcW,
+        srcH,
+        fps: probeFacts?.nominalFrameRate ?? probeFacts?.frameRate ?? null,
+        columns,
+        rows,
+        tileW,
+        imageH,
+        sequence: sequence ?? null,
+        totalShotCount: normalizedShots.length,
+        shots: sequence ? null : coveredShots.map(s => [s.shotIndex, s.outputStartMs, s.outputEndMs, s.sampleTimeMs, s.slotLabel ?? ""]),
+      })
+    : null;
+  if (sheetCacheKey) {
+    const cached = storyboardSheetCache.get(sheetCacheKey);
+    if (cached) {
+      storyboardSheetCache.delete(sheetCacheKey);
+      storyboardSheetCache.set(sheetCacheKey, cached);
+      return cloneStoryboardResult(cached.result);
+    }
+  }
+
   const version = revisionId ? "V" + createHash("sha256").update(revisionId).digest("hex").slice(0, 10).toUpperCase() : "";
   const cropLabel = crop ? `C ${crop.x}:${crop.y}:${crop.width}:${crop.height}` : "";
   const displayScale = crop && probeFacts?.displayWidth && probeFacts.displayHeight
     ? `scale=${Math.round(probeFacts.displayWidth)}:${Math.round(probeFacts.displayHeight)}` : undefined;
-  const frames = sequence
-    ? await decodeTiles(options.videoPath, sequence.startMs, tileW, imageH, sequence, displayScale, options.signal)
-    : await Promise.all(coveredShots.map(async shot =>
-      (await decodeTiles(options.videoPath, shot.sampleTimeMs, tileW, imageH, undefined, undefined, options.signal))[0]!));
+  let frames: Array<{ ms: number; rgb: Buffer }>;
+  if (sequence) {
+    frames = await decodeTiles(options.videoPath, sequence.startMs, tileW, imageH, sequence, displayScale, options.signal);
+  } else {
+    frames = [];
+    for (let offset = 0; offset < coveredShots.length; offset += STORYBOARD_DECODE_BATCH_SIZE) {
+      if (options.signal?.aborted) throw createAbortError(options.signal);
+      const chunk = coveredShots.slice(offset, offset + STORYBOARD_DECODE_BATCH_SIZE);
+      const batched = chunk.length >= 2
+        ? await decodeTilesBatch(options.videoPath, chunk, tileW, imageH, options.signal)
+        : null;
+      if (batched) {
+        frames.push(...batched);
+        continue;
+      }
+      for (const shot of chunk) {
+        if (options.signal?.aborted) throw createAbortError(options.signal);
+        frames.push((await decodeTiles(options.videoPath, shot.sampleTimeMs, tileW, imageH, undefined, undefined, options.signal))[0]!);
+      }
+    }
+  }
   const next = sequence ? frames[SEQUENCE_LIMIT] : undefined;
   if (sequence) {
     frames.slice(0, SEQUENCE_LIMIT).forEach(({ ms }, index) => coveredShots.push({
@@ -579,7 +769,7 @@ export async function renderStoryboardContactSheets(
     ? `成片故事板联系表（共 ${totalShotCount} 镜，故事板均匀覆盖 ${coveredShots.length} 镜，共 ${totalPages} 页 ${columns}x${rows} 网格）：${shotListText}`
     : `成片故事板联系表（共 ${totalShotCount} 镜，完整覆盖全部 ${coveredShots.length} 镜，共 ${totalPages} 页 ${columns}x${rows} 网格）：${shotListText}`;
 
-  return {
+  const result: RenderStoryboardSheetsResult = {
     totalShotCount,
     coveredShotCount: coveredShots.length,
     pages,
@@ -589,4 +779,8 @@ export async function renderStoryboardContactSheets(
       `按格实际 PTS(ms)：${coveredShots.map(s => s.sampleTimeMs).join(",")}`,
     ].filter(Boolean).join("；"),
   };
+  if (sheetCacheKey) {
+    writeStoryboardSheetCache(sheetCacheKey, result);
+  }
+  return result;
 }

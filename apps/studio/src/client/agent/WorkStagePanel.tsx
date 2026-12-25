@@ -5,7 +5,7 @@ import { LastReviewFeedback } from "./LastReviewFeedback.js";
 import { ReviewApprovalHistory } from "./ReviewApprovalHistory.js";
 import { ReviewContentSummary } from "./ReviewContentSummary.js";
 import { agentApi } from "./api.js";
-import { blobUrl, sameSource, useStageRevision } from "./review-content.js";
+import { blobUrl, sameSource, useNearViewport, useStageRevision } from "./review-content.js";
 import { mediaDuration } from "./RevisionCover.js";
 export { sameSource, useStageRevision } from "./review-content.js";
 import { MATERIAL_DEFAULT_TITLES, MATERIAL_PROVIDER_LABELS, MATERIAL_UNITS } from "./material-labels.js";
@@ -45,7 +45,7 @@ import type { FeedbackDrafts } from "./useFeedbackDrafts.js";
 import { describeEditFinishedVersion, formatFrozenPlanMarkdown, matchPendingEditPlan } from "../../shared/agent/edit-presentation.js";
 import type {
   ArtifactHead, ArtifactRevision, ContentSource, ContentSourceInput, EditJob, MaterialBatch, MaterialBatchIndexItem,
-  Proposal, RequestProgress, ReviewGroup, ReviewItem, ReviewRole, RevisionRef, Run, RunSegment, Work,
+  Proposal, Message, RequestProgress, ReviewGroup, ReviewItem, ReviewRole, RevisionRef, Run, RunSegment, Work,
 } from "../../shared/agent/generated/contracts.js";
 
 // 审阅画布：固定当前作品、事项和准确来源，右侧持续列出未确认与已确认。
@@ -411,7 +411,7 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   conversationId, storageOwner, works, selectedWorkId, revisions, runs, proposals = [], artifacts = [], materialBatches, editJobs = [], editBusyJobId = null, editErrors = {}, autoExpandRemixRevisionId = null, onOpenEditJob, onPlayEditFinished, onDeriveEditJob,
   onConfirmReview, onContinueReview, continueReconciliations = {}, continueStorageVersion = 0, onReconcilePendingContinue, onViewContinueProgress, reviewBusyKeys, reviewRequests = {}, workRequests = {}, canContinueText, onOpenRun, onEnsureRun, onOpenArtifact, onOpenProposals, referenceErrors, feedback, simulated, openBatchId,
   navigation, onOpenReview, buffers, onOpenSource, active = true, narrow = false, onAdoptMaterial, adoptDisabled, onRevisionLoaded, onAdoptPreview, queueHint, onBindChatTarget,
-  activeRequestId = null, requestProgress = null, activeWorkId = null, onComposeAction, onPlaybackAnchorChange,
+  notices, activeRequestId = null, requestProgress = null, activeWorkId = null, onComposeAction, onPlaybackAnchorChange,
 }: {
   buffers: ReviewBuffers; onOpenSource: (ref: RevisionRef) => void;
   conversationId: string; storageOwner?: string | undefined; works: Work[]; selectedWorkId: string | null;
@@ -450,6 +450,7 @@ export const WorkStagePanel = memo(function WorkStagePanel({
   reviewBusyKeys: readonly string[]; reviewRequests?: Readonly<Record<string, "queued" | "running">>;
   workRequests?: Readonly<Record<string, "queued" | "running">>;
   canContinueText: boolean; queueHint?: string | undefined;
+  notices?: readonly Message[] | undefined;
   activeRequestId?: string | null | undefined; requestProgress?: RequestProgress | null | undefined; activeWorkId?: string | null | undefined;
   onOpenRun: (runId: string) => void; onEnsureRun: (runId: string) => void; onOpenArtifact?: ((artifactId: string, revisionId?: string) => void) | undefined;
   onOpenProposals?: ((target: { workId: string; proposalId: string }) => void) | undefined;
@@ -526,11 +527,12 @@ export const WorkStagePanel = memo(function WorkStagePanel({
       artifacts,
       revisions,
       editJobs,
+      notices,
       activeRequestId,
       requestProgress,
       activeWorkId,
     }) : null,
-    [work, runs, proposals, artifacts, revisions, editJobs, activeRequestId, requestProgress, activeWorkId],
+    [work, runs, proposals, artifacts, revisions, editJobs, notices, activeRequestId, requestProgress, activeWorkId],
   );
   const videoPrefixes = useMemo(
     () => work ? buildDuplicateVideoReviewPrefixes(work) : new Map<string, string>(),
@@ -1086,9 +1088,10 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
   const onToggleFeedback = () => { setFeedbackOpen(true); requestAnimationFrame(() => feedbackInput.current?.focus()); };
   const closeFeedback = () => { setFeedbackOpen(false); feedbackTrigger.current?.focus(); };
   const [previousSelected, setPreviousSelected] = useState(false);
+  const [comparePreload, setComparePreload] = useState<{ current: "none" | "metadata"; previous: "none" | "metadata" }>({ current: "none", previous: "none" });
   const currentStage = useRef<HTMLElement>(null);
   const switchAt = useRef<{ time: number; playing: boolean; older: boolean } | null>(null);
-  useEffect(() => { setPreviousSelected(false); switchAt.current = null; }, [playbackKey]);
+  useEffect(() => { setPreviousSelected(false); setComparePreload({ current: "none", previous: "none" }); switchAt.current = null; }, [playbackKey]);
   const mediaKind = (r: ArtifactRevision | null | undefined) => r?.content.format === "media" ? r.content.mimeType.split("/")[0] : null;
   const kind = mediaKind(revision);
   const synced = compareOpen && !revision?.archivedAt && !previous.revision?.archivedAt && (kind === "audio" || kind === "video") && kind === mediaKind(previous.revision);
@@ -1119,7 +1122,13 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
         from.pause();
       }
       if (to.readyState >= 1) { switchAt.current = null; restoreCut(to, position); }
-      else switchAt.current = position;
+      else {
+        switchAt.current = position;
+        // 明确切版后才按声明式状态请求元数据，避免隐藏节点未绑定 src 时与 IntersectionObserver 竞态。
+        setComparePreload(current => older
+          ? (current.previous === "metadata" ? current : { ...current, previous: "metadata" })
+          : (current.current === "metadata" ? current : { ...current, current: "metadata" }));
+      }
     }
     playbackPausedRef.current = false;
     onPlaybackAnchorChangeRef.current?.(null);
@@ -1886,6 +1895,14 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
     && !shown.archivedAt
     && (hasActiveTimestamp || !shownIsCurrentDraft || !draftRef),
   );
+  const showDeliveryNotice = Boolean(
+    shown
+    && !viewingOld
+    && !hearingPrevious
+    && workStatus.latestVideoTarget?.revisionId === shown.revisionId
+    && workStatus.latestVideoTarget.artifactId === shown.artifactId
+    && workStatus.deliveryNotice,
+  );
   const hasDeliveryFacts = Boolean(
     deliveryFacts?.source
     || deliveryFacts?.frameDurationLabel
@@ -1926,8 +1943,9 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
         </div></details>
       </div>
     </header>
-    {shown && (hasDeliveryFacts || hasDeliveryActions || restoreError) ? (
+    {shown && (showDeliveryNotice || hasDeliveryFacts || hasDeliveryActions || restoreError) ? (
       <div className="agent-delivery-meta-bar" aria-label="当前交付信息与快捷调整">
+        {showDeliveryNotice ? <p className="agent-stage-muted">{workStatus.deliveryNotice}</p> : null}
         {hasDeliveryFacts ? <div className="agent-delivery-facts">
           {deliveryFacts?.source ? <span className="agent-source-pill" data-mixed={deliveryFacts.source.mixed || undefined}>来源：{deliveryFacts.source.label}</span> : null}
           {deliveryFacts?.frameDurationLabel ? <span className="agent-delivery-spec">{deliveryFacts.frameDurationLabel}</span> : null}
@@ -2037,11 +2055,13 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
       {compareOpen && !synced ? <h5>当前查看 · v{revision?.revisionNumber ?? "…"}</h5> : null}
       {synced && previous.revision ? <div className="agent-stage-body" data-cut="previous" hidden={!hearingPrevious}>
         <RevisionBody title={work.title} key={previous.revision.revisionId} revision={previous.revision} simulated={simulated} hideDirectDownload={canTopDirectDownload} initialTime={playbackTime.current}
+          preload={comparePreload.previous} eagerMedia={hearingPrevious}
           onPlaybackChange={state => { if (hearingPrevious) reportPlayback(previous.revision, state); }}
           onDimensionsChange={dims => { if (previous.revision) setMeasuredMedia({ revisionId: previous.revision.revisionId, ...dims }); }} />
       </div> : null}
       {displayedSource?.kind === "artifact_revision"
         ? displayRevision ? <div className="agent-stage-body" data-cut="current" hidden={hearingPrevious}><RevisionBody title={work.title} key={displayRevision.revisionId} revision={displayRevision} subtitleEditor={active && !viewingOld && !hearingPrevious ? { buffers, onSaved: onViewingRevision, onBufferChange: () => setSubtitleBufferTick(v => v + 1), autoEdit: Boolean(autoEditSubtitleRevisionId && autoEditSubtitleRevisionId === displayRevision.revisionId) } : undefined} simulated={simulated} hideDirectDownload={canTopDirectDownload} initialTime={playbackPositions.get(playbackKey)}
+          preload={comparePreload.current} eagerMedia={!hearingPrevious && comparePreload.current === "metadata"}
           onPlaybackChange={state => { if (!hearingPrevious) reportPlayback(revision, state); }}
           onDimensionsChange={dims => { if (revision) setMeasuredMedia({ revisionId: revision.revisionId, ...dims }); }}
           onTimeUpdate={time => {
@@ -2106,7 +2126,7 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
             <div className="agent-tts-copreview-body">
               <audio
                 controls
-                preload="metadata"
+                preload="none"
                 src={blobUrl(ttsPair.voice.revision.content.blobId)}
                 aria-label="同源 TTS 配音预览"
               />
@@ -2342,16 +2362,18 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
 function SegmentCard({ segment, index, selected, onSelect, runHasEnded = false, onReplace }: {
   segment: RunSegment; index: number; selected: boolean; onSelect: () => void; runHasEnded?: boolean; onReplace?: (() => void) | undefined;
 }) {
+  const [container, visible] = useNearViewport<HTMLDivElement>();
   const url = segment.media ? blobUrl(segment.media.blobId) : null;
+  const posterUrl = segment.media ? blobUrl(segment.media.blobId, "poster") : undefined;
   const endMs = segment.startMs != null && segment.durationMs != null ? segment.startMs + segment.durationMs : null;
   const stateLabel = segment.state === "pending" && runHasEnded ? "未执行" : SEGMENT_STATE_LABEL[segment.state];
   const visual = url && segment.media?.mimeType.startsWith("video/")
-    ? <video controls playsInline preload="none" src={url} aria-label={`片段 ${index + 1} 预览`}
+    ? <video controls playsInline preload="none" src={visible ? url : undefined} poster={visible ? posterUrl : undefined} aria-label={`片段 ${index + 1} 预览`}
       onLoadedMetadata={event => { if (segment.startMs != null && Number.isFinite(event.currentTarget.duration)) event.currentTarget.currentTime = Math.min(segment.startMs / 1000, event.currentTarget.duration); }}
       onTimeUpdate={event => { if (endMs != null && event.currentTarget.currentTime * 1000 >= endMs) event.currentTarget.pause(); }} />
     : url && segment.media?.mimeType.startsWith("image/") ? <img src={url} alt={`片段 ${index + 1} 画面`} loading="lazy" />
     : <div className="agent-segment-placeholder">{segment.state === "succeeded" ? "画面暂不可读" : stateLabel}</div>;
-  return <div className="agent-segment-card" data-state={segment.state} data-selected={selected}>
+  return <div ref={container} className="agent-segment-card" data-state={segment.state} data-selected={selected}>
     <button type="button" className="agent-segment-pick" aria-pressed={selected} onClick={onSelect}>
       <span className="agent-segment-index">{index + 1}</span>
       <span className="agent-segment-title">{segment.title}</span>

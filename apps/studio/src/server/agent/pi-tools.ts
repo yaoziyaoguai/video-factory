@@ -19,6 +19,7 @@ import {
 import { isTimeInVisualAuthBounds } from "./director/shot-evidence-scope.js";
 import {
   auditMixedCutSelection,
+  MissingShotFrames,
   confirmShotReceipts,
   type ShotReadContext,
   hashVisualEvidenceKey,
@@ -671,7 +672,10 @@ export class BusinessTools implements PiBusinessTools {
 
   /** 初读、等待后重读和事件比对共用同一份出站视图，不改落库决定和工作台回执。 */
   readRunText(context: RequestContext, run: Run, continuity: RunContinuityDetail): string {
-    const snapshot = { ...run, continuity };
+    const timeline = continuity.editableTimeline;
+    const snapshot = { ...run, continuity, ...(timeline.available ? {
+      patchTarget: { action: "patch", runId: timeline.runId, baseRevisionId: timeline.baseRevision.revisionId },
+    } : {}) };
     if (continuity.deliveryReview?.decision) {
       const gate = this.resolveBusinessTurnMediaGate(context, {
         activeContinuation: getContinuationForRequest(this.db, context.requestId) ?? null,
@@ -1658,13 +1662,25 @@ export class BusinessTools implements PiBusinessTools {
     });
   }
 
+  preparePatchTarget(context: ActiveRequestContext, args: unknown): unknown {
+    if (!args || typeof args !== "object") return args;
+    const patch = args as Record<string, unknown>;
+    if (patch.action !== "patch" || "sourceVideo" in patch || typeof patch.workId !== "string"
+      || typeof patch.runId !== "string" || typeof patch.baseRevisionId !== "string") return args;
+    // 只有已核实属于该作品的运行才可消去冗余 workId。冲突、双来源和不完整输入仍由原合同拒绝。
+    const run = getScopedRunRow(this.db, context.actorId, context.conversationId, patch.runId);
+    if (run?.work_id !== patch.workId) return args;
+    const { workId, ...target } = patch;
+    return target;
+  }
+
   async editVideo(context: RequestContext, input: ToolEditVideo, receivedRevisionIds: readonly string[] = []) {
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本次请求已经交付。");
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "edit_video", {
       ...("workId" in input ? { workId: input.workId } : {}),
-      ...(input.action === "patch" && input.runId ? { patchRunId: input.runId } : {}),
-      ...(input.action === "patch" && input.baseRevisionId ? { patchBaseRevisionId: input.baseRevisionId } : {}),
+      ...(input.action === "patch" && "runId" in input && input.runId ? { patchRunId: input.runId } : {}),
+      ...(input.action === "patch" && "baseRevisionId" in input && input.baseRevisionId ? { patchBaseRevisionId: input.baseRevisionId } : {}),
       ...(input.action === "select_revision" ? { selectArtifactId: input.artifactId, selectRevisionId: input.revisionId } : {}),
       editAction: input.action,
     });
@@ -1858,7 +1874,7 @@ export class BusinessTools implements PiBusinessTools {
       if (input.action === "direct") {
         for (const clip of input.clips) editRefs.push(clip.source);
       } else if (input.action === "patch") {
-        if (input.sourceVideo) editRefs.push(input.sourceVideo);
+        if ("sourceVideo" in input && input.sourceVideo) editRefs.push(input.sourceVideo);
         if (input.music?.source) editRefs.push(input.music.source);
         for (const rep of input.pictureReplacements ?? []) editRefs.push(rep.source);
         for (const patch of input.visualPatches ?? []) {
@@ -1883,9 +1899,9 @@ export class BusinessTools implements PiBusinessTools {
     ) => {
       const instCtx = this.resolveRenderInstructionContext(latestRequest, context, activeContinuation);
       const cutLockConstraints = explicitCutConstraintsToLockConstraints(instCtx.cutConstraints);
-      const baseRunId = editInput.runId;
-      const baseRevisionId = editInput.baseRevisionId;
-      const explicitWorkId = editInput.action === "patch" ? (editInput.workId ?? null) : null;
+      const baseRunId = "runId" in editInput ? editInput.runId : undefined;
+      const baseRevisionId = "baseRevisionId" in editInput ? editInput.baseRevisionId : undefined;
+      const explicitWorkId = editInput.action === "patch" && "workId" in editInput ? editInput.workId : null;
       const runWorkId = !explicitWorkId && baseRunId
         ? (getScopedRunRow(this.db, context.actorId, context.conversationId, baseRunId)?.work_id ?? null)
         : null;
@@ -1969,7 +1985,11 @@ export class BusinessTools implements PiBusinessTools {
       assertEditLocksBeforeAdmit = () => assertNonQcEditCutLocks(this.requireRunningRequest(context), input);
       return recutEdit(this.db, this.blobs, scope, input);
     })();
-    const parent = input.action === "recut" || (input.action === "patch" && input.runId) ? input.runId : undefined;
+    const parent = input.action === "recut"
+      ? input.runId
+      : input.action === "patch" && "runId" in input && input.runId
+        ? input.runId
+        : undefined;
     const receipt = await this.renderProject(
       context,
       intent,
@@ -1991,7 +2011,7 @@ export class BusinessTools implements PiBusinessTools {
         recordContinuationQcPatchAttempt(this.db, this.clock(), freshCont, validatedQcPatchFingerprint);
       }
     }
-    if (input.action === "patch" && input.sourceVideo) {
+    if (input.action === "patch" && "sourceVideo" in input && input.sourceVideo) {
       return {
         runId: receipt.run.id,
         state: receipt.run.state,
@@ -2775,6 +2795,7 @@ export class BusinessTools implements PiBusinessTools {
 
     const sheetOptions = {
       revisionId: revision.revisionId,
+      blobDigest: blob.digest,
       ...(options.sequence ? { sequence: options.sequence } : {}),
       videoPath: file,
       videoDurationMs: durationMs,
@@ -3652,9 +3673,9 @@ export function buildAgentTools(
       const tool: ToolDefinition = {
         name: "read_skill_file",
         label: "读取技能参考文件",
-        description: "读取已安装技能目录内的说明或参考文件。可使用技能相对路径或 SDK 给出的已安装技能绝对路径，不能越出技能目录。",
+        description: "只读已安装技能目录内文件（相对或 SDK 绝对路径，禁越界）。",
         parameters: Type.Object({
-          path: Type.String({ minLength: 1, maxLength: 512, description: "技能目录内的相对路径，例如 video-script/SKILL.md" }),
+          path: Type.String({ minLength: 1, maxLength: 512 }),
         }),
         async execute(toolCallId, args) {
           requireContext(holder, toolCallId);
@@ -3679,9 +3700,12 @@ export function buildAgentTools(
     })()
     : null;
 
-  // 对大体积复合工具启用无损局部 $defs 去重与短名重命名（ToolDelivery 保持 MarkdownContent 内联与原分支，仅重命名局部 $defs），
+  // 对大体积复合工具启用无损局部 $defs 去重与短名重命名（ToolDelivery 保持 MarkdownContent 内联），
   // 保持 Ajv 与 Gemini 净化语义一致，为 64k 上下文预算留出余量。
-  const COMPACT_REF_DEFS = new Set(["ToolPrepareProposal", "ToolRenderProject", "ToolEditVideo", "ToolDelivery", "ToolPublishProject"]);
+  const COMPACT_REF_DEFS = new Set([
+    "ToolReadArtifact", "ToolPrepareProposal", "ToolRenderProject", "ToolEditVideo",
+    "ToolDelivery", "ToolPublishProject", "ToolConfirmReview", "ToolRecordWorkFeedback", "ToolStartWork",
+  ]);
   const sharedDescriptions = new Set<string>();
   const schemaOf = (defName: string) => inlineSchema(defName, sharedDescriptions, {
     stripRootDescription: true,
@@ -3714,13 +3738,14 @@ export function buildAgentTools(
     return context;
   };
 
-  const readArtifact: ToolDefinition = {
-    name: "read_artifact",
-    label: "读取产物修订",
-    description: "限本会话授权修订，文本直读，图片返图。视频按 frameTimesMs 抽高清帧（≤8），viewMode=\"storyboard\" 通览或附 sequence 读授权区间 [startMs,endMs) 开头的连续实帧（最多9帧，crop 用显示像素）。音频只返事实。",
-    parameters: schemaOf("ToolReadArtifact"),
-    async execute(toolCallId, args, signal, _onUpdate, extCtx) {
-      const context = visualContext(toolCallId, extCtx);
+  const executeReadArtifact = async (
+    toolCallId: string,
+    args: unknown,
+    signal: AbortSignal | undefined,
+    extCtx: ExtensionToolContext,
+    sharedContext?: ShotReadContext,
+  ) => {
+      const context = sharedContext ?? visualContext(toolCallId, extCtx);
       const input = args as ToolReadArtifact;
       if (input.sequence && (input.viewMode !== "storyboard" || input.frameTimesMs || input.sequence.endMs <= input.sequence.startMs)) {
         throw new AgentToolError("INVALID_INPUT", "连续帧需 viewMode=storyboard 和非空 sequence 半开区间，不与 frameTimesMs 混用。");
@@ -3886,13 +3911,22 @@ export function buildAgentTools(
         content: [{ type: "text" as const, text: JSON.stringify(revision) + note }],
         details: { privateEditMedia: content.format === "subtitles" || isPrivateEditPlan, artifactId: revision.artifactId, revisionId: revision.revisionId },
       };
+  };
+
+  const readArtifact: ToolDefinition = {
+    name: "read_artifact",
+    label: "读取产物修订",
+    description: "读授权修订（文本/图/音频事实）。视频按 frameTimesMs 抽帧（≤8），storyboard 通览或配 sequence 读≤9连续帧（crop 用显示像素）。",
+    parameters: schemaOf("ToolReadArtifact"),
+    execute(toolCallId, args, signal, _onUpdate, extCtx) {
+      return executeReadArtifact(toolCallId, args, signal, extCtx);
     },
   };
 
   const deliverArtifacts: ToolDefinition = {
     name: "deliver_artifacts",
     label: "交付本轮草稿",
-    description: "向工作台交付草稿或修订。revise 前读 read_artifact，视频用 reviewGroups 绑定事项与组。采用原文走 confirm_review，勿用本工具替代校对字幕。",
+    description: "交付草稿或修订（revise 先读 read_artifact），视频用 reviewGroups 绑定；采用原文走 confirm_review，勿用本工具替代校对字幕。",
     parameters: schemaOf("ToolDelivery"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -3907,7 +3941,7 @@ export function buildAgentTools(
   const prepareProduction: ToolDefinition = {
     name: "prepare_production",
     label: "准备制作提案",
-    description: "提交待确认提案。outputSlot 为字符串槽 ID（如 \"video\"/\"audio\"，非数字）。最终视频带 workId/outputTarget 与已认可 reviewInputs，Flow 禁附 render。",
+    description: "提交提案。outputSlot 为字符串槽 ID（如 \"video\"/\"audio\"，非数字）。最终视频带 workId/outputTarget 与已认可 reviewInputs，Flow 禁附 render。",
     parameters: schemaOf("ToolPrepareProposal"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -3922,7 +3956,7 @@ export function buildAgentTools(
   const publishProject: ToolDefinition = {
     name: "publish_project",
     label: "封存代码工程",
-    description: "封存工作区工程文件与 entrypoint 为 project 修订（1-512 相对路径，禁引用 /skills，不渲染/不认可）；改版传 artifactId+baseRevisionId。",
+    description: "封存工作区工程与 entrypoint（1-512 相对路径，禁 /skills）；改版传 artifactId+baseRevisionId。",
     parameters: schemaOf("ToolPublishProject"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -3934,16 +3968,109 @@ export function buildAgentTools(
     },
   };
 
+  const readMissingFrames = async (
+    error: unknown, toolCallId: string, signal: AbortSignal | undefined, extCtx: ExtensionToolContext,
+  ) => {
+    if (!(error instanceof MissingShotFrames) || !media || !(tools instanceof BusinessTools)
+      || !extCtx?.model?.input.includes("image") || isDeliveryQcContinuation(holder.current?.continuation)) throw error;
+    // 在单轮 ≤8 帧预算内按修订分组跨素材合并补读，共享同一确认上下文，全部经 read_artifact 授权、版本和送达核验。
+    const grouped = new Map<string, { artifactId: string; revisionId: string; frameTimesMs: number[] }>();
+    let budget = 8;
+    for (const gap of error.gaps) {
+      if (budget <= 0) break;
+      const fr = gap.frameRead!;
+      const key = `${fr.artifactId}\0${fr.revisionId}`;
+      let entry = grouped.get(key);
+      if (!entry) {
+        entry = { artifactId: fr.artifactId, revisionId: fr.revisionId, frameTimesMs: [] };
+        grouped.set(key, entry);
+      }
+      for (const t of fr.frameTimesMs) {
+        if (budget <= 0) break;
+        if (!entry.frameTimesMs.includes(t)) {
+          entry.frameTimesMs.push(t);
+          budget -= 1;
+        }
+      }
+    }
+    const groups = [...grouped.values()].filter(g => g.frameTimesMs.length > 0);
+    if (groups.length === 0) throw error;
+
+    const sharedContext = visualContext(toolCallId, extCtx);
+    const mergedContent: ToolContentBlock[] = [];
+    const mergedEvidence: ToolVisualEvidenceTag[] = [];
+    const mergedPreparedTimes: (number | null)[] = [];
+    const selectionPreviewItems: Array<{ revisionId: string; requestId: string; evidenceKey?: string }> = [];
+    let mergedPrivateEditMedia = false;
+    let mergedImageCount = 0;
+
+    for (const group of groups) {
+      const read = await executeReadArtifact(toolCallId, group, signal, extCtx, sharedContext);
+      const imgCount = read.content.filter(block => block.type === "image").length;
+      if (imgCount === 0) continue;
+      if (groups.length > 1) {
+        mergedContent.push({ type: "text", text: `[revisionId=${group.revisionId}]` });
+      }
+      mergedContent.push(...(read.content as ToolContentBlock[]));
+      const det = (read.details ?? {}) as {
+        visualRequestId?: string;
+        privateEditMedia?: boolean;
+        revisionId?: string;
+        visualEvidence?: ToolVisualEvidenceTag[];
+        preparedFrameTimesMs?: (number | null)[];
+      };
+      if (det.privateEditMedia) mergedPrivateEditMedia = true;
+      const itemRevId = det.revisionId ?? group.revisionId;
+      const itemReqId = det.visualRequestId ?? sharedContext.requestId;
+      for (let i = 0; i < imgCount; i++) {
+        const ev = det.visualEvidence?.length === imgCount ? det.visualEvidence[i] : undefined;
+        if (ev) mergedEvidence.push(ev);
+        const pt = det.preparedFrameTimesMs?.length === imgCount ? det.preparedFrameTimesMs[i] ?? null : null;
+        mergedPreparedTimes.push(pt);
+        selectionPreviewItems.push({
+          revisionId: itemRevId,
+          requestId: itemReqId,
+          ...(ev?.k ? { evidenceKey: ev.k } : {}),
+        });
+      }
+      mergedImageCount += imgCount;
+    }
+
+    if (mergedImageCount === 0) throw error;
+    const gaps = error.gaps.map(gap => ({ segmentIndex: gap.segmentIndex, read: gap.frameRead }));
+    const readRevisions = groups.map(group => group.revisionId).join("、");
+    return {
+      content: [{ type: "text" as const, text: `尚未受理渲染。选镜缺帧 ${JSON.stringify(gaps)}。本次补读 ${readRevisions}，请判断画面是否适用，核齐后保留或调整原参数再提交。` }, ...mergedContent],
+      details: {
+        visualRequestId: sharedContext.requestId,
+        privateEditMedia: mergedPrivateEditMedia,
+        selectionPreview: true,
+        selectionPreviewItems,
+        ...(groups.length === 1 ? { artifactId: groups[0]!.artifactId, revisionId: groups[0]!.revisionId } : {}),
+        ...(mergedEvidence.length === mergedImageCount ? { visualEvidence: mergedEvidence } : {}),
+        ...(mergedPreparedTimes.length === mergedImageCount ? { preparedFrameTimesMs: mergedPreparedTimes } : {}),
+      },
+    };
+  };
+
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "剪辑已有素材，勿擅改锁点。Flow 原片须另获指令或续剪许可。局改用 patch(runId+baseRevisionId)，孤立 MP4 用 workId+sourceVideo。select_revision 说明 reason 与遗留 unresolved，比较填另一版 comparedRevisionId。verdict=recommend 选优版，reject 拒全部（填当前版，不切换），保留历史与认可版。区间左闭右开，endMs 取 nextShotFirstFrameMs，勿用 targetLastFrameMs。timeAnchors 用段内相对毫秒，有文字/商标勿 flipHorizontal。audioProtection 仅护音频直拷贝，视频全画面转码。",
+    description: "剪辑素材勿改锁点，Flow 须另获许可。局改 patch(runId+baseRevisionId) 照抄 read_run.patchTarget，独立视频用 workId+sourceVideo 按区间换画。select_revision 填 reason/unresolved/comparedRevisionId，recommend 选优、reject 拒全版，保历史与认可版。区间左闭右开（endMs 取 nextShotFirstFrameMs 勿取 targetLastFrameMs）；timeAnchors 用段内相对毫秒，有字勿 flipHorizontal；audioProtection 护音频直拷贝，视频全画面转码。",
     parameters: schemaOf("ToolEditVideo"),
-    prepareArguments: prepareEditVideoArguments,
-    async execute(toolCallId, args, _signal, _onUpdate, extCtx) {
+    prepareArguments(raw) {
+      const args = prepareEditVideoArguments(raw);
+      return holder.current && tools instanceof BusinessTools ? tools.preparePatchTarget(holder.current, args) : args;
+    },
+    async execute(toolCallId, args, signal, _onUpdate, extCtx) {
       const context = requireContext(holder, toolCallId);
-      const result = tools instanceof BusinessTools
-        ? await tools.editVideo(context, args as ToolEditVideo, receivedVisualRevisionIds(extCtx?.sessionManager, context.requestId))
-        : await tools.editVideo(context, args as ToolEditVideo);
+      let result;
+      try {
+        result = tools instanceof BusinessTools
+          ? await tools.editVideo(context, args as ToolEditVideo, receivedVisualRevisionIds(extCtx?.sessionManager, context.requestId))
+          : await tools.editVideo(context, args as ToolEditVideo);
+      } catch (error) {
+        return readMissingFrames(error, toolCallId, signal, extCtx);
+      }
       return {
         content: [{ type: "text", text: JSON.stringify(result) }], details: result,
         ...((args as ToolEditVideo).action === "select_revision" && result && typeof result === "object"
@@ -3954,14 +4081,19 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "免费本地渲染，draft 勿覆原片。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。新建单操作 draft mixed_concat 写 operations[0].target，可省 inputSources 或传 []。换声或授权 lipSync 段设 originalGain:0（禁配 copy_if_compatible），明示保留或混音设正值。可加 dataCards。整片同步字幕无需先审时，初剪用 parameters.subtitles 直接绑定同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕。",
+    description: "免费本地渲染，draft 勿覆原片。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。单操作 mixed_concat 写 operations[0].target，可省 inputSources。换声/lipSync 设 originalGain:0，保留/混音设正值；可加 dataCards；直出字幕绑待审头版，禁覆已认可/手改版。",
     parameters: schemaOf("ToolRenderProject"),
     prepareArguments: prepareRenderProjectArguments,
-    async execute(toolCallId, args, signal) {
+    async execute(toolCallId, args, signal, _onUpdate, extCtx) {
       const context = requireContext(holder, toolCallId);
-      const receipt = tools instanceof BusinessTools
-        ? await tools.renderProject(context, args as ToolRenderProject, undefined, undefined, signal)
-        : await tools.renderProject(context, args as ToolRenderProject);
+      let receipt;
+      try {
+        receipt = tools instanceof BusinessTools
+          ? await tools.renderProject(context, args as ToolRenderProject, undefined, undefined, signal)
+          : await tools.renderProject(context, args as ToolRenderProject);
+      } catch (error) {
+        return readMissingFrames(error, toolCallId, signal, extCtx);
+      }
       return {
         content: [{ type: "text" as const, text: `本地渲染已受理：${JSON.stringify({ runId: receipt.run.id, state: receipt.run.state, reviewTargets: receipt.reviewTargets })}` }],
         details: { runId: receipt.run.id },
@@ -3972,7 +4104,7 @@ export function buildAgentTools(
   const readProposal: ToolDefinition = {
     name: "read_proposal",
     label: "读取制作提案",
-    description: "读取当前会话提案的完整范围、输入绑定与报价有效期。",
+    description: "读提案范围、输入与报价。",
     parameters: schemaOf("ToolReadProposal"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4066,7 +4198,7 @@ export function buildAgentTools(
   const readRun: ToolDefinition = {
     name: "read_run",
     label: "读取制作运行",
-    description: "汇报或续改前查运行状态、issue、输入输出、费用、实测尺寸时长和可编辑时间线（continuity）。",
+    description: "查运行状态、issue、输入输出、费用、尺寸时长与 continuity。",
     parameters: schemaOf("ToolReadRun"),
     async execute(toolCallId, args, signal, _onUpdate, extCtx) {
       // 每次依法执行请求、续剪与会话范围校验，不在鉴权前短路。
@@ -4198,7 +4330,7 @@ export function buildAgentTools(
   const listProduction: ToolDefinition = {
     name: "list_production",
     label: "列出制作索引",
-    description: "分页列出当前会话 proposals/runs（默认 10 条，可用 nextCursor 翻页）。",
+    description: "分页列 proposals/runs（nextCursor 翻页）。",
     parameters: schemaOf("ToolListProduction"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4213,7 +4345,7 @@ export function buildAgentTools(
   const listLibraryAssets: ToolDefinition = {
     name: "list_library_assets",
     label: "查找作品库素材",
-    description: "只查账号作品库元数据，不引入会话或外发。",
+    description: "查作品库元数据，不引入或外发。",
     parameters: schemaOf("ToolListLibraryAssets"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4228,7 +4360,7 @@ export function buildAgentTools(
   const importLibraryAsset: ToolDefinition = {
     name: "import_library_asset",
     label: "本地复用作品库素材",
-    description: "幂等引入 library_import，不授外发或付费权，保留 Flow 边界。禁接续、跨作品或歧义引入。",
+    description: "幂等引入 library_import（不授外发/付费权，禁接续/跨作品/歧义）。",
     parameters: compactSchemaDefs(Type.Unsafe<LocalLibraryReuseInput>({
       type: "object",
       additionalProperties: false,
@@ -4274,7 +4406,7 @@ export function buildAgentTools(
   const searchMaterials: ToolDefinition = {
     name: "search_materials",
     label: "搜索免费素材",
-    description: "搜索已启用免费图/视/音乐（limit 1-10，指定来源不暗换，按批次存库；为视频找素材带 workId）。",
+    description: "搜免费图/视/音乐（limit 1-10，按批次存库，视频带 workId）。",
     parameters: schemaOf("ToolSearchMaterials"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -4290,7 +4422,7 @@ export function buildAgentTools(
   const readMaterialBatch: ToolDefinition = {
     name: "read_material_batch",
     label: "读取素材批次",
-    description: "按 batchId 读回原搜索批次候选顺序，不按最近搜索猜。",
+    description: "按 batchId 读原批次候选。",
     parameters: schemaOf("ToolReadMaterialBatch"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4320,7 +4452,7 @@ export function buildAgentTools(
   const readWork: ToolDefinition = {
     name: "read_work",
     label: "读取视频创作状态",
-    description: "读取作品审阅组、主稿/认可与意见；切换当前作品传 activate: true。",
+    description: "读作品审阅组、认可与意见；切作品传 activate:true。",
     parameters: schemaOf("ToolReadWork"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4343,7 +4475,7 @@ export function buildAgentTools(
   const confirmReview: ToolDefinition = {
     name: "confirm_review",
     label: "记录审阅认可",
-    description: "仅记录用户本轮明确的认可动作，不代决定或受理制作。",
+    description: "记录用户明确认可，不代决定。",
     parameters: schemaOf("ToolConfirmReview"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4357,7 +4489,7 @@ export function buildAgentTools(
   const recordWorkFeedback: ToolDefinition = {
     name: "record_work_feedback",
     label: "记录稿件意见",
-    description: "将用户对稿件/成片/片段的修改意见关联到准确修订（聊天原文传 null），不改原稿。传 segment 时 segmentId 仅能取自 read_run 实际 run.segments，严禁用时间线 segmentId 猜测，无匹配则省略 segment。",
+    description: "关联意见到修订（原文传 null），不改原稿；segmentId 仅取 read_run 的 run.segments，勿用时间线猜，无匹配省略。",
     parameters: schemaOf("ToolRecordWorkFeedback"),
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
@@ -4369,7 +4501,7 @@ export function buildAgentTools(
   const readTrends: ToolDefinition = {
     name: "read_trends",
     label: "查看平台榜单",
-    description: `查 NewsNow 选题榜（${Object.entries(VIDEO_TOPIC_CHARTS).map(([id, label]) => `${label}=${id}`).join("、")}）或热门配乐榜（musicChart=douyin-music|tiktok-sounds，无使用许可），limit 1–20。`,
+    description: `查选题榜（${Object.entries(VIDEO_TOPIC_CHARTS).map(([id, label]) => `${label}=${id}`).join("/")}）或配乐榜（musicChart=douyin-music|tiktok-sounds，无许可），limit 1-20。`,
     parameters: schemaOf("ToolReadTrends"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -4467,7 +4599,7 @@ export function buildAgentTools(
   const importMaterial: ToolDefinition = {
     name: "import_material",
     label: "采用候选素材",
-    description: "采用本会话原批次 candidateId 并登记来源（重复复用原文件；为视频采用带 workId；FreeToUse 仅个人 UGC 传 personal_social_ugc）。",
+    description: "采用原批次 candidateId 并登记来源（视频带 workId；FreeToUse 仅 UGC 传 personal_social_ugc）。",
     parameters: schemaOf("ToolImportMaterial"),
     async execute(toolCallId, args, signal, onUpdate) {
       const context = requireContext(holder, toolCallId);
@@ -4496,7 +4628,7 @@ export function buildAgentTools(
   const dubFree: ToolDefinition = {
     name: "dub_free",
     label: "免费配音",
-    description: "仅离线无确认池直调 Edge 配音；常规请走 prepare_production kind=speech。",
+    description: "离线直调 Edge 配音；常规走 prepare_production kind=speech。",
     parameters: schemaOf("ToolDubFree"),
     async execute(toolCallId, args, signal) {
       const context = requireContext(holder, toolCallId);
@@ -4511,7 +4643,7 @@ export function buildAgentTools(
   const updateWorkMemory: ToolDefinition = {
     name: "update_work_memory",
     label: "更新作品创作记忆",
-    description: "合并本作品约束、衣着、对白、镜头来源及小样状态。shotDecisions 记录淘汰、缺口、改判或锁点，无需为抄收据机械调用。",
+    description: "合并作品约束、角色对白与小样状态；shotDecisions 记淘汰/缺口/改判/锁点，无需为抄收据机械调用。",
     parameters: compactSchemaDefs(Type.Object({
       workId: Type.String({ minLength: 1, maxLength: 64 }),
       mode: Type.Optional(stringEnum(["merge", "replace"])),
@@ -4588,7 +4720,7 @@ export function buildAgentTools(
   const captureVideoFrame: ToolDefinition = {
     name: "capture_video_frame",
     label: "截取视频静态帧",
-    description: "按用户明确指定的时刻本地截 PNG 存作参考/首尾帧素材（不外发）。",
+    description: "按指定时刻本地截 PNG 存参考帧（不外发）。",
     parameters: compactSchemaDefs(Type.Object({
       artifactId: Type.String({ minLength: 1, maxLength: 64 }),
       revisionId: Type.String({ minLength: 1, maxLength: 64 }),
@@ -4612,7 +4744,7 @@ export function buildAgentTools(
   const reviewMedia: ToolDefinition = {
     name: "review_media",
     label: "本机审片诊断",
-    description: "本机诊断画面、动作、声音，查处理收据、尾部混音电平、底稿与备选。仅本轮获对白或字幕授权时开 includeAsr 返分句与词界，不外发帧。",
+    description: "本机诊画面/声音/收据/底稿/备选；获对白授权可开 includeAsr，不外发帧。",
     parameters: compactSchemaDefs(Type.Object({
       artifactId: Type.String({ minLength: 1, maxLength: 64 }),
       revisionId: Type.String({ minLength: 1, maxLength: 64 }),
@@ -4647,7 +4779,7 @@ export function buildAgentTools(
     ? {
       name: "plan_mixed_cut",
       label: "规划混剪口型与节奏",
-      description: "只读建议源音/配音对齐、配乐缩编与对白避让、cutawayInputs 遮剪、短尾、空镜窗及字幕偏移。普通授权混剪可见真实画面后可直接调 render_project。",
+      description: "只读建议对白/配乐/遮剪/字幕偏移。普通授权混剪可见真实画面后可直接调 render_project。",
       parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
         inputs: Type.Array(
@@ -4790,7 +4922,7 @@ export function buildAgentTools(
     ? {
       name: "inspect_shot_candidates",
       label: "导演选镜实测取帧",
-      description: "按参考图、脚本与候选核对低清关键帧和对白，自动记录取帧收据。candidatePagination 分批，同上下文去重，forceRefresh:true 重看。",
+      description: "核对候选低清帧与对白并记收据（candidatePagination 分批，同上下文去重，forceRefresh 重看）。",
       parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
         candidates: Type.Optional(Type.Array(shotSelectionInputRefSchema(), { minItems: 1, maxItems: 12 })),
@@ -5032,15 +5164,19 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
   };
 
   // 多轮自底向上结构提取：支持抽取重复中/小标量与复合对象（含跨轮内层去重，保持严格无环 DAG）；
-  // ToolDelivery 保留原始分支结构（仅做局部 $defs 短名重命名），确保 Ajv coerceTypes 与 beforeToolCall 严格类型拦截路径不变。
+  // ToolDelivery 保持 root.properties.items 原样内联，确保 Ajv coerceTypes 与 beforeToolCall 严格类型拦截路径不变，
+  // 仅对其余字段（reviewGroups 及 $defs）做无损结构去重。
   let syntheticSeq = 0;
-  for (let round = 0; !keepMarkdownInline && round < 6; round++) {
+  const preserveRootItems = keepMarkdownInline && root.properties && typeof root.properties === "object"
+    && !Array.isArray(root.properties) && "items" in (root.properties as Record<string, unknown>);
+  for (let round = 0; round < 6; round++) {
     const freq = new Map<string, { count: number; sample: Record<string, unknown> }>();
     const countNode = (sub: Record<string, unknown>): Record<string, unknown> => {
+      if (isMarkdownBranch(sub)) return sub;
       mapSchemaChildren(sub, countNode);
-      if (typeof sub.$ref !== "string" && !isMarkdownBranch(sub)) {
+      if (typeof sub.$ref !== "string") {
         const serialized = JSON.stringify(sub);
-        if (serialized.length >= 26) {
+        if (serialized.length >= 22) {
           const entry = freq.get(serialized);
           if (entry) entry.count += 1;
           else freq.set(serialized, { count: 1, sample: sub });
@@ -5048,7 +5184,18 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
       }
       return sub;
     };
-    mapSchemaChildren(root, countNode);
+    const visitRoot = (visitor: (sub: Record<string, unknown>) => Record<string, unknown>): Record<string, unknown> => {
+      if (!preserveRootItems) return mapSchemaChildren(root, visitor) as Record<string, unknown>;
+      const props = root.properties as Record<string, unknown>;
+      const nextProps: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(props)) {
+        nextProps[k] = k === "items" || !v || typeof v !== "object" || Array.isArray(v)
+          ? v
+          : visitor(v as Record<string, unknown>);
+      }
+      return { ...root, properties: nextProps };
+    };
+    visitRoot(countNode);
     for (const defVal of Object.values(defs)) {
       if (defVal && typeof defVal === "object" && !Array.isArray(defVal)) {
         mapSchemaChildren(defVal, countNode);
@@ -5056,7 +5203,7 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
     }
     // 选择不互相包含且按真实净省字节降序的一批重复子 Schema 抽入 $defs。
     const netSavings = (serialized: string, count: number): number =>
-      (count - 1) * serialized.length - count * 21 - 10;
+      (count - 1) * serialized.length - count * 20 - 5;
     const candidates = [...freq.entries()]
       .filter(([s, info]) => info.count >= 2 && netSavings(s, info.count) > 0)
       .sort((a, b) =>
@@ -5082,12 +5229,12 @@ function compactSchemaDefs(rootSchema: TSchema, keepMarkdownInline: boolean): TS
     if (extracted.size === 0) break;
 
     const replaceNode = (sub: Record<string, unknown>): Record<string, unknown> => {
-      if (typeof sub.$ref === "string") return sub;
+      if (typeof sub.$ref === "string" || isMarkdownBranch(sub)) return sub;
       const hit = extracted.get(JSON.stringify(sub));
       if (hit) return { $ref: `#/$defs/${hit}` };
       return mapSchemaChildren(sub, replaceNode) as Record<string, unknown>;
     };
-    const nextRoot = mapSchemaChildren(root, replaceNode) as Record<string, unknown>;
+    const nextRoot = visitRoot(replaceNode);
     for (const key of Object.keys(root)) delete root[key];
     Object.assign(root, nextRoot);
     for (const [defName, defVal] of Object.entries(defs)) {

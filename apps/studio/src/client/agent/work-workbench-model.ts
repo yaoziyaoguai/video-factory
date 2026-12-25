@@ -8,7 +8,7 @@ import type {
   Proposal,
   ProposalAutoEditReason,
   ProposalAutoEditState,
-  RequestProgress,
+  Message, RequestProgress,
   ReviewGroup,
   ReviewItem,
   ReviewRole,
@@ -153,6 +153,7 @@ export interface RankedVideoDelivery {
   archived: boolean;
   failedProducingRun: boolean;
   fromSucceededRender: boolean;
+  renderRunId: string | undefined;
   fromFlowOriginal: boolean;
   revisionTimestampMs: number | null;
   succeededRunTimestampMs: number | null;
@@ -163,6 +164,8 @@ export interface RankedVideoDelivery {
 }
 
 export interface WorkStageStatusSummary {
+  deliveryLabel?: string | undefined;
+  deliveryNotice?: string | undefined;
   stepLabel: string;
   stepTone: "active" | "warning" | "danger" | "ready" | "idle";
   isUnknown: boolean;
@@ -970,9 +973,10 @@ export function rankWorkVideoDeliveries(params: {
       const hasValidProducingOp = producingRuns.some(run => runSucceededForVideoRevision(run, source, revMedia));
       const failedProducingRun = producingRuns.length > 0 && !hasValidProducingOp;
 
-      const fromSucceededRender = succeededRuns.some(
+      const renderRun = succeededRuns.find(
         run => run.operations.some(op => op.kind === "render" && op.state === "succeeded"),
       );
+      const fromSucceededRender = Boolean(renderRun);
       const runForKindCheck = bestSucceededRun ?? producingRuns[0] ?? null;
       const runProposalId = runForKindCheck?.origin.kind === "proposal" ? runForKindCheck.origin.proposalId : null;
       const runProposal = runProposalId ? proposals.find(p => p.id === runProposalId) ?? null : null;
@@ -1017,6 +1021,7 @@ export function rankWorkVideoDeliveries(params: {
         archived,
         failedProducingRun,
         fromSucceededRender,
+        renderRunId: renderRun?.id,
         fromFlowOriginal,
         revisionTimestampMs,
         succeededRunTimestampMs,
@@ -1052,13 +1057,14 @@ export function summarizeWorkStageStatus(params: {
   artifacts: readonly ArtifactHead[];
   revisions: Readonly<Record<string, ArtifactRevision>>;
   editJobs?: readonly EditJob[] | undefined;
+  notices?: readonly Message[] | undefined;
   activeRequestId?: string | null | undefined;
   requestProgress?: RequestProgress | null | undefined;
   activeWorkId?: string | null | undefined;
 }): WorkStageStatusSummary {
   const {
     work, runs, proposals, artifacts, revisions,
-    editJobs = [], activeRequestId = null, requestProgress = null, activeWorkId = null,
+    editJobs = [], notices, activeRequestId = null, requestProgress = null, activeWorkId = null,
   } = params;
   const workRuns = runs.filter(run => run.workId === work.id);
   const activeRun = workRuns.find(run => !runEnded(run.state)) ?? null;
@@ -1280,11 +1286,75 @@ export function summarizeWorkStageStatus(params: {
     }
   }
 
+  // 复审与最终交付决定分开按运行+修订双重绑定，且按消息末尾（最新）优先匹配，不依赖外部事先 .reverse()：
+  // 1) reviewNotice 只认带 requestId 的运行/排队复审通知；
+  // 2) decisionNotice 只认阶段二 select_revision 落库的交付结论（推荐 vN / 暂无推荐版本），不把普通运行完成通知误当选版结论。
+  const findLastNotice = (predicate: (message: Message) => boolean): Message | undefined => {
+    if (!notices?.length) return undefined;
+    for (let index = notices.length - 1; index >= 0; index -= 1) {
+      const candidate = notices[index]!;
+      if (predicate(candidate)) return candidate;
+    }
+    return undefined;
+  };
+  const compactDeliveryLabel = (text: string, fallback: string): string => {
+    const clause = text.trim().split("。", 1)[0]?.trim() ?? "";
+    if (!clause) return fallback;
+    return clause.length > 28 ? `${clause.slice(0, 27)}…` : clause;
+  };
+  const renderRunId = latestEligibleVideo?.renderRunId;
+  const matchesCurrentCut = (message: Message) =>
+    Boolean(renderRunId && latestVideoTarget)
+    && message.role === "system_notice"
+    && message.kind === "notice"
+    && message.references.runIds.includes(renderRunId!)
+    && message.references.artifacts.some(ref => ref.artifactId === latestVideoTarget!.artifactId
+      && ref.revisionId === latestVideoTarget!.revisionId);
+  const reviewNotice = findLastNotice(message =>
+    matchesCurrentCut(message) && message.requestId !== null && (message.state === "running" || message.state === "queued"));
+  const decisionNotice = findLastNotice(message =>
+    matchesCurrentCut(message) && message.requestId === null && message.state === "completed"
+    && /^(?:推荐 v\d+|暂无推荐版本)/u.test(message.text.trim()));
+  const decisionIsReject = Boolean(decisionNotice && /^暂无推荐版本/u.test(decisionNotice.text.trim()));
+  const version = latestVideoTarget?.revisionNumber;
+  const available = version === 1 ? "初版可播放" : version ? `v${version} 可播放` : "成片可播放";
+  const adjusting = Boolean(
+    latestEligibleVideo?.fromSucceededRender
+    && activeRun
+    && (activeRun.state === "running" || activeRun.state === "queued")
+    && activeRun.operations.some(op => op.kind === "render")
+    && (activeRun.remixOf === renderRunId || Boolean(activeRun.remixOf)),
+  );
+  const reviewGuardOk = !activeRun && !sameTurnRenderFailed && !sameTurnRenderUnsettled && requestProgress?.phase !== "tool_failed";
+  const activeReviewTurn = Boolean(reviewGuardOk && activeRequestId && reviewNotice?.requestId === activeRequestId);
+  const reviewing = Boolean(activeReviewTurn && !decisionNotice);
+  const reviewQueued = Boolean(reviewGuardOk && !activeReviewTurn && !decisionNotice && reviewNotice?.state === "queued");
+  const reviewFinishingWithDecision = Boolean(activeReviewTurn && decisionNotice);
+  const finalized = Boolean(latestEligibleVideo && sameSource(latestEligibleVideo.item.finalizedSource, latestEligibleVideo.source));
+  const approvedCurrentVideo = Boolean(latestEligibleVideo && sameSource(latestEligibleVideo.item.approved, latestEligibleVideo.source));
+  let deliveryLabel: string | undefined;
+  let deliveryNotice: string | undefined;
+  if (adjusting || reviewing || reviewQueued || reviewFinishingWithDecision) requestRenderedVideoTarget = latestVideoTarget;
+
   let stepLabel = "等待安排";
   let stepTone: WorkStageStatusSummary["stepTone"] = "idle";
   let isUnknown = false;
 
-  if (activeRun) {
+  if (adjusting || reviewing || reviewQueued) {
+    stepTone = "active";
+    stepLabel = available + (
+      adjusting
+        ? (activeRun!.state === "queued" ? " · 局改排队中" : " · 局部调整中")
+        : reviewing
+          ? " · 复审中"
+          : " · 待复审"
+    );
+  } else if (reviewFinishingWithDecision && decisionNotice) {
+    deliveryNotice = finalized ? undefined : decisionNotice.text;
+    deliveryLabel = finalized ? "已定稿入库" : compactDeliveryLabel(decisionNotice.text, available);
+    stepLabel = deliveryLabel || available;
+    stepTone = finalized ? "ready" : decisionIsReject ? "warning" : "ready";
+  } else if (activeRun) {
     if (activeRun.state === "unknown") {
       isUnknown = true;
       stepTone = "warning";
@@ -1323,10 +1393,16 @@ export function summarizeWorkStageStatus(params: {
       ? `${requestProgress.label}未完成，正在处理`
       : "本轮渲染未完成 · 正在整理说明";
   } else if (requestRenderedVideoTarget) {
+    const renderedVersion = requestRenderedVideoTarget.revisionNumber;
+    const renderedAvailable = renderedVersion === 1
+      ? "初版可播放"
+      : renderedVersion
+        ? `v${renderedVersion} 可播放`
+        : available;
     stepTone = "active";
     stepLabel = requestProgress?.phase === "tool_running" && requestProgress.label
-      ? `成片可播放 · 正在${requestProgress.label}`
-      : "成片可播放 · 正在整理回复";
+      ? `${renderedAvailable} · 正在${requestProgress.label}`
+      : `${renderedAvailable} · 正在整理回复`;
   } else if (autoEdit === "processing") {
     stepTone = "active";
     stepLabel = "原片已取回 · 正在自动接续剪合成片";
@@ -1355,6 +1431,15 @@ export function summarizeWorkStageStatus(params: {
   } else if (primaryRun && primaryRun.state === "cancelled") {
     stepTone = "warning";
     stepLabel = "制作已停止";
+  } else if (finalized) {
+    deliveryLabel = "已定稿入库";
+    stepLabel = "已定稿入库";
+    stepTone = "ready";
+  } else if (decisionNotice && !approvedCurrentVideo) {
+    deliveryNotice = decisionNotice.text;
+    deliveryLabel = compactDeliveryLabel(deliveryNotice, available);
+    stepLabel = deliveryLabel || available;
+    stepTone = decisionIsReject ? "warning" : "ready";
   } else if (pendingReviewCount > 0) {
     if (readySubtitleTarget && !readySubtitleTarget.approved && pendingReviewCount === 1) {
       stepTone = "ready";
@@ -1417,6 +1502,8 @@ export function summarizeWorkStageStatus(params: {
 
   return {
     stepLabel,
+    deliveryLabel,
+    deliveryNotice,
     stepTone,
     isUnknown,
     playableShots,

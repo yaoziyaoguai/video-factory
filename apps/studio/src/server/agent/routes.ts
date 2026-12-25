@@ -573,7 +573,8 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     const key = point === undefined ? blob.digest : `${blob.digest}-${Number(point)}`;
     const etag = `"poster-1-${key}"`;
     reply.header("cache-control", "private, max-age=86400, immutable").header("etag", etag);
-    if (request.headers["if-none-match"] === etag) return reply.code(304).send();
+    const posterMatches = request.headers["if-none-match"]?.split(",").some(value => value.trim() === "*" || value.trim().replace(/^W\//, "") === etag);
+    if (posterMatches) return reply.code(304).send();
     let frame = posters.get(key);
     if (frame) {
       // 命中刷新 Map 插入序实现真 LRU。

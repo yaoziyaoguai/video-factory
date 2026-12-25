@@ -1814,6 +1814,27 @@ describe("EXEC2 P0 工作台体验验收", () => {
       updatedAt: "2026-01-01T00:02:30.000Z",
     };
 
+    const notice = messageFixture({
+      role: "system_notice", id: "review", kind: "notice", text: "推荐 v1。保留环境声。",
+      references: { runIds: [succeededRenderRun.id], artifacts: [finalRef], proposalIds: [], materialBatchIds: [] },
+    });
+    const delivered = { work, runs: [succeededRenderRun, rawRun], proposals: [rawProposal], artifacts, revisions };
+    const reviewing = summarizeWorkStageStatus({ ...delivered, activeRequestId: "review", notices: [{ ...notice, requestId: "review", state: "running" }] });
+    expect(reviewing.stepLabel).toBe("初版可播放 · 复审中");
+    expect(reviewing.requestRenderedVideoTarget?.blobId).toBe("blob-cable-10s");
+    const patch = runFixture({ ...succeededRenderRun, id: "patch", remixOf: succeededRenderRun.id, state: "running",
+      outputRevisions: [], operations: [{ operationId: "patch", kind: "render", state: "running", media: null }] });
+    const changing = summarizeWorkStageStatus({ ...delivered, runs: [patch, ...delivered.runs] });
+    expect(changing.stepLabel).toBe("初版可播放 · 局部调整中");
+    expect(changing.requestRenderedVideoTarget?.revisionId).toBe(finalRef.revisionId);
+    expect(summarizeWorkStageStatus({ ...delivered, notices: [notice] }).deliveryLabel).toBe("推荐 v1");
+    const reject = { ...notice, text: "暂无推荐版本，已保留原稿。画面遮挡。" };
+    expect(summarizeWorkStageStatus({ ...delivered, notices: [reject] }).deliveryNotice).toBe(reject.text);
+    expect(summarizeWorkStageStatus({ ...delivered, notices: [{ ...notice, references: { ...notice.references, artifacts: [rawRef] } }] }).deliveryLabel).toBeUndefined();
+    const finalized = { ...work, reviewGroups: work.reviewGroups.map(group => ({ ...group,
+      items: group.items.map(item => item.id === "it-final" ? { ...item, approved: finalRef, finalizedSource: finalRef } : item) })) };
+    expect(summarizeWorkStageStatus({ ...delivered, work: finalized, notices: [notice] }).deliveryLabel).toBe("已定稿入库");
+
     // 1. 纯模型边界验证：同回合渲染失败绝不掩盖；旧运行/后续无关对话/其他作品绝不误提示「成片可播放 · 正在整理回复」
     const failedSameTurnRun = runFixture({
       ...succeededRenderRun,
@@ -1877,7 +1898,7 @@ describe("EXEC2 P0 工作台体验验收", () => {
       activeWorkId: work.id,
     });
     expect(otherWorkStatus.requestRenderedVideoTarget).toBeNull();
-    expect(otherWorkStatus.stepLabel).not.toContain("成片可播放");
+    expect(otherWorkStatus.stepLabel).not.toContain("可播放");
 
     // 2. 端到端工作台主区渲染（复现 play-result.png）：自动接续请求仍在等待模型总结，但本轮 10s render 已成功且可审阅
     installWorkbench({
@@ -1907,10 +1928,10 @@ describe("EXEC2 P0 工作台体验验收", () => {
     sse.emit("progress", waitingProgress);
 
     await waitFor(() => {
-      expect(screen.getByText("当前步骤：成片可播放 · 正在整理回复")).toBeVisible();
+      expect(screen.getByText("当前步骤：初版可播放 · 正在整理回复")).toBeVisible();
     });
     const workRow = document.querySelector(".agent-work-row") as HTMLElement;
-    expect(workRow.querySelector(".agent-row-progress")?.textContent).toBe("成片可播放 · 正在整理回复");
+    expect(workRow.querySelector(".agent-row-progress")?.textContent).toBe("初版可播放 · 正在整理回复");
     expect(within(workRow).queryByText(/正在等待模型响应/)).not.toBeInTheDocument();
     expect(within(workRow).getByRole("button", { name: "查看最新成片 v1" })).toBeVisible();
     const liveDownload = within(workRow).getByRole("link", { name: "下载成片" });

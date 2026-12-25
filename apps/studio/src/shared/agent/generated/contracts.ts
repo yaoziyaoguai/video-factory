@@ -1317,6 +1317,38 @@ export type LibraryAssetSourceCategory = "flow" | "colab" | "generated" | "uploa
  */
 export type BlobDownloadFlag = "1";
 /**
+ * 对已剪成片按唯一目标定位替换画面：三选一使用 shotIndex（1 起始）、segmentId 或 startMs+endMs；默认 preserveOriginalAudio=true 保留原声、旁白、配乐与字幕。
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "EditPictureReplacement".
+ */
+export type EditPictureReplacement =
+  | {
+      shotIndex: number;
+      source: RevisionRef;
+      sourceStartMs?: number;
+      preserveOriginalAudio?: boolean;
+      replacementGain?: number;
+      fitMode?: RenderFitMode;
+      framing?: FramingPreset;
+      kenBurns?: StillMotion;
+      timeAnchors?: VisualTimeAnchors;
+      flipHorizontal?: boolean;
+    }
+  | {
+      segmentId: Id;
+      source: RevisionRef;
+      sourceStartMs?: number;
+      preserveOriginalAudio?: boolean;
+      replacementGain?: number;
+      fitMode?: RenderFitMode;
+      framing?: FramingPreset;
+      kenBurns?: StillMotion;
+      timeAnchors?: VisualTimeAnchors;
+      flipHorizontal?: boolean;
+    }
+  | EditStandalonePictureReplacement;
+/**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "RemixTimeline".
  */
@@ -1529,10 +1561,8 @@ export type ToolEditVideo =
     }
   | {
       action: "patch";
-      runId?: Id;
-      baseRevisionId?: Id;
-      workId?: Id;
-      sourceVideo?: RevisionRef;
+      runId: Id;
+      baseRevisionId: Id;
       /**
        * @minItems 1
        * @maxItems 24
@@ -1551,6 +1581,29 @@ export type ToolEditVideo =
       dataCards?: MixedConcatDataCards | null;
       restoreRunId?: Id;
       restoreRevisionId?: Id;
+      /**
+       * @minItems 1
+       * @maxItems 24
+       */
+      segmentTransforms?: [EditSegmentTransform, ...EditSegmentTransform[]];
+      visualPatches?: EditVisualPatches | null;
+      audioProtection?: MixedConcatAudioProtection | null;
+      autoQc?: boolean;
+    }
+  | {
+      action: "patch";
+      workId: Id;
+      sourceVideo: RevisionRef;
+      /**
+       * @minItems 1
+       * @maxItems 24
+       */
+      pictureReplacements?: [EditStandalonePictureReplacement, ...EditStandalonePictureReplacement[]];
+      music?: EditMusicPatch | null;
+      originalGain?: number;
+      audioMix?: MixedConcatAudioMix | null;
+      subtitles?: RenderSubtitles | null;
+      dataCards?: MixedConcatDataCards | null;
       /**
        * @minItems 1
        * @maxItems 24
@@ -1931,6 +1984,7 @@ export interface ContractPayloads {
   TimedDataCard: TimedDataCard;
   MixedConcatDataCards: MixedConcatDataCards;
   SubtitleLayout: SubtitleLayout;
+  EditStandalonePictureReplacement: EditStandalonePictureReplacement;
   EditPictureReplacement: EditPictureReplacement;
   EditMusicPatch: EditMusicPatch;
   EditSegmentGain: EditSegmentGain;
@@ -5674,16 +5728,14 @@ export interface ProviderConnectionProbe {
   checkedAt: string;
 }
 /**
- * 对已剪成片的准确时间段（startMs+endMs）或某镜（shotIndex 1 起始 / segmentId）替换画面；默认 preserveOriginalAudio=true 保留原声、旁白、配乐与字幕。
+ * 按准确时间段（startMs+endMs，左闭右开）替换画面；默认 preserveOriginalAudio=true 保留原声、旁白、配乐与字幕。
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
- * via the `definition` "EditPictureReplacement".
+ * via the `definition` "EditStandalonePictureReplacement".
  */
-export interface EditPictureReplacement {
-  startMs?: number;
-  endMs?: number;
-  shotIndex?: number;
-  segmentId?: Id;
+export interface EditStandalonePictureReplacement {
+  startMs: number;
+  endMs: number;
   source: RevisionRef;
   sourceStartMs?: number;
   preserveOriginalAudio?: boolean;

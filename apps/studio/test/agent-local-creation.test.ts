@@ -9,7 +9,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
 import { it } from "node:test";
-import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
 import { CreativeRunner, creativeWorkspaceId, editingWorkspace } from "../src/server/agent/creative-runner.js";
 import { parseCreationState, setReviewItemDraft, writeWorkState, type WorkRow } from "../src/server/agent/creative-work.js";
@@ -1204,10 +1204,21 @@ it("S7 工作区接线：start_work 激活本回合、read_work activate 显式�
       world.directory, "creative-host", creativeWorkspaceId(editingWorkspace(world.conversationId, workId)), "workspace", file);
     const absent = async (file: string) => { await assert.rejects(access(file)); };
 
+    const assertWorkspaceTools = (context: TranscriptContext, writable: boolean) => {
+      const names = getCurrentTools(context.messages).map(tool => tool.name);
+      assert.ok(names.includes("read"));
+      for (const name of ["bash", "edit", "write"]) assert.equal(names.includes(name), writable, name);
+    };
     // 回合 1：普通消息 start A 并写入——新 work 建立即为本回合工作区。
     await send(world, [
-      fauxAssistantMessage([fauxToolCall("start_work", { title: "作品A" })]),
-      fauxAssistantMessage([fauxToolCall("write", { path: "a.txt", content: "A-one" })]),
+      context => {
+        assertWorkspaceTools(context, false);
+        return fauxAssistantMessage([fauxToolCall("start_work", { title: "作品A" })]);
+      },
+      context => {
+        assertWorkspaceTools(context, true);
+        return fauxAssistantMessage([fauxToolCall("write", { path: "a.txt", content: "A-one" })]);
+      },
       fauxAssistantMessage("A 已建立。"),
     ], "正式开始作品A。");
     const workA = works(world).find(work => work.title === "作品A")!;
@@ -1252,12 +1263,15 @@ it("S7 工作区接线：start_work 激活本回合、read_work activate 显式�
     // 回合 3：默认 read_work 不切目标（写入被拦）；read_work(A, activate: true) 显式切回 A 后可修改 A。
     await send(world, [
       fauxAssistantMessage([fauxToolCall("read_work", { workId: workB.id })]),
-      fauxAssistantMessage([fauxToolCall("write", { path: "b2.txt", content: "must-fail" })]),
+      context => {
+        assertWorkspaceTools(context, false);
+        return fauxAssistantMessage([fauxToolCall("write", { path: "b2.txt", content: "must-fail" })]);
+      },
       context => {
         const result = context.messages.filter(message => message.role === "toolResult").at(-1)!;
         const text = result.content.filter(part => part.type === "text").map(part => part.text).join("");
         assert.equal(result.isError, true, "默认 read_work 只读，不改变写入目标");
-        assert.match(text, /尚未明确作品/);
+        assert.match(text, /Tool write not found/);
         return fauxAssistantMessage("需要先明确作品。");
       },
     ], "看看 B 的资料并随手改一笔。");

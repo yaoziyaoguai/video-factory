@@ -50,6 +50,15 @@ type Scope = { ownerId: string; conversationId: string };
 type Direct = Extract<ToolEditVideo, { action: "direct" }>;
 type Recut = Extract<ToolEditVideo, { action: "recut" }>;
 type Patch = Extract<ToolEditVideo, { action: "patch" }>;
+type RunPatch = Extract<Patch, { runId: string }>;
+type StandalonePatch = Extract<Patch, { sourceVideo: RevisionRef }>;
+
+/** 运行时防御读取对象自有属性（防止未经 Schema 校验的直接调用绕过互斥约束，同时保留编译期强类型）。 */
+function ownDefined(record: object, key: string): unknown {
+  return Object.prototype.hasOwnProperty.call(record, key)
+    ? Reflect.get(record, key)
+    : undefined;
+}
 
 const RENDER_TITLE_MAX_CODEPOINTS = 120;
 const ALLOWED_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
@@ -81,7 +90,7 @@ export function formatDirectEditTitle(
 /** 供权限门预先收集 patch 新引入的媒体修订 ID（完整复用与新增输入亦都在编译结果的 op.inputs 内）。 */
 export function patchSourceRevisionIds(input: Patch): string[] {
   const ids = new Set<string>();
-  if (input.sourceVideo) ids.add(input.sourceVideo.revisionId);
+  if ("sourceVideo" in input && input.sourceVideo) ids.add(input.sourceVideo.revisionId);
   for (const item of input.pictureReplacements ?? []) ids.add(item.source.revisionId);
   if (input.music && input.music.source) ids.add(input.music.source.revisionId);
   for (const patch of input.visualPatches ?? []) {
@@ -660,7 +669,7 @@ function standalonePatchEdit(
   db: AgentDatabase,
   blobs: ProductionBlobs,
   scope: Scope,
-  input: Patch,
+  input: StandalonePatch,
   patchReplacedSegmentIndices?: Set<number>,
   patchImplicitGainSegmentIndices?: Set<number>,
 ): ToolRenderProject {
@@ -668,13 +677,14 @@ function standalonePatchEdit(
   if (!input.workId || !input.sourceVideo) {
     throw new AgentError("INVALID_INPUT", "对独立视频局部换画须同时提供 workId 和 sourceVideo。");
   }
-  if (input.restoreRunId !== undefined || input.restoreRevisionId !== undefined) {
+  if (ownDefined(input, "restoreRunId") !== undefined || ownDefined(input, "restoreRevisionId") !== undefined) {
     throw new AgentError("INVALID_INPUT", "独立视频没有可恢复的原始分镜工程版本，不能使用 restoreRunId/restoreRevisionId。");
   }
-  if (input.segmentGains?.length) {
+  const rawSegmentGains = ownDefined(input, "segmentGains");
+  if (Array.isArray(rawSegmentGains) && rawSegmentGains.length > 0) {
     throw new AgentError("INVALID_INPUT", "上传的独立视频没有原始分镜工程与底稿，无法按镜号或 segmentId 逐镜调音量；请改用 originalGain 或按时间段换画。");
   }
-  if (input.narrationGain !== undefined) {
+  if (ownDefined(input, "narrationGain") !== undefined) {
     throw new AgentError("INVALID_INPUT", "上传的独立视频没有可分离的独立旁白工程轨，无法单独调整 narrationGain；请使用 originalGain。");
   }
   requireWork(db, scope.ownerId, scope.conversationId, input.workId);
@@ -757,13 +767,13 @@ function standalonePatchEdit(
   };
   const replacements: StandaloneRep[] = [];
   for (const [idx, item] of (input.pictureReplacements ?? []).entries()) {
-    if (item.shotIndex !== undefined || item.segmentId !== undefined) {
+    if (ownDefined(item, "shotIndex") !== undefined || ownDefined(item, "segmentId") !== undefined) {
       throw new AgentError(
         "INVALID_INPUT",
         "上传的独立视频没有原始工程和分镜时间线，无法按镜号（shotIndex）或底稿片段（segmentId）定位；请改用明确的 startMs 和 endMs 时间区间换画面。",
       );
     }
-    if (item.startMs === undefined || item.endMs === undefined) {
+    if (typeof item.startMs !== "number" || typeof item.endMs !== "number") {
       throw new AgentError("INVALID_INPUT", `第 ${idx + 1} 项换画面必须同时给出 startMs 与 endMs。`);
     }
     if (item.startMs < 0 || item.startMs >= item.endMs || item.endMs > totalDurationMs) {
@@ -1083,30 +1093,34 @@ export function patchEdit(
     || input.segmentTransforms?.length
     || input.music !== undefined
     || input.originalGain !== undefined
-    || input.segmentGains?.length
-    || input.narrationGain !== undefined
+    || ("segmentGains" in input && input.segmentGains?.length)
+    || ("narrationGain" in input && input.narrationGain !== undefined)
     || input.audioMix !== undefined
     || input.subtitles !== undefined
     || input.dataCards !== undefined
     || input.visualPatches !== undefined
     || input.audioProtection !== undefined
-    || input.restoreRunId !== undefined,
+    || ("restoreRunId" in input && input.restoreRunId !== undefined),
   );
   if (!hasChange) {
     throw new AgentError("INVALID_INPUT", "请至少指定一项要调整的画面、画面变换、贴片、音乐、音量、混音、字幕、数据字卡或音轨保护。");
   }
-  const hasRunTarget = input.runId !== undefined || input.baseRevisionId !== undefined;
-  const hasStandaloneTarget = input.sourceVideo !== undefined || input.workId !== undefined;
+  const hasRunTarget = ownDefined(input, "runId") !== undefined || ownDefined(input, "baseRevisionId") !== undefined;
+  const hasStandaloneTarget = ownDefined(input, "sourceVideo") !== undefined || ownDefined(input, "workId") !== undefined;
   if (hasRunTarget === hasStandaloneTarget) {
     throw new AgentError("INVALID_INPUT", "局部修改请二选一：已有剪辑成片传 runId + baseRevisionId，上传的独立视频传 workId + sourceVideo。");
   }
-  if (hasStandaloneTarget) {
+  if ("sourceVideo" in input) {
     return standalonePatchEdit(db, blobs, scope, input, patchReplacedSegmentIndices, patchImplicitGainSegmentIndices);
   }
-  if (!input.runId || !input.baseRevisionId) {
+  if (hasStandaloneTarget) {
+    throw new AgentError("INVALID_INPUT", "对独立视频局部换画须同时提供 workId 和 sourceVideo。");
+  }
+  const runInput: RunPatch = input;
+  if (!runInput.runId || !runInput.baseRevisionId) {
     throw new AgentError("INVALID_INPUT", "请同时提供成片的 runId 与 baseRevisionId。");
   }
-  if ((input.restoreRunId === undefined) !== (input.restoreRevisionId === undefined)) {
+  if ((runInput.restoreRunId === undefined) !== (runInput.restoreRevisionId === undefined)) {
     throw new AgentError("INVALID_INPUT", "请成对指定要恢复的制作运行与修订版本。");
   }
   const load = (runId: string, revisionId: string) => {

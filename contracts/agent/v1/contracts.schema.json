@@ -13239,9 +13239,9 @@
       },
       "additionalProperties": false
     },
-    "EditPictureReplacement": {
+    "EditStandalonePictureReplacement": {
       "type": "object",
-      "description": "对已剪成片的准确时间段（startMs+endMs）或某镜（shotIndex 1 起始 / segmentId）替换画面；默认 preserveOriginalAudio=true 保留原声、旁白、配乐与字幕。",
+      "description": "按准确时间段（startMs+endMs，左闭右开）替换画面；默认 preserveOriginalAudio=true 保留原声、旁白、配乐与字幕。",
       "properties": {
         "startMs": {
           "type": "integer",
@@ -13252,14 +13252,6 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 120000
-        },
-        "shotIndex": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 24
-        },
-        "segmentId": {
-          "$ref": "#/$defs/Id"
         },
         "source": {
           "$ref": "#/$defs/RevisionRef"
@@ -13294,9 +13286,109 @@
         }
       },
       "required": [
+        "startMs",
+        "endMs",
         "source"
       ],
       "additionalProperties": false
+    },
+    "EditPictureReplacement": {
+      "description": "对已剪成片按唯一目标定位替换画面：三选一使用 shotIndex（1 起始）、segmentId 或 startMs+endMs；默认 preserveOriginalAudio=true 保留原声、旁白、配乐与字幕。",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "shotIndex": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 24
+            },
+            "source": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "sourceStartMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400000
+            },
+            "preserveOriginalAudio": {
+              "type": "boolean"
+            },
+            "replacementGain": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "fitMode": {
+              "$ref": "#/$defs/RenderFitMode"
+            },
+            "framing": {
+              "$ref": "#/$defs/FramingPreset"
+            },
+            "kenBurns": {
+              "$ref": "#/$defs/StillMotion"
+            },
+            "timeAnchors": {
+              "$ref": "#/$defs/VisualTimeAnchors"
+            },
+            "flipHorizontal": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "shotIndex",
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "segmentId": {
+              "$ref": "#/$defs/Id"
+            },
+            "source": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "sourceStartMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400000
+            },
+            "preserveOriginalAudio": {
+              "type": "boolean"
+            },
+            "replacementGain": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "fitMode": {
+              "$ref": "#/$defs/RenderFitMode"
+            },
+            "framing": {
+              "$ref": "#/$defs/FramingPreset"
+            },
+            "kenBurns": {
+              "$ref": "#/$defs/StillMotion"
+            },
+            "timeAnchors": {
+              "$ref": "#/$defs/VisualTimeAnchors"
+            },
+            "flipHorizontal": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "segmentId",
+            "source"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/EditStandalonePictureReplacement"
+        }
+      ]
     },
     "EditMusicPatch": {
       "type": "object",
@@ -16383,12 +16475,6 @@
             "baseRevisionId": {
               "$ref": "#/$defs/Id"
             },
-            "workId": {
-              "$ref": "#/$defs/Id"
-            },
-            "sourceVideo": {
-              "$ref": "#/$defs/RevisionRef"
-            },
             "pictureReplacements": {
               "type": "array",
               "items": {
@@ -16494,19 +16580,116 @@
             }
           },
           "required": [
-            "action"
+            "action",
+            "runId",
+            "baseRevisionId"
           ],
-          "dependentRequired": {
-            "runId": [
-              "baseRevisionId"
-            ],
-            "baseRevisionId": [
-              "runId"
-            ],
-            "sourceVideo": [
-              "workId"
-            ]
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "对独立视频（无 Frame 原始分镜底稿）按 startMs+endMs 区间局部换画或加配乐/字幕/贴片，保留原文件。",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "patch"
+            },
+            "workId": {
+              "$ref": "#/$defs/Id"
+            },
+            "sourceVideo": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "pictureReplacements": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/EditStandalonePictureReplacement"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "music": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EditMusicPatch"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "originalGain": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "audioMix": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MixedConcatAudioMix"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "subtitles": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RenderSubtitles"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "dataCards": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MixedConcatDataCards"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "segmentTransforms": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/EditSegmentTransform"
+              },
+              "minItems": 1,
+              "maxItems": 24
+            },
+            "visualPatches": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EditVisualPatches"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "audioProtection": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MixedConcatAudioProtection"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "autoQc": {
+              "type": "boolean"
+            }
           },
+          "required": [
+            "action",
+            "workId",
+            "sourceVideo"
+          ],
           "additionalProperties": false
         },
         {

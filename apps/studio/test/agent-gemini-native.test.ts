@@ -540,6 +540,26 @@ test("Google Gemini 工具 Schema 净化与 VALIDATED 降级：全量 19 个业�
     assertClean(sanitized, name);
   }
 
+  // ToolEditVideo 净化后必须保留 patch 双来源互斥 anyOf 与换画三选一定位 anyOf，零布尔属性 Schema
+  const editSanitized = sanitizeGeminiToolSchema(inlineSchema("ToolEditVideo")) as {
+    anyOf?: Array<{ properties?: Record<string, unknown>; required?: string[] }>;
+  };
+  assert.ok(Array.isArray(editSanitized.anyOf), "ToolEditVideo 净化后必须保留顶层 anyOf");
+  const patchBranches = editSanitized.anyOf!.filter(b =>
+    (b.properties?.action as { enum?: unknown[] } | undefined)?.enum?.[0] === "patch",
+  );
+  assert.equal(patchBranches.length, 2, "ToolEditVideo.patch 净化后应保留运行底稿与独立视频两个互斥分支");
+  const runPatchBranch = patchBranches.find(b => b.required?.includes("runId") && b.required?.includes("baseRevisionId"));
+  const standalonePatchBranch = patchBranches.find(b => b.required?.includes("workId") && b.required?.includes("sourceVideo"));
+  assert.ok(runPatchBranch && !("workId" in (runPatchBranch.properties ?? {})) && !("sourceVideo" in (runPatchBranch.properties ?? {})));
+  assert.ok(standalonePatchBranch && !("runId" in (standalonePatchBranch.properties ?? {})) && !("baseRevisionId" in (standalonePatchBranch.properties ?? {})));
+  const runRepItems = (runPatchBranch.properties?.pictureReplacements as { items?: { anyOf?: Array<{ required?: string[]; properties?: Record<string, unknown> }> } })?.items;
+  assert.equal(runRepItems?.anyOf?.length, 3, "运行底稿 pictureReplacements 净化后应保留 shotIndex / segmentId / startMs+endMs 三选一 anyOf");
+  const standaloneRepItems = (standalonePatchBranch.properties?.pictureReplacements as { items?: { required?: string[]; properties?: Record<string, unknown> } })?.items;
+  assert.ok(standaloneRepItems, "独立视频 pictureReplacements 净化后应保留 items 定位结构");
+  assert.ok(standaloneRepItems.required?.includes("startMs") && standaloneRepItems.required?.includes("endMs"));
+  assert.ok(!("shotIndex" in (standaloneRepItems.properties ?? {})) && !("segmentId" in (standaloneRepItems.properties ?? {})));
+
   // ToolDelivery 的 content.format 字段名绝不能被当作 JSON Schema format 关键字误删
   const deliverySanitized = JSON.stringify(sanitizeGeminiToolSchema(inlineSchema("ToolDelivery")));
   assert.match(deliverySanitized, /"format":\{"type":"string","enum":\["markdown"\]\}/);

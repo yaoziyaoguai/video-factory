@@ -9,11 +9,13 @@ Frame 本地真口型流式检索合成引擎（低内存纯 CPU：numpy + onnxr
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib.util
 import json
 import os
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -269,6 +271,113 @@ def _encode_full_mp4(
         raise RuntimeError(f"Output MP4 encode failed (rc={rc}): {err.strip()}")
 
 
+def _freeze_arrays(obj: Any) -> None:
+    if isinstance(obj, dict):
+        for val in obj.values():
+            if hasattr(val, "setflags"):
+                val.setflags(write=False)
+    elif hasattr(obj, "setflags"):
+        obj.setflags(write=False)
+
+
+def _file_stamp(file_path: str) -> tuple[str, int, int, int, int, int] | None:
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return None
+    return (os.path.abspath(file_path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+class LipSession:
+    """只在一次授权渲染的串行命令内存活。保留模型、参考脸、单槽语料人脸索引与小型声学特征，绝不保留 PCM 或跨人判定。"""
+
+    def __init__(self):
+        self.detector = lru_cache(maxsize=1)(VIS.YuNetOnnxDetector)
+        self.whisper = lru_cache(maxsize=1)(PHON.load_whisper_model)
+        self.features: dict[tuple, tuple[dict, int]] = {}
+        self.identity_refs: dict[tuple, tuple[Any, Any, str]] = {}
+        # mouth_bank 挂载在同一 corpus_track_cache 中，切换语料/锚点清空 pass2 时同步清空，避免新旧说话人标准脸重叠驻留。
+        self.corpus_mouth_cache: dict[tuple, tuple[Any, list[int], list[Any], dict[str, Any] | None]] = {}
+        self.corpus_track_cache: dict[str, Any] = {
+            "pass1": {},
+            "pass2": {},
+            "mouth_bank": self.corpus_mouth_cache,
+            "last_pass2_key": None,
+        }
+
+    def reference_upper_face(self, ref_path: str, detector: Any) -> tuple[Any, Any, str]:
+        fstamp = _file_stamp(ref_path)
+        key = (fstamp, VIS._detector_cache_key(detector)) if fstamp is not None else None
+        if key is not None and key in self.identity_refs:
+            return self.identity_refs[key]
+        res = VIS.extract_reference_upper_face(ref_path, detector)
+        _freeze_arrays(res[0])
+        _freeze_arrays(res[1])
+        if key is not None:
+            if len(self.identity_refs) >= 8:
+                self.identity_refs.pop(next(iter(self.identity_refs)))
+            self.identity_refs[key] = res
+        return res
+
+    def build_corpus_mouth_bank(
+        self,
+        pass2_key: Any,
+        valid_corpus_indices: list[int],
+        corpus_tracks: list[Any],
+        corpus_canon_all: list[Any],
+    ) -> tuple[Any, list[int], list[Any], dict[str, Any] | None]:
+        cache_key = (pass2_key, tuple(valid_corpus_indices)) if pass2_key is not None else None
+        if cache_key is not None and cache_key in self.corpus_mouth_cache:
+            return self.corpus_mouth_cache[cache_key]
+        valid_corpus_u8 = [corpus_canon_all[idx] for idx in valid_corpus_indices]
+        calib = VIS.calibrate_canonical_mouth(valid_corpus_u8, [corpus_tracks[idx] for idx in valid_corpus_indices])
+        clean_indices: list[int] = []
+        clean_canon_u8: list[Any] = []
+        for idx in valid_corpus_indices:
+            can = corpus_canon_all[idx]
+            assert can is not None
+            occ, _ = VIS.detect_mouth_occlusion(can, calib)
+            if occ < 0.52:
+                clean_indices.append(idx)
+                clean_canon_u8.append(can)
+        corpus_geom: dict[str, Any] | None = None
+        if len(clean_indices) >= 16:
+            corpus_descs = [
+                VIS.extract_mouth_descriptor(can, calib, track=corpus_tracks[idx])
+                for idx, can in zip(clean_indices, clean_canon_u8)
+            ]
+            corpus_geom = _normalize_corpus_geometry(corpus_descs)
+            _freeze_arrays(corpus_geom)
+        result = (calib, clean_indices, clean_canon_u8, corpus_geom)
+        if cache_key is not None:
+            self.corpus_mouth_cache.clear()
+            self.corpus_mouth_cache[cache_key] = result
+        return result
+
+    def audio(self, media, start, duration, frames, fps, words, model_dir, threads, ffmpeg, speaker):
+        # 词界依赖切片起点、时长与上下文。不同窗口独立解码，不能拿整条转写按时间截断。
+        key = None
+        if words is None and 0 < frames <= MAX_CORPUS_INDEX_FRAMES:
+            fstamp = _file_stamp(media)
+            if fstamp is not None:
+                key = (speaker, fstamp, start, duration, frames, fps, model_dir, threads, ffmpeg)
+                if key in self.features:
+                    return self.features[key]
+        pcm = PHON.decode_audio_mono_16k(media, start_sec=start, duration_sec=duration, ffmpeg_path=ffmpeg)
+        if pcm.size < 320 or float(np.percentile(np.abs(pcm), 95)) < 0.004:
+            return None, 0
+        if words is None and model_dir:
+            words = PHON.transcribe_words_offline(pcm, model_dir, threads=threads, load_model=self.whisper)
+        feat = PHON.extract_acoustic_viseme_timeline(pcm, frames, fps, words)
+        _freeze_arrays(feat)
+        result = feat, len(words or [])
+        if key is not None:
+            if len(self.features) >= 8:
+                self.features.pop(next(iter(self.features)))
+            self.features[key] = result
+        return result
+
+
 def run_lip_sync(
     *,
     target_video: str,
@@ -292,13 +401,15 @@ def run_lip_sync(
     target_chunk_frames: int = TARGET_CHUNK_FRAMES,
     require_active_speaker_evidence: bool = True,
     identity_reference: str | None = None,
+    session: LipSession | None = None,
 ) -> dict[str, Any]:
     """
     流式低内存端到端真口型检索与局部合成。
     全程无整片全分辨率帧数组常驻，严格有界线程与有界库长度；低置信或质量不达标一律回退原片并披露。
     """
     bounded_threads = max(1, min(2, int(threads)))
-    detector = VIS.YuNetOnnxDetector(
+    session = session or LipSession()
+    detector = session.detector(
         model_path=yunet_onnx_path,
         expected_sha256=yunet_sha256,
         threads=bounded_threads,
@@ -382,7 +493,7 @@ def run_lip_sync(
     # 1b) 若存在授权人物参考图/锚点视频，直接对照 target_video 本段主讲人核验身份（拦截非授权他人目标段且不被复合源片跨镜误杀）
     identity_check_info: dict[str, Any] = {"checked": False}
     if identity_reference:
-        ref_upper, ref_cheek, ref_status = VIS.extract_reference_upper_face(identity_reference, detector)
+        ref_upper, ref_cheek, ref_status = session.reference_upper_face(identity_reference, detector)
         if ref_upper is None:
             return {
                 "applied": False,
@@ -414,6 +525,7 @@ def run_lip_sync(
     if est_corpus_n > max_corpus_frames and corpus_center_ms is not None and corpus_center_ms > 0:
         center_f = int(round(corpus_center_ms * max(c_fps_probe, 1.0) / 1000.0))
         corpus_start_frame = max(0, min(est_corpus_n - max_corpus_frames, center_f - max_corpus_frames // 2))
+    corpus_pass2_key = None
     if same_file and corpus_start_frame == 0 and est_corpus_n <= len(target_tracks) and len(target_tracks) <= max_corpus_frames:
         corpus_tracks = target_tracks
         corpus_canon_all = target_canon_all
@@ -427,7 +539,9 @@ def run_lip_sync(
             detect_stride=corpus_stride,
             start_frame=corpus_start_frame,
             max_frames=max_corpus_frames,
+            session_cache=session.corpus_track_cache,
         )
+        corpus_pass2_key = session.corpus_track_cache.get("last_pass2_key")
     N = len(corpus_tracks)
     if N < 4:
         return {
@@ -485,19 +599,10 @@ def run_lip_sync(
             "reason": f"源片人脸眼距偏小（中位 {float(np.median(corpus_iods)):.1f}px < {min_speaker_iod:.1f}px），疑似远景空镜旁人而非近景口播，已保留原画面。",
         }
 
-    # 3) 口部自标定与无遮挡同人口形库构建
-    valid_corpus_u8 = [corpus_canon_all[idx] for idx in valid_corpus_indices]  # type: ignore[misc]
-    calib = VIS.calibrate_canonical_mouth(valid_corpus_u8, [corpus_tracks[idx] for idx in valid_corpus_indices])  # type: ignore[arg-type]
-
-    clean_indices: list[int] = []
-    clean_canon_u8: list[np.ndarray] = []
-    for idx in valid_corpus_indices:
-        can = corpus_canon_all[idx]
-        assert can is not None
-        occ, _ = VIS.detect_mouth_occlusion(can, calib)
-        if occ < 0.52:
-            clean_indices.append(idx)
-            clean_canon_u8.append(can)
+    # 3) 口部自标定与无遮挡同人口形库构建（同轮同源同锚点且同有效帧集合时复用只读口形库）
+    calib, clean_indices, clean_canon_u8, corpus_geom = session.build_corpus_mouth_bank(
+        corpus_pass2_key, valid_corpus_indices, corpus_tracks, corpus_canon_all,
+    )
     # 立即释放未选入库的临时引用（仅当未与 target_canon_all 共享同一列表时）
     if corpus_canon_all is not target_canon_all:
         corpus_canon_all.clear()
@@ -516,16 +621,13 @@ def run_lip_sync(
             },
         }
 
-    if len(clean_indices) < 16:
+    if len(clean_indices) < 16 or corpus_geom is None:
         return {
             "applied": False,
             "status": "fallback_original",
             "reason_code": "CORPUS_OCCLUDED_OR_TOO_SMALL",
             "reason": f"源片无遮挡有效口形帧不足（仅 {len(clean_indices)} 帧），已保留原画面。",
         }
-
-    corpus_descs = [VIS.extract_mouth_descriptor(can, calib, track=corpus_tracks[idx]) for idx, can in zip(clean_indices, clean_canon_u8)]
-    corpus_geom = _normalize_corpus_geometry(corpus_descs)
 
     if float(corpus_geom["open_span_px"]) < 2.2 and float(corpus_geom["cavity_span"]) < 0.025:
         return {
@@ -542,10 +644,13 @@ def run_lip_sync(
 
     # 4) 提取目标新配音与源片音轨的词界 + 频谱共振峰视素轨迹（严格有界时长，不解码长素材尾部）
     dur_sec = (audio_duration_ms / 1000.0) if audio_duration_ms is not None else (T / max(t_fps, 1.0))
-    target_pcm = PHON.decode_audio_mono_16k(
-        target_audio, start_sec=audio_start_ms / 1000.0, duration_sec=dur_sec, ffmpeg_path=ffmpeg_path
+    model_dir = None if skip_asr else (asr_model_dir or PHON.resolve_default_asr_model_dir())
+    speaker = (corpus_video, identity_reference)
+    target_feat, target_word_count = session.audio(
+        target_audio, audio_start_ms / 1000.0, dur_sec, T, t_fps, target_word_boundaries,
+        model_dir, bounded_threads, ffmpeg_path, speaker,
     )
-    if target_pcm.size < 320 or float(np.percentile(np.abs(target_pcm), 95)) < 0.004:
+    if target_feat is None:
         return {
             "applied": False,
             "status": "fallback_original",
@@ -553,22 +658,13 @@ def run_lip_sync(
             "reason": "目标配音区间无有效可听人声，已保留原画面。",
         }
 
-    model_dir = None if skip_asr else (asr_model_dir or PHON.resolve_default_asr_model_dir())
-    if target_word_boundaries is None and model_dir:
-        target_word_boundaries = PHON.transcribe_words_offline(target_pcm, model_dir, threads=bounded_threads)
-    target_feat = PHON.extract_acoustic_viseme_timeline(target_pcm, T, t_fps, target_word_boundaries)
-
-    corpus_start_sec = corpus_start_frame / max(c_fps, 1.0)
-    corpus_dur_sec = N / max(c_fps, 1.0)
-    corpus_pcm = PHON.decode_audio_mono_16k(
-        corpus_video, start_sec=corpus_start_sec, duration_sec=corpus_dur_sec, ffmpeg_path=ffmpeg_path
+    full_c_aud, _ = session.audio(
+        corpus_video, corpus_start_frame / max(c_fps, 1.0), N / max(c_fps, 1.0), N, c_fps,
+        corpus_word_boundaries, model_dir, bounded_threads, ffmpeg_path, speaker,
     )
     corpus_aud_sub = None
     active_speaker_evidence: dict[str, Any] = {"verified": False}
-    if corpus_pcm.size >= 320 and float(np.percentile(np.abs(corpus_pcm), 95)) >= 0.004:
-        if corpus_word_boundaries is None and model_dir:
-            corpus_word_boundaries = PHON.transcribe_words_offline(corpus_pcm, model_dir, threads=bounded_threads)
-        full_c_aud = PHON.extract_acoustic_viseme_timeline(corpus_pcm, N, c_fps, corpus_word_boundaries)
+    if full_c_aud is not None:
         idx_arr = np.array(clean_indices, dtype=np.int32)
         corpus_aud_sub = {
             k: (v[idx_arr] if isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == N else v)
@@ -932,7 +1028,7 @@ def run_lip_sync(
         "active_speaker_evidence": active_speaker_evidence,
         "identity_check": identity_check_info,
         "target_viseme_counts": viseme_counts,
-        "target_word_count": len(target_word_boundaries or []),
+        "target_word_count": target_word_count,
         "viterbi": viterbi_stats,
         "qc": {
             "outside_roi_max_l1": 0.0,
@@ -955,7 +1051,7 @@ def run_lip_sync(
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, session: LipSession | None = None) -> int:
     ap = argparse.ArgumentParser(description="Frame 本地流式低内存真口型检索与局部合成")
     ap.add_argument("--target-video", required=True)
     ap.add_argument("--corpus-video", required=True)
@@ -1007,14 +1103,24 @@ def main(argv: list[str] | None = None) -> int:
         corpus_center_ms=args.corpus_center_ms,
         target_chunk_frames=args.target_chunk_frames,
         identity_reference=args.identity_reference,
+        session=session,
     )
     compact = {k: v for k, v in res.items() if k != "per_frame_audit"}
     if args.report_json:
         Path(args.report_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.report_json).write_text(json.dumps(res, ensure_ascii=False, indent=2), "utf-8")
-    print(json.dumps(compact, ensure_ascii=False))
+    if session is not None:
+        compact = {"request": session.request, "result": compact}
+    print(json.dumps(compact, ensure_ascii=False), flush=True)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if sys.argv[1:] == ["--session"]:
+        # 仅接收宿主逐段构造的 argv。正常业务回退以 dict 保活进程，未预期异常直接退出由宿主单段回退并干净重建新进程。
+        session = LipSession()
+        for session.request, line in enumerate(sys.stdin):
+            main(json.loads(line), session)
+            gc.collect()
+    else:
+        raise SystemExit(main())

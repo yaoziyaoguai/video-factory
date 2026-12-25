@@ -43,7 +43,9 @@ function ShotInlinePreview({
   );
   const media = shot.media ?? (revision?.content.format === "media" && !revision.archivedAt ? revision.content : null);
   const endMs = shot.startMs != null && shot.durationMs != null ? shot.startMs + shot.durationMs : null;
-  const src = media ? blobUrl(media.blobId) : null;
+  const originalSrc = media ? blobUrl(media.blobId) : null;
+  const previewSrc = media ? blobUrl(media.upload?.previewBlobId ?? media.blobId) : null;
+  const posterSrc = media ? (media.upload?.firstFrame?.blobId ? blobUrl(media.upload.firstFrame.blobId) : blobUrl(media.blobId, "poster")) : undefined;
   const durationLabel = shot.durationMs != null ? formatDurationText(shot.durationMs) : null;
 
   return (
@@ -57,14 +59,14 @@ function ShotInlinePreview({
           <X aria-hidden="true" />
         </button>
       </header>
-      {src && media?.mimeType.startsWith("video/") ? (
+      {previewSrc && media?.mimeType.startsWith("video/") ? (
         <video
-          key={src}
+          key={previewSrc}
           controls
           playsInline
-          preload="metadata"
-          src={src}
-          poster={blobUrl(media.blobId, "poster")}
+          preload="none"
+          src={previewSrc}
+          poster={posterSrc}
           aria-label={`${shot.label} 视频预览`}
           onLoadedMetadata={event => {
             if (shot.startMs != null && Number.isFinite(event.currentTarget.duration)) {
@@ -77,8 +79,8 @@ function ShotInlinePreview({
             }
           }}
         />
-      ) : src && media?.mimeType.startsWith("image/") ? (
-        <img src={src} alt={`${shot.label} 画面预览`} loading="lazy" />
+      ) : originalSrc && media?.mimeType.startsWith("image/") ? (
+        <img src={originalSrc} alt={`${shot.label} 画面预览`} loading="lazy" />
       ) : error ? (
         <p className="agent-stage-muted" role="status">
           分镜媒体读取失败。<button type="button" className="agent-text-link" onClick={retry}>重试</button>
@@ -87,8 +89,8 @@ function ShotInlinePreview({
         <p className="agent-stage-muted" role="status">正在读取分镜预览…</p>
       )}
       <div className="agent-shot-inline-actions">
-        {src ? (
-          <a className="agent-inline-action-link" href={`${src}?download=1`} download>
+        {originalSrc ? (
+          <a className="agent-inline-action-link" href={`${originalSrc}?download=1`} download>
             <Download aria-hidden="true" />下载分镜
           </a>
         ) : null}

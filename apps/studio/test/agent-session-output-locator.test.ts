@@ -1396,7 +1396,7 @@ test("阶段5追溯对齐：patchEdit 第6参隐式增益段索引在全长包�
   const repRef = { artifactId: repClip.artifactId, revisionId: repClip.revisionId };
   const editScope = { ownerId: OWNER, conversationId: scope.conversationId };
 
-  const runWrapPatch = (inputPatch: Omit<Extract<ToolEditVideo, { action: "patch" }>, "action" | "runId" | "baseRevisionId">) => {
+  const runWrapPatch = (inputPatch: Omit<Extract<ToolEditVideo, { action: "patch"; runId: string }>, "action" | "runId" | "baseRevisionId">) => {
     const replaced = new Set<number>();
     const implicit = new Set<number>([99]); // 带脏初值，验证入口清理
     const intent = patchEdit(
@@ -1615,7 +1615,7 @@ test("阶段5追溯对齐：patchEdit 第6参隐式增益段索引在全长包�
   }
 
   // 4) standalone（workId + sourceVideo）与组装合并/拆分、显式 0/非零、保原声、隐式/显式不合并口径完全一致
-  const runStandalone = (inputPatch: Omit<Extract<ToolEditVideo, { action: "patch" }>, "action" | "workId" | "sourceVideo">, passFifth = true) => {
+  const runStandalone = (inputPatch: Omit<Extract<ToolEditVideo, { action: "patch"; sourceVideo: RevisionRef }>, "action" | "workId" | "sourceVideo">, passFifth = true) => {
     // 故意带入含 0 和 77 的旧索引，验证 out 参数 Set 复用不会污染第 0 段
     const replaced = passFifth ? new Set<number>([0, 77]) : undefined;
     const implicit = new Set<number>([0, 77]);

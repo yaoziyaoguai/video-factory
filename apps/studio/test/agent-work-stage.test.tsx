@@ -693,6 +693,7 @@ describe("R2 组审阅工作台", () => {
     const finalize = await screen.findByRole("button", { name: "以 v2 定稿并入库 · 视频初稿" });
     await userEvent.click(screen.getByRole("button", { name: "比较版本" }));
     await userEvent.click(await screen.findByRole("button", { name: "上一版 v1（0:03）" }));
+    expect(document.querySelector('[data-cut="previous"] video')).toHaveAttribute("preload", "metadata");
     const compareBar = document.querySelector(".agent-review-actions") as HTMLElement;
     expect(within(compareBar).getByRole("button", { name: "回到 v2" })).toBeInTheDocument();
     expect(within(compareBar).queryByRole("button", { name: /定稿并入库/ })).toBeNull();

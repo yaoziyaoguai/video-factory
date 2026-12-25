@@ -3367,7 +3367,15 @@ describe("本地素材与冻结画面参考", () => {
       return count === 3 && file === files[0] ? Promise.resolve(digests[0]!) : delayed;
     });
     const uploaded: UploadAttachment[] = [];
-    const upload = vi.spyOn(agentApi, "uploadFile").mockImplementation(async (_id, form) => {
+    let holdFirstUpload = count === 3;
+    const upload = vi.spyOn(agentApi, "uploadFile").mockImplementation(async (_id, form, signal) => {
+      // 阶段三流水化后首件算完摘要即开始发送（与次件摘要重叠）；这里挂起首件上传以复现刷新恢复。
+      if (holdFirstUpload && form.file === files[0]) {
+        holdFirstUpload = false;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }
       const n = files.findIndex(file => file.name === form.file.name);
       expect(n).toBeGreaterThanOrEqual(0);
       expect(await agentApi.hashFile(form.file)).toBe(digests[n]);
@@ -3383,13 +3391,15 @@ describe("本地素材与冻结画面参考", () => {
     fireEvent.change(screen.getByLabelText("选择本地素材"), { target: { files } });
     await userEvent.click(await screen.findByRole("button", { name: /确认拥有或获准使用/ }));
     await waitFor(() => expect(hashing).toHaveBeenCalledTimes(count === 3 ? 2 : 1));
+    if (count === 3) await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
     const saved = loadDraft(a.id)!.pendingUploads!;
     expect(saved.map(intent => intent.digest)).toEqual(count === 3 ? [digests[0], undefined, undefined] : [undefined]);
-    expect(upload).not.toHaveBeenCalled();
+    if (count !== 3) expect(upload).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: "上传完成后自动发送" }));
     firstPage.unmount();
     await act(async () => resolveHash(digests.at(-1)!));
     hashing.mockRestore();
+    upload.mockClear();
 
     renderAt(`/agent/${a.id}`);
     await screen.findByRole("heading", { name: a.title });

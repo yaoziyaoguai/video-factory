@@ -326,6 +326,8 @@ export async function readAuthorizedQcArtifactFrames(params: {
     const facts = await probeVideoFile(filePath, undefined, signal);
     const sheetResult = await renderStoryboardContactSheets({
       videoPath: filePath,
+      blobDigest: blob.digest,
+      probeFacts: facts,
       revisionId,
       ...(sequence ? { sequence } : {}),
       videoDurationMs: facts.videoDurationMs,

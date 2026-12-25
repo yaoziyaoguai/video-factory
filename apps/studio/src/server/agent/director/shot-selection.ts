@@ -423,6 +423,7 @@ export interface ShotSelectionAuditResult {
       | "missing_replenishment";
     message: string;
     suggestedReplacementRefs?: InputRef[];
+    frameRead?: { artifactId: string; revisionId: string; frameTimesMs: number[] };
   }>;
   warnings: Array<{
     segmentIndex: number;
@@ -4422,6 +4423,12 @@ function formatMediaRefTarget(ref: MediaInputRef): string {
     : `blobId=${ref.blobId}`;
 }
 
+function matchesReceiptSource(receipt: ShotEvidenceReceipt, ref: MediaInputRef): boolean {
+  return ref.kind === "artifact_revision"
+    ? receipt.artifactId === ref.artifactId && receipt.revisionId === ref.revisionId
+    : receipt.blobId === ref.blobId && !receipt.revisionId;
+}
+
 function findMatchingLiveReceipt(
   receipts: Map<string, ShotEvidenceReceipt>,
   baseline: WorkSelectionBaseline,
@@ -4433,10 +4440,7 @@ function findMatchingLiveReceipt(
   const candidates: ShotEvidenceReceipt[] = [];
   for (const r of receipts.values()) {
     if (!isReceiptEligibleForShotSelection(r.usage)) continue;
-    const refMatches = ref.kind === "artifact_revision"
-      ? (r.revisionId === ref.revisionId || r.blobDigest === resolvedBlobDigest)
-      : (r.blobId === ref.blobId || r.blobDigest === resolvedBlobDigest);
-    if (!refMatches) continue;
+    if (!matchesReceiptSource(r, ref)) continue;
     if (!receiptHasAuthorizedVisualFrameInWindow(r, sourceWindow, authConstraint)) continue;
     candidates.push(r);
   }
@@ -4580,31 +4584,23 @@ export function auditMixedCutSelection(
         allowMissingInitialRow: true,
       })
     : null;
-  const auditPolicy = resolveRequestMediaOutboundPolicy(db, {
-    ownerId: scope.ownerId,
-    conversationId: scope.conversationId,
-    ...(options.activeContinuation
-      ? (() => {
-          const reqId = resolveExistingGatewayRequestId(db, scope.ownerId, options.activeContinuation.source_request_id)
-            ?? resolveExistingGatewayRequestId(db, scope.ownerId, options.activeContinuation.continuation_request_id);
-          return reqId ? { requestId: reqId } : {};
-        })()
-      : (() => {
-          const reqId = resolveExistingGatewayRequestId(db, scope.ownerId, context.requestId);
-          return reqId ? { requestId: reqId } : {};
-        })()),
-  });
+  const requestId = options.activeContinuation
+    ? resolveExistingGatewayRequestId(db, scope.ownerId, options.activeContinuation.source_request_id)
+      ?? resolveExistingGatewayRequestId(db, scope.ownerId, options.activeContinuation.continuation_request_id)
+    : resolveExistingGatewayRequestId(db, scope.ownerId, context.requestId);
+  const gateway = { ...scope, requestId: requestId ?? null, actionSourceMessageId: options.activeContinuation?.source_message_id ?? context.actionSourceMessageId };
+  const auditPolicy = resolveRequestMediaOutboundPolicy(db, gateway);
   const isLocalOnly = auditPolicy === "local_only" || Boolean(normalTurnGate?.localOnly);
   const visualAuthorized = !isLocalOnly && (
     continuationVisualAuth
       ? continuationVisualAuth.visualAuthorized
       : !(normalTurnGate?.visualOutboundRestricted)
   );
-  // 核验严格按每份素材各自收据的结构化 entry.auth、采样帧覆盖区间与 mediaOutboundPolicy 判定，不再重扫聊天原文套全局区间。
-  const auditVisualAuthConstraint: VisualFrameAuthConstraint | undefined = undefined;
-  const resolveVisualAuthConstraintForRef = (
-    _ref: MediaInputRef | null | undefined,
-  ): VisualFrameAuthConstraint | undefined => auditVisualAuthConstraint;
+  const canReuseVisual = (ref: MediaInputRef) => visualAuthorized && (ref.kind === "blob"
+    || checkMediaOutboundAccess(db, {
+      ...gateway, artifactId: ref.artifactId, revisionId: ref.revisionId, boundWorkId: input.workId,
+    }).visualAllowed);
+  const currentBounds = continuationVisualAuth ?? undefined;
   const transcriptAuthorized = !isLocalOnly && (
     continuationVisualAuth
       ? continuationVisualAuth.transcriptAuthorized
@@ -4648,7 +4644,7 @@ export function auditMixedCutSelection(
     const slot = seg.kind === "video" && seg.pictureSource ? seg.pictureSource.inputSlot : seg.inputSlot;
     const segRef = resolveSegmentInputRef(input.inputs, slot);
     const segBlobDigest = segRef ? resolveRefBlobDigest(db, blobs, scope, segRef) : null;
-    if (!segRef || segBlobDigest !== receipt.blobDigest) {
+    if (!segRef || segBlobDigest !== receipt.blobDigest || !matchesReceiptSource(receipt, segRef)) {
       throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 的取帧收据与该片段素材 digest 不一致。`);
     }
     const stale = receiptStalenessReasons(receipt, baseline, segBlobDigest);
@@ -4656,7 +4652,8 @@ export function auditMixedCutSelection(
       throw new AgentToolError("INVALID_INPUT", `shotSelections[#${cite.segmentIndex}] 的取帧收据已过期（${stale.join("、")}），请重新取帧核验。`);
     }
     const sourceWindow = resolveSegmentVisualSourceWindow(seg);
-    const segAuthConstraint = resolveVisualAuthConstraintForRef(segRef);
+    if (!canReuseVisual(segRef)) throw new AgentToolError("AUTHORIZATION_REQUIRED", "当前授权不允许引用该画面收据。");
+    const segAuthConstraint = currentBounds;
     const coveredTimes = collectAuthorizedReceiptFrameTimesInWindow(
       receipt,
       sourceWindow,
@@ -4842,15 +4839,16 @@ export function auditMixedCutSelection(
     }
 
     // 3) 视觉核验收据校验：仅当本轮已授权视觉核验 + 存在参考图/多候选/选镜诉求 + 未锁定切点时要求有效非过期收据。
-    const pictureVisualAuthConstraint = resolveVisualAuthConstraintForRef(pictureRef);
-    const { live, stale } = findMatchingLiveReceipt(
+    const pictureVisualAuthConstraint = currentBounds;
+    const pictureAuthorized = canReuseVisual(pictureRef);
+    const { live, stale } = pictureAuthorized ? findMatchingLiveReceipt(
       receipts,
       baseline,
       pictureRef,
       pictureBlobDigest,
       sourceWindow,
       pictureVisualAuthConstraint,
-    );
+    ) : { live: null, stale: null };
     if (live) {
       verifiedSegmentIndices.push(i);
       const audioWindowConfirmedDisjoint = Boolean(audioStaleCheck?.hasWordTiming && audioStaleCheck.inWindowWordCount === 0);
@@ -4883,22 +4881,15 @@ export function auditMixedCutSelection(
       const alts = findAlternativeCandidateRefs(db, blobs, scope.ownerId, baseline, new Set([pictureBlobDigest]), rejectedDigests);
       const targetLabel = formatMediaRefTarget(pictureRef);
       const windowLabel = `[${sourceWindow.startMs}ms, ${sourceWindow.endMs}ms)`;
-      const suggestedTimeMs = suggestWindowSampleTimeMs(sourceWindow, pictureVisualAuthConstraint);
-      const pictureBlobId = "blobId" in pictureRef && typeof pictureRef.blobId === "string" && pictureRef.blobId.trim()
-        ? pictureRef.blobId.trim()
+      const suggestedTimeMs = pictureAuthorized ? suggestWindowSampleTimeMs(sourceWindow, pictureVisualAuthConstraint) : null;
+      const frameRead = pictureRef.kind === "artifact_revision" && suggestedTimeMs !== null
+        ? { artifactId: pictureRef.artifactId, revisionId: pictureRef.revisionId, frameTimesMs: [suggestedTimeMs] }
         : undefined;
-      const pictureRevisionId = "revisionId" in pictureRef && typeof pictureRef.revisionId === "string" && pictureRef.revisionId.trim()
-        ? pictureRef.revisionId.trim()
-        : undefined;
-      const pictureArtifactId = "artifactId" in pictureRef && typeof pictureRef.artifactId === "string" && pictureRef.artifactId.trim()
-        ? pictureRef.artifactId.trim()
-        : undefined;
-      const isPlainBlob = Boolean(pictureBlobId) && !pictureRevisionId && !pictureArtifactId;
-      const inspectHint = suggestedTimeMs !== null
-        ? isPlainBlob && pictureBlobId
-          ? `调用 inspect_shot_candidates（plannedSegments: [{ blobId: ${JSON.stringify(pictureBlobId)}, startMs: ${sourceWindow.startMs}, durationMs: ${sourceWindow.endMs - sourceWindow.startMs} }]，疑点时刻 ${suggestedTimeMs}ms）核验`
-          : `调用 read_artifact（frameTimesMs: [${suggestedTimeMs}]，疑点时刻 ${suggestedTimeMs}ms）核验`
-        : null;
+      const inspectHint = frameRead
+        ? `调用 read_artifact（frameTimesMs: [${suggestedTimeMs}]，疑点时刻 ${suggestedTimeMs}ms）核验`
+        : pictureRef.kind === "blob" && suggestedTimeMs !== null
+          ? `调用 inspect_shot_candidates（plannedSegments: [{ blobId: ${JSON.stringify(pictureRef.blobId)}, startMs: ${sourceWindow.startMs}, durationMs: ${sourceWindow.endMs - sourceWindow.startMs} }]，疑点时刻 ${suggestedTimeMs}ms）核验`
+          : null;
       const unauthRangeFallback = "当前授权范围无法核验该段，请改用已获准的替代镜头";
       if (stale) {
         blockingIssues.push({
@@ -4911,6 +4902,7 @@ export function auditMixedCutSelection(
         blockingIssues.push({
           segmentIndex: i,
           code: "unverified_visual",
+          ...(frameRead ? { frameRead } : {}),
           message: `第 ${i + 1} 段（素材 ${targetLabel}，实际源区间 ${windowLabel}）尚无有效取帧核验收据，${inspectHint ? `请先${inspectHint}` : unauthRangeFallback}。`,
           ...(alts.length ? { suggestedReplacementRefs: alts } : {}),
         });
@@ -5000,6 +4992,13 @@ export function auditMixedCutSelection(
   };
 }
 
+// 业务层仍拒绝受理。仅当缺实帧是唯一阻断时，Pi 可以按现有读权限把缺帧带回下一次判断。
+export class MissingShotFrames extends AgentToolError {
+  constructor(message: string, readonly gaps: ShotSelectionAuditResult["blockingIssues"]) {
+    super("INVALID_INPUT", message);
+  }
+}
+
 /**
  * 真实 render_project 受理前的导演选镜强制门禁（初剪与授权续剪统一生效）：
  * - 守住无关任务、非 mixed_concat、未指定精确替镜索引时的局部 patch/recut（有 parent）、用户显式锁定切点（lockCut / hasUserExplicitCutPoints）、
@@ -5039,7 +5038,9 @@ export function verifyShotSelectionBeforeRender(
     if (audit.blockingIssues.length > 0) {
       const detail = audit.blockingIssues.map(item => item.message).join("；");
       const nextStep = audit.replenishmentGuidance.note;
-      throw new AgentToolError("INVALID_INPUT", `渲染前选镜核验未通过：${detail}。${nextStep}`);
+      const message = `渲染前选镜核验未通过：${detail}。${nextStep}`;
+      if (audit.blockingIssues.every(issue => issue.frameRead)) throw new MissingShotFrames(message, audit.blockingIssues);
+      throw new AgentToolError("INVALID_INPUT", message);
     }
   }
 }

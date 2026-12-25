@@ -222,15 +222,17 @@ export function UploadChips({ attachments = [], pending = [], recovering = [], r
       ? `来源 ${index + 1} · ${name}` : name;
   };
   const busy = pending.some(job => job.phase === "uploading" || job.phase === "queued");
+  const total = attachments.length + pending.length + recovering.length;
   const allFailed = pending.length > 0 && pending.every(job => job.phase === "failed");
   return <div className="agent-uploads">
     {preview && <dialog className="agent-attachment-preview" ref={dialog => { if (dialog && !dialog.open) dialog.showModal(); }}
       aria-label={displayName(preview)} onClose={() => setPreview(undefined)}>
       <header>{displayName(preview)}<button type="button" onClick={e => e.currentTarget.closest("dialog")!.close()}>关闭预览</button></header>
-      {preview.mimeType.startsWith("video/") ? <video controls playsInline src={blobUrl(preview.facts.previewBlobId ?? preview.blobId)} /> :
-        preview.mimeType.startsWith("audio/") ? <audio controls src={blobUrl(preview.blobId)} /> :
+      {preview.mimeType.startsWith("video/") ? <video controls playsInline preload="none" src={blobUrl(preview.facts.previewBlobId ?? preview.blobId)} /> :
+        preview.mimeType.startsWith("audio/") ? <audio controls preload="none" src={blobUrl(preview.blobId)} /> :
         <img alt={preview.facts.fileName} src={blobUrl(preview.blobId)} />}
     </dialog>}
+    {busy && total > 1 ? <small role="status">附件已入库 {attachments.length}/{total}</small> : null}
     <ul aria-label={onConfirm ? "待发送附件" : "消息附件"}>{attachments.map(attachment => {
       const { source, facts, mimeType, blobId, durationMs } = attachment;
       const thumb = facts.firstFrame ? blobUrl(facts.firstFrame.blobId) : mimeType.startsWith("image/") ? blobUrl(blobId) : null;

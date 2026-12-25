@@ -47,6 +47,7 @@ export interface PrepareLipSyncOverlayInput {
   asrModelDir?: string;
   skipAsr?: boolean;
   onEngineStart?: () => void;
+  session?: LipEngineSession;
 }
 
 /** 按 Frame 既有部署约定解析离线 Python 解释器（优先环境变量 -> FRAME_ASR_HOME -> 线上 /opt/frame-asr）。 */
@@ -79,6 +80,166 @@ export function resolveLipScriptPath(explicit?: string, env: Readonly<Record<str
   return candidates[0]!;
 }
 
+// 仅随仓脚本支持复用协议。取消/超时同时终止该段 Python 启动的 FFmpeg，等待退出再处理下一段。
+function killEngine(child: ReturnType<typeof spawn>): void {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    if (process.platform === "win32") child.kill("SIGKILL");
+    else process.kill(-child.pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
+function makeEngineError(message: string, name?: string): Error {
+  const err = new Error(message);
+  if (name) err.name = name;
+  return err;
+}
+
+function startEngine(python: string, script: string) {
+  const child = spawn(python, ["-I", script, "--session"], { detached: process.platform !== "win32" });
+  let request = 0;
+  let pending: ((result: string) => void) | undefined;
+  let buffer = "";
+  let stderr = "";
+  let error: Error | undefined;
+  let exited = false;
+  const stop = () => killEngine(child);
+  const done = new Promise<void>(resolve => {
+    const finish = () => {
+      if (exited) return;
+      exited = true;
+      const complete = pending;
+      pending = undefined;
+      complete?.("");
+      resolve();
+    };
+    child.once("error", err => {
+      error = err;
+      finish();
+    });
+    child.stdin.on("error", err => {
+      error = err;
+      stop();
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-4096);
+    });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      buffer += chunk;
+      if (!pending || buffer.length > 1_048_576) return stop();
+      let nl: number;
+      while ((nl = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        if (!pending) return stop();
+        if (!line.startsWith("{")) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (
+          parsed
+          && typeof parsed === "object"
+          && !Array.isArray(parsed)
+          && typeof (parsed as { request?: unknown }).request === "number"
+          && "result" in parsed
+        ) {
+          const complete = pending;
+          pending = undefined;
+          complete(line);
+          if (buffer.trim().length > 0) return stop();
+          return;
+        }
+      }
+    });
+    child.once("close", finish);
+  });
+  return {
+    python,
+    script,
+    async run(args: readonly string[], signal?: AbortSignal) {
+      if (pending) throw new Error("真口型引擎仅支持串行调用。");
+      if (exited || error || child.exitCode !== null || child.signalCode !== null) {
+        throw error ?? new Error("真口型引擎已退出。");
+      }
+      if (signal?.aborted) throw makeEngineError("任务已取消。", "AbortError");
+      stderr = "";
+      let abortedOrTimedOut = false;
+      const abortRun = () => {
+        abortedOrTimedOut = true;
+        stop();
+      };
+      signal?.addEventListener("abort", abortRun, { once: true });
+      const timer = setTimeout(abortRun, 240_000);
+      try {
+        const line = await new Promise<string>(resolve => {
+          pending = resolve;
+          child.stdin.write(JSON.stringify(args) + "\n");
+        });
+        if (!line) {
+          if (abortedOrTimedOut || signal?.aborted) {
+            throw makeEngineError("真口型引擎已停止或取消。", "AbortError");
+          }
+          if (error) throw error;
+          const tail = stderr.trim().slice(-240);
+          throw new Error(`真口型引擎已停止或超时${tail ? `：${tail}` : "。"}`);
+        }
+        const reply = JSON.parse(line);
+        if (reply?.request !== request++ || !reply.result) throw new Error("真口型引擎返回的段序不符。");
+        return { code: 0, stdout: JSON.stringify(reply.result), stderr, aborted: false };
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abortRun);
+      }
+    },
+    async close(force = false) {
+      if (!exited) {
+        if (!force && !pending && !error && child.stdin.writable) {
+          child.stdin.end();
+          const grace = setTimeout(stop, 300);
+          grace.unref();
+          try {
+            await done;
+          } finally {
+            clearTimeout(grace);
+          }
+          return;
+        }
+        stop();
+      }
+      await done;
+    },
+  };
+}
+
+export class LipEngineSession {
+  private engine: ReturnType<typeof startEngine> | undefined;
+
+  async run(python: string, script: string, args: readonly string[], signal?: AbortSignal) {
+    if (this.engine && (this.engine.python !== python || this.engine.script !== script)) {
+      await this.close();
+    }
+    this.engine ??= startEngine(python, script);
+    try {
+      return await this.engine.run(args, signal);
+    } catch (error) {
+      await this.close(true);
+      throw error;
+    }
+  }
+
+  async close(force = false) {
+    const engine = this.engine;
+    this.engine = undefined;
+    await engine?.close(force);
+  }
+}
+
 function runSubprocess(
   command: string,
   args: readonly string[],
@@ -90,27 +251,20 @@ function runSubprocess(
       resolve({ code: null, stdout: "", stderr: "aborted", aborted: true });
       return;
     }
-    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
     let stdout = "";
     let stderr = "";
     let aborted = false;
     let settled = false;
 
-    const killChild = () => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // 进程已退出时忽略
-      }
-    };
     const onAbort = () => {
       aborted = true;
-      killChild();
+      killEngine(child);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => {
       aborted = true;
-      killChild();
+      killEngine(child);
     }, timeoutMs);
 
     child.stdout?.on("data", chunk => {
@@ -229,7 +383,19 @@ export async function prepareLipSyncOverlay(input: PrepareLipSyncOverlayInput): 
     }
 
     input.onEngineStart?.();
-    const pyRes = await runSubprocess(pythonPath, pyArgs, input.signal, 240_000);
+    let pyRes: { code: number | null; stdout: string; stderr: string; aborted: boolean };
+    if (input.session && !input.scriptPath && !process.env.FRAME_LIP_SCRIPT?.trim()) {
+      try {
+        pyRes = await input.session.run(pythonPath, scriptPath, pyArgs.slice(2), input.signal);
+      } catch (error) {
+        if (input.signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
+          return fallback("ABORTED", "真口型计算已取消或超时。");
+        }
+        return fallback("ENGINE_ERROR", error instanceof Error ? error.message : String(error));
+      }
+    } else {
+      pyRes = await runSubprocess(pythonPath, pyArgs, input.signal, 240_000);
+    }
     if (pyRes.aborted) {
       return fallback("ABORTED", "真口型计算已取消或超时。");
     }

@@ -356,9 +356,9 @@ function AssetPreviewDisclosure({ asset, version }: { asset: LibraryAsset; versi
     <summary>预览与下载</summary>
     {open ? <div className="agent-preview-media">
       {asset.mediaKind === "video"
-        ? <video controls playsInline preload="metadata" src={blobUrl(mediaBlob)} poster={version.firstFrameBlobId ? blobUrl(version.firstFrameBlobId) : blobUrl(version.blobId, "poster")} aria-label={`${asset.title} 视频预览`} />
+        ? <video controls playsInline preload="none" src={blobUrl(mediaBlob)} poster={version.firstFrameBlobId ? blobUrl(version.firstFrameBlobId) : blobUrl(version.blobId, "poster")} aria-label={`${asset.title} 视频预览`} />
         : asset.mediaKind === "audio"
-          ? <audio controls preload="metadata" src={blobUrl(version.blobId)} aria-label={`${asset.title} 音频预览`} />
+          ? <audio controls preload="none" src={blobUrl(version.blobId)} aria-label={`${asset.title} 音频预览`} />
           : <img src={blobUrl(version.blobId)} alt={asset.title} loading="lazy" />}
       <div className="agent-library-asset-preview-links">
         <a href={`${blobUrl(version.blobId)}?download=1`} download={version.downloadFileName || true}>下载原文件</a>
@@ -859,9 +859,9 @@ function LibraryMaterialPreview({ material }: { material: LibraryMaterial }) {
   return <details className="agent-library-material-preview" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>预览与下载</summary>
     {open ? "kind" in source ? <div className="agent-preview-media">
-      {material.kind === "video" ? <video controls playsInline preload="metadata" src={blobUrl(source.blobId)} poster={blobUrl(source.blobId, "poster")} aria-label="视频预览" />
+      {material.kind === "video" ? <video controls playsInline preload="none" src={blobUrl(source.blobId)} poster={blobUrl(source.blobId, "poster")} aria-label="视频预览" />
         : material.kind === "image" ? <img src={blobUrl(source.blobId)} alt={material.label} loading="lazy" />
-        : material.kind === "audio" ? <audio controls preload="metadata" src={blobUrl(source.blobId)} aria-label="音频预览" /> : null}
+        : material.kind === "audio" ? <audio controls preload="none" src={blobUrl(source.blobId)} aria-label="音频预览" /> : null}
       <a href={`${blobUrl(source.blobId)}?download=1`} download>下载文件</a>
     </div> : read.revision ? <RevisionBody title={material.label} revision={read.revision} simulated={false} />
       : read.failed ? <p role="status">素材读取失败。<button type="button" onClick={() => setAttempt(value => value + 1)}>重试读取素材</button></p>

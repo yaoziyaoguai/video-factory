@@ -1,7 +1,8 @@
 import { videoImageSlots } from "./video-image-inputs.js";
 import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { open, statfs } from "node:fs/promises";
+import { open, stat, statfs } from "node:fs/promises";
+import path from "node:path";
 import { AgentError } from "./errors.js";
 import { promisify } from "node:util";
 import type { AgentDatabase } from "./db.js";
@@ -19,6 +20,134 @@ import {
 
 const run = promisify(execFile);
 const localMediaFormats = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,image2,image2pipe,jpeg_pipe,mjpeg,png_pipe,webp_pipe,webp,mp3,wav"];
+const EXTRACT_FRAME_BATCH_SIZE = 8;
+const EXTRACT_FRAME_CACHE_VERSION = 1;
+const MAX_EXTRACT_FRAME_CACHE_ENTRIES = 256;
+const MAX_EXTRACT_FRAME_CACHE_BYTES = 32 * 1024 * 1024;
+const extractedFrameCache = new Map<string, Buffer>();
+let extractedFrameCacheBytes = 0;
+
+const PROBE_VIDEO_CACHE_VERSION = 1;
+const MAX_PROBE_VIDEO_CACHE_ENTRIES = 128;
+const probeVideoCache = new Map<string, VideoFileFacts>();
+
+export function clearProbeVideoCache(): void {
+  probeVideoCache.clear();
+}
+
+export function clearExtractedFrameCache(): void {
+  extractedFrameCache.clear();
+  extractedFrameCacheBytes = 0;
+}
+
+function readExtractedFrameCache(key: string): Buffer | null {
+  const hit = extractedFrameCache.get(key);
+  if (!hit) return null;
+  extractedFrameCache.delete(key);
+  extractedFrameCache.set(key, hit);
+  return Buffer.from(hit);
+}
+
+function writeExtractedFrameCache(key: string, frame: Buffer): void {
+  if (frame.length === 0 || frame.length > MAX_EXTRACT_FRAME_CACHE_BYTES) return;
+  const existing = extractedFrameCache.get(key);
+  if (existing) {
+    extractedFrameCacheBytes -= existing.length;
+    extractedFrameCache.delete(key);
+  }
+  const copy = Buffer.from(frame);
+  extractedFrameCache.set(key, copy);
+  extractedFrameCacheBytes += copy.length;
+  while (
+    extractedFrameCache.size > MAX_EXTRACT_FRAME_CACHE_ENTRIES
+    || extractedFrameCacheBytes > MAX_EXTRACT_FRAME_CACHE_BYTES
+  ) {
+    const oldest = extractedFrameCache.keys().next().value;
+    if (!oldest) break;
+    const evicted = extractedFrameCache.get(oldest);
+    extractedFrameCache.delete(oldest);
+    if (evicted) extractedFrameCacheBytes -= evicted.length;
+  }
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+// 按 PNG 块边界（含 IEND）精确切分 image2pipe 拼接流，任一截断或异常返回 null 交由单帧路径兜底。
+function splitConcatenatedPngs(buf: Buffer): Buffer[] | null {
+  const frames: Buffer[] = [];
+  let offset = 0;
+  while (offset < buf.length) {
+    if (offset + 8 > buf.length || !buf.subarray(offset, offset + 8).equals(PNG_SIGNATURE)) return null;
+    const start = offset;
+    offset += 8;
+    let sawIend = false;
+    while (offset + 12 <= buf.length) {
+      const length = buf.readUInt32BE(offset);
+      const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
+      const next = offset + 12 + length;
+      if (next > buf.length) return null;
+      offset = next;
+      if (type === "IEND") {
+        if (length !== 0) return null;
+        sawIend = true;
+        break;
+      }
+    }
+    if (!sawIend) return null;
+    frames.push(Buffer.from(buf.subarray(start, offset)));
+  }
+  return frames;
+}
+
+// 按 JPEG SOI/段长/熵编码扫描/EOI 结构精确切分 image2pipe MJPEG 流，忽略 0xFF 0x00 字节填充。
+function splitConcatenatedJpegs(buf: Buffer): Buffer[] | null {
+  const frames: Buffer[] = [];
+  let offset = 0;
+  while (offset < buf.length) {
+    if (offset + 4 > buf.length || buf[offset] !== 0xff || buf[offset + 1] !== 0xd8) return null;
+    const start = offset;
+    offset += 2;
+    let sawEoi = false;
+    while (offset < buf.length) {
+      if (buf[offset] !== 0xff) return null;
+      while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+      if (offset >= buf.length) return null;
+      const marker = buf[offset]!;
+      offset += 1;
+      if (marker === 0xd9) {
+        sawEoi = true;
+        break;
+      }
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (offset + 2 > buf.length) return null;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > buf.length) return null;
+      offset += segLen;
+      if (marker === 0xda) {
+        // 熵编码扫描区：仅非 0x00 且非 RST0..RST7 的 0xFF XX 视为下一段标记。
+        while (offset < buf.length) {
+          if (buf[offset] !== 0xff) {
+            offset += 1;
+            continue;
+          }
+          let next = offset + 1;
+          while (next < buf.length && buf[next] === 0xff) next += 1;
+          if (next >= buf.length) return null;
+          const nextMarker = buf[next]!;
+          if (nextMarker === 0x00 || (nextMarker >= 0xd0 && nextMarker <= 0xd7)) {
+            offset = next + 1;
+            continue;
+          }
+          offset = next - 1;
+          break;
+        }
+      }
+    }
+    if (!sawEoi) return null;
+    frames.push(Buffer.from(buf.subarray(start, offset)));
+  }
+  return frames;
+}
 
 // 受控 ffprobe：只以固定 argv 查询媒体元数据，不执行任意命令、不接受模型提供的参数。
 export interface VideoFileFacts {
@@ -145,22 +274,24 @@ export async function probeImageFile(file: string, signal?: AbortSignal): Promis
   return { width: image.width, height: image.height, mimeType: image.codec_name === "png" ? "image/png" : image.codec_name === "webp" ? "image/webp" : "image/jpeg" };
 }
 
-// read_artifact 的视频抽帧：按反馈目标毫秒位抽单帧 PNG；不执行任意命令、不接受模型参数。
-// 先在 FFmpeg 内把帧限制到 SDK 的默认缩放上限，避免原始超大 PNG 在 resizeImage 前顶满 stdout 缓冲区；
-// 所有抽帧一律经进程级 ffmpeg 调度通道排队并使用单线程解码/滤镜/编码，防止并发 read_artifact 拉爆内存。
+// read_artifact 的视频抽帧：按反馈目标毫秒位抽帧；不执行任意命令、不接受模型参数。
+// 多时间点在单次受控 FFmpeg 进程内按批次合并快速定位（每批至多 8 帧、占用单个 ffmpeg 调度槽，不扩大并发峰值），
+// 既大幅减少逐点拉起进程的开销，又在任何边缘时间点异常时回退到单帧精确抽取以保持原有容错语义。
 export async function extractVideoFrames(file: string, timesMs: readonly number[], signal?: AbortSignal, format: "analysis" | "poster" | "reference" = "analysis"): Promise<Buffer[]> {
   if (timesMs.length === 0) return [];
   if (signal?.aborted) throw createAbortError(signal);
   const side = format === "poster" ? 512 : format === "reference" ? 1280 : 2000;
   const codec = format === "analysis" ? "png" : "mjpeg";
-  const extractOne = (timeMs: number, frameSignal?: AbortSignal): Promise<Buffer> =>
+  const seekKeyOf = (timeMs: number) => (Math.max(0, timeMs) / 1000).toFixed(3);
+
+  const extractOne = (seekSec: string, frameSignal?: AbortSignal): Promise<Buffer> =>
     runInMediaLane("ffmpeg", async () => {
       const { stdout } = await run("ffmpeg", [
         "-nostdin",
         "-v", "error",
         ...localMediaFormats,
         ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
-        "-ss", (Math.max(0, timeMs) / 1000).toFixed(3),
+        "-ss", seekSec,
         "-i", file,
         "-vf", `scale=w='min(iw,${side})':h='min(ih,${side})':force_original_aspect_ratio=decrease`,
         "-frames:v", "1",
@@ -173,34 +304,134 @@ export async function extractVideoFrames(file: string, timesMs: readonly number[
       return stdout;
     }, frameSignal);
 
-  if (timesMs.length === 1) {
-    return [await extractOne(timesMs[0]!, signal)];
+  const extractBatch = (seekSecs: readonly string[], batchSignal?: AbortSignal): Promise<Buffer[] | null> =>
+    runInMediaLane("ffmpeg", async () => {
+      const execScope = createExecutionSignal(batchSignal, 30_000 + seekSecs.length * 5_000);
+      const args: string[] = [
+        "-nostdin",
+        "-v", "error",
+        ...localMediaFormats,
+        ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+      ];
+      for (const sec of seekSecs) {
+        args.push("-ss", sec, "-i", file);
+      }
+      const filterParts = seekSecs.map((_, idx) =>
+        `[${idx}:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale=w='min(iw,${side})':h='min(ih,${side})':force_original_aspect_ratio=decrease[v${idx}]`,
+      );
+      const concatInputs = seekSecs.map((_, idx) => `[v${idx}]`).join("");
+      filterParts.push(`${concatInputs}concat=n=${seekSecs.length}:v=1:a=0,settb=1/1,setpts=N[out]`);
+      args.push(
+        "-filter_complex", filterParts.join(";"),
+        "-map", "[out]",
+        "-fps_mode", "passthrough",
+        "-enc_time_base", "1/1",
+        ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
+        "-f", "image2pipe",
+        "-c:v", codec,
+        "pipe:1",
+      );
+      const child = spawn("ffmpeg", args, { signal: execScope.signal, stdio: ["ignore", "pipe", "ignore"] });
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      const maxBytes = Math.min(64 * 1024 * 1024, seekSecs.length * 16 * 1024 * 1024);
+      let overflow = false;
+      const closed = new Promise<number | null>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", resolve);
+      });
+      const readStdout = async () => {
+        for await (const chunk of child.stdout) {
+          const buf = Buffer.from(chunk);
+          totalBytes += buf.length;
+          if (totalBytes > maxBytes) {
+            overflow = true;
+            child.kill();
+            break;
+          }
+          chunks.push(buf);
+        }
+      };
+      try {
+        const [code] = await Promise.all([closed, readStdout()]);
+        if (batchSignal?.aborted) throw createAbortError(batchSignal);
+        if (execScope.timedOut() || overflow || code !== 0) return null;
+        const combined = Buffer.concat(chunks);
+        const parsed = codec === "png" ? splitConcatenatedPngs(combined) : splitConcatenatedJpegs(combined);
+        if (!parsed || parsed.length !== seekSecs.length || parsed.some(frame => frame.length === 0)) {
+          return null;
+        }
+        return parsed;
+      } catch (error) {
+        if (batchSignal?.aborted) throw createAbortError(batchSignal);
+        return null;
+      } finally {
+        execScope.cleanup();
+        if (child.exitCode === null && !child.killed) child.kill();
+      }
+    }, batchSignal);
+
+  let fileFingerprint: string | null = null;
+  try {
+    const st = await stat(file, { bigint: true });
+    if (st.isFile()) {
+      fileFingerprint = `${st.dev.toString()}:${st.ino.toString()}:${st.ctimeNs.toString()}:${st.mtimeNs.toString()}:${st.size.toString()}`;
+    }
+  } catch {
+    // 无法 stat 时直接走 FFmpeg 原错误路径。
+  }
+  const frameCacheKey = (seekSec: string) =>
+    fileFingerprint ? `${EXTRACT_FRAME_CACHE_VERSION}:${fileFingerprint}:${format}:${seekSec}` : null;
+
+  const uniqueKeys: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const timeMs of timesMs) {
+    const key = seekKeyOf(timeMs);
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      uniqueKeys.push(key);
+    }
   }
 
-  const batchAbort = new AbortController();
-  const onParentAbort = () => batchAbort.abort(createAbortError(signal));
-  signal?.addEventListener("abort", onParentAbort, { once: true });
-  let firstError: unknown;
-  try {
-    const results = new Array<Buffer>(timesMs.length);
-    // 同一批的帧按原顺序连续入队，单调用享受控并发、多调用按批依次完成并尽早释放原始 PNG；
-    // 任一帧失败时立即中止同批剩余帧，并等全部同批子任务退出释放槽位后再抛错，避免孤儿进程。
-    await Promise.allSettled(timesMs.map(async (timeMs, index) => {
-      try {
-        results[index] = await extractOne(timeMs, batchAbort.signal);
-      } catch (error) {
-        if (firstError === undefined) {
-          firstError = error;
-          batchAbort.abort(error);
-        }
-      }
-    }));
-    if (signal?.aborted) throw createAbortError(signal);
-    if (firstError !== undefined) throw firstError;
-    return results;
-  } finally {
-    signal?.removeEventListener("abort", onParentAbort);
+  const byKey = new Map<string, Buffer>();
+  const missingKeys: string[] = [];
+  for (const key of uniqueKeys) {
+    const cKey = frameCacheKey(key);
+    const hit = cKey ? readExtractedFrameCache(cKey) : null;
+    if (hit) byKey.set(key, hit);
+    else missingKeys.push(key);
   }
+
+  const storeFrame = (key: string, buf: Buffer) => {
+    byKey.set(key, buf);
+    const cKey = frameCacheKey(key);
+    if (cKey) writeExtractedFrameCache(cKey, buf);
+  };
+
+  if (missingKeys.length === 1) {
+    storeFrame(missingKeys[0]!, await extractOne(missingKeys[0]!, signal));
+  } else if (missingKeys.length > 1) {
+    for (let offset = 0; offset < missingKeys.length; offset += EXTRACT_FRAME_BATCH_SIZE) {
+      if (signal?.aborted) throw createAbortError(signal);
+      const chunk = missingKeys.slice(offset, offset + EXTRACT_FRAME_BATCH_SIZE);
+      if (chunk.length === 1) {
+        storeFrame(chunk[0]!, await extractOne(chunk[0]!, signal));
+        continue;
+      }
+      const batched = await extractBatch(chunk, signal);
+      if (batched) {
+        for (let i = 0; i < chunk.length; i++) storeFrame(chunk[i]!, batched[i]!);
+        continue;
+      }
+      // 批处理遇边缘时间点异常时按单帧顺序回退，保留精确错误定位且不扩大并发峰值。
+      for (const sec of chunk) {
+        if (signal?.aborted) throw createAbortError(signal);
+        storeFrame(sec, await extractOne(sec, signal));
+      }
+    }
+  }
+
+  return timesMs.map(timeMs => byKey.get(seekKeyOf(timeMs))!);
 }
 
 // 一次只处理一个镜头，沿用逐点精确 seek，首中尾三张图按传入次序交付。
@@ -327,6 +558,30 @@ async function packetSpan(file: string, ffprobe: string, signal?: AbortSignal) {
 }
 
 export async function probeVideoFile(file: string, ffprobePath = "ffprobe", signal?: AbortSignal): Promise<VideoFileFacts> {
+  let cacheKey: string | null = null;
+  try {
+    const st = await stat(file, { bigint: true });
+    if (st.isFile()) {
+      cacheKey = JSON.stringify({
+        v: PROBE_VIDEO_CACHE_VERSION,
+        ffprobePath,
+        file: path.resolve(file),
+        dev: st.dev.toString(),
+        ino: st.ino.toString(),
+        size: st.size.toString(),
+        mtimeNs: st.mtimeNs.toString(),
+        ctimeNs: st.ctimeNs.toString(),
+      });
+      const cached = probeVideoCache.get(cacheKey);
+      if (cached) {
+        probeVideoCache.delete(cacheKey);
+        probeVideoCache.set(cacheKey, cached);
+        return structuredClone(cached);
+      }
+    }
+  } catch {
+    // 文件不存在或不可 stat 时继续走 ffprobe 报错路径。
+  }
   let stdout: string;
   try {
     ({ stdout } = await runInMediaLane(
@@ -378,7 +633,7 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
   const pixelWidth = sar && sar[0]! > 0 && sar[1]! > 0 ? video.width * sar[0]! / sar[1]! : video.width;
   const quarterTurn = video.side_data_list?.some(side => side.rotation !== undefined && Math.abs(side.rotation) % 180 === 90);
   const [displayWidth, displayHeight] = quarterTurn ? [video.height, pixelWidth] : [pixelWidth, video.height];
-  return {
+  const facts: VideoFileFacts = {
     width: video.width, height: video.height,
     ...(displayWidth !== video.width || displayHeight !== video.height ? { displayWidth, displayHeight } : {}),
     durationMs: Math.round(duration * 1000), videoDurationMs: Math.round(videoDuration * 1000),
@@ -398,6 +653,15 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
     frameRate: parseFrameRate(video.avg_frame_rate), nominalFrameRate: parseFrameRate(video.r_frame_rate),
     mimeType,
   };
+  if (cacheKey) {
+    probeVideoCache.set(cacheKey, facts);
+    while (probeVideoCache.size > MAX_PROBE_VIDEO_CACHE_ENTRIES) {
+      const oldest = probeVideoCache.keys().next().value;
+      if (!oldest) break;
+      probeVideoCache.delete(oldest);
+    }
+  }
+  return structuredClone(facts);
 }
 
 /**

@@ -175,26 +175,33 @@ def decode_audio_mono_16k(
     return np.frombuffer(proc.stdout, dtype="<i2").astype(np.float32) / 32768.0
 
 
-def transcribe_words_offline(
-    pcm_16k: np.ndarray,
-    model_dir: str | None,
-    language: str | None = None,
-    threads: int = 2,
-) -> list[dict[str, Any]]:
-    """纯本地离线调用 faster_whisper 识别词级时间界；无模型目录时保守返回空列表（纯声学兜底）。"""
-    if pcm_16k.size < SAMPLE_RATE // 10 or not model_dir or not Path(model_dir).is_dir():
-        return []
+def load_whisper_model(model_dir: str, threads: int) -> Any:
     try:
         from faster_whisper import WhisperModel
     except Exception:
-        return []
-    model = WhisperModel(
+        return None
+    return WhisperModel(
         str(model_dir),
         device="cpu",
         compute_type="int8",
         cpu_threads=max(1, min(4, int(threads))),
         local_files_only=True,
     )
+
+
+def transcribe_words_offline(
+    pcm_16k: np.ndarray,
+    model_dir: str | None,
+    language: str | None = None,
+    threads: int = 2,
+    load_model=load_whisper_model,
+) -> list[dict[str, Any]]:
+    """纯本地离线调用 faster_whisper 识别词级时间界；无模型目录时保守返回空列表（纯声学兜底）。"""
+    if pcm_16k.size < SAMPLE_RATE // 10 or not model_dir or not Path(model_dir).is_dir():
+        return []
+    model = load_model(model_dir, threads)
+    if model is None:
+        return []
     opts = dict(
         beam_size=2,
         best_of=1,

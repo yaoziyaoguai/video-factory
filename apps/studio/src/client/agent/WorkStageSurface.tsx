@@ -4,7 +4,7 @@ import { Film, MessageSquare, Pencil } from "lucide-react";
 import { motion } from "motion/react";
 import type {
   ArtifactHead, ArtifactRevision, Bootstrap, EditJob, MaterialBatch, MaterialBatchIndexItem,
-  Proposal, RebindProposal, RequestProgress, ReviewGroup, Run, Work,
+  Proposal, RebindProposal, Message, RequestProgress, ReviewGroup, Run, Work,
 } from "../../shared/agent/generated/contracts.js";
 import type { FinishedVideoResolution } from "../../shared/agent/edit-presentation.js";
 import type { FramePage } from "./frame-pages.js";
@@ -57,6 +57,7 @@ export interface WorkStageSurfaceProps {
   proposalCursor: string | null;
   runCursor: string | null;
   workCursor: string | null;
+  notices?: readonly Message[];
   activeRequestId: string | null;
   activeWorkId?: string | null | undefined;
   requestProgress?: RequestProgress | null | undefined;
@@ -169,7 +170,7 @@ export interface WorkStageSurfaceProps {
 export function WorkStageSurface({
   page, conversationId, conversationLoading = false, storageOwner, workMode, focusPreview, focusButton, compactWork, chatHidden, chatUnread, compactProgress, emptyStage,
   works, artifacts, runs, proposals, materialBatches, artifactCursor, proposalCursor, runCursor, workCursor,
-  activeRequestId, activeWorkId = null, requestProgress = null, activeWork, selectedRun, inspectedRun, openArtifactHead, openRevision, originalLabels, selection, standaloneScript,
+  notices, activeRequestId, activeWorkId = null, requestProgress = null, activeWork, selectedRun, inspectedRun, openArtifactHead, openRevision, originalLabels, selection, standaloneScript,
   viewingOldRevision, previewReadOnly, unresolvedVideo, lockedArtifacts, openBatchId, selectedWorkId, lastSelectedWorkId,
   reviewNavigation, reviewBuffers, revisionCache, referenceErrors, unreadArtifactIds, proposalsOpen, proposalsActive = true, proposalTarget = null, proposalDrafts, onProposalsOpenChange, onOpenProposalTarget,
   budgetRemaining, mediaPoolModels, accepting, rebindingIds, canSend, isSimulated, materialAdoptDisabled, reviewBusyKeys,
@@ -382,7 +383,7 @@ export function WorkStageSurface({
         works={works} selectedWorkId={selectedWorkId} onSelectWork={onSelectWork} onOpenReview={onOpenReview}
         revisions={revisionCache} onRevisionLoaded={onCacheRevision} artifacts={artifacts} onOpenArtifact={onOpenArtifact}
         runs={runs} proposals={proposals} editJobs={editSession?.jobs}
-        activeRequestId={activeRequestId} requestProgress={requestProgress} activeWorkId={activeWorkId}
+        notices={notices} activeRequestId={activeRequestId} requestProgress={requestProgress} activeWorkId={activeWorkId}
         onOpenRun={onOpenRun} onComposeAction={onComposeAction}
         hasMoreArtifacts={Boolean(artifactCursor)} onMoreArtifacts={() => onLoadMoreOutputs("artifacts")}
         hasMoreWorks={Boolean(workCursor)} onMoreWorks={onLoadMoreWorks}>
@@ -396,7 +397,7 @@ export function WorkStageSurface({
         navigation={reviewNavigation} buffers={reviewBuffers} onOpenSource={ref => onOpenArtifact(ref.artifactId, ref.revisionId)}
         revisions={revisionCache}
         runs={runs} proposals={proposals} artifacts={artifacts} materialBatches={materialBatches}
-        activeRequestId={activeRequestId} requestProgress={requestProgress} activeWorkId={activeWorkId}
+        notices={notices} activeRequestId={activeRequestId} requestProgress={requestProgress} activeWorkId={activeWorkId}
         editJobs={editSession?.jobs}
         editBusyJobId={editSession?.busyJobId}
         editErrors={editSession?.commandErrorByJob}
