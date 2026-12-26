@@ -812,6 +812,13 @@ function describeSafeToolLoopCause(toolName: string, code: AgentErrorCode, norma
         recoveryHint: "请刷新当前最新版本或重新准备提案后再继续。",
       };
     case "CAPABILITY_UNAVAILABLE":
+      if (/移除本地后期改口型能力/.test(normalizedReason)) {
+        return {
+          toolLabel,
+          reasonSummary: "本地后期改口型能力已移除",
+          recoveryHint: "涉及人物口播请先确认定稿台词再用云端视频生成（如 Google Flow），或保留原片干净人脸并用空镜衔接。",
+        };
+      }
       return {
         toolLabel,
         reasonSummary: "对应模型或本地服务能力当前未启用或不可用",
@@ -876,8 +883,12 @@ function extractToolResultErrorMessage(result: unknown): string | null {
   return extractToolResultText(result) ?? "tool returned error";
 }
 
-// 仅识别 Pi 在进入 tool.execute 前触发的明确 schema 校验拒绝（Validation failed for tool "..."）：
-// 剥离 Received arguments 原文与动态/私密片段后再哈希归因，其他瞬时/SIG/未知或已进入包装器的错误一律不处理。
+// 识别 Pi 在进入 tool.execute 前触发的确定性拒绝：
+// 1) 明确的 schema 校验拒绝（Validation failed for tool "..."）：剥离 Received arguments 原文与动态/私密片段；
+// 2) prepareArguments 抛出的确定性 AgentToolError（如 CAPABILITY_UNAVAILABLE: ...）：同样参与三次同因止损；
+// 其他瞬时/SIG/未知或已进入包装器的错误一律不处理。
+const PRE_EXEC_TOOL_ERROR_PREFIX_RE = /^([A-Z][A-Z0-9_]+):\s+([\s\S]+)$/;
+
 export function classifyPreExecutionValidationFailure(toolName: string, result: unknown): {
   code: AgentErrorCode;
   causeHash: string;
@@ -887,19 +898,36 @@ export function classifyPreExecutionValidationFailure(toolName: string, result: 
   if (!rawText) return null;
   const trimmed = rawText.trim();
   const prefixMatch = PI_VALIDATION_FAILED_PREFIX_RE.exec(trimmed);
-  if (!prefixMatch || prefixMatch[1] !== toolName) return null;
-  const reasonBody = trimmed.slice(prefixMatch[0].length).replace(PI_VALIDATION_RECEIVED_ARGS_RE, "");
-  const normalizedReason = reasonBody
-    .replace(/\b(?:cmd|req|tc|call|attempt)[-_][A-Za-z0-9_-]{4,}\b/gi, "<id>")
-    .replace(/\b(?:sk|pk|tok|key|token|bearer)[-_][A-Za-z0-9._-]{6,}\b/gi, "<secret>")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!normalizedReason) return null;
-  return {
-    code: "INVALID_INPUT",
-    causeHash: digestOf({ validation: true, tool: toolName, reason: normalizedReason }),
-    context: describeSafeToolLoopCause(toolName, "INVALID_INPUT", ""),
-  };
+  if (prefixMatch && prefixMatch[1] === toolName) {
+    const reasonBody = trimmed.slice(prefixMatch[0].length).replace(PI_VALIDATION_RECEIVED_ARGS_RE, "");
+    const normalizedReason = reasonBody
+      .replace(/\b(?:cmd|req|tc|call|attempt)[-_][A-Za-z0-9_-]{4,}\b/gi, "<id>")
+      .replace(/\b(?:sk|pk|tok|key|token|bearer)[-_][A-Za-z0-9._-]{6,}\b/gi, "<secret>")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!normalizedReason) return null;
+    return {
+      code: "INVALID_INPUT",
+      causeHash: digestOf({ validation: true, tool: toolName, reason: normalizedReason }),
+      context: describeSafeToolLoopCause(toolName, "INVALID_INPUT", ""),
+    };
+  }
+  const toolErrMatch = PRE_EXEC_TOOL_ERROR_PREFIX_RE.exec(trimmed);
+  if (toolErrMatch && DETERMINISTIC_LOOP_ERROR_CODES.has(toolErrMatch[1] as AgentErrorCode)) {
+    const code = toolErrMatch[1] as AgentErrorCode;
+    const normalizedReason = toolErrMatch[2]!
+      .replace(/\b(?:cmd|req|tc|call|attempt)[-_][A-Za-z0-9_-]{4,}\b/gi, "<id>")
+      .replace(/\b(?:sk|pk|tok|key|token|bearer)[-_][A-Za-z0-9._-]{6,}\b/gi, "<secret>")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!normalizedReason) return null;
+    return {
+      code,
+      causeHash: digestOf({ preExecToolError: true, tool: toolName, code, reason: normalizedReason }),
+      context: describeSafeToolLoopCause(toolName, code, normalizedReason),
+    };
+  }
+  return null;
 }
 
 export function classifyToolFailureCause(toolName: string, error: unknown): {
@@ -1154,6 +1182,22 @@ export class ConversationRunner {
   private wrapGuardedTool(tool: ToolDefinition, kind: "business" | "native"): ToolDefinition {
     return {
       ...tool,
+      ...(tool.prepareArguments
+        ? {
+            prepareArguments: (rawArgs: unknown) => {
+              const current = this.current;
+              const maxToolCalls = this.options.limits?.maxToolCalls;
+              if (current && !current.abortReason && maxToolCalls !== undefined) {
+                const count = this.toolCallCounts.get(current.requestId) ?? 0;
+                if (count >= maxToolCalls) {
+                  this.endEarly("tool_limit");
+                  throw new AgentToolError("REQUEST_NOT_RUNNING", "本回合达到工具调用上限。");
+                }
+              }
+              return tool.prepareArguments!(rawArgs);
+            },
+          }
+        : {}),
       execute: async (...args) => {
         const current = this.current;
         const toolCallId = typeof args[0] === "string" ? args[0] : "";
@@ -1515,7 +1559,17 @@ export class ConversationRunner {
       }
       const existingGuard = this.toolRetryGuards.get(requestId);
       const pending = existingGuard?.pendingValidationCalls.get(event.toolCallId);
-      if (pending) existingGuard!.pendingValidationCalls.delete(event.toolCallId);
+      if (pending) {
+        existingGuard!.pendingValidationCalls.delete(event.toolCallId);
+        // 未进入 wrapGuardedTool.execute 的执行前拒绝（prepareArguments / Ajv）同样计入工具调用计数，防止绕过 maxToolCalls。
+        const prevCount = this.toolCallCounts.get(requestId) ?? 0;
+        const maxToolCalls = this.options.limits?.maxToolCalls;
+        if (!current.abortReason && maxToolCalls !== undefined && prevCount >= maxToolCalls) {
+          this.endEarly("tool_limit");
+        } else {
+          this.toolCallCounts.set(requestId, prevCount + 1);
+        }
+      }
       if (pending && event.isError === true && !current.abortReason && this.holder.current) {
         const sourceMessageId = this.holder.current.actionSourceMessageId;
         if (pending.toolName === event.toolName && pending.sourceMessageId === sourceMessageId) {

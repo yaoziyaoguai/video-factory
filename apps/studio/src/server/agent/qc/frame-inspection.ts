@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { getRevisionRow } from "../artifact-store.js";
@@ -6,14 +5,7 @@ import { getRequestRow } from "../conversation-store.js";
 import { checkMediaOutboundAccess } from "../media-outbound-gateway.js";
 import { stmt, type AgentDatabase } from "../db.js";
 import { AgentToolError } from "../errors.js";
-import {
-  createAbortError,
-  createExecutionSignal,
-  LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
-  LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
-  LOCAL_AV_MEDIA_FORMATS,
-  runInMediaLane,
-} from "../local-media-scheduler.js";
+import { createAbortError } from "../local-media-scheduler.js";
 import { extractVideoFrames, probeVideoFile } from "../media-probe.js";
 import type { ProductionBlobs } from "../production-blobs.js";
 import type { AgentClock } from "../util.js";
@@ -34,13 +26,10 @@ import {
   type StoryboardSequence,
 } from "../director/storyboard-sheet.js";
 import type { MediaContent } from "../../../shared/agent/generated/contracts.js";
-import type { PersistedLipMouthRoi } from "../lip-contract.js";
 import {
   extractTimelineForRunRevision,
   MAX_QC_INSPECT_FRAMES,
-  normalizeAuthorizedMouthRoi,
   type DeliveryQcConstraints,
-  type DeliveryQcLipSyncTarget,
 } from "./delivery-qc.js";
 export { MAX_QC_INSPECT_FRAMES };
 
@@ -53,75 +42,12 @@ export { MAX_QC_INSPECT_FRAMES };
 export interface AuthorizedQcFrameResult {
   content: (TextContent | ImageContent)[];
   inspectedTimesMs: number[];
-  /** 按图片块顺序标注可登记的全帧；局部特写不替代全帧。 */
+  /** 按图片块顺序标注可登记的全帧。 */
   preparedFrameTimesMs?: (number | null)[];
   framesSent: boolean;
   privateEditMedia: boolean;
   artifactId: string;
   revisionId: string;
-  mouthCropsSent?: number;
-}
-
-async function extractAuthorizedMouthCloseupJpeg(
-  filePath: string,
-  timeMs: number,
-  mouthRoi: PersistedLipMouthRoi,
-  signal?: AbortSignal,
-): Promise<Buffer | null> {
-  return runInMediaLane("ffmpeg", async () => {
-    const execScope = createExecutionSignal(signal, 30_000);
-    // 严格按已校验实际成片像素坐标 mouthRoi 裁切嘴部特写，严禁回退中央固定框冒充嘴部证据。
-    const child = spawn("ffmpeg", [
-      "-nostdin",
-      "-v", "error",
-      ...LOCAL_AV_MEDIA_FORMATS,
-      ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
-      "-ss", (Math.max(0, timeMs) / 1000).toFixed(3),
-      "-i", filePath,
-      "-an",
-      "-frames:v", "1",
-      "-vf", `crop=${mouthRoi.width}:${mouthRoi.height}:${mouthRoi.x}:${mouthRoi.y},scale='min(max(iw*2,160),640)':-2:flags=bicubic`,
-      ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
-      "-f", "image2",
-      "-c:v", "mjpeg",
-      "pipe:1",
-    ], { signal: execScope.signal, stdio: ["ignore", "pipe", "ignore"] });
-
-    const closed = new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    });
-    const chunks: Buffer[] = [];
-    const readStdout = async () => {
-      for await (const chunk of child.stdout) chunks.push(Buffer.from(chunk));
-    };
-    try {
-      const [code] = await Promise.all([closed, readStdout()]);
-      if (signal?.aborted) throw createAbortError(signal);
-      if (code !== 0) return null;
-      const out = Buffer.concat(chunks);
-      return out.length > 0 ? out : null;
-    } finally {
-      execScope.cleanup();
-    }
-  }, signal);
-}
-
-function matchLipSyncFrameTarget(
-  timeMs: number,
-  targets: readonly DeliveryQcLipSyncTarget[] | undefined,
-): { role: string; target?: DeliveryQcLipSyncTarget } | null {
-  if (!targets || targets.length === 0) return null;
-  for (const target of targets) {
-    const inVoiced = (target.voicedTimeMs !== null && Math.abs(timeMs - target.voicedTimeMs) <= 200)
-      || target.voicedWindows.some(w => timeMs >= w.startMs - 100 && timeMs <= w.endMs + 100);
-    const inSilent = (target.silentTimeMs !== null && Math.abs(timeMs - target.silentTimeMs) <= 200)
-      || target.silentWindows.some(w => timeMs >= w.startMs - 100 && timeMs <= w.endMs + 100);
-    if (inSilent && !inVoiced) return { role: `口型核查·相邻停顿帧/seg#${target.segmentIndex}`, target };
-    if (inVoiced) return { role: `口型核查·发声帧/seg#${target.segmentIndex}`, target };
-    if (timeMs >= target.startMs && timeMs <= target.endMs) return { role: `口型核查·段内帧/seg#${target.segmentIndex}`, target };
-  }
-  return { role: "口型核查·参考帧" };
 }
 
 export interface InspectAuthorizedQcArtifactParams {
@@ -237,7 +163,6 @@ export async function readAuthorizedQcArtifactFrames(params: {
   storyboardShots?: readonly StoryboardShotItem[];
   isPriorComparison?: boolean;
   suggestedTimesMs?: readonly number[];
-  lipSyncTargets?: readonly DeliveryQcLipSyncTarget[];
   constraints: DeliveryQcConstraints;
   signal?: AbortSignal;
 }): Promise<AuthorizedQcFrameResult> {
@@ -455,51 +380,22 @@ export async function readAuthorizedQcArtifactFrames(params: {
     constraints,
   );
   const buffers = await extractVideoFrames(filePath, times, signal, "reference");
-  const hasLipSyncTargets = Boolean(params.lipSyncTargets && params.lipSyncTargets.length > 0);
-  const frameW = facts.displayWidth ?? facts.width;
-  const frameH = facts.displayHeight ?? facts.height;
   const blocks: (TextContent | ImageContent)[] = [
     {
       type: "text",
-      text: hasLipSyncTargets
-        ? `交付前有权抽帧结果（artifactId=${artifactId}, revisionId=${revisionId}, 时长=${facts.videoDurationMs}ms；仅对具备合法 mouthRoi 坐标的段附真实嘴部特写，未听审音频，绝不承诺音素认证）：`
-        : `交付前有权抽帧结果（artifactId=${artifactId}, revisionId=${revisionId}, 时长=${facts.videoDurationMs}ms；未听审音频，不得虚称唇音认证）：`,
+      text: `交付前有权抽帧结果（artifactId=${artifactId}, revisionId=${revisionId}, 时长=${facts.videoDurationMs}ms；未听审音频，不得虚称唇音认证）：`,
     },
   ];
   const preparedTimes: number[] = [];
   const preparedFrameTimesMs: (number | null)[] = [];
-  let mouthCropsSent = 0;
   for (let i = 0; i < times.length; i++) {
     const buf = buffers[i];
     if (!buf || buf.length === 0) continue;
     const tMs = times[i]!;
     preparedTimes.push(tMs);
     preparedFrameTimesMs.push(tMs);
-    const matched = hasLipSyncTargets ? matchLipSyncFrameTarget(tMs, params.lipSyncTargets) : null;
-    const validRoi = matched?.target
-      ? normalizeAuthorizedMouthRoi(matched.target.mouthRoi, frameW, frameH)
-      : null;
-    blocks.push({ type: "text", text: matched ? `t=${tMs}ms [${matched.role}]` : `t=${tMs}ms` });
+    blocks.push({ type: "text", text: `t=${tMs}ms` });
     blocks.push({ type: "image", data: buf.toString("base64"), mimeType: "image/jpeg" });
-    if (hasLipSyncTargets && matched?.target) {
-      if (validRoi) {
-        const mouthBuf = await extractAuthorizedMouthCloseupJpeg(filePath, tMs, validRoi, signal);
-        if (mouthBuf && mouthBuf.length > 0) {
-          mouthCropsSent += 1;
-          preparedFrameTimesMs.push(null);
-          blocks.push({
-            type: "text",
-            text: `t=${tMs}ms [${matched.role}·mouthRoi(${validRoi.x},${validRoi.y},${validRoi.width}x${validRoi.height})嘴部局部放大]`,
-          });
-          blocks.push({ type: "image", data: mouthBuf.toString("base64"), mimeType: "image/jpeg" });
-        }
-      } else {
-        blocks.push({
-          type: "text",
-          text: `t=${tMs}ms [${matched.role}·缺少合法 mouthRoi 坐标，未裁嘴部特写，严禁假装已核嘴部]`,
-        });
-      }
-    }
   }
   const framesSent = preparedTimes.length > 0;
   return {
@@ -510,7 +406,6 @@ export async function readAuthorizedQcArtifactFrames(params: {
     privateEditMedia: framesSent,
     artifactId,
     revisionId,
-    ...(hasLipSyncTargets ? { mouthCropsSent } : {}),
   };
 }
 
@@ -791,9 +686,6 @@ export async function inspectAuthorizedQcArtifactAndRecord(
     ...(params.frameTimesMs ? { frameTimesMs: params.frameTimesMs } : {}),
     ...(viewMode === "frames" && isExactCurrentDeliveryCut && qc.latestReport?.suggestedInspectTimesMs?.length
       ? { suggestedTimesMs: qc.latestReport.suggestedInspectTimesMs }
-      : {}),
-    ...(viewMode === "frames" && isExactCurrentDeliveryCut && qc.latestReport?.lipSyncAudit?.active && qc.latestReport.lipSyncAudit.targets.length > 0
-      ? { lipSyncTargets: qc.latestReport.lipSyncAudit.targets }
       : {}),
     constraints: allowed ? frameAuth.constraints : { ...frameAuth.constraints, visualFramesAllowed: false, outboundRestricted: true },
     ...(params.signal ? { signal: params.signal } : {}),

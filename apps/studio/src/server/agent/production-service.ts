@@ -19,7 +19,6 @@ import {
 import { checkCommandReceipt, emptyReferences, insertMessage, insertQueuedRequest, nextQueueSeq, nextSeq, requireActiveConversation, storeCommandReceipt, touchConversation } from "./conversation-store.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js";
 import { getEditRestoreSource } from "./source-edit.js";
-import { parseLipSyncConfig, resolveRealUserLipAuthorization } from "./lip-contract.js";
 import { validatorFor } from "./validate.js";
 import { formatFfmpegMemoryGuardResubmitBlockedMessage } from "./ffmpeg-memory-guard.js";
 import { ProductionBlobs } from "./production-blobs.js";
@@ -550,11 +549,6 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       .run(runId, operation.operationId, canonicalJson(operation));
     insertEvent(this.db, now, { ownerId, conversationId, kind: "run.changed", entityId: runId, entityVersion: 1 });
     const run = runRow(this.db, runId);
-    for (const op of operations) {
-      if (!op.restoreSource || op.parameters.assembly !== "mixed_concat" || !parseLipSyncConfig(op.parameters.lipSync)) continue;
-      const auth = resolveRealUserLipAuthorization(this.db, run, { operationId: op.operationId });
-      if (!auth.authorized) throw new AgentError("AUTHORIZATION_REQUIRED", auth.blockedReason ?? "无法确认历史版本的口型处理授权。");
-    }
     return { run: toRun(this.db, run),
       reviewTargets: operations.map(op => ({ operationId: op.operationId, groupId: op.target.groupId, itemId: op.target.itemId })) as LocalCreationReceipt["reviewTargets"] };
   }

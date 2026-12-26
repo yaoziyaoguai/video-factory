@@ -30,7 +30,6 @@ import {
   validateTimeAnchors,
   validateVisualPatches,
 } from "./finishing-transforms.js";
-import { projectLipSync, readSkippedImplicitLipSegmentIndices } from "./lip-contract.js";
 import { recutMusic, validateMusicTiming } from "./music-timeline.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import { frozenEdit, projectEditPatches, remixIntentWithSlots, resolveVerifiedMediaBlob } from "./remix.js";
@@ -585,10 +584,8 @@ export function recutEdit(db: AgentDatabase, blobs: ProductionBlobs, scope: Scop
     }
     first.durationMs += input.restoreHeadMs;
   }
-  const { segments, segmentIds, sourceIds } = assemble(inputs, cuts);
-  const excludedParentSegmentIndices = readSkippedImplicitLipSegmentIndices(db, source.run.id);
-  const lipSync = projectLipSync(params, sourceIds, excludedParentSegmentIndices ? { excludedParentSegmentIndices } : undefined);
-  if (lipSync !== undefined) params.lipSync = lipSync;
+  const { segments, segmentIds } = assemble(inputs, cuts);
+  delete (params as Record<string, unknown>).lipSync;
   if (params.narration) {
     const voice = params.narration;
     const length = blobs.get(scope.ownerId, baseSlots.get(voice.inputSlot)!).duration_ms;
@@ -991,7 +988,7 @@ function standalonePatchEdit(
     }
   }
 
-  const { segments, segmentIds, duration } = assemble(nextInputs, cuts, patchReplacedSegmentIndices, implicitGainIndices);
+  const { segments, segmentIds, duration, sourceIds } = assemble(nextInputs, cuts, patchReplacedSegmentIndices, implicitGainIndices);
   if (input.music === null) {
     throw new AgentError("INVALID_INPUT", "上传的独立视频没有可分离的工程配乐轨，无法单独移除背景音乐。");
   }
@@ -1670,9 +1667,7 @@ export function patchEdit(
   }
 
   const { segments, segmentIds, duration, sourceIds } = assemble(nextInputs, cuts, patchReplacedSegmentIndices, implicitGainIndices);
-  const excludedParentSegmentIndices = readSkippedImplicitLipSegmentIndices(db, source.run.id);
-  const lipSync = projectLipSync(params, sourceIds, excludedParentSegmentIndices ? { excludedParentSegmentIndices } : undefined);
-  if (lipSync !== undefined) params.lipSync = lipSync;
+  delete (params as Record<string, unknown>).lipSync;
 
   // 独立旁白原样保留（仅重映射槽位与可选音量）。
   if (params.narration) {

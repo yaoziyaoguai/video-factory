@@ -358,7 +358,7 @@ export type RenderParameters =
       dataCards?: MixedConcatDataCards;
       visualPatches?: MixedConcatVisualPatches;
       audioProtection?: MixedConcatAudioProtection;
-      lipSync?: MixedConcatLipSync;
+      lipSync?: LegacyMixedConcatLipSync;
     }
   | CodeProjectParameters;
 /**
@@ -625,12 +625,12 @@ export type VisualPatchAlign = "left" | "center" | "right";
  */
 export type MixedConcatAudioProtection = "copy_if_compatible" | "reencode";
 /**
- * 结构化口型同步与交付前口型核验开关，取代聊天文本正则猜测。
+ * 仅用于历史已落盘提案与快照只读兼容（RenderParameters）；所有写入入参契约（RenderInputParameters）与渲染入口均已移除本地后期改口型能力。
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
- * via the `definition` "MixedConcatLipSync".
+ * via the `definition` "LegacyMixedConcatLipSync".
  */
-export type MixedConcatLipSync =
+export type LegacyMixedConcatLipSync =
   | boolean
   | {
       enabled: boolean;
@@ -951,7 +951,6 @@ export type RenderInputParameters =
       dataCards?: MixedConcatDataCards;
       visualPatches?: MixedConcatVisualPatches;
       audioProtection?: MixedConcatAudioProtection;
-      lipSync?: MixedConcatLipSync;
     }
   | CodeProjectParameters;
 /**
@@ -1968,7 +1967,7 @@ export interface ContractPayloads {
   RenderDimension: RenderDimension;
   RenderFrameRate: RenderFrameRate;
   RenderInputParameters: RenderInputParameters;
-  MixedConcatLipSync: MixedConcatLipSync;
+  LegacyMixedConcatLipSync: LegacyMixedConcatLipSync;
   OrderedConcatAudioMode: OrderedConcatAudioMode;
   OrderedConcatSegmentIds: OrderedConcatSegmentIds;
   OrderedConcatVisualStyles: OrderedConcatVisualStyles;

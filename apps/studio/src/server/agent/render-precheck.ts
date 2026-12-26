@@ -15,19 +15,12 @@ import type {
   AggregatedNarrationAudioDecision,
   AggregatedSubtitleDecision,
 } from "./instruction-facts.js";
-import {
-  parseLipSyncConfig,
-  resolveRealUserLipAuthorization,
-  validateMixedConcatLipSyncContract,
-  type LipSyncRequestConfig,
-} from "./lip-contract.js";
 import { validateOperationDag } from "./render-inputs.js";
 import { findWorkSubtitleStatusForSourceBlob } from "./subtitle-service.js";
 
 // 纯结构化本地渲染预检（零自然语言句法正则）：
 // 1) 权限与物理媒体核验：一次性核实目标作品与全部 artifact_revision 引用的跨会话/跨作品边界，严格解析 content_json；
-// 2) 音轨/口型物理冲突校验：直接尊重模型显式提交的 segments[].originalGain、narration、music、lipSync 参数，
-//    仅对启用同人口型同步时的物理冲突（参考图归属不合法、与 copy_if_compatible 互斥、目标段 originalGain > 0 串音）硬拦截；
+// 2) 音轨参数尊重：直接尊重模型显式提交的 segments[].originalGain、narration、music 参数（本地后期口型同步已移除）；
 // 3) 待审字幕直出初剪草稿与已认可/手改保护：允许模型绑定同源新生成的待审字幕草稿（draft_pending_approval）直出初剪成片草稿
 //    （绝不伪造 approved 记录）；但作品下已存在用户手改或已认可的同源字幕轨时，禁止丢弃或用未审草稿静默覆盖。
 
@@ -159,62 +152,20 @@ export interface NarrationGainResolveOptions {
   requestId: string;
   audioDecision?: AggregatedNarrationAudioDecision;
   patchTargetSegmentIndices?: ReadonlySet<number>;
-  /** 显式结构化口型同步参数（启用时强制校验同人参考图合法性与目标段 originalGain === 0 禁串音）。 */
-  lipSync?: LipSyncRequestConfig | boolean | null;
 }
 
 /**
- * 纯结构化音轨与口型物理冲突预检：
+ * 纯结构化音轨预检：
  * - 不再扫描聊天原文猜测整片换音或静默改写模型提交的 originalGain；
- * - 仅在结构化启用同人口型同步时强制核验物理硬约束（同人参考归属、与 copy_if_compatible 互斥、目标段 originalGain 不可 >0 串音）。
+ * - 本地后期口型同步已移除，原样尊重模型显式提交的音轨增益配置。
  */
 export function resolveRenderNarrationOriginalGain(
-  db: AgentDatabase,
+  _db: AgentDatabase,
   project: ToolRenderProject,
-  probes: ReadonlyMap<string, RenderFileProbe>,
-  mediaIndex: VerifiedRenderMediaIndex,
-  options: NarrationGainResolveOptions,
+  _probes: ReadonlyMap<string, RenderFileProbe>,
+  _mediaIndex: VerifiedRenderMediaIndex,
+  _options: NarrationGainResolveOptions,
 ): ToolRenderProject {
-  // 局改目标仅限制换音决策，不能跳过继承口型的授权和物理冲突核验。
-  for (const op of project.operations) {
-    if (op.parameters.assembly !== "mixed_concat") continue;
-    const mixedParams = op.parameters;
-    const opLipSync = parseLipSyncConfig(mixedParams.lipSync ?? options.lipSync);
-    if (!opLipSync) continue;
-    const authLip = resolveRealUserLipAuthorization(
-      db,
-      { owner_id: options.ownerId, conversation_id: options.conversationId, source_request_id: options.requestId },
-      { lipSync: opLipSync },
-    );
-    if (!authLip.authorized) {
-      throw new AgentToolError("INVALID_INPUT", authLip.blockedReason ?? "当前请求归属或状态不允许启用同人口型同步。");
-    }
-    if (opLipSync.segmentIndices?.some(i => i >= mixedParams.segments.length)) {
-      throw new AgentToolError("INVALID_INPUT", "口型同步指定的镜头超出当前操作范围。");
-    }
-
-    const slotProbe = (slot: number): RenderFileProbe | undefined => {
-      const blobId = resolveBlobIdForInput(mediaIndex, op.inputs[slot]);
-      return blobId ? probes.get(blobId) : undefined;
-    };
-    const narProbe = mixedParams.narration ? slotProbe(mixedParams.narration.inputSlot) : undefined;
-    const narDurationMs = narProbe && narProbe.ok && narProbe.kind === "audio" ? narProbe.durationMs : 0;
-
-    validateMixedConcatLipSyncContract({
-      db,
-      scope: { ownerId: options.ownerId, conversationId: options.conversationId, workId: project.workId },
-      parameters: mixedParams,
-      lipSync: opLipSync,
-      narrationDurationMs: narDurationMs,
-      segmentHasAudio: idx => {
-        const seg = mixedParams.segments[idx];
-        if (!seg || seg.kind !== "video") return false;
-        const p = slotProbe(seg.inputSlot);
-        return !p || (p.ok && p.kind === "video" && p.hasAudio);
-      },
-    });
-  }
-
   return project;
 }
 

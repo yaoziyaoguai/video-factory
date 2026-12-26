@@ -1,8 +1,6 @@
 import type { MixedConcatVisualPatch } from "../../../shared/agent/generated/contracts.js";
-import { cutClock, frame } from "../cut-clock.js";
+import { frame } from "../cut-clock.js";
 import type { FinishingQcReceipt } from "../finishing-qc.js";
-import { parseLipSyncConfig } from "../lip-contract.js";
-import type { LipSyncOverlayResult } from "../lip-sync.js";
 import type { PreparedTrackedOverlay } from "../region-tracker.js";
 import { compareWitness, decodePlanes, discardWitness, witnessGrid, type Decoder, type FrameSamples, type WitnessInput } from "./effect-witness.js";
 
@@ -10,6 +8,7 @@ export { attachEffectWitness } from "./effect-witness.js";
 
 type Range = [start: number, end: number];
 interface Effect {
+  /** 保留 "lip" 仅用于只读宽容解析生产历史已落盘回执中的旧 effectVerification 记录；新渲染只产生 "patch"。 */
   kind: "lip" | "patch";
   index: number;
   requested: Range;
@@ -31,7 +30,6 @@ export interface EffectVerification {
 interface Input extends WitnessInput, Decoder {
   file: string;
   detail: string;
-  lipOverlays: readonly LipSyncOverlayResult[];
   trackedOverlays: ReadonlyMap<number, PreparedTrackedOverlay | null>;
 }
 
@@ -47,8 +45,8 @@ interface Region {
 
 interface Target {
   effect: Effect;
-  overlay?: LipSyncOverlayResult | PreparedTrackedOverlay;
-  patch?: MixedConcatVisualPatch;
+  overlay?: PreparedTrackedOverlay;
+  patch: MixedConcatVisualPatch;
   regions?: (Region | null)[];
 }
 
@@ -58,59 +56,28 @@ function add(ranges: Range[], n: number) {
   else ranges.push([n, n + 1]);
 }
 
-function isNaturalRestFrame(
-  o: LipSyncOverlayResult | PreparedTrackedOverlay | undefined,
-  frameOffset: number,
-): boolean {
-  if (!o || !("persistedAudit" in o) || frameOffset < 0) return false;
-  const ranges = o.persistedAudit.naturalRestRanges;
-  if (!ranges?.length) return false;
-  return ranges.some(([s, e]) => frameOffset >= s && frameOffset < e);
-}
-
-function effect(kind: Effect["kind"], index: number, requested: Range): Effect {
+function effect(kind: "patch", index: number, requested: Range): Effect {
   return { kind, index, requested, generated: [], composited: [], decoded: [], fallback: [], unverified: [] };
 }
 
 export function requestedEffects(parameters: Input["parameters"]): Effect[] {
   const { fps } = parameters;
   const result: Effect[] = [];
-  const config = parseLipSyncConfig(parameters.lipSync);
-  if (config) {
-    for (const [index, entry] of cutClock(parameters.segments, fps).entries()) {
-      if (config.segmentIndices && !config.segmentIndices.includes(index)) continue;
-      const start = frame(entry.start, fps);
-      result.push(effect("lip", index, [start, start + entry.frames]));
-    }
-  }
   for (const [index, patch] of (parameters.visualPatches ?? []).entries()) {
     result.push(effect("patch", index, [frame(patch.startMs, fps), frame(patch.endMs, fps)]));
   }
   return result;
 }
 
-function targets(input: Input, receipt: FinishingQcReceipt): Target[] {
-  const { parameters, trackedOverlays, lipOverlays } = input;
+function targets(input: Input): Target[] {
+  const { parameters, trackedOverlays } = input;
   return requestedEffects(parameters).map(item => {
-    const { index, requested: [start, end] } = item;
-    const target: Target = { effect: item };
-    if (item.kind === "lip") {
-      const audit = receipt.lipSync?.segments.find(s => s.segmentIndex === index);
-      const overlay = lipOverlays.find(s => s.segmentIndex === index);
-      if (audit?.status === "skipped" || audit?.status === "fallback_original") {
-        item.fallback.push(item.requested);
-      } else if (receipt.lipSync?.authorized && receipt.lipSync.identityConstraint !== "unverified_blocked"
-        && overlay && audit && overlay.startFrame >= start && overlay.endFrame <= end
-        && overlay.startFrame === frame(audit.startMs, parameters.fps) && overlay.endFrame === frame(audit.endMs, parameters.fps)) {
-        target.overlay = overlay;
-      }
-    } else {
-      target.patch = parameters.visualPatches![index]!;
-      if (target.patch.trackRegion) {
-        const overlay = trackedOverlays.get(index);
-        if (overlay === null) item.fallback.push(item.requested);
-        else if (overlay) target.overlay = overlay;
-      }
+    const patch = parameters.visualPatches![item.index]!;
+    const target: Target = { effect: item, patch };
+    if (patch.trackRegion) {
+      const overlay = trackedOverlays.get(item.index);
+      if (overlay === null) item.fallback.push(item.requested);
+      else if (overlay) target.overlay = overlay;
     }
     return target;
   });
@@ -146,7 +113,7 @@ export function verifiedCoverage(v: EffectVerification | undefined, expected: Pi
 async function measureOverlay(input: Input, target: Target, budget: { remaining: number }) {
   const o = target.overlay;
   if (!o?.overlayFile) return;
-  const [start, end] = "startFrame" in o ? [o.startFrame, o.endFrame] : target.effect.requested;
+  const [start, end] = target.effect.requested;
   const { step, center, at } = witnessGrid(input);
   const { roiX, roiY, roiW, roiH } = o;
   if (![roiX, roiY, roiW, roiH].every(n => Number.isSafeInteger(n) && n >= 0 && n % 2 === 0)
@@ -174,20 +141,18 @@ async function measureOverlay(input: Input, target: Target, budget: { remaining:
     }
     if (opaque) throw new Error("缺少透明背景");
     const visible = right > left;
-    if ("trackResult" in o) {
-      const state = o.trackResult.frames[i];
-      if (!state || state.timelineFrame !== start + i || state.frameOffset !== i) throw new Error("跟踪时钟错位");
-      const anchor = target.patch!.keyframes[0]!;
-      const anchorFrame = Math.max(start, Math.min(end - 1, frame(anchor.timeMs, input.parameters.fps)));
-      if (state.timelineFrame === anchorFrame && (Math.abs(state.cx / input.parameters.width - anchor.x - anchor.width / 2) > anchor.width / 2
-        || Math.abs(state.cy / input.parameters.height - anchor.y - anchor.height / 2) > anchor.height / 2)) {
-        throw new Error("跟踪位置偏离原始锚点");
-      }
-      if (state.status !== "tracked" || !(state.weight > 0)) {
-        if (visible) throw new Error("失锁帧仍有叠层");
-      } else if (visible && (state.cx < left * step || state.cx >= right * step
-        || state.cy < top * step || state.cy >= bottom * step)) throw new Error("叠层偏离跟踪位置");
+    const state = o.trackResult.frames[i];
+    if (!state || state.timelineFrame !== start + i || state.frameOffset !== i) throw new Error("跟踪时钟错位");
+    const anchor = target.patch.keyframes[0]!;
+    const anchorFrame = Math.max(start, Math.min(end - 1, frame(anchor.timeMs, input.parameters.fps)));
+    if (state.timelineFrame === anchorFrame && (Math.abs(state.cx / input.parameters.width - anchor.x - anchor.width / 2) > anchor.width / 2
+      || Math.abs(state.cy / input.parameters.height - anchor.y - anchor.height / 2) > anchor.height / 2)) {
+      throw new Error("跟踪位置偏离原始锚点");
     }
+    if (state.status !== "tracked" || !(state.weight > 0)) {
+      if (visible) throw new Error("失锁帧仍有叠层");
+    } else if (visible && (state.cx < left * step || state.cx >= right * step
+      || state.cy < top * step || state.cy >= bottom * step)) throw new Error("叠层偏离跟踪位置");
     if (!visible) {
       regions.push(null);
       return;
@@ -208,14 +173,10 @@ async function measureOverlay(input: Input, target: Target, budget: { remaining:
     regions.push({ left, top, right, bottom, pixels });
   });
   budget.remaining -= bytes;
-  // 只有保护计数与非自然静息的真实透明帧一致时才定位局部回退。其余无信号帧保留待核。
-  const nonRestNulls = regions.filter((r, i) => !r && !isNaturalRestFrame(o, i)).length;
-  const protectedLip = "persistedAudit" in o && o.persistedAudit.status === "partial_fallback"
-    && o.persistedAudit.protectedFrames === nonRestNulls;
   target.regions = regions;
   for (const [i, region] of regions.entries()) {
-    if (region || isNaturalRestFrame(o, i)) add(target.effect.generated, start + i);
-    else if (protectedLip || ("trackResult" in o && o.trackResult.frames[i]!.status !== "tracked")) add(target.effect.fallback, start + i);
+    if (region) add(target.effect.generated, start + i);
+    else if (o.trackResult.frames[i]!.status !== "tracked") add(target.effect.fallback, start + i);
   }
 }
 
@@ -239,29 +200,21 @@ function inspectFrame(samples: FrameSamples, n: number, input: Input, layers: Ta
   const { width, height, before, after, encodedInput, decoded } = samples;
   const { at } = witnessGrid(input);
   mask.fill(0);
-  const regions: Array<{ effect: Effect; naturalRest: boolean } & Region> = [];
-  const naturalRestTransparentEffects: Effect[] = [];
+  const regions: Array<{ effect: Effect } & Region> = [];
   for (const target of layers) {
-    const { effect, patch, overlay } = target;
+    const { effect, patch } = target;
     const [start, end] = effect.requested;
     if (n < start || n >= end) continue;
-    const offset = overlay && "startFrame" in overlay ? overlay.startFrame : start;
-    const frameOffset = n - offset;
-    const naturalRest = Boolean(effect.kind === "lip" && overlay && isNaturalRestFrame(overlay, frameOffset));
+    const frameOffset = n - start;
     let region = target.regions?.[frameOffset];
-    if (patch && !patch.trackRegion) {
+    if (!patch.trackRegion) {
       const box = patchBox(patch, n, input.parameters);
       region = {
         left: Math.max(0, at(box.x - 2)), top: Math.max(0, at(box.y - 2)),
         right: Math.min(width, at(box.x + box.width + 2)), bottom: Math.min(height, at(box.y + box.height + 2)),
       };
     }
-    if (!region) {
-      if (naturalRest && target.regions && frameOffset >= 0 && frameOffset < target.regions.length) {
-        naturalRestTransparentEffects.push(effect);
-      }
-      continue;
-    }
+    if (!region) continue;
     const { left, top, right, bottom, pixels } = region;
     let i = 0;
     for (let y = top; y < bottom; y++) {
@@ -269,43 +222,25 @@ function inspectFrame(samples: FrameSamples, n: number, input: Input, layers: Ta
         if (!pixels || pixels[i]) mask[y * width + x]!++;
       }
     }
-    regions.push({ effect, naturalRest, ...region });
+    regions.push({ effect, ...region });
   }
-  // 严格保留口外像素零污染红线：任一口外篡改或解码异常直接判帧异常，绝不放行自然静息帧或普通帧。
+  // 贴片区域外像素零污染红线：任一区域外篡改或解码异常直接判帧异常。
   let stray = 0;
   for (let p = 0; p < mask.length; p++) {
     if (mask[p]) continue;
     if (before[p] !== after[p] || (Math.abs(decoded[p]! - encodedInput[p]!) > 32 && ++stray >= 4)) return false;
   }
-  for (const effect of naturalRestTransparentEffects) {
-    add(effect.composited, n);
-    add(effect.decoded, n);
-  }
-  for (const { effect, naturalRest, pixels, left, top, right, bottom } of regions) {
+  for (const { effect, pixels, left, top, right, bottom } of regions) {
     let expected = 0, changed = 0, retained = 0;
-    let restTotal = 0, restComposited = 0, restDecoded = 0, restExpectedMatch = 0;
     let i = 0;
     for (let y = top; y < bottom; y++) {
       for (let x = left; x < right; x++, i += 2) {
         const p = y * width + x;
-        // 排除重叠区，也要排除只有其他效果覆盖的本层透明区。
         if (mask[p] !== 1 || (pixels && !pixels[i])) continue;
         const base = before[p]!;
         const predicted = pixels ? base + pixels[i]! / 255 * (pixels[i + 1]! - base) : after[p]!;
-        const strongExpected = Math.abs(predicted - base) >= 6;
-        if (naturalRest && pixels) {
-          restTotal++;
-          if (Math.abs(after[p]! - predicted) <= 2) {
-            restComposited++;
-            if (strongExpected) restExpectedMatch++;
-            if (encodedInput[p] === after[p] && Math.abs(decoded[p]! - after[p]!) <= 12) {
-              restDecoded++;
-            }
-          }
-        }
-        if (!strongExpected) continue;
+        if (Math.abs(predicted - base) < 6) continue;
         expected++;
-        // 允许 YUV 整数混合取整，不将位置恰好相同的其他变化当成当前效果。
         const delta = Math.abs(after[p]! - base);
         if (delta < 6 || Math.abs(after[p]! - predicted) > 2) continue;
         changed++;
@@ -316,20 +251,6 @@ function inspectFrame(samples: FrameSamples, n: number, input: Input, layers: Ta
       if (!pixels) add(effect.generated, n);
       add(effect.composited, n);
       if (retained >= 4 && retained >= expected * 0.8) add(effect.decoded, n);
-      continue;
-    }
-    // 静音回归余弦斜坡过渡帧（0 < fw < 1）：原片与闭唇供体高度一致致 expected < 4 或 changed < 4 时，
-    // 按预测值与编码容差逐点核验，且仍保证有显著预期差异的像素确实完成合成。
-    if (
-      naturalRest
-      && pixels
-      && (expected < 4 || changed < 4)
-      && restTotal > 0
-      && (expected === 0 || restExpectedMatch >= expected * 0.8)
-      && restComposited >= restTotal * 0.9
-    ) {
-      add(effect.composited, n);
-      if (restDecoded >= restTotal * 0.9) add(effect.decoded, n);
     }
   }
   return true;
@@ -347,8 +268,8 @@ function missing(item: Effect) {
 
 export async function verifyRenderedEffects(input: Input): Promise<string> {
   const receipt: FinishingQcReceipt = JSON.parse(input.detail);
-  const layers = targets(input, receipt);
-  if (!layers.length && !input.lipOverlays.length && !input.trackedOverlays.size) return input.detail;
+  const layers = targets(input);
+  if (!layers.length && !input.trackedOverlays.size) return input.detail;
   const result: EffectVerification = {
     totalFrames: input.totalFrames, checkedFrames: 0, effects: layers.map(t => t.effect), unexpected: [], semantic: "unverified",
   };
@@ -360,7 +281,7 @@ export async function verifyRenderedEffects(input: Input): Promise<string> {
       try {
         await measureOverlay(input, target, budget);
       } catch {
-        warnings.add("部分口型或跟踪叠层缺少可信透明度、位置或帧序列，相关时段待核。");
+        warnings.add("部分跟踪贴片叠层缺少可信透明度、位置或帧序列，相关时段待核。");
       }
     }
     let mask: Uint8Array | undefined;
@@ -388,9 +309,8 @@ export async function verifyRenderedEffects(input: Input): Promise<string> {
   if (result.unexpected.length) warnings.add("检测到效果时段或目标区域外的画面变化，成片待核。");
   for (const item of result.effects) missing(item);
   if (result.effects.some(e => e.unverified.length || e.fallback.length)) {
-    warnings.add("部分口型或贴片帧已回退或缺少持续合成证据，详见效果核验区间。");
+    warnings.add("部分贴片帧已回退或缺少持续合成证据，详见效果核验区间。");
   }
-  // 交错失锁可能使区间数量随帧数增长。旁路收据有 512 KiB 上限，超出时保留请求并降为待核。
   if (Buffer.byteLength(JSON.stringify(result)) > 256 * 1024) {
     result.checkedFrames = 0;
     result.unexpected = [];

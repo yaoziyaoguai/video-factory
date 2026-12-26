@@ -3,7 +3,6 @@ import type {
   MixedConcatAudioMix,
   MixedConcatDataCards,
   MixedConcatMusic,
-  MixedConcatLipSync,
   NormalizedCropBox,
   OperationSpec,
   ProviderUsage,
@@ -200,7 +199,6 @@ export type ContinuityEditableTimeline =
       dataCards: MixedConcatDataCards | null;
       visualPatches?: ContinuityVisualPatch[];
       audioProtection?: ContinuityAudioProtection;
-      lipSync?: MixedConcatLipSync;
     }
   | {
       available: false;
@@ -677,7 +675,6 @@ export function readRunContinuityDetail(
             dataCards: frozen.dataCards ?? null,
             ...(visualPatches ? { visualPatches } : {}),
             ...(audioProtection ? { audioProtection } : {}),
-            ...(frozen.parameters.lipSync !== undefined ? { lipSync: frozen.parameters.lipSync } : {}),
           };
         }
       } catch (error) {

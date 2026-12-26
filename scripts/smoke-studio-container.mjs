@@ -72,13 +72,17 @@ try {
   for (const packagedPath of [
     "apps/studio/dist/server/server/agent/colab-ltx-video.js",
     "apps/studio/dist/server/server/agent/edge-speech.js",
+    "apps/studio/dist/server/server/agent/face-probe.js",
     ".agents/skills/colab-ltx-video/scripts/colab_ltx.py",
     ".agents/skills/colab-ltx-video/scripts/ltx25_remote_worker.py",
     "scripts/ultra_media_common.py",
     "scripts/ultra_config.py",
+    "scripts/frame-face-probe.py",
+    "scripts/frame-face-models/face_detection_yunet_2023mar.onnx",
   ]) {
     assert.equal(existsSync(path.resolve(packagedPath)), true, `Missing '${packagedPath}' in the production image`);
   }
+  assert.equal(existsSync(path.resolve("scripts/frame-lip-sync.py")), false, "Legacy 'scripts/frame-lip-sync.py' must not exist in the production image");
   execFileSync("python3", [".agents/skills/colab-ltx-video/scripts/colab_ltx.py", "--help"], { stdio: "ignore" });
   const colabCliBin = process.env.COLAB_CLI_BIN?.trim() || "colab";
   execFileSync(colabCliBin, ["--help"], { stdio: "ignore" });

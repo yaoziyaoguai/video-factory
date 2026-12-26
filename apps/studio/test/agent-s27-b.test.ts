@@ -3,13 +3,11 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { prepareTrackedImagePatchOverlay } from "../src/server/agent/region-tracker.js";
 import { test } from "node:test";
 import {
   buildVisualPatchOverlayFilters, clampVisualPatchesToDuration, projectVisualPatchesOnRecut, validateVisualPatches,
 } from "../src/server/agent/finishing-transforms.js";
-import { buildLipSyncOverlayFilters } from "../src/server/agent/lip-sync.js";
 import type { MixedConcatVisualPatch } from "../src/shared/agent/generated/contracts.js";
 
 function patchAt(timeMs: number): MixedConcatVisualPatch {
@@ -47,46 +45,27 @@ test("裁切只在截断插值时补边界，保留内部关键帧", () => {
   assert.deepEqual(out[0]!.keyframes.map(k => [k.timeMs, k.x]), [[0, 0.25], [400, 0.5], [800, 0.25]]);
 });
 
-test("口型与跟踪贴片共用帧时钟，连续单帧、非整帧边界和过长叠层逐帧核对", async () => {
-  const overlay = { inputIndex: 1, startFrame: 5, endFrame: 29, roiX: 0, roiY: 0 };
-  const lip = buildLipSyncOverlayFilters("0:v", [overlay, { ...overlay, inputIndex: 2, startFrame: 29, endFrame: 30, roiX: 16 }], "lip", 24);
-  const tracked = await buildVisualPatchOverlayFilters("lip", [
+test("跟踪贴片帧时钟非整帧边界和过长叠层逐帧核对", async () => {
+  const tracked = await buildVisualPatchOverlayFilters("0:v", [
     { ...patchAt(1668), startMs: 1668, endMs: 2659 },
   ], "out", {
     width: 64, height: 64, fps: 24, totalDurationMs: 3000, totalFrames: 72,
     attemptDir: "", addImageInput: assert.fail, imageSlotToInputIndex: () => assert.fail(),
-    trackedImageOverlays: new Map([[0, { inputIndex: 3, roiX: 32, roiY: 0, roiW: 16, roiH: 16 }]]),
+    trackedImageOverlays: new Map([[0, { inputIndex: 1, roiX: 32, roiY: 0, roiW: 16, roiH: 16 }]]),
   });
-  const filters = [...lip, ...tracked].join(";");
+  const filters = tracked.join(";");
   assert.doesNotMatch(filters, /between\(n,/);
   const pixels = execFileSync("ffmpeg", [
     "-v", "error", "-filter_complex_threads", "1", "-f", "lavfi", "-i", "color=black:s=64x64:d=3:r=24",
-    ...Array(3).fill(["-f", "lavfi", "-i", "color=white:s=16x16:d=2:r=24"]).flat(),
+    "-f", "lavfi", "-i", "color=white:s=16x16:d=2:r=24",
     "-filter_complex", filters, "-map", "[out]", "-pix_fmt", "gray", "-f", "rawvideo", "-",
   ]);
   assert.equal(pixels.length, 72 * 4096);
   for (let f = 0; f < 72; f++) {
     const expected = Buffer.alloc(4096);
-    const x = f >= 5 && f < 29 ? 0 : f === 29 ? 16 : f >= 40 && f < 64 ? 32 : -1;
-    if (x >= 0) for (let y = 0; y < 16; y++) expected.fill(255, y * 64 + x, y * 64 + x + 16);
+    if (f >= 40 && f < 64) for (let y = 0; y < 16; y++) expected.fill(255, y * 64 + 32, y * 64 + 48);
     assert.ok(pixels.subarray(f * 4096, (f + 1) * 4096).equals(expected), `帧 ${f}`);
   }
-});
-
-test("口型羽化区只混合一次，半透明叠层保留完整供体颜色", () => {
-  execFileSync("python3", ["-B", "-c", `
-import runpy, sys
-import numpy as np
-v = runpy.run_path(sys.argv[1])
-base = np.full((192, 192, 3), 40, dtype=np.uint8)
-donor = base.copy()
-donor[134:141, 93:100] = 200
-calib = v["calibrate_canonical_mouth"]([base], [])
-layer, alpha, _ = v["prepare_mouth_layer"](base, donor, calib, 0.5)
-roi = v["project_canonical_mouth_to_roi"](layer, alpha, v["CANON_LE"], v["CANON_RE"], 0, 0, 192, 192)
-np.testing.assert_array_equal(roi[137, 96], [200, 200, 200, 128])
-assert roi[68, 64, 3] == 0
-`, fileURLToPath(new URL("../../../scripts/frame-lip-vision.py", import.meta.url))]);
 });
 
 test("同一原画替换不同外观，跨切点保留原画，背景柔化与跟踪同进同退", async t => {

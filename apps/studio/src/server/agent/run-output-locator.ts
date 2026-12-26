@@ -14,8 +14,14 @@ import type {
 } from "../../shared/agent/generated/contracts.js";
 import { resolveAudioMixConfig } from "./finishing-rhythm.js";
 import { MAX_VISUAL_PATCHES } from "./finishing-transforms.js";
-import { parseLipSyncConfig } from "./lip-contract.js";
 import { canonicalJson } from "./util.js";
+
+function stripLegacyLipSync<T extends Record<string, unknown>>(params: T): T {
+  if (!("lipSync" in params)) return params;
+  const copy = { ...params };
+  delete (copy as Record<string, unknown>).lipSync;
+  return copy;
+}
 
 /** 快照冻结操作的统一联合类型（覆盖付费 ProductionSpec.OperationSpec 与本地 LocalCreationSpec.LocalRenderOperation）。 */
 export type SnapshotOperation = OperationSpec | LocalRenderOperation;
@@ -272,7 +278,7 @@ function normalizeRenderLayer(op: SnapshotOperation): NormalizedLayer | { ambigu
     legacySegmentIdsByIndex: idRes.legacySegmentIdsByIndex,
   };
   if (params.assembly === "timed_narrated_concat") {
-    const { narrationInputSlot, segments, ...rest } = structuredClone(params);
+    const { narrationInputSlot, segments, ...rest } = stripLegacyLipSync(structuredClone(params) as Record<string, unknown>) as typeof params;
     if (!validSlot(narrationInputSlot)) return { ambiguous: `操作 ${op.operationId} 旁白槽位越界。` };
     return {
       ...base,
@@ -288,12 +294,8 @@ function normalizeRenderLayer(op: SnapshotOperation): NormalizedLayer | { ambigu
     || params.visualPatches?.some(p => p.kind === "image_patch" && !validSlot(p.inputSlot!))) {
     return { ambiguous: `操作 ${op.operationId} 音轨或贴片槽位无效。` };
   }
-  const lip = parseLipSyncConfig(params.lipSync);
-  if (params.lipSync !== undefined && params.lipSync !== false && !(typeof params.lipSync === "object" && params.lipSync?.enabled === false)
-    && (!lip || lip.segmentIndices?.some(idx => params.segments[idx]?.kind !== "video"))) {
-    return { ambiguous: `操作 ${op.operationId} 口型配置或目标镜头无效。` };
-  }
-  return { ...base, parameters: { ...structuredClone(params), segmentIds: idRes.segmentIds } };
+  const cleanParams = stripLegacyLipSync(structuredClone(params) as Record<string, unknown>) as typeof params;
+  return { ...base, parameters: { ...cleanParams, segmentIds: idRes.segmentIds } };
 }
 
 function mergeWrappedLayers(
@@ -306,14 +308,6 @@ function mergeWrappedLayers(
   const wrapGain = outer.sourceAssembly === "timed_narrated_concat" ? 0 : (wrapSeg.originalGain ?? 1);
   if (!Number.isFinite(wrapGain) || wrapGain < 0 || wrapGain > 2) {
     return { ambiguous: "包装段音频增益超出合法范围。" };
-  }
-
-  const upstreamLip = parseLipSyncConfig(upstream.lipSync);
-  if (parseLipSyncConfig(wrapper.lipSync)) {
-    return { notFlattenable: "包装段口型依赖上游成片，不能将其下标套用到源镜。" };
-  }
-  if (upstreamLip && (wrapGain === 0 || wrapper.audioProtection === "copy_if_compatible")) {
-    return { notFlattenable: "包装改变了上游口型所依赖的配音或音轨保护条件。" };
   }
 
   const upNar = wrapGain > 0 ? upstream.narration : undefined;
@@ -346,7 +340,7 @@ function mergeWrappedLayers(
 
     // 2) 上下游叠层（贴片/字卡/烧录字幕）与镜像/构图/绘制层级顺序必须可证明等价。
     const upstreamHasPixelOverlay = Boolean(
-      upstreamLip || upstream.visualPatches?.length || upstream.dataCards?.length || upstream.subtitles?.mode === "burn_in",
+      upstream.visualPatches?.length || upstream.dataCards?.length || upstream.subtitles?.mode === "burn_in",
     );
     if (wrapSeg.flipHorizontal && upstreamHasPixelOverlay) {
       return { notFlattenable: "下游镜像变换作用于上游贴片/字卡/烧录字幕之后，扁平重编不等价。" };

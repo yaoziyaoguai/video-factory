@@ -96,7 +96,13 @@ function detectNonLosslessFinishingEffects(
   if (pars.visualPatches?.length) {
     effects.push("visualPatches");
   }
-  if (pars.lipSync === true || (typeof pars.lipSync === "object" && pars.lipSync?.enabled)) effects.push("lipSync");
+  const legacyLip = (pars as { lipSync?: unknown }).lipSync;
+  if (
+    legacyLip === true
+    || (typeof legacyLip === "object" && legacyLip !== null && (legacyLip as { enabled?: unknown }).enabled === true)
+  ) {
+    effects.push("lipSync");
+  }
   return effects;
 }
 

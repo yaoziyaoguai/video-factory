@@ -24,9 +24,6 @@ import {
 } from "../src/server/agent/pi-runtime.js";
 import { prepareRenderProjectArguments } from "../src/server/agent/render-project-args.js";
 import { probeVideoFile } from "../src/server/agent/media-probe.js";
-import type { EffectVerification } from "../src/server/agent/qc/effect-verification.js";
-import { frame } from "../src/server/agent/cut-clock.js";
-import type { PersistedLipSyncAudit } from "../src/server/agent/lip-contract.js";
 import { buildLocalRuntime } from "./helpers/native-render.js";
 import { getArtifactRow, insertRevision } from "../src/server/agent/artifact-store.js";
 import { createWork } from "../src/server/agent/creative-work.js";
@@ -57,7 +54,6 @@ function defaultConstraints(overrides: Partial<DeliveryQcConstraints> = {}): Del
     transcriptAllowed: false,
     outboundRestricted: false,
     explicitVisualReviewRequested: false,
-    explicitLipSyncRequested: false,
     ambiguousVisualTime: false,
     allowedFrameTimesMs: [],
     allowedFrameRangesMs: [],
@@ -147,197 +143,8 @@ function makeSyntheticRgb64x36(opts: {
   return buf;
 }
 
-/** 生成带发声/停顿交替音轨与口部动态的测试短片（用于 V3 B-roll 豁免与防漏单测）。 */
-async function makeLipSyncTestVideo(outFile: string, durationSec: number): Promise<void> {
-  await runFfmpeg([
-    "-f", "lavfi",
-    "-i", `color=c=0x334155:s=320x180:r=24:d=${durationSec},drawbox=x=110:y=35:w=100:h=110:color=0xf1c27d:t=fill,drawbox=x=140:y=112:w=40:h=3:color=0x7f1d1d:t=fill,drawbox=x=142:y=104:w=36:h=16:color=0x3f1d1d:t=fill:enable='lt(mod(t\\,1.0)\\,0.7)*lt(mod(t\\,0.25)\\,0.125)'`,
-    "-f", "lavfi",
-    "-i", `aevalsrc=0.35*sin(2*PI*440*t)*lt(mod(t\\,1.0)\\,0.7):s=48000:d=${durationSec}`,
-    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-    "-c:a", "aac", "-ar", "48000", "-ac", "2",
-    "-movflags", "+faststart", "-shortest",
-    outFile,
-  ]);
-}
-
 // ============================================================================
-// V3 (QC 侧): NON_SPEAKER_BROLL 豁免与全片 0 人物段防漏底线
-// ============================================================================
-
-test("S28-V3: 3 段人物口播 + 13 段 NON_SPEAKER_BROLL 豁免零误阻断，全片全 B-roll 仍硬阻断", async (t: TestContext) => {
-  const dir = await mkdtemp(path.join(tmpdir(), "s28-v3-broll-"));
-  t.after(async () => { await rm(dir, { recursive: true, force: true }); });
-  const videoPath = path.join(dir, "lip-16seg.mp4");
-  const totalSec = 16;
-  await makeLipSyncTestVideo(videoPath, totalSec);
-  const facts = await probeVideoFile(videoPath);
-  const fps = 24;
-  const totalFrames = facts.frameCount ?? frame(facts.videoDurationMs, fps);
-
-  const timelineSegments: DeliveryQcTimelineSegment[] = Array.from({ length: 16 }, (_, idx) => ({
-    shotIndex: idx + 1,
-    segmentId: `seg-${idx + 1}`,
-    kind: "video",
-    timelineStartMs: idx * 1000,
-    timelineEndMs: (idx + 1) * 1000,
-    durationMs: 1000,
-    inputSlot: idx,
-    sourceStartMs: 0,
-    sourceBlobDigest: `blob-seg-${idx}`,
-    originalGain: 0,
-    sourceHasAudio: idx === 0 || idx === 3 || idx === 15,
-  }));
-
-  const speakerIndices = new Set([0, 3, 15]);
-  const speechWords = Array.from({ length: 16 }, (_, idx) => ({
-    startMs: idx * 1000 + 100,
-    endMs: idx * 1000 + 850,
-    text: `第${idx + 1}段`,
-  }));
-
-  const lipSyncMixed: PersistedLipSyncAudit = {
-    authorized: true,
-    authMode: "turn",
-    sourceMessageCount: 1,
-    identityConstraint: "reference_image",
-    segments: timelineSegments.map((seg, idx) => {
-      if (speakerIndices.has(idx)) {
-        const fCount = frame(seg.timelineEndMs, fps) - frame(seg.timelineStartMs, fps);
-        return {
-          segmentIndex: idx,
-          startMs: seg.timelineStartMs,
-          endMs: seg.timelineEndMs,
-          status: "applied",
-          activeFrames: fCount,
-          protectedFrames: 0,
-          mouthRoi: { x: 132, y: 98, width: 56, height: 32 },
-          meanSeamL1: 4.5,
-          meanOpenVoicedPx: 6.2,
-          meanOpenSilentPx: 1.0,
-        };
-      }
-      return {
-        segmentIndex: idx,
-        startMs: seg.timelineStartMs,
-        endMs: seg.timelineEndMs,
-        status: "skipped",
-        activeFrames: 0,
-        protectedFrames: 0,
-        reasonCode: "NON_SPEAKER_BROLL",
-      };
-    }),
-  };
-
-  const effectVerificationMixed: EffectVerification = {
-    totalFrames,
-    checkedFrames: totalFrames,
-    unexpected: [],
-    semantic: "unverified",
-    effects: timelineSegments.map((seg, idx) => {
-      const range: [number, number] = [frame(seg.timelineStartMs, fps), frame(seg.timelineEndMs, fps)];
-      if (speakerIndices.has(idx)) {
-        return {
-          kind: "lip",
-          index: idx,
-          requested: range,
-          generated: [range],
-          composited: [range],
-          decoded: [range],
-          fallback: [],
-          unverified: [],
-        };
-      }
-      return {
-        kind: "lip",
-        index: idx,
-        requested: range,
-        generated: [],
-        composited: [],
-        decoded: [],
-        fallback: [range],
-        unverified: [],
-      };
-    }),
-  };
-
-  const effectParameters = {
-    format: "mp4" as const,
-    width: 320,
-    height: 180,
-    fps: 24 as const,
-    assembly: "mixed_concat" as const,
-    segmentIds: timelineSegments.map(s => s.segmentId) as [string, ...string[]],
-    segments: timelineSegments.map((_, idx) => ({
-      kind: "video" as const,
-      inputSlot: idx,
-      startMs: 0,
-      durationMs: 1000,
-    })) as [{ kind: "video"; inputSlot: number; startMs: number; durationMs: number }, ...{ kind: "video"; inputSlot: number; startMs: number; durationMs: number }[]],
-    lipSync: { enabled: true, speakerName: "Host" },
-  };
-
-  // 1) 正例：3 段人物口播 applied + 13 段 NON_SPEAKER_BROLL -> 0 条 blocking lip_sync_risk，canVerifyWithFrames === true
-  const reportOk = await inspectDecodedFinalCut({
-    filePath: videoPath,
-    runId: "run-v3-ok",
-    facts,
-    blackIntervals: [],
-    silenceIntervals: [],
-    allSilent: false,
-    expectAudio: true,
-    expectAudibleAudio: true,
-    timelineSegments,
-    speechWords,
-    lipSync: lipSyncMixed,
-    effectParameters,
-    effectVerification: effectVerificationMixed,
-    constraints: defaultConstraints({ explicitLipSyncRequested: true }),
-  });
-  const blockingLipOk = reportOk.defects.filter(d => d.code === "lip_sync_risk" && d.severity === "blocking");
-  assert.equal(blockingLipOk.length, 0, `13 段 NON_SPEAKER_BROLL 不应触发阻断，实际: ${JSON.stringify(blockingLipOk)}`);
-  assert.equal(reportOk.lipSyncAudit?.canVerifyWithFrames, true, `应允许进入嘴部视觉复核，实际: ${JSON.stringify(reportOk.lipSyncAudit)}`);
-  assert.equal(reportOk.lipSyncAudit?.status, "ready_for_visual_review");
-
-  // 2) 安全防漏底线：显式要求口型但全片 16 段全部落入 NON_SPEAKER_BROLL（0 真实人物段）-> 硬阻断 lip_sync_no_active_speaker_segments
-  const lipSyncAllBroll: PersistedLipSyncAudit = {
-    authorized: true,
-    authMode: "turn",
-    sourceMessageCount: 1,
-    identityConstraint: "reference_image",
-    segments: timelineSegments.map((seg, idx) => ({
-      segmentIndex: idx,
-      startMs: seg.timelineStartMs,
-      endMs: seg.timelineEndMs,
-      status: "skipped",
-      activeFrames: 0,
-      protectedFrames: 0,
-      reasonCode: "NON_SPEAKER_BROLL",
-    })),
-  };
-  const reportAllBroll = await inspectDecodedFinalCut({
-    filePath: videoPath,
-    runId: "run-v3-all-broll",
-    facts,
-    blackIntervals: [],
-    silenceIntervals: [],
-    allSilent: false,
-    expectAudio: true,
-    expectAudibleAudio: true,
-    timelineSegments,
-    speechWords,
-    lipSync: lipSyncAllBroll,
-    constraints: defaultConstraints({ explicitLipSyncRequested: true }),
-  });
-  const noActiveDefect = reportAllBroll.defects.find(
-    d => d.code === "lip_sync_risk" && d.severity === "blocking" && d.evidence === "lip_sync_no_active_speaker_segments",
-  );
-  assert.ok(noActiveDefect, `全片 0 人物段必须触发 lip_sync_no_active_speaker_segments，实际: ${JSON.stringify(reportAllBroll.defects)}`);
-  assert.equal(reportAllBroll.lipSyncAudit?.canVerifyWithFrames, false);
-});
-
-// ============================================================================
-// V5: 视觉指纹抗角标/抗字幕、同文件异镜零误报、跨文件相邻重播阻断、跨段 B-roll 警告、主讲人 3 段 0 误报
+// V5: 视觉指纹抗角标/抗字幕、同文件异镜零误报、跨文件相邻重播阻断、跨段 B-roll 警告
 // ============================================================================
 
 test("S28-V5 [1/3]: 中心带指纹免疫顶角数据卡与底部烧录字幕，并准确区分异镜场景", () => {
@@ -537,7 +344,7 @@ test("S28-V5 [2/3]: delivery-qc 同文件异镜 0 误报 jump_cut、跨文件背
   assert.ok(phaseRepeat, `带 1–2px 水平相位微移的跨文件背靠背重播必须报 blocking repeated_visual，实际: ${JSON.stringify(phaseReport.defects)}`);
   assert.equal(phaseRepeat.fixability, "free_patch");
 
-  // (C) 5 段成片：#1/#3/#5 为主讲人同机位口播（已命中 lipSync）应 0 误报，#2 vs #4 为跨文件带角标/字幕复播 B-roll 应报 warning repeated_visual
+  // (C) 5 段成片：#1/#3/#5 为主讲人同源同机位非重叠口播（保留原片自然人脸 + 空镜衔接，无 lipSync）应 0 误报，#2 vs #4 为跨文件带角标/字幕复播 B-roll 应报 warning repeated_visual
   const fiveSegFile = path.join(dir, "five-seg-speaker-and-broll.mp4");
   const speakerFilter = "color=c=0x475569:s=320x180:r=24:d=2.0,drawbox=x=115:y=25:w=90:h=105:color=0xf1c27d:t=fill,drawbox=x=140:y=95:w=40:h=12:color=0x450a0a:t=fill:enable='lt(mod(t\\,0.5)\\,0.25)'";
   const brollFilter = "color=c=0x0f172a:s=440x180:r=24:d=2.0,drawbox=x=60:y=56:w=100:h=66:color=0x38bdf8:t=fill,drawbox=x=240:y=48:w=100:h=74:color=0x22c55e:t=fill,crop=320:180:x='min(120,t*50)':y=0";
@@ -572,25 +379,126 @@ test("S28-V5 [2/3]: delivery-qc 同文件异镜 0 误报 jump_cut、跨文件背
     expectAudio: true,
     expectAudibleAudio: true,
     timelineSegments: fiveTimeline,
-    lipSync: {
-      authorized: true,
-      authMode: "turn",
-      sourceMessageCount: 1,
-      identityConstraint: "reference_image",
-      segments: [
-        { segmentIndex: 0, startMs: 0, endMs: 2000, status: "applied", activeFrames: 48, protectedFrames: 0, mouthRoi: { x: 132, y: 90, width: 56, height: 32 } },
-        { segmentIndex: 1, startMs: 2000, endMs: 4000, status: "skipped", activeFrames: 0, protectedFrames: 0, reasonCode: "NON_SPEAKER_BROLL" },
-        { segmentIndex: 2, startMs: 4000, endMs: 6000, status: "applied", activeFrames: 48, protectedFrames: 0, mouthRoi: { x: 132, y: 90, width: 56, height: 32 } },
-        { segmentIndex: 3, startMs: 6000, endMs: 8000, status: "skipped", activeFrames: 0, protectedFrames: 0, reasonCode: "NON_SPEAKER_BROLL" },
-        { segmentIndex: 4, startMs: 8000, endMs: 10000, status: "applied", activeFrames: 48, protectedFrames: 0, mouthRoi: { x: 132, y: 90, width: 56, height: 32 } },
-      ],
-    },
     constraints: defaultConstraints(),
   });
   const repeatDefects = fiveReport.defects.filter(d => d.code === "repeated_visual");
   assert.equal(repeatDefects.length, 1, `仅应检出 #2 vs #4 一处 B-roll 重复（3 段主讲人 0 误报），实际: ${JSON.stringify(repeatDefects)}`);
   assert.equal(repeatDefects[0]!.severity, "warning");
   assert.equal(repeatDefects[0]!.shotIndex, 4);
+
+  // (C2) 反例守卫：若同源固定机位主讲人切片的源时间窗存在重叠（#3 sourceStartMs=500 与 #1 0..2000ms 重叠），则仍必须检出 repeated_visual
+  const overlappingSpeakerTimeline: DeliveryQcTimelineSegment[] = [
+    fiveTimeline[0]!,
+    fiveTimeline[1]!,
+    { ...fiveTimeline[2]!, sourceStartMs: 500 },
+    fiveTimeline[3]!,
+    fiveTimeline[4]!,
+  ];
+  const overlappingSpeakerReport = await inspectDecodedFinalCut({
+    filePath: fiveSegFile,
+    runId: "run-v5-five-overlap",
+    facts: fiveFacts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    timelineSegments: overlappingSpeakerTimeline,
+    constraints: defaultConstraints(),
+  });
+  const overlapRepeats = overlappingSpeakerReport.defects.filter(d => d.code === "repeated_visual");
+  assert.ok(
+    overlapRepeats.some(d => d.shotIndex === 3),
+    `同源重叠时间窗复播的主讲人切片 #3 仍必须被检出 repeated_visual，实际: ${JSON.stringify(overlapRepeats)}`,
+  );
+
+  // (C3) 反例 A-1：同源非重叠但 sourceHasAudio: false 的无声空镜隔镜重复（即使带局部微动）绝不豁免，必须检出 warning repeated_visual
+  const silentStaticBrollTimeline: DeliveryQcTimelineSegment[] = [
+    { ...fiveTimeline[0]!, sourceHasAudio: false },
+    fiveTimeline[1]!,
+    { ...fiveTimeline[2]!, sourceHasAudio: false },
+  ];
+  const silentStaticBrollReport = await inspectDecodedFinalCut({
+    filePath: fiveSegFile,
+    runId: "run-v5-silent-broll-repeat",
+    facts: fiveFacts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    timelineSegments: silentStaticBrollTimeline,
+    constraints: defaultConstraints(),
+  });
+  const silentBrollRepeats = silentStaticBrollReport.defects.filter(d => d.code === "repeated_visual");
+  assert.ok(
+    silentBrollRepeats.some(d => d.shotIndex === 3 && d.severity === "warning"),
+    `同源非重叠但 sourceHasAudio:false 的无声空镜隔镜重复必须检出 warning repeated_visual，实际: ${JSON.stringify(silentBrollRepeats)}`,
+  );
+
+  // (C4) 反例 A-2：同源非重叠且 sourceHasAudio: true，但零局部微动（intraMotion < 0.15）的死水纯静态画面隔镜重复绝不豁免
+  const deadStillFile = path.join(dir, "three-seg-dead-still-broll.mp4");
+  const deadStillFilter = "color=c=0x475569:s=320x180:r=24:d=2.0,drawbox=x=60:y=35:w=90:h=105:color=0xf1c27d:t=fill,drawbox=x=185:y=48:w=85:h=82:color=0x38bdf8:t=fill";
+  await runFfmpeg([
+    "-f", "lavfi", "-i", deadStillFilter,
+    "-f", "lavfi", "-i", brollFilter,
+    "-f", "lavfi", "-i", deadStillFilter,
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6.0",
+    "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+    "-map", "[v]", "-map", "3:a",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-shortest",
+    deadStillFile,
+  ]);
+  const deadStillFacts = await probeVideoFile(deadStillFile);
+  const deadStillReport = await inspectDecodedFinalCut({
+    filePath: deadStillFile,
+    runId: "run-v5-dead-still-repeat",
+    facts: deadStillFacts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    timelineSegments: [
+      { shotIndex: 1, segmentId: "ds1", kind: "video", timelineStartMs: 0, timelineEndMs: 2000, durationMs: 2000, inputSlot: 0, sourceStartMs: 0, sourceEndMs: 2000, sourceBlobDigest: "dead-still-a", originalGain: 0, sourceHasAudio: true },
+      { shotIndex: 2, segmentId: "ds2", kind: "video", timelineStartMs: 2000, timelineEndMs: 4000, durationMs: 2000, inputSlot: 1, sourceStartMs: 0, sourceEndMs: 2000, sourceBlobDigest: "broll-mid", originalGain: 0, sourceHasAudio: false },
+      { shotIndex: 3, segmentId: "ds3", kind: "video", timelineStartMs: 4000, timelineEndMs: 6000, durationMs: 2000, inputSlot: 0, sourceStartMs: 4000, sourceEndMs: 6000, sourceBlobDigest: "dead-still-a", originalGain: 0, sourceHasAudio: true },
+    ],
+    constraints: defaultConstraints(),
+  });
+  const deadStillRepeats = deadStillReport.defects.filter(d => d.code === "repeated_visual");
+  assert.ok(
+    deadStillRepeats.some(d => d.shotIndex === 3 && d.severity === "warning"),
+    `带音轨但零局部微动（intraMotion < 0.15）的死水纯静态画面隔镜重复必须检出 warning repeated_visual，实际: ${JSON.stringify(deadStillRepeats)}`,
+  );
+
+  // (C5) 反例 B：timeAnchors > 1.0x 加速口播使 sourceStartMs + durationMs (2000) <= second.sourceStartMs (2050)，
+  //      但真实 first.sourceEndMs (2500) > second.sourceStartMs (2050)，必须按真实 sourceEndMs 检出源重叠 repeated_visual
+  const timeAnchorsOverlapTimeline: DeliveryQcTimelineSegment[] = [
+    { ...fiveTimeline[0]!, sourceStartMs: 0, durationMs: 2000, sourceEndMs: 2500 },
+    fiveTimeline[1]!,
+    { ...fiveTimeline[2]!, sourceStartMs: 2050, durationMs: 2000, sourceEndMs: 4050 },
+    fiveTimeline[3]!,
+    fiveTimeline[4]!,
+  ];
+  const timeAnchorsOverlapReport = await inspectDecodedFinalCut({
+    filePath: fiveSegFile,
+    runId: "run-v5-time-anchors-overlap",
+    facts: fiveFacts,
+    blackIntervals: [],
+    silenceIntervals: [],
+    allSilent: false,
+    expectAudio: true,
+    expectAudibleAudio: true,
+    timelineSegments: timeAnchorsOverlapTimeline,
+    constraints: defaultConstraints(),
+  });
+  const timeAnchorsRepeats = timeAnchorsOverlapReport.defects.filter(d => d.code === "repeated_visual");
+  assert.ok(
+    timeAnchorsRepeats.some(d => d.shotIndex === 3),
+    `timeAnchors > 1.0x 导致真实 sourceEndMs 重叠的主讲人切片 #3 必须被检出 repeated_visual，实际: ${JSON.stringify(timeAnchorsRepeats)}`,
+  );
 });
 
 test("S28-V5 [3/3]: inspect_shot_candidates 跨文件标注 visualOverlapWith 并输出 framingGeometry", async (t: TestContext) => {
@@ -1148,113 +1056,15 @@ test("S28-Audit-P1-2: 同请求第 1 批 [1000,3000] + 第 2 批 [1000,5000] 剥
   assert.deepEqual(delivery.revisions(reqId), ["rev-v2"]);
 });
 
-test("S28-Audit-P2-3 & P2-4: 隐式全片豁免 NON_VIDEO/NO_NARRATION_OVERLAP、显式 segmentIndices 仍阻断；历史缺 receivedRequestByRun 严格 fail-closed", async (t: TestContext) => {
-  const dir = await mkdtemp(path.join(tmpdir(), "s28-p2-exempt-failclosed-"));
+test("S28-Audit-P2-4: 历史缺 receivedRequestByRun 严格 fail-closed", async (t: TestContext) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "s28-p2-failclosed-"));
   const runtime = await buildLocalRuntime(dir);
   t.after(async () => {
     await runtime.close();
     await rm(dir, { recursive: true, force: true });
   });
 
-  // 1) P2-3: 隐式全片 vs 显式 segmentIndices 对 NON_VIDEO / NO_NARRATION_OVERLAP 的区分
-  const videoPath = path.join(dir, "lip-3seg.mp4");
-  await makeLipSyncTestVideo(videoPath, 3);
-  const facts = await probeVideoFile(videoPath);
-  const fps = 24;
-  const totalFrames = facts.frameCount ?? frame(facts.videoDurationMs, fps);
-  const timelineSegments: DeliveryQcTimelineSegment[] = [
-    { shotIndex: 1, segmentId: "seg-1", kind: "video", timelineStartMs: 0, timelineEndMs: 1000, durationMs: 1000, inputSlot: 0, sourceStartMs: 0, sourceBlobDigest: "b0", originalGain: 0, sourceHasAudio: true },
-    { shotIndex: 2, segmentId: "seg-2", kind: "image", timelineStartMs: 1000, timelineEndMs: 2000, durationMs: 1000, inputSlot: 1, sourceStartMs: 0, sourceBlobDigest: "b1", originalGain: 0, sourceHasAudio: false },
-    { shotIndex: 3, segmentId: "seg-3", kind: "video", timelineStartMs: 2000, timelineEndMs: 3000, durationMs: 1000, inputSlot: 2, sourceStartMs: 0, sourceBlobDigest: "b2", originalGain: 0, sourceHasAudio: false },
-  ];
-  const f0 = frame(1000, fps) - frame(0, fps);
-  const lipAudit: PersistedLipSyncAudit = {
-    authorized: true,
-    authMode: "turn",
-    sourceMessageCount: 1,
-    identityConstraint: "reference_image",
-    segments: [
-      { segmentIndex: 0, startMs: 0, endMs: 1000, status: "applied", activeFrames: f0, protectedFrames: 0, mouthRoi: { x: 132, y: 98, width: 56, height: 32 }, meanSeamL1: 4.5, meanOpenVoicedPx: 6.2, meanOpenSilentPx: 1.0 },
-      { segmentIndex: 1, startMs: 1000, endMs: 2000, status: "skipped", activeFrames: 0, protectedFrames: 0, reasonCode: "NON_VIDEO" },
-      { segmentIndex: 2, startMs: 2000, endMs: 3000, status: "skipped", activeFrames: 0, protectedFrames: 0, reasonCode: "NO_NARRATION_OVERLAP" },
-    ],
-  };
-  const effVer: EffectVerification = {
-    totalFrames,
-    checkedFrames: totalFrames,
-    unexpected: [],
-    semantic: "unverified",
-    effects: [
-      { kind: "lip", index: 0, requested: [0, f0], generated: [[0, f0]], composited: [[0, f0]], decoded: [[0, f0]], fallback: [], unverified: [] },
-      { kind: "lip", index: 1, requested: [f0, frame(2000, fps)], generated: [], composited: [], decoded: [], fallback: [[f0, frame(2000, fps)]], unverified: [] },
-      { kind: "lip", index: 2, requested: [frame(2000, fps), frame(3000, fps)], generated: [], composited: [], decoded: [], fallback: [[frame(2000, fps), frame(3000, fps)]], unverified: [] },
-    ],
-  };
-  const baseEffParams = {
-    format: "mp4" as const,
-    width: 320,
-    height: 180,
-    fps: 24 as const,
-    assembly: "mixed_concat" as const,
-    segmentIds: ["seg-1", "seg-2", "seg-3"] as [string, ...string[]],
-    segments: [
-      { kind: "video" as const, inputSlot: 0, startMs: 0, durationMs: 1000 },
-      { kind: "image" as const, inputSlot: 1, durationMs: 1000 },
-      { kind: "video" as const, inputSlot: 2, startMs: 0, durationMs: 1000 },
-    ] as [
-      { kind: "video"; inputSlot: number; startMs: number; durationMs: number },
-      ...Array<{ kind: "video"; inputSlot: number; startMs: number; durationMs: number } | { kind: "image"; inputSlot: number; durationMs: number }>,
-    ],
-  };
-
-  // 隐式全片：NON_VIDEO 与 NO_NARRATION_OVERLAP 免报阻断
-  const implicitReport = await inspectDecodedFinalCut({
-    filePath: videoPath,
-    runId: "run-implicit-exempt",
-    facts,
-    blackIntervals: [],
-    silenceIntervals: [],
-    allSilent: false,
-    expectAudio: true,
-    expectAudibleAudio: true,
-    timelineSegments,
-    speechWords: [{ startMs: 100, endMs: 700, text: "开场" }],
-    lipSync: lipAudit,
-    effectParameters: { ...baseEffParams, lipSync: { enabled: true, speakerName: "Host" } },
-    effectVerification: effVer,
-    constraints: defaultConstraints({ explicitLipSyncRequested: true }),
-  });
-  assert.equal(
-    implicitReport.defects.filter(d => d.code === "lip_sync_risk" && d.severity === "blocking").length,
-    0,
-    `隐式全片 NON_VIDEO/NO_NARRATION_OVERLAP 应免阻断，实际: ${JSON.stringify(implicitReport.defects)}`,
-  );
-  assert.equal(implicitReport.lipSyncAudit?.canVerifyWithFrames, true);
-
-  // 显式指定 segmentIndices 包含被跳过段时必须 100% 保持阻断
-  const explicitReport = await inspectDecodedFinalCut({
-    filePath: videoPath,
-    runId: "run-explicit-block",
-    facts,
-    blackIntervals: [],
-    silenceIntervals: [],
-    allSilent: false,
-    expectAudio: true,
-    expectAudibleAudio: true,
-    timelineSegments,
-    speechWords: [{ startMs: 100, endMs: 700, text: "开场" }],
-    lipSync: lipAudit,
-    effectParameters: { ...baseEffParams, lipSync: { enabled: true, speakerName: "Host", segmentIndices: [0, 2] } },
-    effectVerification: effVer,
-    constraints: defaultConstraints({ explicitLipSyncRequested: true }),
-  });
-  assert.ok(
-    explicitReport.defects.some(d => d.code === "lip_sync_risk" && d.severity === "blocking"),
-    "显式 segmentIndices 命中 skipped 段必须保持 blocking 阻断",
-  );
-  assert.equal(explicitReport.lipSyncAudit?.canVerifyWithFrames, false);
-
-  // 2) P2-4: 历史遗留缺少 receivedRequestByRun 的记录必须 fail-closed，拒绝冒充本轮收图证据
+  // P2-4: 历史遗留缺少 receivedRequestByRun 的记录必须 fail-closed，拒绝冒充本轮收图证据
   const db = runtime.database;
   const blobs = runtime.production!.blobs;
   const now = "2026-12-25T11:00:00.000Z";

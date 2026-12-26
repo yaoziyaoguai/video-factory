@@ -4,8 +4,8 @@ import { exportTimeline } from "./edit-timeline.js";
 import { StudioAccountsStore } from "./studio-accounts.js";
 import {createSubtitle,editSubtitles,validateSubtitleCommand} from "./subtitle-service.js";
 import {subtitleText} from "./subtitle-track.js";
-import {parseLipSyncConfig,resolveRealUserLipAuthorization} from "./lip-contract.js";
 import {frozenEdit,frozenSubtitleCues,readTimeline,remixIntent} from "./remix.js";
+import { inspectOrStripLegacyLipSync } from "./render-project-args.js";
 import type {CreateSubtitleTrack,SaveSubtitleRevision,RemixCommand,LocalCreationReceipt} from "../../shared/agent/generated/contracts.js";
 import { hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import type { Readable } from "node:stream";
@@ -1473,6 +1473,7 @@ export class AgentService {
   // —— 提案 ——
 
   async prepareProposal(ownerId: string, conversationId: string, input: PrepareProposal): Promise<{ status: 201; proposal: Proposal; replayed: boolean }> {
+    input = inspectOrStripLegacyLipSync(input, { throwAs: "service" }).value as PrepareProposal;
     const verdict = validatorFor("PrepareProposal")(input);
     if (!verdict.ok) throw new AgentError("INVALID_INPUT", verdict.message);
     requireActiveConversation(this.options.db, ownerId, conversationId);
@@ -1707,11 +1708,6 @@ export class AgentService {
       );
       const result=production.admitLocalRenderInTransaction(ownerId,conversationId,{requestId,messageId},intent,probes,runId,{ allowUnapprovedHeadDraft: !attachesNewSubtitleTrack });
       storeCommandReceipt(db,now,key,input,result);
-      const operation=intent.operations[0];
-      if(operation.parameters.assembly==="mixed_concat" && parseLipSyncConfig(operation.parameters.lipSync)){
-        const auth=resolveRealUserLipAuthorization(db,runRow(db,result.run.id),{operationId:operation.operationId});
-        if(!auth.authorized) throw new AgentError("AUTHORIZATION_REQUIRED",auth.blockedReason ?? "无法确认原版口型处理授权。");
-      }
       touchConversation(db,now,conversationId);
       created=true;
       return result;

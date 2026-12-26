@@ -20,7 +20,6 @@ import { createWork, parseCreationState, recordWorkReviewConfirmation, requireWo
 import { getRevisionRow } from "../src/server/agent/artifact-store.js";
 import { registerSubtitle } from "../src/server/agent/subtitle-service.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
-import { resolveRealUserLipAuthorization } from "../src/server/agent/lip-contract.js";
 import { analyzeNarrationAudioPolicy } from "../src/server/agent/render-precheck.js";
 import { mixedRenderCatalogEntry } from "../src/server/agent/media-config.js";
 import { defaultSkillsRoot, FAUX_PROVIDER, FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";

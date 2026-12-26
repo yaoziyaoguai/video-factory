@@ -29,7 +29,6 @@ import {
   type FinalCutQcIssueCode,
   type FinishingQcUnverifiedEvidenceKind,
 } from "./finishing-qc.js";
-import { parseLipSyncConfig, resolveRealUserLipAuthorization } from "./lip-contract.js";
 import { isSingleShotCandidatePlan } from "./flow-video-plan.js";
 import { inspectMediaSignals, inspectMp4Faststart, probeVideoFile } from "./media-probe.js";
 import { registerSubtitle, registerTtsVoiceAndSubtitle, reviewedNarration } from "./subtitle-service.js";
@@ -1084,13 +1083,7 @@ export class ProductionWorker {
       const facts = await probeVideoFile(filePath, undefined, signal);
       const frameAuth = resolveContinuationQcFrameAuth(this.db, cont);
       const mixed = op.parameters.assembly === "mixed_concat" ? op.parameters : undefined;
-      const lipRequest = parseLipSyncConfig(mixed?.lipSync);
-      const lipAuth = lipRequest ? resolveRealUserLipAuthorization(this.db, run, { lipSync: lipRequest }) : null;
-      const qcConstraints = {
-        ...frameAuth.constraints,
-        explicitLipSyncRequested: !frameAuth.constraints.forbidsLocalCheck && Boolean(lipRequest),
-        ...(lipAuth && !lipAuth.authorized ? { lipSyncBlockedReason: lipAuth.blockedReason ?? "当前请求口型授权未通过核验。" } : {}),
-      };
+      const qcConstraints = frameAuth.constraints;
       const timeline = extractTimelineSegmentsFromRenderOp(this.db, op);
 
       // 补充同作品已认可脚本与参考视觉资产线索（仅本地核对，不外发）。
@@ -1177,7 +1170,6 @@ export class ProductionWorker {
         const unverifiedEvidence: FinishingQcUnverifiedEvidenceKind[] | undefined = unverifiedRecovery
           ? [
               "finishing_qc",
-              ...(qcConstraints.explicitLipSyncRequested ? ["lip_sync" as const] : []),
               ...(op.parameters.assembly === "mixed_concat" && isAudibleMixedMusic(op.parameters.music)
                 ? ["music" as const]
                 : []),
@@ -1217,7 +1209,6 @@ export class ProductionWorker {
         ...(timeline.speechWords?.length ? { speechWords: timeline.speechWords } : {}),
         ...(mixed ? { effectParameters: mixed } : {}),
         ...(baseReceipt?.effectVerification ? { effectVerification: baseReceipt.effectVerification } : {}),
-        ...(baseReceipt?.lipSync ? { lipSync: baseReceipt.lipSync } : {}),
         expectedTexts,
         constraints: qcConstraints,
         hasReferenceVisuals,

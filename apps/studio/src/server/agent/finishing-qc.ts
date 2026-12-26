@@ -25,9 +25,15 @@ import {
   type SubtitleLayoutReport,
   type SubtitleSafeBox,
 } from "./subtitle-track.js";
-import type { PersistedLipSyncAudit } from "./lip-contract.js";
 import { validEffectVerification, type EffectVerification } from "./qc/effect-verification.js";
 import { extractCanonicalNumbers, type DeliveryQcReport } from "./qc/delivery-qc.js";
+
+/** 仅用于只读宽容解析生产历史已落盘回执中的旧 lipSync 审计字段（新渲染不再产生）。 */
+export interface LegacyPersistedLipSyncAudit {
+  authorized?: boolean;
+  segments?: unknown[];
+  [key: string]: unknown;
+}
 
 export type FinalCutQcIssueCode =
   | "DECODE_FAILED"
@@ -149,8 +155,8 @@ export interface FinishingQcReceipt {
   warnings: string[];
   /** 崩溃恢复时未取得可信原终剪旁路收据（缺失/损坏/错配）的结构化待核标记。 */
   recoveryEvidence?: FinishingQcRecoveryEvidenceState;
-  /** 由 lip-contract.enrichFinishingQcReceiptJson 持久化的实际口型分段审查摘要。 */
-  lipSync?: PersistedLipSyncAudit;
+  /** 历史版本已落盘的口型分段审查摘要（仅只读宽容解析保留，新渲染不再写入）。 */
+  lipSync?: LegacyPersistedLipSyncAudit;
   effectVerification?: EffectVerification;
   /** 交付前真实解码回看的结构化结论（含缺陷时段、指纹与未核项披露），向后兼容旧回执。 */
   deliveryQc?: DeliveryQcReport;
@@ -479,6 +485,30 @@ export function serializeFinishingQcReceipt(report: FinalCutQcReport): string {
   return JSON.stringify(receipt);
 }
 
+/** 将运行期产生的附加告警去重追加进终剪回执 JSON。 */
+export function appendFinishingQcWarnings(
+  receiptJson: string,
+  extraWarnings: readonly string[],
+): string {
+  if (extraWarnings.length === 0) return receiptJson;
+  try {
+    const parsed = JSON.parse(receiptJson) as FinishingQcReceipt;
+    const existing = Array.isArray(parsed.warnings) ? parsed.warnings : [];
+    const seen = new Set(existing);
+    const next = [...existing];
+    for (const w of extraWarnings) {
+      if (w && !seen.has(w)) {
+        seen.add(w);
+        next.push(w);
+      }
+    }
+    parsed.warnings = next;
+    return JSON.stringify(parsed);
+  } catch {
+    return receiptJson;
+  }
+}
+
 /** 供 production-worker 从 attemptOutput(db, attemptId).detail 读取终剪质检回执。 */
 export function parseFinishingQcReceipt(detail: string | null | undefined): FinishingQcReceipt | null {
   if (!detail) return null;
@@ -613,13 +643,13 @@ export type VerifiedFinishingQcSidecarResult =
   | { status: "missing" | "invalid" | "mismatch"; reason: string };
 
 const SIDECAR_MISSING_REASON =
-  "恢复混剪成片时未找到终剪质检收据（可能来自历史版本或落盘前中断），口型、配乐与终剪检查细节待核。";
+  "恢复混剪成片时未找到终剪质检收据（可能来自历史版本或落盘前中断），配乐与终剪检查细节待核。";
 const SIDECAR_INVALID_REASON =
-  "恢复混剪成片时终剪质检收据已损坏或校验未通过，未采信原收据，口型、配乐与终剪检查细节待核。";
+  "恢复混剪成片时终剪质检收据已损坏或校验未通过，未采信原收据，配乐与终剪检查细节待核。";
 const SIDECAR_ATTEMPT_MISMATCH_REASON =
-  "恢复混剪成片时终剪质检收据归属尝试不匹配，未采信错配收据，口型、配乐与终剪检查细节待核。";
+  "恢复混剪成片时终剪质检收据归属尝试不匹配，未采信错配收据，配乐与终剪检查细节待核。";
 const SIDECAR_DIGEST_MISMATCH_REASON =
-  "恢复混剪成片时终剪质检收据与成片内容摘要不匹配，未采信错配收据，口型、配乐与终剪检查细节待核。";
+  "恢复混剪成片时终剪质检收据与成片内容摘要不匹配，未采信错配收据，配乐与终剪检查细节待核。";
 
 function isValidTrustedFinishingQcReceipt(receipt: FinishingQcReceipt): boolean {
   if (receipt.ok !== true) return false;
@@ -632,15 +662,15 @@ function isValidTrustedFinishingQcReceipt(receipt: FinishingQcReceipt): boolean 
   if (!Array.isArray(receipt.warningCodes) || !receipt.warningCodes.every(item => typeof item === "string")) return false;
   if (!Array.isArray(receipt.blockingCodes) || !receipt.blockingCodes.every(item => typeof item === "string")) return false;
   if (receipt.lipSync !== undefined) {
-    const lip = receipt.lipSync as Partial<PersistedLipSyncAudit>;
-    if (!lip || typeof lip !== "object" || Array.isArray(lip) || typeof lip.authorized !== "boolean" || !Array.isArray(lip.segments)) {
+    const lip = receipt.lipSync as unknown;
+    if (lip !== null && (typeof lip !== "object" || Array.isArray(lip))) {
       return false;
     }
   }
   return true;
 }
 
-/** 构造保守的“待核”恢复回执（复用 FinishingQcReceipt 契约并显式标记结构化 recoveryEvidence，绝不伪造 ok/faststart/silentRatio/lipSync）。 */
+/** 构造保守的“待核”恢复回执（复用 FinishingQcReceipt 契约并显式标记结构化 recoveryEvidence，绝不伪造 ok/faststart/silentRatio）。 */
 export function serializeUnverifiedRecoveryQcReceipt(
   facts: VideoFileFacts,
   checkedAt: string,
@@ -666,7 +696,7 @@ export function serializeUnverifiedRecoveryQcReceipt(
       status: "unverified_missing_sidecar",
       reason,
       basicSignalsRemeasured: false,
-      unverifiedEvidence: ["finishing_qc", "lip_sync", "music"],
+      unverifiedEvidence: ["finishing_qc", "music"],
     },
   };
   return JSON.stringify(receipt);

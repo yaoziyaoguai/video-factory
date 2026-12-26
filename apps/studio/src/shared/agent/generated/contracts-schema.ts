@@ -3540,7 +3540,7 @@ export const contractsSchema: Record<string, unknown> = {
               "$ref": "#/$defs/MixedConcatAudioProtection"
             },
             "lipSync": {
-              "$ref": "#/$defs/MixedConcatLipSync"
+              "$ref": "#/$defs/LegacyMixedConcatLipSync"
             }
           },
           "required": [
@@ -12643,9 +12643,6 @@ export const contractsSchema: Record<string, unknown> = {
             },
             "audioProtection": {
               "$ref": "#/$defs/MixedConcatAudioProtection"
-            },
-            "lipSync": {
-              "$ref": "#/$defs/MixedConcatLipSync"
             }
           },
           "required": [
@@ -12669,7 +12666,7 @@ export const contractsSchema: Record<string, unknown> = {
         }
       ]
     },
-    "MixedConcatLipSync": {
+    "LegacyMixedConcatLipSync": {
       "oneOf": [
         {
           "type": "boolean"
@@ -12706,7 +12703,7 @@ export const contractsSchema: Record<string, unknown> = {
           "additionalProperties": false
         }
       ],
-      "description": "结构化口型同步与交付前口型核验开关，取代聊天文本正则猜测。"
+      "description": "仅用于历史已落盘提案与快照只读兼容（RenderParameters）；所有写入入参契约（RenderInputParameters）与渲染入口均已移除本地后期改口型能力。"
     },
     "OrderedConcatAudioMode": {
       "type": "string",

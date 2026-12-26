@@ -13,15 +13,16 @@ import {
   type ContinuationDelegationPayload,
 } from "../src/server/agent/director/continuation.js";
 import {
+  appendFinishingQcWarnings,
   FINISHING_QC_SIDECAR_FILE,
   parseFinishingQcReceipt,
   readVerifiedFinishingQcSidecar,
   serializeFinishingQcReceipt,
   writeFinishingQcSidecar,
   type FinalCutQcReport,
+  type LegacyPersistedLipSyncAudit,
 } from "../src/server/agent/finishing-qc.js";
 import { buildInstructionFacts } from "../src/server/agent/instruction-facts.js";
-import { enrichFinishingQcReceiptJson, type PersistedLipSyncAudit } from "../src/server/agent/lip-contract.js";
 import { LocalRenderPort } from "../src/server/agent/local-render.js";
 import { mixedRenderCatalogEntry, realRenderValidator } from "../src/server/agent/media-config.js";
 import { FAUX_TEXT_MODEL } from "../src/server/agent/offline.js";
@@ -115,7 +116,7 @@ function makeFakeMediaTools(dir: string) {
   };
 }
 
-function makeSampleQcDetail(lipSync?: PersistedLipSyncAudit): string {
+function makeSampleQcDetail(lipSync?: LegacyPersistedLipSyncAudit): string {
   const report: FinalCutQcReport = {
     ok: true,
     checkedAt: FIXED_NOW,
@@ -150,11 +151,12 @@ function makeSampleQcDetail(lipSync?: PersistedLipSyncAudit): string {
     warnings: [{ code: "BLACK_FRAMES", severity: "warning", message: "检测到 1 段连续黑帧（0.2–0.9s），请核对画面衔接。" }],
     audioMode: "reencoded",
   };
-  return enrichFinishingQcReceiptJson(
+  const withWarnings = appendFinishingQcWarnings(
     serializeFinishingQcReceipt(report),
     ["混音后配乐质检提示：低频削波待复核"],
-    lipSync,
   );
+  if (!lipSync) return withWarnings;
+  return JSON.stringify({ ...JSON.parse(withWarnings), lipSync });
 }
 
 async function createRuntimeWithTools(
@@ -190,7 +192,7 @@ test("1. finishing-qc 原子收据单测：同 attempt+内容摘要绑定、缺�
   mkdirSync(attemptDir, { recursive: true, mode: 0o700 });
   const digestA = "a".repeat(64);
   const digestB = "b".repeat(64);
-  const lipAudit: PersistedLipSyncAudit = {
+  const lipAudit: LegacyPersistedLipSyncAudit = {
     authorized: true,
     authMode: "turn",
     sourceMessageCount: 1,

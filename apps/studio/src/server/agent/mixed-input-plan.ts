@@ -80,7 +80,7 @@ export interface MixedRenderStrategyInput {
   hasNarration: boolean;
   hasLoudnorm: boolean;
   hasSidechain: boolean;
-  lipOverlayCount: number;
+  lipOverlayCount?: number;
   visualPatchCount: number;
   dataCardCount: number;
   burnInSubtitles: boolean;
@@ -316,10 +316,11 @@ export function planMixedRenderStrategy(input: MixedRenderStrategyInput): MixedR
   const finalEncoderMiB = (36 + 165 * outScale) * fpsFactor;
   const losslessEncoderMiB = (28 + 70 * outScale) * fpsFactor;
 
+  const lipOverlayCount = input.lipOverlayCount ?? 0;
   const layersMiB =
     input.dataCardCount * (3 + 5 * outScale)
     + input.visualPatchCount * (6 + 12 * outScale)
-    + input.lipOverlayCount * (10 + 18 * outScale)
+    + lipOverlayCount * (10 + 18 * outScale)
     + (input.burnInSubtitles ? 12 + (input.hasSubtitleWindows ? 22 : 8) * outScale : 0);
 
   const audioMiB = input.audioStreamCopy
@@ -331,7 +332,7 @@ export function planMixedRenderStrategy(input: MixedRenderStrategyInput): MixedR
       + (input.hasSidechain ? 12 : 0);
 
   const hasPostConcatVisualLayers =
-    input.lipOverlayCount > 0
+    lipOverlayCount > 0
     || input.visualPatchCount > 0
     || input.dataCardCount > 0
     || input.burnInSubtitles;

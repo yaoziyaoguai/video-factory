@@ -22,19 +22,15 @@ import {
   sliceTimeAnchors,
   timeAnchorsSourceSpanMs,
 } from "./finishing-transforms.js";
-import { parseFinishingQcReceipt } from "./finishing-qc.js";
-import { parseLipSyncConfig, projectLipSync } from "./lip-contract.js";
 import { recutMusic } from "./music-timeline.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import {
-  attemptsFor,
-  attemptOutput,
   operationOutputRevision,
   operationsFor,
   runRow,
   snapshotFor,
 } from "./production-store.js";
-import { findMatchingSucceededAttempt, resolveCanonicalRenderOperation } from "./run-output-locator.js";
+import { resolveCanonicalRenderOperation } from "./run-output-locator.js";
 import { renderedCues, scopedRevision, validateSubtitleCommand } from "./subtitle-service.js";
 
 const REMIX_LABEL_MAX_LENGTH = 240;
@@ -199,25 +195,8 @@ function readFrozenRender(
   if (canonical.kind !== "resolved") return null;
   const scope = { ownerId, conversationId: run.conversation_id };
   const binding: CreationBinding = JSON.parse(output.creation_binding_json);
-  const parameters = canonical.parameters;
-  // 历史收据只能否证无损还原，不能反推身份、授权或镜头参数。
-  if (purpose === "edit" && !parseLipSyncConfig(parameters.lipSync)) {
-    const attempts = attemptsFor(db, runId);
-    for (const id of [operation.id, ...canonical.unwrappedFromOperationIds]) {
-      const row = operationRows.find(item => item.id === id);
-      if (!row?.output_blob_id) continue;
-      const digest = db.prepare("SELECT digest FROM production_blobs WHERE id=? AND owner_id=?")
-        .pluck().get(row.output_blob_id, ownerId) as string | undefined;
-      const matched = findMatchingSucceededAttempt({
-        runId, operationId: id, operationState: row.state, outputBlobId: row.output_blob_id,
-        outputBlobDigest: digest ?? null, attempts,
-        readAttemptOutput: attemptId => attemptOutput(db, attemptId), requireVerifiedReceipt: true,
-      });
-      if (matched.receiptVerified && parseFinishingQcReceipt(matched.attemptOutput?.detail)?.lipSync?.authorized === true) {
-        throw new AgentError("CAPABILITY_UNAVAILABLE", "该版本有口型执行记录，冻结时间线却缺少对应配置，无法无损续改。原成片仍保留。");
-      }
-    }
-  }
+  const parameters = { ...canonical.parameters };
+  delete (parameters as Record<string, unknown>).lipSync;
   const inputs: InputRef[] = [],
     slots = new Map<number, string>(),
     lengths = new Map<number, number | null>(),
@@ -576,7 +555,6 @@ export function remixIntentWithSlots(
   }
   const dataCards = shortened ? clampDataCardsToDuration(parameters.dataCards, duration) : parameters.dataCards;
   const segmentIds = input.segments.map(s => s.id) as [string, ...string[]];
-  const lipSync = projectLipSync(parameters, segmentIds);
   const moved = input.segments.some((cut, i) => {
     const previous = view.segments[i]!;
     return cut.id !== previous.id || cut.durationMs !== previous.durationMs || cut.startMs !== previous.startMs;
@@ -674,7 +652,7 @@ export function remixIntentWithSlots(
   const render: Extract<RenderParameters, { assembly: "mixed_concat" }> = {
     ...parameters, segments: finalSegments, segmentIds,
   };
-  if (lipSync !== undefined) render.lipSync = lipSync;
+  delete (render as Record<string, unknown>).lipSync;
   if (finalNarration) render.narration = finalNarration;
   if (finalMusic) render.music = finalMusic;
   if (subtitles) render.subtitles = subtitles;

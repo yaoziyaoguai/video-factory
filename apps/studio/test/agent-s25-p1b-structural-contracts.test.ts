@@ -556,19 +556,9 @@ test("render-precheck 与 mixed-cut-planner：解除待审字幕直出初剪草�
     ownerId: "u1", conversationId: "c1", delegatedFullFilm: true, requiresSubtitles: true, userTexts: [],
   });
 
-  // 4) 音轨/口型结构化物理预检：
-  //    a) 不启用 lipSync 时原样尊重模型提交的 originalGain（不再靠正则强改或拦回）
+  // 4) 音轨结构化预检：原样尊重模型提交的 originalGain（不再靠正则强改或拦回）
   const kept = resolveRenderNarrationOriginalGain(db, draftProj, makeProbes(narBlob1.id), draftIdx, {
     ownerId: "u1", conversationId: "c1", requestId: "req-sub",
   });
   assert.equal(kept, draftProj);
-  //    b) 启用 lipSync 且 originalGain > 0 串音 -> 物理硬拦截！
-  const lipConflictProj = makeProject("work-draft", "art-nar-1", "rev-nar-1", undefined, 0.8);
-  assert.throws(
-    () =>
-      resolveRenderNarrationOriginalGain(db, lipConflictProj, makeProbes(narBlob1.id), draftIdx, {
-        ownerId: "u1", conversationId: "c1", requestId: "req-sub", lipSync: { enabled: true },
-      }),
-    (err: unknown) => err instanceof AgentToolError && err.code === "INVALID_INPUT" && err.message.includes("串音"),
-  );
 });

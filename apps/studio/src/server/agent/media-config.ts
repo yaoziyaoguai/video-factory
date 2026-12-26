@@ -9,6 +9,7 @@ import {
 import type { Bootstrap, ModelBinding } from "../../shared/agent/generated/contracts.js";
 import { AgentError } from "./errors.js";
 import { renderSlotRole, validateRenderCanvas } from "./render-inputs.js";
+import { inspectOrStripLegacyLipSync } from "./render-project-args.js";
 import { canonicalJson, digestOf } from "./util.js";
 import { RENDER_CATALOG_KEY, type CatalogValidationContext, type QuoteCatalog, type QuoteCatalogEntry, type TrustedOperationInput } from "./artifact-store.js";
 
@@ -338,6 +339,7 @@ export function mixedRenderCatalogEntry(): QuoteCatalogEntry {
       if (op.kind !== "render" || op.parameters.assembly !== "mixed_concat") {
         throw new AgentError("CAPABILITY_UNAVAILABLE", "该目录条目只支持 mixed_concat 混音。");
       }
+      inspectOrStripLegacyLipSync(op, { throwAs: "service" });
       validateRenderCanvas(op.parameters);
       for (const [slot, input] of (inputs ?? []).entries()) {
         const blobId = input.kind === "blob" ? input.blobId

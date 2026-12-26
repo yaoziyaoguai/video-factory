@@ -24,8 +24,8 @@ import type { ProductionBlobs } from "./production-blobs.js";
 import type { RenderFileProbe } from "./artifact-store.js";
 import { getArtifactRow, getRevisionRow, rowToArtifactRevision } from "./artifact-store.js";
 import { requireWork } from "./creative-work.js";
-import { parseLipSyncConfig } from "./lip-contract.js";
 import { cutClock } from "./cut-clock.js";
+import { inspectOrStripLegacyLipSync } from "./render-project-args.js";
 import {
   aggregateExplicitCutConstraints,
   hasUserExplicitCutPoints,
@@ -2201,7 +2201,6 @@ interface CorePlanContext {
   segments: MixedSegment[];
   segmentIds: string[];
   lockedSegments: ReadonlySet<number>;
-  lipSync?: Extract<RenderParameters, { assembly: "mixed_concat" }>["lipSync"];
   narration?: MixedConcatNarration;
   music?: Extract<RenderParameters, { assembly: "mixed_concat" }>["music"];
   audioMix?: MixedConcatAudioMix;
@@ -2974,11 +2973,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
       const tailMedia = tailSeg.kind === "video" ? await getSlotMedia(tailSeg.inputSlot) : null;
       const tailIsAudible = tailSeg.kind === "video" && (tailSeg.originalGain ?? 1) > 0 && Boolean(tailMedia?.hasAudio);
 
-      const lip = parseLipSyncConfig(ctx.lipSync);
-      const tailHasLip = lip && (lip.segmentIndices
-        ? lip.segmentIndices.some(i => ctx.segmentIds[i] === segmentIds[lastIdx])
-        : tailSeg.kind === "video" && tailSeg.originalGain === 0 && !tailSeg.pictureSource);
-      if (tailSeg.kind === "image" || tailIsAudible || tailHasOverlay || tailHasLip) {
+      if (tailSeg.kind === "image" || tailIsAudible || tailHasOverlay) {
         tailShot = {
           detected: true,
           originalTailDurationMs: tailSeg.durationMs,
@@ -2989,9 +2984,7 @@ async function runMixedCutOptimization(ctx: CorePlanContext): Promise<{
             ? `末尾 ${tailSeg.durationMs}ms 为独立图片片尾/Logo，完整保留不吸收。`
             : tailIsAudible
               ? `末尾 ${tailSeg.durationMs}ms 含有效原声（originalGain > 0），完整保留不吸收。`
-              : tailHasLip
-                ? "末镜承担口型同步，保留原镜头。"
-                : `末尾 ${tailSeg.durationMs}ms 带有专属贴片/字幕标或字卡，完整保留不吸收。`,
+              : `末尾 ${tailSeg.durationMs}ms 带有专属贴片/字幕标或字卡，完整保留不吸收。`,
         };
       } else if (isLockedIndex(lastIdx) || isLockedIndex(prevIdx)) {
         tailShot = {
@@ -3773,6 +3766,7 @@ export async function planMixedCut(
   } = {},
 ): Promise<PlanMixedCutResult> {
   throwIfAborted(options.signal);
+  input = inspectOrStripLegacyLipSync(input, { throwAs: "tool" }).value as PlanMixedCutInput;
   requireWork(db, scope.ownerId, scope.conversationId, input.workId);
   if (!input.segments.length || input.segments.length > MAX_MIXED_SEGMENTS) {
     throw new AgentToolError("INVALID_INPUT", `镜头段数须在 1–${MAX_MIXED_SEGMENTS} 之间。`);
@@ -4085,7 +4079,6 @@ export async function refineMixedConcatForRender(
       segments: params.segments,
       segmentIds: params.segmentIds,
       lockedSegments: new Set<number>(),
-      ...(params.lipSync !== undefined ? { lipSync: params.lipSync } : {}),
       ...(futureVideoSlots.size > 0 ? { futureVideoSlots } : {}),
       ...(params.narration ? { narration: params.narration } : {}),
       ...(params.music ? { music: params.music } : {}),

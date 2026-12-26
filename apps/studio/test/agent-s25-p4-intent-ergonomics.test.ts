@@ -95,10 +95,9 @@ describe("S25-P4-A1: prepareRenderProjectArguments 样板派生与 RevisionRef �
     const narRef = makeInputRef(2);
     const subMainRef = makeInputRef(3);
     const subAltRef = makeInputRef(4, false); // digest 可选
-    const lipIdRef = makeInputRef(5);
     const patchImgRef = makeInputRef(6);
 
-    // 1) 真实 ToolRenderProject 完整 Schema 校验：缺省 7 项纯结构样板 + 根 target 移回 + subtitles/lipSync 传 artifact_revision InputRef
+    // 1) 真实 ToolRenderProject 完整 Schema 校验：缺省 7 项纯结构样板 + 根 target 移回 + subtitles 传 artifact_revision InputRef
     const minimalArgs = {
       workId: "work_p4_1",
       title: "  星辰智造 1 分钟品牌成片  ",
@@ -122,11 +121,6 @@ describe("S25-P4-A1: prepareRenderProjectArguments 样板派生与 RevisionRef �
               mode: "burn_in",
               otherTracks: [subAltRef],
             },
-            lipSync: {
-              enabled: true,
-              speakerName: "品牌讲解员",
-              identityReference: lipIdRef,
-            },
           },
         },
       ],
@@ -146,11 +140,6 @@ describe("S25-P4-A1: prepareRenderProjectArguments 样板派生与 RevisionRef �
     assert.deepEqual(params.segmentIds, ["seg_1", "seg_2"]);
     assert.deepEqual(params.subtitles?.track, { artifactId: "art_3", revisionId: "rev_3" });
     assert.deepEqual(params.subtitles?.otherTracks, [{ artifactId: "art_4", revisionId: "rev_4" }]);
-    assert.deepEqual(params.lipSync, {
-      enabled: true,
-      speakerName: "品牌讲解员",
-      identityReference: { artifactId: "art_5", revisionId: "rev_5" },
-    });
 
     // 2) visualPatches[].image 传入精确 InputRef 时规范化为 { artifactId, revisionId }（不删除字段、不重命名）
     const withPatchImage = {
@@ -233,14 +222,6 @@ describe("S25-P4-A1: prepareRenderProjectArguments 样板派生与 RevisionRef �
     };
     assert.equal(prepareRenderProjectArguments(subExtraKey), subExtraKey);
     assert.throws(() => validateWithTool(renderTool, subExtraKey));
-
-    const lipExtraKey = validBase();
-    (lipExtraKey.operations[0]!.parameters as Record<string, unknown>).lipSync = {
-      enabled: true,
-      identityReference: { ...makeInputRef(5), unexpected: true },
-    };
-    assert.equal(prepareRenderProjectArguments(lipExtraKey), lipExtraKey);
-    assert.throws(() => validateWithTool(renderTool, lipExtraKey));
 
     // 2) kind: "blob" -> 绝不转换，Schema 拒绝
     const subBlob = validBase();
@@ -900,7 +881,6 @@ describe("S25-P4-A1: 带字幕初剪草稿闭环、工具提示词与 SKILL.md �
 
     assert.match(renderTool.description, /同源待审头版字幕草稿/);
     assert.match(renderTool.description, /禁止覆盖已有已认可\/手改字幕/);
-    assert.match(renderTool.description, /lipSync/);
     assert.match(renderTool.description, /dataCards/);
 
     const args: ToolCreateSubtitles = {
@@ -917,8 +897,6 @@ describe("S25-P4-A1: 带字幕初剪草稿闭环、工具提示词与 SKILL.md �
     assert.match(parsed.nextStep ?? "", /保留待审态/);
 
     const skillText = await readFile(path.resolve("skills/multi-source-director/SKILL.md"), "utf8");
-    assert.match(skillText, /parameters\.lipSync.*identityReference/);
-    assert.match(skillText, /finishing_qc\.lipSync/);
     assert.match(skillText, /parameters\.dataCards/);
     assert.match(skillText, /512px/);
     assert.match(skillText, /1280px/);

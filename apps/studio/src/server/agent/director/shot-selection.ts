@@ -38,7 +38,7 @@ import {
   type PortraitFramingGeometry,
   type VisualBandFingerprint,
 } from "./visual-fingerprint.js";
-import { resolveLipPythonPath, resolveLipScriptPath } from "../lip-sync.js";
+import { resolveFaceProbePythonPath, resolveFaceProbeScriptPath } from "../face-probe.js";
 import { extractAuthoritativeTurnInlineScript } from "./inline-script.js";
 import {
   resolveAuthoritativeTurnUserMessages,
@@ -2740,7 +2740,7 @@ function computeReferenceMatchCompositeScore(
 
 /**
  * 轻量单帧正脸几何与参考形象一致性探针：
- * - 统一复用 scripts/frame-lip-sync.py --probe-framing-ms [--reference-image <refPath>]（内置 YUNET_SHA256 校验与 PyAV/onnxruntime，零 cv2 依赖）；
+ * - 统一复用 scripts/frame-face-probe.py --probe-framing-ms [--reference-image <refPath>]（内置 YUNET_SHA256 校验与 PyAV/onnxruntime，零 cv2 依赖）；
  * - 若旧版脚本不识别 --reference-image（报 unrecognized arguments），自动回退为不带该参数的调用，绝不报错阻塞；
  * - 不向子进程 stdin 写缓冲，杜绝 EPIPE；仅在缺环境（ENOENT / DETECTOR_UNAVAILABLE / 缺 onnxruntime|av）安全降级，绝不吞 AbortError。
  */
@@ -2758,8 +2758,8 @@ export async function probeSingleFrontalFaceGeometry(input: {
   if (usesDefaultRuntime && framingProbeEnvUnavailable) return null;
   if (input.signal?.aborted) throw createAbortError(input.signal);
 
-  const python = resolveLipPythonPath(input.pythonPath);
-  const script = resolveLipScriptPath(input.scriptPath);
+  const python = resolveFaceProbePythonPath(input.pythonPath);
+  const script = resolveFaceProbeScriptPath(input.scriptPath);
   if (!existsSync(script)) {
     if (usesDefaultRuntime) framingProbeEnvUnavailable = true;
     return null;
@@ -2927,7 +2927,7 @@ export async function inspectShotCandidates(
     attachedPickerMessageText?: string;
     flowAuthorizedIds?: ReadonlySet<string>;
     transcribe?: typeof transcribeSource;
-    /** 可选单人正脸构图与参考形象一致性探测钩子（默认复用 scripts/frame-lip-sync.py --probe-framing-ms，不可用时安全返回 null）。 */
+    /** 可选单人正脸构图与参考形象一致性探测钩子（默认复用 scripts/frame-face-probe.py --probe-framing-ms，不可用时安全返回 null）。 */
     probePortraitGeometry?: (input: {
       filePath: string;
       timeMs: number;

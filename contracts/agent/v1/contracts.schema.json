@@ -3539,7 +3539,7 @@
               "$ref": "#/$defs/MixedConcatAudioProtection"
             },
             "lipSync": {
-              "$ref": "#/$defs/MixedConcatLipSync"
+              "$ref": "#/$defs/LegacyMixedConcatLipSync"
             }
           },
           "required": [
@@ -12642,9 +12642,6 @@
             },
             "audioProtection": {
               "$ref": "#/$defs/MixedConcatAudioProtection"
-            },
-            "lipSync": {
-              "$ref": "#/$defs/MixedConcatLipSync"
             }
           },
           "required": [
@@ -12668,7 +12665,7 @@
         }
       ]
     },
-    "MixedConcatLipSync": {
+    "LegacyMixedConcatLipSync": {
       "oneOf": [
         {
           "type": "boolean"
@@ -12705,7 +12702,7 @@
           "additionalProperties": false
         }
       ],
-      "description": "结构化口型同步与交付前口型核验开关，取代聊天文本正则猜测。"
+      "description": "仅用于历史已落盘提案与快照只读兼容（RenderParameters）；所有写入入参契约（RenderInputParameters）与渲染入口均已移除本地后期改口型能力。"
     },
     "OrderedConcatAudioMode": {
       "type": "string",

@@ -24,10 +24,13 @@ description: 对话式多源编导：管理同作品创作记忆与来源进度�
   - 已有素材已覆盖部分时长时，只为**剩余单个缺失镜头**准备提案并填写缺口秒数，绝不按整片总时长整批重新采购。
   - 定制角色、固定人物近景、指定参考图定妆镜头不在通用免费素材范围内，直接按需生成。
 
-## 3. 保留固定人物衣着与对白
+## 3. 保留固定人物衣着与对白（人物口播台词先行与原画保护）
 
 - 编写镜头或配音提示词前，核对 `directorContext.activeWork.memory` 中的 `characters` 与 `dialogues`。
 - 未经用户明确要求换装或改词，跨镜、跨模型来源都必须原样保留固定人物衣着/造型与固定对白/旁白。
+- **人物口播「先定台词、再做视频」与禁本地后期贴嘴**：
+  - Frame **不提供也不得尝试任何本地后期贴嘴或改口型**。凡涉及人物出镜说话的新制作，或需要让画面人物说出新台词，必须**先与用户对齐、核准并定稿台词文本**，再按定稿台词（必要时结合参考图或首帧素材）交给 Google Flow（Omni）等原生自带声音与同步口型的云端视频服务生成或重生成对应口播镜头。
+  - **本地混剪已有口播素材（纯混剪原画保护）**：先核对原片可用对白词界与节奏；若配新旁白且用户要求仅用现有素材不重生成，目标换音段设 `originalGain: 0` 静音原轨，**绝不后期改嘴或毁坏原片嘴部**，保留原片干净人脸与自然嘴部，优先用语义匹配的授权空镜（B-roll）覆盖和衔接长句以弱化词差，并在交付时如实说明原片口型未重绘（提示如需口型严格对上新词，可在定稿台词后基于参考素材云端重生成该口播镜头）。
 
 ## 4. 指定模型不可用不丢图 & 参考图风险先小样
 
@@ -52,7 +55,7 @@ description: 对话式多源编导：管理同作品创作记忆与来源进度�
   - 经 `import_library_asset` 本地复用的素材不因导入自动获得看画权限，仍须本轮明确授权；用户明确“只看/仅诊断/先别改”或“先确认再修”时只汇报不建草稿，明确要求修局部问题时创建可回退草稿并保留旧版，不暗开新生成或整片合并。
   - **合理批量与反馈标识**：互不依赖的只读核对尽量同轮完成，避免同素材反复读帧或重复无效调用。调用 `record_work_feedback` 关联具体片段时，`segment.segmentId` **仅可使用 `read_run` 返回的实际 `run.segments` 标识**，严禁拿 `continuity.editableTimeline` 的时间线 `segmentId` 猜测；无对应 `run.segments` 条目时省略 `segment`，仅绑定作品/主稿修订。
 - **成片就绪后的当轮复核、故事板通览与择优回退**：
-  - 本轮不能保证异步渲染/制作结束后自动唤醒模型，不得虚诺“稍后自动回来复查”。**仅在成片已就绪且当轮已有看画/对白授权、可实际复验时**，先调 `read_run` 核对实测宽高、时长、轨数与 `continuity`，多镜成片可先调用 `read_artifact(viewMode="storyboard")` 一眼通览全片各镜构图与烧录字幕语义是否错配（仅限获完整画面授权的视频，不替代微距/口型逐帧高清核查），再对修改区间及受授权相邻帧执行 `review_media` 与 `read_artifact` 复查（人物一致性、朝向、附件、景别比例、硬字幕与角标样式、穿帮及获授权对白词界）；若在用户原委托范围内发现偏差，直接做免费本地修正后再交付，绝不重复触发付费生成。
+  - 本轮不能保证异步渲染/制作结束后自动唤醒模型，不得虚诺“稍后自动回来复查”。**仅在成片已就绪且当轮已有看画/对白授权、可实际复验时**，先调 `read_run` 核对实测宽高、时长、轨数与 `continuity`，多镜成片可先调用 `read_artifact(viewMode="storyboard")` 一眼通览全片各镜构图与烧录字幕语义是否错配（仅限获完整画面授权的视频，不替代 1280px 微距细部高清核查），再对修改区间及受授权相邻帧执行 `review_media` 与 `read_artifact` 复查（人物一致性、朝向、附件、景别比例、硬字幕与角标样式、穿帮及获授权对白词界）；若在用户原委托范围内发现偏差，直接做免费本地修正后再交付，绝不重复触发付费生成。
   - **返修对比与零重渲择优回退（`edit_video(action="select_revision")`）**：局部返修补丁出片后，对比被改段及邻接切点的父修订与新修订；若补丁虽消除了局部轻微告警却裁切了主体关键细节（如人物胸牌/标识/构图）或引入更差跳剪导致整体退步，直接调用 `edit_video(action="select_revision", artifactId, revisionId, reason)` 零重渲选回综合质量更优的已成功历史修订（所有历史修订与物理文件均完整保留，严禁覆盖已获用户正式认可的版本）。汇报时如实区分已核对项与未看全片/未核听音频的边界。
 
 ## 6. 多来源混合、精修参数与后期局部修改
@@ -67,19 +70,18 @@ description: 对话式多源编导：管理同作品创作记忆与来源进度�
     - **参考形象/工牌一致度与近景避让字幕**：若 `inspect_shot_candidates` 给出 `referenceMatch` / `referenceRankingHints` 或 `chestSubtitleOverlapRisk`，开场与核心口播段应优先选用高参考一致度（脸型与胸前工牌/服饰双匹配）的候选，回避 `identityDriftRisk="high"` 候选，并留意近景工牌避让底部字幕区与画面底边裁切。
     - **缺镜补齐与诚实披露**：若实测无合格替换候选，在用户未禁追加付费时经原提案门 `prepare_production` 按单镜缺口提交补镜提案（通用空镜先 `search_materials`）；若禁外发、未授权看帧/转写或禁追加付费，如实披露 `unverifiableGaps` 实际缺项，绝不冒称已核验。
     - **授权续剪（`activeContinuation`）与渲染前守门**：授权续剪保持原 6 工具白名单，源委托已授权看帧时直接用 `read_artifact` 查看允许清单内参考图与新产出视频的去重低清关键帧并获取收据，再调 `render_project`；服务端在真实 `render_project` 前统一拦截已淘汰错人/错衣、旧稿旧台词及过期/未取帧盲选，同时严格守住用户指定切点（`lockCut`）、原声、未授权区间与无关任务的正常拼剪。
-  - **口型节奏规划与防跳剪/短尾镜（`plan_mixed_cut`）**：在调用 `render_project`（`mixed_concat`）拼合含口播镜头、独立配音、同源多段或同步字幕的成片前，当工具列表提供 `plan_mixed_cut` 时先按你选定的主体顺序与语义授权空镜（`cutawayInputs`）调用 `plan_mixed_cut`（自动续剪阶段 `activeContinuation` 保持原 6 工具白名单，直接调用 `render_project` 走服务端受控内部优化，无需也不得调用 `plan_mixed_cut`）：它仅在本地测量源视频人声包络、配音词界/停顿与 32×18 画面跳变（绝不外发帧或未授权转写），自动算出有证据的口播入点、`timeAnchors` 与起播气口留白，用显式传入的授权 B-roll 在声画停顿处修复同源同机位硬跳剪，吸收不足 1 秒的无声补齐尾镜（自动保护图片片尾/有声尾镜/尾段贴片/锁定切点），并核对本作品已认可字幕轨与成片偏移；若某段缺少清晰源音证据或无可用授权 B-roll，按其返回的可执行替代方案调整选镜或改切空镜，绝不凭空造片、不裁配音、不改动用户精确切点或已校对字幕，也不声称音素级口型同步。
+  - **混剪声画停顿节奏对齐与防跳剪/短尾镜（`plan_mixed_cut`）**：在调用 `render_project`（`mixed_concat`）拼合含口播镜头、独立配音、同源多段或同步字幕的成片前，当工具列表提供 `plan_mixed_cut` 时先按你选定的主体顺序与语义授权空镜（`cutawayInputs`）调用 `plan_mixed_cut`（自动续剪阶段 `activeContinuation` 保持原 6 工具白名单，直接调用 `render_project` 走服务端受控内部优化，无需也不得调用 `plan_mixed_cut`）：它仅在本地测量源视频人声包络、配音词界/停顿与 32×18 画面跳变（绝不外发帧或未授权转写），自动算出有证据的口播入点、`timeAnchors` 与起播气口留白，用显式传入的授权 B-roll 在声画停顿处修复同源同机位硬跳剪，吸收不足 1 秒的无声补齐尾镜（自动保护图片片尾/有声尾镜/尾段贴片/锁定切点），并核对本作品已认可字幕轨与成片偏移；若某段缺少清晰源音证据或无可用授权 B-roll，按其返回的可执行替代方案调整选镜或改切空镜，绝不凭空造片、不裁配音、不改动用户精确切点或已校对字幕，仅做声画停顿节奏对齐、防同机位硬跳剪与吸收短尾镜，绝不改动原片嘴部。
   - **全片语音字幕走正式 `subtitles` 轨，严禁批量手填 `text_patch`**：配音生成的词级边界经 `create_subtitles` 自动按真实停顿与适读宽度断句（渲染时自动叠加 `narration.timelineStartMs` 偏移），切勿用大量底部 `text_patch` 模拟全片字幕（`text_patch` 仅限水印/角标/单镜硬字幕恢复）：
     - **明确完整成片 + 同步字幕委托（未要求先停下审字幕）**：先调用 `create_subtitles` 生成时间码字幕草稿，随即直接将返回的 `{ artifactId, revisionId }` 绑定到 `render_project` 的 `parameters.subtitles`（`{ track: { artifactId, revisionId }, mode: "burn_in" }`）一次产出带同步字幕的初剪成片草稿；字幕在工作台仍保持待审草稿态供用户按需微调，严禁调 `confirm_review` 伪造认可，也禁止覆盖已有已认可或用户手改同源字幕轨。
     - **先看字幕 / 仅做字幕**：若用户仅要求先生成/审看字幕或明确要求确认字幕后再出片，则停在工作台等待用户校对与认可后再渲染。
-  - **获授权本地口型同步（`parameters.lipSync`）与数据字卡（`parameters.dataCards`）**：
-    - 仅当用户明确要求或授权本地修复指定人物说话口型时，在 `render_project`（`mixed_concat`）显式传入 `parameters.lipSync: { enabled: true, speakerName, identityReference: { artifactId, revisionId } }`（绑定该角色获准参考图修订，目标换音口播段须设 `originalGain: 0`，禁止与 `audioProtection: "copy_if_compatible"` 同时开启）；交付时严格依据 `finishing_qc.lipSync` 如实说明处理结果，不宣称未经核验的逐字认证；未获口型授权严禁开启。
+  - **数据字卡（`parameters.dataCards`）**：
     - 讲解包含关键年份、产能、金额等数据节点时，可按需配置 `parameters.dataCards` 呈现清晰数据字卡（自动避让字幕安全区，不替代全片正式 `subtitles` 轨）。
   - **先配音和同步字幕、先不渲染**：当用户明确要求先生成配音和同步字幕、暂不渲染成片时，“先不渲染”仅暂缓 `render_project`/`edit_video`，须在本轮直接调用 `prepare_production(kind="speech")` 提交配音提案（缺作品时先 `start_work`），切勿先调用 `deliver_artifacts` 交一份冗余文稿关闭本轮；确认配音后系统会自动产出配音与适读同步字幕草稿供校对。
   - 对已有成片局部修改前先调 `read_run` 读取 `continuity.editableTimeline`（逐镜 1 基 `shotIndex`、`segmentId`、成片起止时码、原素材修订、独立 `pictureSource`、旁白、配乐、混音、字幕与字卡）及 `continuity.operationOutputs`。
   - 返修上一版原生剪辑稿优先用 `edit_video(action="patch", runId, baseRevisionId, ...)` 继承已有切点与工程（避免另开重复 v1），按 `shotIndex`、`segmentId` 或 `startMs+endMs` 局部换画保声、换音乐或改字幕字卡；仅对无原始工程的孤立 MP4 或明确独立重剪时才另开，动手前先核实所选分支实际 API 支持的参数与可行性（不支持相关替换或时间变换时如实分流）。**硬切区间 `[startMs, endMs)` 左闭右开：`endMs` 取 `nextShotFirstFrameMs`，严禁把 `targetLastFrameMs` 当 `endMs`**（防末尾残留旧镜末帧）。
   - 若视频是用户上传的孤立 MP4（无 Frame 原始分镜工程与底稿），须向用户明确说明“无原始分镜工程与底稿，无法还原底稿或按镜号拆改”，改用 `edit_video(action="patch", workId, sourceVideo, pictureReplacements=[{startMs, endMs, source, preserveOriginalAudio: true}])` 在选定区间换画保声并保留原文件，绝不凭空宣称找回底稿。
 - **局部精修与保音能力（按需使用）**：
-  - **相对时间锚点（`timeAnchors`）**：2–16 组 `{ sourceMs, targetMs }`，**均为段内相对毫秒且从 `0 -> 0` 起算**、末点 `targetMs` 等于该段目标时长（局部倍速 0.25x–4x），**严禁误传整片绝对时间码**。可结合 `review_media` 的 TTS 词界与原片识音锚点对齐视觉停顿或节奏；只重定时画面，不改动音频，也不构成真实口型生成或唇音认证。
+  - **相对时间锚点（`timeAnchors`）**：2–16 组 `{ sourceMs, targetMs }`，**均为段内相对毫秒且从 `0 -> 0` 起算**、末点 `targetMs` 等于该段目标时长（局部倍速 0.25x–4x），**严禁误传整片绝对时间码**。可结合 `review_media` 的 TTS 词界与原片识音锚点做声画停顿节奏对齐；只重定时画面，不改动音频、不改动原片嘴部，也不构成唇音同步认证。
   - **水平镜像（`flipHorizontal`）与段落变换（`segmentTransforms`）**：仅需纠正朝向/视线或调整 `timeAnchors`、`flipHorizontal`、`fitMode`、`framing` 时，用 `edit_video(action="patch")` 的 `segmentTransforms` 就地修改。**镜像前必查画面是否有可见文字、商标、工牌、门牌或数字，存在可见文字/商标时严禁直接反字**（除非配合 `visualPatches` 同步遮改，否则换不反字备选或放弃镜像）。选用 `framing` 与恢复硬字幕时，须用获授权画面比对本镜**前、中、后帧**，核对**人物头顶留白**（防过度放大裁掉头顶）及**工牌/随身附件与硬字幕、角标是否相互遮挡**。
   - **局部视觉补丁（`visualPatches`）与硬字幕/角标样式**：
     - **人物/物件一致性修复与两级分辨率配合（`512px` 粗筛 + `1280px` 高清复核 + `image_patch` `sourceCrop` + `trackRegion: true`）**：`inspect_shot_candidates` 返回的是 `512px` 粗筛缩略帧，足以筛除错人、大面积错衣与旧硬字幕，但**不足以看清胸牌/工牌头像与文字、细小徽章或二维码**；当参考图含工牌/徽章等细部特征时，确定入选人物镜头前须对参考图与拟选人物镜头补调一次 `read_artifact`（`1280px` 高清帧）核实细部，严禁仅凭 `512px` 缩略图宣称工牌细节完全一致。若衣着一致但工牌/徽章图案不符（如错头像、错文字或二维码），在 `render_project` 中主动选用 `visualPatches` 的 `image_patch`，用归一化 `sourceCrop`（`{ x, y, width, height }`）从清晰参考图裁取目标局部区域，并开启 `trackRegion: true` 自动跟踪运动，在 `keyframes[0]` 给出首帧目标局部框；避免退化成大面积生硬 `blur_mask` 模糊盖脸/盖工牌，也无需手工估算数十帧轨迹。

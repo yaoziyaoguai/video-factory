@@ -108,7 +108,7 @@ function seedLocalRunningRun(
   );
 }
 
-test("1. 普通首轮 AGENT_SYSTEM_PROMPT 统一待审字幕直出、授权 lipSync/dataCards、1280px 细部复核与禁 bash sleep 规则", () => {
+test("1. 普通首轮 AGENT_SYSTEM_PROMPT 统一待审字幕直出、dataCards、1280px 细部复核与禁 bash sleep 规则", () => {
   for (const hasCreativeRunner of [true, false]) {
     const prompt = buildAgentSystemPrompt(hasCreativeRunner, "normal");
     assert.equal(
@@ -118,9 +118,7 @@ test("1. 普通首轮 AGENT_SYSTEM_PROMPT 统一待审字幕直出、授权 lipS
     );
     assert.match(prompt, /先调 create_subtitles 生成时间码字幕草稿，再直接绑定 parameters\.subtitles/);
     assert.match(prompt, /绝不调 confirm_review 伪造认可/);
-    assert.match(prompt, /lipSync:\s*\{\s*enabled:\s*true,\s*speakerName,\s*identityReference:\s*\{\s*artifactId,\s*revisionId\s*\}\s*\}/);
     assert.match(prompt, /originalGain:\s*0/);
-    assert.match(prompt, /copy_if_compatible/);
     assert.match(prompt, /dataCards/);
     assert.match(prompt, /512px/);
     assert.match(prompt, /1280px/);

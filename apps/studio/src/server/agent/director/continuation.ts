@@ -46,7 +46,6 @@ import {
 import { findMatchingSucceededAttempt } from "../run-output-locator.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "../util.js";
 import { effectiveRequestedDurationSeconds, readInstructionFacts, type InstructionFacts } from "../instruction-facts.js";
-import { resolveRealUserLipAuthorization } from "../lip-contract.js";
 import {
   evaluateDeliveryQcFrameVerification,
   MAX_QC_INSPECT_FRAMES,
@@ -2790,7 +2789,7 @@ export function finishContinuationTurn(
       && curFinalRes.outputRevision.revisionId === del.deliveryQc.currentRevisionId,
     ));
     const unresolved = receiptIssue ?? (curReceipt?.deliveryQc?.actionableDefects.some(
-      d => d.code !== "subject_identity_review" && d.code !== "lip_sync_visual_review",
+      d => d.code !== "subject_identity_review" && (d.code as string) !== "lip_sync_visual_review",
     ) ? "unresolved_defects" : undefined);
     let frameEval: ReturnType<typeof evaluateDeliveryQcFrameVerification> | null = null;
     let frameAuth: ContinuationQcFrameAuth | null = null;
@@ -2934,7 +2933,7 @@ function markPendingPatch(qc: ContinuationDeliveryQcState, deliveryRunId: string
   qc.pendingPatchRunId = deliveryRunId;
   qc.phase = "waiting_reverify";
   const ranges = (qc.latestReport?.actionableDefects ?? [])
-    .filter(d => d.code !== "subject_identity_review" && d.code !== "lip_sync_visual_review")
+    .filter(d => d.code !== "subject_identity_review" && (d.code as string) !== "lip_sync_visual_review")
     .map(d => ({ startMs: d.startMs, endMs: d.endMs }));
   if (ranges.length) qc.lastPatchedDefectRanges = ranges;
 }
@@ -4265,7 +4264,7 @@ export function syncDeliveryQcSelectedRevision(
   if (target.runId !== qc.currentRunId) {
     delete qc.lastPatchedDefectRanges;
     if (qc.mode === "fix_defects" && !target.report.actionableDefects.some(
-      d => d.code !== "subject_identity_review" && d.code !== "lip_sync_visual_review",
+      d => d.code !== "subject_identity_review" && (d.code as string) !== "lip_sync_visual_review",
     )) qc.mode = "reverify_clean";
   }
   qc.currentRunId = target.runId;
@@ -4940,16 +4939,9 @@ function resolveEffectiveQcConstraintsForRun(
   const autoQcRequested = Boolean(snap?.kind === "local" && snap.spec.autoQc === true);
   const explicitVisualReviewRequested = baseConstraints.explicitVisualReviewRequested
     || (baseConstraints.visualFramesAllowed && autoQcRequested);
-  const lipAuth = runRow ? resolveRealUserLipAuthorization(db, runRow) : null;
   return {
     ...baseConstraints,
     explicitVisualReviewRequested,
-    ...(lipAuth
-      ? {
-          explicitLipSyncRequested: !baseConstraints.factsCorrupt && !baseConstraints.forbidsLocalCheck && lipAuth.authorized,
-          ...(lipAuth.blockedReason ? { lipSyncBlockedReason: lipAuth.blockedReason } : {}),
-        }
-      : {}),
   };
 }
 
@@ -4979,7 +4971,7 @@ function formatUnverifiedDisclosure(report: DeliveryQcReport | null | undefined)
 }
 
 function formatRecoveryPendingItems(receipt: FinishingQcReceipt | null | undefined): string {
-  const items = new Set(receipt?.recoveryEvidence?.unverifiedEvidence ?? ["finishing_qc", "lip_sync", "music"]);
+  const items = new Set(receipt?.recoveryEvidence?.unverifiedEvidence ?? ["finishing_qc", "music"]);
   const hasLip = items.has("lip_sync");
   const hasMusic = items.has("music");
   if (hasLip && hasMusic) return "口型和配乐";
@@ -5449,10 +5441,7 @@ export function enqueueDeliveryQcOnRunTerminal(
     // 1b) 局改后的复校通过：若此前涉及视觉缺陷且获看帧授权 -> 按联合帧核验结果判断是否仍需抽帧；
     //     补采已够直接标 verified_with_frames（避免无效多轮），缺口全受限时段阻断则不扩范围直接如实披露。
     const priorHadVisualDefect = qc.round >= 1 && qc.runHistory.slice(0, -1).some(h => h.actionableCount > 0);
-    if (
-      priorHadVisualDefect
-      && (!report.lipSyncAudit?.active || report.lipSyncAudit.canVerifyWithFrames)
-    ) {
+    if (priorHadVisualDefect) {
       if (visualDisclosure === undefined && currentFrameEval.verified && !receiptIssue) {
         qc.active = false;
         qc.phase = "done";
@@ -5494,20 +5483,7 @@ export function enqueueDeliveryQcOnRunTerminal(
       };
     }
 
-    // 1c) 真实口型任务在未获视觉看帧授权/受限或仅完成本机口型回执核验时，绝不静默标为 verified_local_clean，必须显式披露
-    if (report.lipSyncAudit?.active && (!frameAuth.visualAllowed || !report.lipSyncAudit.canVerifyWithFrames)) {
-      qc.active = false;
-      qc.phase = "done";
-      qc.status = "delivered_with_disclosures";
-      qc.stopReason = report.lipSyncAudit.status;
-      persistQc("completed");
-      return {
-        enqueued: null,
-        deliveryNotice: `“${run.title}”成片已生成并完成本机解码与口型回执核查：${report.lipSyncAudit.disclosureNote}${formatPreservedVersionHint(qc.lastUsableVersion)}${formatUnverifiedDisclosure(report)}`,
-      };
-    }
-
-    // 1d) 干净初剪或局改本机复校通过
+    // 1c) 干净初剪或局改本机复校通过
     qc.active = false;
     qc.phase = "done";
     qc.status = qc.round >= 1 ? "verified_after_patch" : "verified_local_clean";
@@ -5535,12 +5511,10 @@ export function enqueueDeliveryQcOnRunTerminal(
     };
   }
 
-  // 2b) 恢复缺失原旁路收据时，若可操作项仅来自视觉复核或因缺少原收据导致的 lip_sync_receipt_missing（非真实音画损坏/黑帧/静音缺陷），
+  // 2b) 恢复缺失原旁路收据时，若可操作项仅来自视觉复核（非真实音画损坏/黑帧/静音缺陷），
   // 绝不因缺收据反复发新单、绝不标 verified_with_frames、不误判同因停机、不覆盖前版，直接输出简明待核通知；真实音画缺陷仍照常检出。
   const onlyMissingRecoveryOrVisualEvidence = unverifiedRecovery && report.actionableDefects.every(
-    d => d.code === "subject_identity_review"
-      || d.code === "lip_sync_visual_review"
-      || (d.code === "lip_sync_risk" && d.evidence === "lip_sync_receipt_missing"),
+    d => d.code === "subject_identity_review" || (d.code as string) === "lip_sync_visual_review",
   );
   if (onlyMissingRecoveryOrVisualEvidence) {
     qc.active = false;
@@ -5586,7 +5560,7 @@ export function enqueueDeliveryQcOnRunTerminal(
 
   // 4) 有真实新缺陷或首次检出缺陷 -> 唤醒现有 Pi 自主回看与局部修复（不设正常总轮次上限）
   const onlyVisualReview = report.actionableDefects.every(
-    d => d.code === "subject_identity_review" || d.code === "lip_sync_visual_review",
+    d => d.code === "subject_identity_review" || (d.code as string) === "lip_sync_visual_review",
   );
   if (onlyVisualReview) {
     // 补采已够：当前版已完成全部必需真帧核验，直接交付不再触发无效多轮。
@@ -5618,10 +5592,8 @@ export function enqueueDeliveryQcOnRunTerminal(
   qc.round += 1;
   qc.phase = "reviewing";
   if (inspectPlan.recommendedTimesMs.length > 0) qc.nextInspectTimesMs = inspectPlan.recommendedTimesMs;
-  const hasLipVisualReviewOnly = onlyVisualReview
-    && report.actionableDefects.some(d => d.code === "lip_sync_visual_review");
   qc.mode = onlyVisualReview
-    ? (qc.round >= 2 || hasLipVisualReviewOnly ? "reverify_clean" : "visual_review")
+    ? (qc.round >= 2 ? "reverify_clean" : "visual_review")
     : "fix_defects";
 
   const defectLines = report.actionableDefects.slice(0, 6).map((d, idx) =>
@@ -5631,12 +5603,6 @@ export function enqueueDeliveryQcOnRunTerminal(
     `- [受限不自动改/${d.code}] ${(d.startMs / 1000).toFixed(2)}-${(d.endMs / 1000).toFixed(2)}s：${d.message}${d.blockedReason ? `（${d.blockedReason}）` : ""}`,
   );
   const unverifiedLines = report.unverifiedChecks.map(u => `- ${u.item}：${u.reason}`);
-  const lipAuditLines = report.lipSyncAudit?.active
-    ? [
-        `口型执行回执与本机解码嘴部摘要（status=${report.lipSyncAudit.status}，applied=${report.lipSyncAudit.appliedSegments}/${report.lipSyncAudit.totalSegments}）：${report.lipSyncAudit.disclosureNote}`,
-        `口型核验铁律：禁止仅凭元数据或模型自称宣称口型已认证或通过；回退/未启用/缺覆盖/未解决缺陷必须如实披露具体时段；绝不承诺音素级认证。`,
-      ]
-    : [];
 
   const briefIssues = report.actionableDefects.slice(0, 2).map(d => d.message.replace(/[。；;]+$/u, "")).join("；");
   const visualPromptLines = frameAuth.visualAllowed
@@ -5661,7 +5627,6 @@ export function enqueueDeliveryQcOnRunTerminal(
       `当前待复校成片：runId=${run.id}，artifactId=${ver.artifactId ?? "未知"}，revisionId=${ver.revisionId ?? "未知"}，时长=${report.durationMs}ms，第 ${qc.round} 轮复校。`,
       `本机真实解码定位到以下疑点：`,
       ...defectLines,
-      ...lipAuditLines,
       ...(blockedLines.length ? ["受用户约束/已认可轨限制、禁止自动改动的项目：", ...blockedLines] : []),
       ...visualPromptLines,
       ...reviewOptions,

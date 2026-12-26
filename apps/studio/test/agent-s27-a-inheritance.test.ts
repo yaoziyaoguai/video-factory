@@ -12,7 +12,6 @@ import { registerSubtitle } from "../src/server/agent/subtitle-service.js";
 import { readRunContinuityDetail } from "../src/server/agent/director/run-continuity.js";
 import { validateVisualPatches } from "../src/server/agent/finishing-transforms.js";
 import { parseFinishingQcReceipt } from "../src/server/agent/finishing-qc.js";
-import { projectLipSync, resolveAuthorizedSpeakerEvidence, resolveRealUserLipAuthorization } from "../src/server/agent/lip-contract.js";
 import { refineMixedConcatForRender } from "../src/server/agent/mixed-cut-planner.js";
 import { BusinessTools } from "../src/server/agent/pi-tools.js";
 import { validatorFor } from "../src/server/agent/validate.js";
@@ -27,7 +26,6 @@ import { finalVideoTarget, seedConfirmedWork } from "./helpers/creative-work-fix
 import { buildLocalRuntime, LOCAL_CATALOG } from "./helpers/native-render.js";
 
 const canvas = { format: "mp4", assembly: "mixed_concat", width: 640, height: 360, fps: 24 } as const;
-const lipSync = { enabled: true, speakerName: "演讲者", segmentIndices: [0, 2] as [number, number] };
 const params: Extract<RenderParameters, { assembly: "mixed_concat" }> = {
   ...canvas, segmentIds: ["intro", "insert", "end"],
   segments: [
@@ -36,15 +34,15 @@ const params: Extract<RenderParameters, { assembly: "mixed_concat" }> = {
     { kind: "video", inputSlot: 0, startMs: 2000, durationMs: 1000, originalGain: 0 },
   ],
   narration: { inputSlot: 1, timelineStartMs: 0, gain: 1 },
-  lipSync, audioProtection: "reencode",
+  audioProtection: "reencode",
 };
 
-test("原参数往返、深复制、旧版错误定位与不等价包装", () => {
+test("原参数往返、深复制与等价包装解包", () => {
   const op: LocalRenderOperation = {
     operationId: "base", kind: "render", model: null, outputSlot: "video",
     target: { groupId: "group", itemId: "item", baseRevisionId: null },
     inputs: [0, 1].map(i => ({ kind: "blob" as const, blobId: String(i), digest: "d" })),
-    parameters: { ...params, lipSync: { ...lipSync, identityReference: { artifactId: "a", revisionId: "r" } } },
+    parameters: { ...params },
   };
   const wrapper: LocalRenderOperation = {
     ...op, operationId: "wrap", inputs: [{ kind: "operation_output", producerOperationId: "base", outputSlot: "video" }],
@@ -55,24 +53,11 @@ test("原参数往返、深复制、旧版错误定位与不等价包装", () =>
       const result = resolveCanonicalRenderOperation({ targetOp, mode, allOperations: [op, wrapper] });
       assert.equal(result.kind, "resolved");
       assert.deepEqual(result.parameters, op.parameters);
-      assert.notEqual(result.parameters.lipSync, (op.parameters as typeof params).lipSync);
+      assert.equal(result.parameters.assembly, "mixed_concat");
+      assert.equal(op.parameters.assembly, "mixed_concat");
+      assert.notEqual(result.parameters.segments, op.parameters.segments);
     }
   }
-  for (const bad of [[3], [], [-1], [0, 8]]) {
-    const old = { ...op, parameters: { ...params, lipSync: { enabled: true, segmentIndices: bad as [number] } } };
-    assert.equal(resolveCanonicalRenderOperation({ targetOp: old }).kind, "ambiguous");
-  }
-  assert.equal(wrapper.parameters.assembly, "mixed_concat");
-  wrapper.parameters.lipSync = true;
-  assert.notEqual(resolveCanonicalRenderOperation({ targetOp: wrapper, allOperations: [op, wrapper] }).kind, "resolved");
-});
-
-test("默认口型只投影到已有画面，全部换源或裁掉明确目标时不会扩大为全片", () => {
-  assert.deepEqual(projectLipSync({ ...params, lipSync: true }, [null, "end", "intro", "new"]), {
-    enabled: true, segmentIndices: [1, 2],
-  });
-  assert.equal(projectLipSync(params, ["insert", null]), false);
-  assert.equal(projectLipSync({ ...params, lipSync: false }, ["intro"]), false);
 });
 
 async function editRuntime(t: TestContext) {
@@ -148,30 +133,7 @@ async function editRuntime(t: TestContext) {
   return { service, db, production, ownerId, scope, workId, now, conversationId, seed, inputs, replacement, submit, start, finish, command, turn, dir, request, sample };
 }
 
-// 仅替代离线口型模型。记录它真正收到的参考图与采样点，叠层仍经本地 FFmpeg 合成。
-async function observeLipEngine(t: TestContext, dir: string) {
-  const script = path.join(dir, "observe.py");
-  const previous = process.env.FRAME_LIP_SCRIPT;
-  t.after(() => {
-    if (previous === undefined) delete process.env.FRAME_LIP_SCRIPT;
-    else process.env.FRAME_LIP_SCRIPT = previous;
-  });
-  await writeFile(script, `import json, subprocess, sys
-args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
-frames = round(float(args["--audio-duration-ms"]) * 24 / 1000)
-with open(__file__ + ".jsonl", "a") as log:
-    print(json.dumps([args.get("--identity-reference"), int(args["--corpus-center-ms"]), frames]), file=log)
-subprocess.run([args["--ffmpeg"], "-v", "error", "-f", "lavfi", "-i", "color=white:s=48x32:r=24,format=argb",
-    "-frames:v", str(frames), "-c:v", "qtrle", args["--overlay-out"]], check=True)
-print(json.dumps(dict(applied=True, status="applied", roi=dict(x=96,y=112,width=48,height=32),
-    frame_stats=dict(total=frames, active=frames))))
-`);
-  process.env.FRAME_LIP_SCRIPT = script;
-  return async () => (await readFile(script + ".jsonl", "utf8")).trim().split("\n").map(line => JSON.parse(line));
-
-}
-
-test("本地渲染冻结后连续调整入点、拆镜、重排与换源，授权只读精确操作", async t => {
+test("本地渲染冻结后连续调整入点、拆镜、重排与换源，时间线与字幕无损保留", async t => {
   const { service, db, production, ownerId, scope, workId, now, conversationId, seed, inputs, replacement, submit, start } = await editRuntime(t);
   const tailProject: ToolRenderProject = {
     workId, title: "末镜保护", scope: "精剪", purpose: "draft", inputSources: inputs, reviewInputs: [],
@@ -187,15 +149,11 @@ test("本地渲染冻结后连续调整入点、拆镜、重排与换源，授�
   const tailProbes = await probeRenderInputs(db, production.blobs, scope, tailProject);
   const planIds = async () => {
     const planned = await refineMixedConcatForRender(db, production.blobs, scope, tailProject, tailProbes);
-    const render = planned.operations[0].parameters;
+    const render = planned.operations[0]!.parameters;
     assert.equal(render.assembly, "mixed_concat");
     return render.segmentIds;
   };
-  assert.deepEqual(await planIds(), params.segmentIds);
-  const tailParams = tailProject.operations[0].parameters;
-  assert.equal(tailParams.assembly, "mixed_concat");
-  tailParams.lipSync = false;
-  assert.deepEqual(await planIds(), params.segmentIds, "关闭口型也必须保留明确提交的短尾");
+  assert.deepEqual(await planIds(), params.segmentIds, "无自动优化标志时必须保留明确提交的短尾");
   const voice = { artifactId: inputs[1]!.artifactId, revisionId: inputs[1]!.revisionId };
   const sub = registerSubtitle(db, now, scope, requireWork(db, ownerId, conversationId, workId), voice, {
     format: "subtitles", source: voice, alignment: "local_asr", stylePreset: "clean_bottom",
@@ -214,7 +172,7 @@ test("本地渲染冻结后连续调整入点、拆镜、重排与换源，授�
     ...params, subtitles: { track: sub, mode: "soft" },
     visualPatches: [
       { kind: "blur_mask", id: "one", startMs: 50, endMs: 870, keyframes },
-      { kind: "blur_mask", id: "two", startMs: 2010, endMs: 2830, keyframes: [{ ...keyframes[0], timeMs: 2220 }] },
+      { kind: "blur_mask", id: "two", startMs: 2010, endMs: 2830, keyframes: [{ ...keyframes[0]!, timeMs: 2220 }] },
     ],
   };
   const first = await start(base);
@@ -226,12 +184,12 @@ test("本地渲染冻结后连续调整入点、拆镜、重排与换源，授�
         return { id, startMs: startMs + (id === "insert" ? slip : 0), durationMs };
       }) as [{ id: string; startMs: number; durationMs: number }],
     });
-  assert.deepEqual(remix(first, [0, 1, 2]).operations[0].parameters, base);
+  assert.deepEqual(remix(first, [0, 1, 2]).operations[0]!.parameters, base);
   const edited = patchEdit(db, production.blobs, scope, {
     action: "patch", ...first.target, visualPatches: [{ ...base.visualPatches![1]!, opacity: 0 }],
-  }).operations[0].parameters;
+  }).operations[0]!.parameters;
   assert.equal(edited.assembly, "mixed_concat");
-  assert.deepEqual(edited.visualPatches, [base.visualPatches![0], { ...base.visualPatches![1], opacity: 0 }]);
+  assert.deepEqual(edited.visualPatches, [base.visualPatches![0], { ...base.visualPatches![1]!, opacity: 0 }]);
   assert.deepEqual(edited.segmentIds, params.segmentIds);
   const slip = await submit(remix(first, [0, 1, 2], 125), first.row.id);
   const expected = structuredClone(base);
@@ -240,20 +198,16 @@ test("本地渲染冻结后连续调整入点、拆镜、重排与换源，授�
   const split = await submit(patchEdit(db, production.blobs, scope, {
     action: "patch", ...slip.target, segmentTransforms: [{ startMs: 500, endMs: 1000, flipHorizontal: true }],
   }), slip.row.id);
-  assert.deepEqual(split.frozen.parameters.lipSync, { ...lipSync, segmentIndices: [0, 1, 3] });
   const reorder = await submit(remix(split, [2, 3, 0, 1]), split.row.id);
-  assert.deepEqual(reorder.frozen.parameters.lipSync, { ...lipSync, segmentIndices: [1, 2, 3] });
   const swap = await submit(patchEdit(db, production.blobs, scope, {
     action: "patch", ...reorder.target, pictureReplacements: [{ segmentId: "end", preserveOriginalAudio: false,
       replacementGain: 0, source: { artifactId: replacement.artifactId, revisionId: replacement.revisionId } }],
   }), reorder.row.id);
-  assert.deepEqual(swap.frozen.parameters.lipSync, { ...lipSync, segmentIndices: [2, 3] });
   const view = readRunContinuityDetail(db, production.blobs, ownerId, swap.row.id).editableTimeline;
   assert.ok(view.available);
-  assert.deepEqual(view.lipSync, swap.frozen.parameters.lipSync);
   assert.deepEqual(frozenEdit(db, production.blobs, ownerId, first.row.id, first.target.baseRevisionId)?.parameters, base);
   const full = recutEdit(db, production.blobs, scope, { action: "recut", ...first.target, keep: [{ startMs: 0, endMs: 3000 }] });
-  assert.deepEqual(full.operations[0].parameters, base);
+  assert.deepEqual(full.operations[0]!.parameters, base);
   assert.deepEqual(swap.frozen.parameters.visualPatches, base.visualPatches);
   assert.deepEqual(swap.frozen.parameters.subtitles, base.subtitles);
   const still = await seed("image", "orange", true);
@@ -261,7 +215,7 @@ test("本地渲染冻结后连续调整入点、拆镜、重排与换源，授�
   const tracked = await submit(patchEdit(db, production.blobs, scope, {
     action: "patch", ...swap.target, visualPatches: [{
       id: "object", kind: "image_patch", source: { artifactId: still.artifactId, revisionId: still.revisionId },
-      trackRegion: true, sourceCrop, startMs: 150, endMs: 800, keyframes: [{ ...keyframes[0], timeMs: 340 }],
+      trackRegion: true, sourceCrop, startMs: 150, endMs: 800, keyframes: [{ ...keyframes[0]!, timeMs: 340 }],
     }],
   }), swap.row.id);
   const detail = readRunContinuityDetail(db, production.blobs, ownerId, tracked.row.id).editableTimeline;
@@ -269,32 +223,14 @@ test("本地渲染冻结后连续调整入点、拆镜、重排与换源，授�
   assert.deepEqual(detail.visualPatches?.[2]?.sourceCrop, sourceCrop);
   assert.equal(detail.visualPatches?.[2]?.trackRegion, true);
   assert.equal(detail.visualPatches?.[2]?.keyframes[0]?.timeMs, 340);
-  const moved = remix(tracked, [1, 0, 2, 3]).operations[0].parameters;
+  const moved = remix(tracked, [1, 0, 2, 3]).operations[0]!.parameters;
   assert.equal(moved.assembly, "mixed_concat");
   const object = moved.visualPatches?.[2];
   assert.deepEqual([object?.startMs, object?.keyframes[0]?.timeMs, object?.endMs], [1150, 1340, 1800]);
-  const old = { ...first.row, snapshot_id: "multi" };
-  const spec = snapshotFor(db, first.row).spec;
-  const other = { ...spec.operations[0], operationId: "other", parameters: { ...params, lipSync: false } };
-  db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)")
-    .run(old.snapshot_id, JSON.stringify({ ...spec, operations: [...spec.operations, other], finalOutput: { operationId: "other", outputSlot: "video" } }), "multi", now);
-  assert.equal(resolveRealUserLipAuthorization(db, old).authorized, false);
-  assert.equal(resolveRealUserLipAuthorization(db, old, { operationId: "source" }).authorized, true);
-  assert.equal(resolveRealUserLipAuthorization(db, old, { operationId: "missing" }).authorized, false);
   const download = (format: string) => service.downloadSubtitles(ownerId, first.frozen.view.base.artifactId, first.target.baseRevisionId, format);
   const srt = download("srt"), vtt = download("vtt");
   assert.match(srt, /第一句/);
   assert.match(vtt, /WEBVTT/);
-  // 模拟旧记录中已经发生的有损写回，只用同版收据发现矛盾，不用其他版配置补齐。
-  db.prepare(`INSERT INTO production_snapshots(id,spec_json,digest,created_at)
-    SELECT 'legacy',json_remove(spec_json,'$.operations[0].parameters.lipSync'),'legacy',created_at
-    FROM production_snapshots WHERE id=?`).run(first.row.snapshot_id);
-  db.prepare("UPDATE production_runs SET snapshot_id='legacy' WHERE id=?").run(first.row.id);
-  const oldView = readRunContinuityDetail(db, production.blobs, ownerId, first.row.id).editableTimeline;
-  assert.equal(oldView.available, false);
-  assert.match(oldView.reason, /口型/);
-  assert.ok(resolveRunFinalOutput(db, runRow(db, first.row.id)).outputRevision);
-  assert.throws(() => patchEdit(db, production.blobs, scope, { action: "patch", ...first.target, narrationGain: 0.8 }), /口型/);
   assert.ok(service.readBlob(ownerId, first.final.outputBlobId!).path);
   assert.equal(download("srt"), srt);
   assert.equal(download("vtt"), vtt);
@@ -334,112 +270,9 @@ test("第三镜入点变化不拆前两镜的跨镜跟踪，逐帧核对未改�
   }
   const third = await submit(patchEdit(db, production.blobs, scope, {
     action: "patch", ...second.target, visualPatches: [{ id: "track", kind: "blur_mask", startMs: 500, endMs: 900,
-      keyframes: base.visualPatches![0].keyframes }],
+      keyframes: base.visualPatches![0]!.keyframes }],
   }), second.row.id);
   assert.deepEqual(third.frozen.parameters.visualPatches?.map(p => [p.id, p.kind]), [["track", "blur_mask"]]);
-});
-
-test("service.remix 独立通知不冒充用户，连续微调沿用原用户和目标，原请求停手后禁止继续", async t => {
-  const { service, ownerId, db, start, command, finish, dir } = await editRuntime(t);
-  const calls = await observeLipEngine(t, dir);
-  const parent = await start({ ...params, lipSync: { enabled: true, segmentIndices: [0] } });
-  const original = resolveRealUserLipAuthorization(db, parent.row);
-  assert.ok(original.authorized && original.sourceMessageIds.length);
-  const cmd = { ...command(parent, "volume"), narrationGain: 0.8 };
-  const child = await finish((await service.remix(ownerId, parent.row.id, cmd)).run);
-  assert.notEqual(child.row.source_request_id, parent.row.source_request_id);
-  assert.equal((await service.remix(ownerId, parent.row.id, cmd)).run.id, child.row.id);
-  assert.equal(child.frozen.parameters.narration?.gain, 0.8);
-  assert.deepEqual(resolveRealUserLipAuthorization(db, child.row), original);
-  assert.equal(child.qc?.lipSync?.authorized, true);
-  assert.deepEqual(child.qc?.lipSync?.segments.map(s => s.segmentIndex), [0]);
-  const slip = command(child, "slip");
-  slip.segments[2]!.startMs += 125;
-  const shifted = await finish((await service.remix(ownerId, child.row.id, slip)).run);
-  assert.deepEqual(resolveRealUserLipAuthorization(db, shifted.row), original);
-  const move = command(shifted, "reorder");
-  move.segments.reverse();
-  const next = await finish((await service.remix(ownerId, shifted.row.id, move)).run);
-  assert.deepEqual(resolveRealUserLipAuthorization(db, next.row), { ...original, segmentIndices: [2] });
-  assert.deepEqual(next.qc?.lipSync?.segments.map(s => s.segmentIndex), [2]);
-  for (const version of [parent, child, shifted, next]) assert.equal(version.qc?.lipSync?.segments[0]?.activeFrames, 24);
-  assert.deepEqual(await calls(), Array(4).fill([null, 500, 24]));
-  assert.equal(resolveRealUserLipAuthorization(db, child.row, { lipSync: true }).authorized, false);
-  assert.equal(resolveRealUserLipAuthorization(db, { ...child.row, source_request_id: parent.row.source_request_id }).authorized, false);
-  db.prepare("UPDATE requests SET command_id='unbound' WHERE id=?").run(child.row.source_request_id);
-  assert.equal(resolveRealUserLipAuthorization(db, next.row).authorized, false);
-  db.prepare("UPDATE requests SET command_id=? WHERE id=?").run(cmd.commandId, child.row.source_request_id);
-  const count = () => db.prepare("SELECT COUNT(*) FROM production_runs").pluck().get();
-  const n = count();
-  db.prepare("UPDATE requests SET stop_requested=1 WHERE id=?").run(parent.row.source_request_id);
-  assert.equal(resolveRealUserLipAuthorization(db, next.row).authorized, false);
-  await assert.rejects(service.remix(ownerId, next.row.id, command(next, "denied")), /口型|停手/);
-  assert.equal(count(), n);
-});
-
-test("非目标镜换源不能改变指定镜头的身份判断", async t => {
-  const { production, scope, db, start, submit, replacement, inputs } = await editRuntime(t);
-  const first = await start({ ...params, lipSync: { enabled: true, segmentIndices: [0] } });
-  const next = await submit(patchEdit(db, production.blobs, scope, {
-    action: "patch", ...first.target, pictureReplacements: [{ segmentId: "insert", preserveOriginalAudio: false,
-      replacementGain: 0, source: { artifactId: replacement.artifactId, revisionId: replacement.revisionId } }],
-  }), first.row.id);
-  const auth = resolveRealUserLipAuthorization(db, next.row);
-  const originalSlot = next.frozen.parameters.segments[0].inputSlot;
-  const replacementSlot = next.frozen.parameters.segments[1]!.inputSlot;
-  assert.deepEqual(next.frozen.inputs[originalSlot], inputs[0]);
-  assert.deepEqual(next.frozen.inputs[replacementSlot], replacement);
-  assert.deepEqual(auth.targetInputSlots, [originalSlot]);
-  const missing = resolveAuthorizedSpeakerEvidence({
-    db, blobs: production.blobs, run: next.row, auth,
-    candidateSlots: [{ slot: replacementSlot, blobId: next.frozen.slots.get(replacementSlot)!, digest: replacement.digest, filePath: "other" }],
-  });
-  assert.equal(missing.constraintMode, "unverified_blocked");
-  assert.equal(first.qc?.lipSync?.identityConstraint, "single_slot");
-  assert.equal(next.qc?.lipSync?.identityConstraint, "single_slot");
-  assert.deepEqual(next.qc?.lipSync?.segments.map(s => s.segmentIndex), [0]);
-});
-
-test("不同真实请求只改第三镜，后加的图片不能取代首轮的身份依据", async t => {
-  const { db, production, scope, seed, start, submit, turn, dir, request, ownerId } = await editRuntime(t);
-  const calls = await observeLipEngine(t, dir);
-  const a = await seed("portrait", "red", true), b = await seed("badge", "blue", true);
-  db.prepare("UPDATE messages SET references_json=? WHERE id=?")
-    .run(JSON.stringify({ ...emptyReferences(), artifacts: [a] }), request.messageId);
-  const first = await start({ ...params, lipSync: { enabled: true, segmentIndices: [0] } });
-  const next = await submit(patchEdit(db, production.blobs, scope, {
-    action: "patch", ...first.target, segmentTransforms: [{ segmentId: "end", flipHorizontal: true }],
-  }), first.row.id, turn("mirror"));
-  const third = await submit(patchEdit(db, production.blobs, scope, {
-    action: "patch", ...next.target, visualPatches: [{ id: "badge", kind: "image_patch", source: { artifactId: b.artifactId, revisionId: b.revisionId },
-      startMs: 2000, endMs: 3000, keyframes: [{ timeMs: 2000, x: 0.2, y: 0.2, width: 0.1, height: 0.1 }] }],
-  }), next.row.id, turn("badge", [b]));
-  const blobId = db.prepare("SELECT blob_id FROM revision_blob_links WHERE revision_id=?").pluck().get(a.revisionId) as string;
-  const originalImage = production.blobs.filePath(production.blobs.get(ownerId, blobId).digest);
-  for (const version of [first, next, third]) {
-    assert.equal(version.qc?.lipSync?.identityConstraint, "reference_image");
-    assert.equal(version.qc?.lipSync?.segments[0]?.activeFrames, 24);
-  }
-  assert.deepEqual(await calls(), Array(3).fill([originalImage, 500, 24]));
-  db.prepare("UPDATE requests SET stop_requested=1 WHERE id='mirror'").run();
-  assert.equal(resolveRealUserLipAuthorization(db, third.row).authorized, false);
-});
-
-test("变速镜拆分仍按原画源时间取样，同槽位偏移保留后半段口型", async t => {
-  const { db, production, scope, start, submit, dir, turn } = await editRuntime(t);
-  const calls = await observeLipEngine(t, dir);
-  const base = structuredClone(params);
-  base.lipSync = { enabled: true, segmentIndices: [0] };
-  const firstSegment = base.segments[0];
-  assert.equal(firstSegment.kind, "video");
-  firstSegment.timeAnchors = [{ targetMs: 0, sourceMs: 0 }, { targetMs: 1000, sourceMs: 500 }];
-  const parent = await start(base);
-  const child = await submit(patchEdit(db, production.blobs, scope, {
-    action: "patch", ...parent.target, segmentTransforms: [{ startMs: 0, endMs: 500, flipHorizontal: true }],
-  }), parent.row.id, turn("split"));
-  assert.deepEqual(child.frozen.parameters.lipSync, { enabled: true, segmentIndices: [0, 1] });
-  assert.deepEqual(child.qc?.lipSync?.segments.map(s => [s.segmentIndex, s.activeFrames, s.status]), [[0, 12, "applied"], [1, 12, "applied"]]);
-  assert.deepEqual(await calls(), [[null, 250, 24], [null, 125, 12], [null, 375, 12]]);
 });
 
 test("贴片有效帧先于保留区间确定，切点两侧不互借锚点", () => {
@@ -505,27 +338,24 @@ test("末帧锚点随实际保留的原画继承，裁掉该帧不补锚", async
 });
 
 for (const independent of [true, false]) {
-  test(`恢复历史版按真实来源核验身份，覆盖基版${independent ? "独立使用另一参考图" : "已关闭口型"}`, async t => {
-    const { db, production, service, scope, ownerId, workId, seed, inputs, replacement, submit, turn, finish, now, dir } = await editRuntime(t);
-    const calls = await observeLipEngine(t, dir);
-    const a = await seed("portrait-a", "red", true), b = await seed("portrait-b", "blue", true);
+  test(`恢复历史版冻结 restoreSource，覆盖基版${independent ? "独立修订" : "局部换画版"}`, async t => {
+    const { db, production, service, scope, ownerId, workId, inputs, replacement, submit, turn, finish, now } = await editRuntime(t);
     const original = await submit({
       workId, title: "初版", scope: "初剪", purpose: "draft", inputSources: inputs, reviewInputs: [],
       operations: [{ operationId: "source", outputSlot: "video", inputs, target: finalVideoTarget(),
-        parameters: { ...params, lipSync: { enabled: true, segmentIndices: [0] } } }],
-    }, undefined, turn("original", [a]));
+        parameters: { ...params } }],
+    }, undefined, turn("original"));
     const { groupId, itemId } = original.frozen.binding;
     const secondParams = structuredClone(original.frozen.parameters);
-    Object.assign(secondParams.segments[0], { startMs: 1500 });
+    Object.assign(secondParams.segments[0]!, { startMs: 1500 });
     const current = independent ? await submit({
       workId, title: "独立修订", scope: "重做", purpose: "draft", inputSources: inputs, reviewInputs: [],
       operations: [{ operationId: "other", outputSlot: "video", inputs, baseRevisionId: original.target.baseRevisionId,
         target: { group: { mode: "existing", groupId }, item: { mode: "existing", itemId } }, parameters: secondParams }],
-    }, undefined, turn("current", [b])) : await submit(patchEdit(db, production.blobs, scope, {
+    }, undefined, turn("current")) : await submit(patchEdit(db, production.blobs, scope, {
       action: "patch", ...original.target, pictureReplacements: [{ segmentId: "intro", preserveOriginalAudio: false,
         replacementGain: 0, source: { artifactId: replacement.artifactId, revisionId: replacement.revisionId } }],
     }), original.row.id, turn("current"));
-    if (!independent) assert.equal(current.frozen.parameters.lipSync, false);
     const restore = { ...current.target, restoreRunId: original.row.id, restoreRevisionId: original.target.baseRevisionId };
     assert.throws(() => patchEdit(db, production.blobs, scope, {
       action: "patch", ...restore, restoreRevisionId: current.target.baseRevisionId,
@@ -536,20 +366,9 @@ for (const independent of [true, false]) {
     const source = { runId: original.row.id, revisionId: original.target.baseRevisionId };
     assert.equal(validatorFor("ToolRenderProject")(intent).ok, true);
     assert.equal(validatorFor("ToolRenderProject")({
-      ...intent, operations: [{ ...intent.operations[0], restoreSource: source }],
+      ...intent, operations: [{ ...intent.operations[0]!, restoreSource: source }],
     }).ok, false);
-    const request = turn("restore", independent ? [a] : []);
-    const probes = await probeRenderInputs(db, production.blobs, scope, intent);
-    const count = () => db.prepare("SELECT COUNT(*) FROM production_runs").pluck().get();
-    const previous = count();
-    const stop = (id: string, value: number) => db.prepare("UPDATE requests SET stop_requested=? WHERE id=?").run(value, id);
-    for (const id of ["original", "restore"]) {
-      stop(id, 1);
-      assert.throws(() => production.admitLocalRender(ownerId, scope.conversationId, request, intent, probes, current.row.id),
-        { code: "AUTHORIZATION_REQUIRED" });
-      assert.equal(count(), previous);
-      stop(id, 0);
-    }
+    const request = turn("restore");
     const viaEditVideo = async () => {
       const tools = new BusinessTools(db, () => now, LOCAL_CATALOG, undefined, production.blobs, undefined,
         production, undefined, false, undefined, service.edits);
@@ -565,24 +384,11 @@ for (const independent of [true, false]) {
     assert.equal(restored.row.remix_of_run_id, current.row.id);
     const snapshot = snapshotFor(db, restored.row);
     assert.equal(snapshot.kind, "local");
-    const operation = snapshot.spec.operations[0];
+    const operation = snapshot.spec.operations[0]!;
     assert.equal(operation.target.baseRevisionId, current.target.baseRevisionId);
     assert.deepEqual(operation.restoreSource, source);
     assert.equal(validatorFor("LocalCreationSpec")(snapshot.spec).ok, true);
     assert.deepEqual(restored.frozen.parameters, original.frozen.parameters);
-    const image = (revisionId: string) => {
-      const blobId = db.prepare("SELECT blob_id FROM revision_blob_links WHERE revision_id=?").pluck().get(revisionId) as string;
-      return production.blobs.filePath(production.blobs.get(ownerId, blobId).digest);
-    };
-    const originalCall = [image(a.revisionId), 500, 24];
-    assert.deepEqual(await calls(), [originalCall, ...(independent ? [[image(b.revisionId), 2000, 24]] : []), originalCall]);
-    assert.equal(restored.qc?.lipSync?.segments[0]?.activeFrames, 24);
-    assert.deepEqual(resolveRealUserLipAuthorization(db, restored.row).sourceMessageIds, ["msg-original"]);
-    for (const requestId of ["restore", "original"]) {
-      stop(requestId, 1);
-      assert.equal(resolveRealUserLipAuthorization(db, restored.row).authorized, false);
-      stop(requestId, 0);
-    }
   });
 }
 

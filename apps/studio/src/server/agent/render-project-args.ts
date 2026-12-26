@@ -1,5 +1,9 @@
 import type { ContentSourceInput1, InputRef, ReviewInputInput, ReviewTarget } from "../../shared/agent/generated/contracts.js";
+import { AgentError, AgentToolError } from "./errors.js";
 import { validatorFor } from "./validate.js";
+
+export const LIP_SYNC_REMOVED_MESSAGE =
+  "Frame 已移除本地后期改口型能力。涉及人物口播请先与用户确认并定稿台词，再使用自带原生声音与口型的云端视频生成（如 Google Flow）生成或根据素材重生成；若仅对已有素材换旁白且不重生成视频，请保留原片干净人脸并用空镜衔接。";
 
 // Pi ToolDefinition.prepareArguments 专用的 render_project / edit_video 最小参数规范化（schema 校验前执行）：
 // - render_project：仅限 local draft 单操作 mixed_concat 且明确新建目标（group/item 均为 mode:"create"、无 baseRevisionId 覆写），
@@ -110,16 +114,159 @@ function normalizeArrayItemFieldRefs(
   return anyChanged ? { changed: true, value: nextItems } : { changed: false, value: rawItems };
 }
 
-export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
+const LEGACY_DISABLED_LIP_SYNC_KEYS = new Set(["enabled", "speakerName", "identityReference", "segmentIndices"]);
+
+function isDisabledLegacyLipSyncValue(rawLip: unknown): boolean {
+  if (rawLip === undefined || rawLip === null || rawLip === false) return true;
+  if (!isPlainObject(rawLip) || rawLip.enabled !== false) return false;
+  return Object.keys(rawLip).every(k => LEGACY_DISABLED_LIP_SYNC_KEYS.has(k));
+}
+
+function throwLegacyLipSyncRemoved(throwAs: "tool" | "service"): never {
+  if (throwAs === "service") {
+    throw new AgentError("CAPABILITY_UNAVAILABLE", LIP_SYNC_REMOVED_MESSAGE);
+  }
+  throw new AgentToolError("CAPABILITY_UNAVAILABLE", LIP_SYNC_REMOVED_MESSAGE);
+}
+
+function stripDirectLegacyLipSyncKey(
+  obj: Record<string, unknown>,
+  throwAs: "tool" | "service",
+): { changed: boolean; value: Record<string, unknown> } {
+  if (!Object.hasOwn(obj, "lipSync")) return { changed: false, value: obj };
+  if (!isDisabledLegacyLipSyncValue(obj.lipSync)) {
+    throwLegacyLipSyncRemoved(throwAs);
+  }
+  const next = { ...obj };
+  delete next.lipSync;
+  return { changed: true, value: next };
+}
+
+function inspectOrStripTargetLipSync(
+  rawTarget: unknown,
+  throwAs: "tool" | "service",
+): { changed: boolean; value: unknown } {
+  if (!isPlainObject(rawTarget)) return { changed: false, value: rawTarget };
+  const top = stripDirectLegacyLipSyncKey(rawTarget, throwAs);
+  const base = top.value;
+  if (!isPlainObject(base.parameters)) return top;
+  const params = stripDirectLegacyLipSyncKey(base.parameters, throwAs);
+  if (!params.changed) return top;
+  return {
+    changed: true,
+    value: {
+      ...(top.changed ? base : { ...base }),
+      parameters: params.value,
+    },
+  };
+}
+
+function inspectOrStripOperationLipSync(
+  rawOp: unknown,
+  throwAs: "tool" | "service",
+): { changed: boolean; value: unknown } {
+  if (!isPlainObject(rawOp)) return { changed: false, value: rawOp };
+  const top = stripDirectLegacyLipSyncKey(rawOp, throwAs);
+  let cur = top.value;
+  let changed = top.changed;
+
+  if (isPlainObject(cur.parameters)) {
+    const params = stripDirectLegacyLipSyncKey(cur.parameters, throwAs);
+    if (params.changed) {
+      cur = changed ? cur : { ...cur };
+      cur.parameters = params.value;
+      changed = true;
+    }
+  }
+  if (isPlainObject(cur.target)) {
+    const target = inspectOrStripTargetLipSync(cur.target, throwAs);
+    if (target.changed) {
+      cur = changed ? cur : { ...cur };
+      cur.target = target.value;
+      changed = true;
+    }
+  }
+  return { changed, value: cur };
+}
+
+/**
+ * 统一在 Ajv Schema 校验及业务执行前拦截或剥离所有入参形态的遗留 lipSync 字段：
+ * - 覆盖顶层 lipSync、parameters.lipSync、target(.parameters).lipSync、operations[i](.parameters|.target).lipSync（任意 assembly 或缺省）及 spec.*；
+ * - true / { enabled: true, ... } / 非法非空值 -> 抛 CAPABILITY_UNAVAILABLE（Pi 工具侧 AgentToolError 带错误码前缀，HTTP/服务侧 AgentError）；
+ * - false / { enabled: false } / null / undefined -> 静默剥离；无 lipSync 键时严格保持原引用不变。
+ */
+export function inspectOrStripLegacyLipSync(
+  rawValue: unknown,
+  options: { throwAs?: "tool" | "service" } = {},
+): { changed: boolean; value: unknown } {
+  if (!isPlainObject(rawValue)) return { changed: false, value: rawValue };
+  const throwAs = options.throwAs ?? "tool";
+  const top = stripDirectLegacyLipSyncKey(rawValue, throwAs);
+  let cur = top.value;
+  let changed = top.changed;
+
+  if (isPlainObject(cur.parameters)) {
+    const params = stripDirectLegacyLipSyncKey(cur.parameters, throwAs);
+    if (params.changed) {
+      cur = changed ? cur : { ...cur };
+      cur.parameters = params.value;
+      changed = true;
+    }
+  }
+  if (isPlainObject(cur.target)) {
+    const target = inspectOrStripTargetLipSync(cur.target, throwAs);
+    if (target.changed) {
+      cur = changed ? cur : { ...cur };
+      cur.target = target.value;
+      changed = true;
+    }
+  }
+  if (Array.isArray(cur.operations)) {
+    let opsChanged = false;
+    const nextOps = cur.operations.map(op => {
+      const res = inspectOrStripOperationLipSync(op, throwAs);
+      if (res.changed) opsChanged = true;
+      return res.value;
+    });
+    if (opsChanged) {
+      cur = changed ? cur : { ...cur };
+      cur.operations = nextOps;
+      changed = true;
+    }
+  }
+  if (isPlainObject(cur.spec)) {
+    const specRes = inspectOrStripLegacyLipSync(cur.spec, { throwAs });
+    if (specRes.changed) {
+      cur = changed ? cur : { ...cur };
+      cur.spec = specRes.value;
+      changed = true;
+    }
+  }
+  return { changed, value: cur };
+}
+
+export function normalizeMixedConcatOperation(
+  rawOp: unknown,
+  options: { throwAs?: "tool" | "service" } = {},
+): { changed: boolean; value: unknown } {
+  return inspectOrStripOperationLipSync(rawOp, options.throwAs ?? "tool");
+}
+
+export function normalizeRenderProjectInput(rawArgs: unknown): unknown {
   if (!isPlainObject(rawArgs)) return rawArgs;
+
+  const lipChecked = inspectOrStripLegacyLipSync(rawArgs, { throwAs: "tool" });
+  const strippedArgs = lipChecked.value as Record<string, unknown>;
+  const operationsStripped = lipChecked.changed;
+
   // 仅当未显式指定 purpose 且未传非空 reviewInputs 时缺省补 "draft"；显式传入 purpose:"production" 等值绝不改写。
   const purposeDefaulted =
-    rawArgs.purpose === undefined
-    && (rawArgs.reviewInputs === undefined || (Array.isArray(rawArgs.reviewInputs) && rawArgs.reviewInputs.length === 0));
+    strippedArgs.purpose === undefined
+    && (strippedArgs.reviewInputs === undefined || (Array.isArray(strippedArgs.reviewInputs) && strippedArgs.reviewInputs.length === 0));
   const workingArgs: Record<string, unknown> = purposeDefaulted
-    ? { ...rawArgs, purpose: "draft" }
-    : rawArgs;
-  if (workingArgs.purpose !== "draft") return rawArgs;
+    ? { ...strippedArgs, purpose: "draft" }
+    : strippedArgs;
+  if (workingArgs.purpose !== "draft") return strippedArgs;
   if (!Array.isArray(workingArgs.operations) || workingArgs.operations.length !== 1) return workingArgs;
 
   const rawOp = workingArgs.operations[0];
@@ -248,10 +395,6 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
   const subtitlesNorm = Object.hasOwn(rawParams, "subtitles")
     ? normalizeSubtitlesRefs(rawParams.subtitles)
     : { changed: false, value: rawParams.subtitles };
-  const lipSyncIdentityNorm =
-    isPlainObject(rawParams.lipSync) && Object.hasOwn(rawParams.lipSync, "identityReference")
-      ? normalizeExactArtifactRevisionInputRef(rawParams.lipSync.identityReference)
-      : { changed: false, value: undefined };
   const visualPatchesNorm = Object.hasOwn(rawParams, "visualPatches")
     ? normalizeArrayItemFieldRefs(rawParams.visualPatches, ["image"])
     : { changed: false, value: rawParams.visualPatches };
@@ -260,11 +403,10 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
     formatChanged
     || derivedSegmentIds !== undefined
     || subtitlesNorm.changed
-    || lipSyncIdentityNorm.changed
     || visualPatchesNorm.changed;
   const opChanged = movedRootTarget || operationIdChanged || outputSlotChanged || paramsChanged;
 
-  if (!purposeDefaulted && !opChanged && !inputSourcesChanged && !reviewInputsChanged && derivedScope === undefined) {
+  if (!operationsStripped && !purposeDefaulted && !opChanged && !inputSourcesChanged && !reviewInputsChanged && derivedScope === undefined) {
     return rawArgs;
   }
 
@@ -291,9 +433,6 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
       if (formatChanged) nextParams.format = "mp4";
       if (derivedSegmentIds !== undefined) nextParams.segmentIds = derivedSegmentIds;
       if (subtitlesNorm.changed) nextParams.subtitles = subtitlesNorm.value;
-      if (lipSyncIdentityNorm.changed && isPlainObject(rawParams.lipSync)) {
-        nextParams.lipSync = { ...rawParams.lipSync, identityReference: lipSyncIdentityNorm.value };
-      }
       if (visualPatchesNorm.changed) nextParams.visualPatches = visualPatchesNorm.value;
       nextOp.parameters = nextParams;
     }
@@ -302,47 +441,61 @@ export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
   return nextArgs;
 }
 
+export function prepareRenderProjectArguments(rawArgs: unknown): unknown {
+  return normalizeRenderProjectInput(rawArgs);
+}
+
+export function preparePlanMixedCutArguments(rawArgs: unknown): unknown {
+  return inspectOrStripLegacyLipSync(rawArgs, { throwAs: "tool" }).value;
+}
+
+export function preparePrepareProductionArguments(rawArgs: unknown): unknown {
+  return inspectOrStripLegacyLipSync(rawArgs, { throwAs: "tool" }).value;
+}
+
 export function prepareEditVideoArguments(rawArgs: unknown): unknown {
   if (!isPlainObject(rawArgs)) return rawArgs;
+  const lipChecked = inspectOrStripLegacyLipSync(rawArgs, { throwAs: "tool" });
+  const baseArgs = lipChecked.value as Record<string, unknown>;
 
-  const clipsNorm = Object.hasOwn(rawArgs, "clips")
-    ? normalizeArrayItemFieldRefs(rawArgs.clips, ["source"])
-    : { changed: false, value: rawArgs.clips };
-  const sourceVideoNorm = Object.hasOwn(rawArgs, "sourceVideo")
-    ? normalizeExactArtifactRevisionInputRef(rawArgs.sourceVideo)
-    : { changed: false, value: rawArgs.sourceVideo };
-  const pictureReplacementsNorm = Object.hasOwn(rawArgs, "pictureReplacements")
-    ? normalizeArrayItemFieldRefs(rawArgs.pictureReplacements, ["source"])
-    : { changed: false, value: rawArgs.pictureReplacements };
+  const clipsNorm = Object.hasOwn(baseArgs, "clips")
+    ? normalizeArrayItemFieldRefs(baseArgs.clips, ["source"])
+    : { changed: false, value: baseArgs.clips };
+  const sourceVideoNorm = Object.hasOwn(baseArgs, "sourceVideo")
+    ? normalizeExactArtifactRevisionInputRef(baseArgs.sourceVideo)
+    : { changed: false, value: baseArgs.sourceVideo };
+  const pictureReplacementsNorm = Object.hasOwn(baseArgs, "pictureReplacements")
+    ? normalizeArrayItemFieldRefs(baseArgs.pictureReplacements, ["source"])
+    : { changed: false, value: baseArgs.pictureReplacements };
 
   let musicChanged = false;
-  let nextMusic: unknown = rawArgs.music;
-  if (Object.hasOwn(rawArgs, "music")) {
-    const topMusicNorm = normalizeExactArtifactRevisionInputRef(rawArgs.music);
+  let nextMusic: unknown = baseArgs.music;
+  if (Object.hasOwn(baseArgs, "music")) {
+    const topMusicNorm = normalizeExactArtifactRevisionInputRef(baseArgs.music);
     if (topMusicNorm.changed) {
       musicChanged = true;
       nextMusic = topMusicNorm.value;
-    } else if (isPlainObject(rawArgs.music) && Object.hasOwn(rawArgs.music, "source")) {
-      const musicSourceNorm = normalizeExactArtifactRevisionInputRef(rawArgs.music.source);
+    } else if (isPlainObject(baseArgs.music) && Object.hasOwn(baseArgs.music, "source")) {
+      const musicSourceNorm = normalizeExactArtifactRevisionInputRef(baseArgs.music.source);
       if (musicSourceNorm.changed) {
         musicChanged = true;
-        nextMusic = { ...rawArgs.music, source: musicSourceNorm.value };
+        nextMusic = { ...baseArgs.music, source: musicSourceNorm.value };
       }
     }
   }
 
-  const subtitlesNorm = Object.hasOwn(rawArgs, "subtitles")
-    ? normalizeSubtitlesRefs(rawArgs.subtitles)
-    : { changed: false, value: rawArgs.subtitles };
+  const subtitlesNorm = Object.hasOwn(baseArgs, "subtitles")
+    ? normalizeSubtitlesRefs(baseArgs.subtitles)
+    : { changed: false, value: baseArgs.subtitles };
   // 覆盖契约实际字段 visualPatches[].source 以及兼容调用侧可能传入的 visualPatches[].image（保留原键名，不删未知键）。
-  const visualPatchesNorm = Object.hasOwn(rawArgs, "visualPatches")
-    ? normalizeArrayItemFieldRefs(rawArgs.visualPatches, ["source", "image"])
-    : { changed: false, value: rawArgs.visualPatches };
+  const visualPatchesNorm = Object.hasOwn(baseArgs, "visualPatches")
+    ? normalizeArrayItemFieldRefs(baseArgs.visualPatches, ["source", "image"])
+    : { changed: false, value: baseArgs.visualPatches };
 
   let sourcesChanged = false;
-  let nextSources: unknown = rawArgs.sources;
-  if (rawArgs.action === "suggest" && Array.isArray(rawArgs.sources)) {
-    const mapped = rawArgs.sources.map(item => {
+  let nextSources: unknown = baseArgs.sources;
+  if (baseArgs.action === "suggest" && Array.isArray(baseArgs.sources)) {
+    const mapped = baseArgs.sources.map(item => {
       const res = normalizeExactArtifactRevisionInputRef(item);
       if (res.changed) sourcesChanged = true;
       return res.value;
@@ -359,10 +512,10 @@ export function prepareEditVideoArguments(rawArgs: unknown): unknown {
     && !visualPatchesNorm.changed
     && !sourcesChanged
   ) {
-    return rawArgs;
+    return lipChecked.changed ? baseArgs : rawArgs;
   }
 
-  const nextArgs: Record<string, unknown> = { ...rawArgs };
+  const nextArgs: Record<string, unknown> = { ...baseArgs };
   if (clipsNorm.changed) nextArgs.clips = clipsNorm.value;
   if (sourceVideoNorm.changed) nextArgs.sourceVideo = sourceVideoNorm.value;
   if (pictureReplacementsNorm.changed) nextArgs.pictureReplacements = pictureReplacementsNorm.value;

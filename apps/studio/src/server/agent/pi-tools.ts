@@ -62,7 +62,13 @@ import {
   resolveRenderNarrationOriginalGain,
   verifyRenderScopeAndMediaRefs,
 } from "./render-precheck.js";
-import { prepareEditVideoArguments, prepareRenderProjectArguments } from "./render-project-args.js";
+import {
+  inspectOrStripLegacyLipSync,
+  prepareEditVideoArguments,
+  preparePlanMixedCutArguments,
+  preparePrepareProductionArguments,
+  prepareRenderProjectArguments,
+} from "./render-project-args.js";
 import { FLOW_MAX_SOURCE_VIDEO_MS, flowSourceVideoSeconds, hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import { projectMimeForExtension } from "../../shared/agent/project-files.js";
 import { VIDEO_TOPIC_CHARTS } from "../../shared/agent/video-topics.js";
@@ -1404,6 +1410,7 @@ export class BusinessTools implements PiBusinessTools {
   }
 
   async prepareProduction(context: RequestContext, input: ToolPrepareProposal): Promise<Proposal> {
+    input = inspectOrStripLegacyLipSync(input, { throwAs: "tool" }).value as ToolPrepareProposal;
     const request = this.requireRequest(context);
     const proposalRefs = {
       revisions: [
@@ -1675,6 +1682,7 @@ export class BusinessTools implements PiBusinessTools {
   }
 
   async editVideo(context: RequestContext, input: ToolEditVideo, receivedRevisionIds: readonly string[] = []) {
+    input = inspectOrStripLegacyLipSync(input, { throwAs: "tool" }).value as ToolEditVideo;
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) throw new AgentToolError("DELIVERY_CLOSED", "本次请求已经交付。");
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "edit_video", {
@@ -2437,6 +2445,7 @@ export class BusinessTools implements PiBusinessTools {
     signal?: AbortSignal,
     options?: { patchOnlyReplacedSegments?: boolean; patchReplacedSegmentIndices?: ReadonlySet<number>; patchImplicitGainSegmentIndices?: ReadonlySet<number>; viaQcEditPatch?: boolean },
   ): Promise<LocalCreationReceipt> {
+    input = inspectOrStripLegacyLipSync(input, { throwAs: "tool" }).value as ToolRenderProject;
     const prepared = await this.prepareLocalRender(context, input, parent, signal, options);
     const receipt = this.db.transaction(() =>
       this.admitPreparedLocalRenderInTransaction(context, prepared, parent, beforeAdmit),
@@ -2828,7 +2837,7 @@ export class BusinessTools implements PiBusinessTools {
     const authScope = JSON.stringify(["read_artifact:storyboard", options.isContinuation ? "continuation" : "normal"]);
     const blocks: ToolContentBlock[] = [{
       type: "text",
-      text: options.sequence ? sheet.summaryText : `${sheet.summaryText}（故事板网格总览仅供通览镜头构图与字幕对齐，不替代 1280px 微距/口型逐帧核查。）`,
+      text: options.sequence ? sheet.summaryText : `${sheet.summaryText}（故事板网格总览仅供通览镜头构图与字幕对齐，不替代 1280px 微距细部核查。）`,
     }];
     const emittedVisualEvidence: ToolVisualEvidenceTag[] = [];
     let sentImages = false;
@@ -3062,6 +3071,7 @@ export class BusinessTools implements PiBusinessTools {
     input: PlanMixedCutInput & { shotSelections?: PlanShotSelectionCitation[] },
     signal?: AbortSignal,
   ): Promise<PlanMixedCutResult & { shotSelectionAudit: ShotSelectionAuditResult }> {
+    input = inspectOrStripLegacyLipSync(input, { throwAs: "tool" }).value as PlanMixedCutInput & { shotSelections?: PlanShotSelectionCitation[] };
     const request = this.requireRunningRequest(context);
     if (request.delivery_closed) {
       throw new AgentToolError("DELIVERY_CLOSED", "本请求已完成正式交付，不能继续规划混剪。");
@@ -4065,6 +4075,7 @@ export function buildAgentTools(
     label: "准备制作提案",
     description: "提交提案。outputSlot 为字符串槽 ID（如 \"video\"/\"audio\"，非数字）。最终视频带 workId/outputTarget 与已认可 reviewInputs，Flow 禁附 render。",
     parameters: schemaOf("ToolPrepareProposal"),
+    prepareArguments: preparePrepareProductionArguments,
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const proposal = await tools.prepareProduction(context, args as ToolPrepareProposal);
@@ -4204,7 +4215,7 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "免费本地渲染，draft 勿覆原片。purpose 仅限 draft|preview|production（无 final）：无已确认 reviewInputs 一律 draft（可省），有认可 reviewInputs 才用 production。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。单操作 mixed_concat 写 operations[0].target，可省 inputSources。换声/lipSync 设 originalGain:0 并传 lipSync.segmentIndices，保留/混音设正值；可加 dataCards；直出字幕绑同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕。",
+    description: "免费本地渲染，draft 勿覆原片。purpose 仅限 draft|preview|production（无 final）：无已确认 reviewInputs 一律 draft（可省），有认可 reviewInputs 才用 production。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。单操作 mixed_concat 写 operations[0].target，可省 inputSources。换配音设 originalGain:0（不做本地改口型；口播换词需先定台词再云端重生成），保留/混音设正值；可加 dataCards；直出字幕绑同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕。",
     parameters: schemaOf("ToolRenderProject"),
     prepareArguments: prepareRenderProjectArguments,
     async execute(toolCallId, args, signal, _onUpdate, extCtx) {
@@ -4901,7 +4912,7 @@ export function buildAgentTools(
   const planMixedCutTool: ToolDefinition | null = tools instanceof BusinessTools && tools.canUseMixedCutPlanner()
     ? {
       name: "plan_mixed_cut",
-      label: "规划混剪口型与节奏",
+      label: "规划混剪节奏与防跳剪",
       description: "只读建议对白/配乐/遮剪/字幕偏移。普通授权混剪可见真实画面后可直接调 render_project。",
       parameters: compactSchemaDefs(Type.Object({
         workId: Type.String({ minLength: 1, maxLength: 64 }),
@@ -5005,6 +5016,7 @@ export function buildAgentTools(
           ]), { maxItems: 6 })),
         }, { additionalProperties: false }), { minItems: 1, maxItems: 24 })),
       }, { additionalProperties: false }), false),
+      prepareArguments: preparePlanMixedCutArguments,
       async execute(toolCallId, args, signal) {
         const context = requireContext(holder, toolCallId);
         const result = await tools.planMixedCut(
