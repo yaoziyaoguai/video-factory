@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>确认自动发布 — Frame 国内多平台分发助手</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC",
+          "Microsoft YaHei UI", "Source Han Sans SC", "Noto Sans CJK SC", system-ui, sans-serif;
+        --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+
+        --frame-canvas: #08090a;
+        --frame-paper: #0f1012;
+        --frame-surface: #17181c;
+        --frame-line: #24262d;
+        --frame-line-strong: #363943;
+        --frame-ink: #f4f5f8;
+        --frame-muted: #989fab;
+        --frame-amber: #fbbf24;
+        --frame-amber-tint: #291f09;
+        --frame-amber-border: #573f12;
+        --frame-danger: #fb7185;
+        --frame-danger-tint: #2c1219;
+        --frame-danger-border: #5c2231;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        background: var(--frame-canvas);
+        color: var(--frame-ink);
+        font-family: var(--font-body);
+        font-size: 13px;
+        line-height: 1.5;
+        padding: 16px;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .card {
+        background: var(--frame-paper);
+        border: 1px solid var(--frame-line);
+        border-radius: 12px;
+        overflow: hidden;
+      }
+
+      .header {
+        padding: 14px 16px;
+        border-bottom: 1px solid var(--frame-line);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .title {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+      }
+
+      .warn-pill {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 9999px;
+        color: var(--frame-amber);
+        background: var(--frame-amber-tint);
+        border: 1px solid var(--frame-amber-border);
+      }
+
+      .body {
+        padding: 14px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .notice {
+        margin: 0;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--frame-amber-tint);
+        border: 1px solid var(--frame-amber-border);
+        color: var(--frame-amber);
+        font-size: 12px;
+      }
+
+      .meta-grid {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--frame-surface);
+        border: 1px solid var(--frame-line);
+      }
+
+      .meta-row {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 12px;
+      }
+
+      .meta-label {
+        color: var(--frame-muted);
+        flex-shrink: 0;
+      }
+
+      .meta-value {
+        font-family: var(--font-mono);
+        word-break: break-all;
+        text-align: right;
+      }
+
+      .targets-section {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .section-title {
+        margin: 0;
+        font-size: 12px;
+        color: var(--frame-muted);
+        font-weight: 600;
+      }
+
+      .target-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .target-item {
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--frame-surface);
+        border: 1px solid var(--frame-line);
+      }
+
+      .target-platform {
+        font-weight: 600;
+        font-size: 12px;
+      }
+
+      .target-title {
+        margin: 2px 0 0;
+        font-size: 12px;
+        color: var(--frame-muted);
+        word-break: break-word;
+      }
+
+      .error-box {
+        margin: 0;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--frame-danger-tint);
+        border: 1px solid var(--frame-danger-border);
+        color: var(--frame-danger);
+        font-size: 12px;
+      }
+
+      .actions {
+        padding: 12px 16px 16px;
+        border-top: 1px solid var(--frame-line);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .btn {
+        appearance: none;
+        width: 100%;
+        border-radius: 9999px;
+        padding: 8px 14px;
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        text-align: center;
+      }
+
+      .btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      .btn-danger {
+        background: #f43f5e;
+        color: #ffffff;
+        border: none;
+      }
+
+      .btn-primary {
+        background: #f4f5f8;
+        color: #08090a;
+        border: none;
+      }
+
+      .btn-ghost {
+        background: transparent;
+        color: var(--frame-muted);
+        border: 1px solid var(--frame-line-strong);
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <header class="header">
+        <h1 class="title">确认自动发布</h1>
+        <span class="warn-pill">扩展独立确认</span>
+      </header>
+      <section class="body">
+        <p class="notice">
+          当前任务请求在已登录创作者后台自动点击「发布 / 投稿」按钮。请核对来源工作台、目标平台与发布时间；关闭此窗口或超时将自动取消。
+        </p>
+        <div class="meta-grid">
+          <div class="meta-row">
+            <span class="meta-label">发起工作台</span>
+            <span id="confirm-origin" class="meta-value">-</span>
+          </div>
+          <div class="meta-row">
+            <span class="meta-label">视频文件</span>
+            <span id="confirm-file" class="meta-value">-</span>
+          </div>
+          <div class="meta-row">
+            <span class="meta-label">发布时间</span>
+            <span id="confirm-schedule" class="meta-value">-</span>
+          </div>
+        </div>
+        <div class="targets-section">
+          <p class="section-title">目标平台与标题预览</p>
+          <ul id="confirm-targets" class="target-list"></ul>
+        </div>
+        <p id="confirm-error" class="error-box" hidden></p>
+      </section>
+      <footer class="actions">
+        <button id="btn-approve-auto-submit" class="btn btn-danger" type="button">确认自动发布</button>
+        <button id="btn-downgrade-prefill" class="btn btn-primary" type="button">改为仅预填</button>
+        <button id="btn-cancel-dispatch" class="btn btn-ghost" type="button">取消</button>
+      </footer>
+    </main>
+    <script src="confirm.js"></script>
+  </body>
+</html>

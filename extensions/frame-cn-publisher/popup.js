@@ -1,10 +1,17 @@
 /**
- * Frame 国内多平台分发助手 — 状态弹窗视图与自托管工作台域名授权管理
+ * Frame 国内多平台分发助手 — 状态弹窗视图与自托管工作台域名精确授权管理
  */
 (function (root) {
   "use strict";
 
   const BEIJING_UTC_OFFSET_MS = 8 * 3600 * 1000;
+  const AUTHORIZED_ORIGINS_STORAGE_KEY = "authorizedOrigins";
+
+  const BUILTIN_WORKBENCH_ORIGINS = Object.freeze([
+    "http://127.0.0.1:4317",
+    "http://localhost:4317",
+    "https://video.wangjinkun333.me",
+  ]);
 
   const CREATOR_ORIGINS = Object.freeze([
     "https://creator.douyin.com",
@@ -19,7 +26,7 @@
     opened: { label: "页面已打开", tone: "blue" },
     uploading: { label: "流式传输中", tone: "blue" },
     prefilled: { label: "待核对发布", tone: "amber" },
-    submitted: { label: "已触发发布", tone: "green" },
+    submitted: { label: "已点击发布", tone: "green" },
     failed: { label: "需处理", tone: "danger" },
   });
 
@@ -54,16 +61,17 @@
     }
     try {
       const parsed = new URL(rawUrl);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:" || !parsed.origin || parsed.origin === "null") {
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.origin || parsed.origin === "null") {
         return { kind: "unsupported", origin: null };
       }
       if (CREATOR_ORIGINS.includes(parsed.origin)) {
         return { kind: "creator", origin: parsed.origin };
       }
-      const host = parsed.hostname.toLowerCase();
-      if (host === "127.0.0.1" || host === "localhost") {
-        return { kind: "loopback", origin: parsed.origin };
+      if (BUILTIN_WORKBENCH_ORIGINS.includes(parsed.origin)) {
+        const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+        return { kind: "builtin", isLoopback, origin: parsed.origin };
       }
+      // 任何非内置来源（含本机其他端口如 http://127.0.0.1:4318）均必须按精确 origin（含端口）显式授权
       return {
         kind: "custom",
         origin: parsed.origin,
@@ -96,6 +104,19 @@
     });
   }
 
+  async function readAuthorizedOrigins(chromeApi) {
+    if (!chromeApi || !chromeApi.storage || !chromeApi.storage.local) return [];
+    const stored = await invokeChromeCallbackOrPromise(
+      chromeApi,
+      chromeApi.storage.local.get.bind(chromeApi.storage.local),
+      AUTHORIZED_ORIGINS_STORAGE_KEY,
+    );
+    const list = stored && Array.isArray(stored[AUTHORIZED_ORIGINS_STORAGE_KEY])
+      ? stored[AUTHORIZED_ORIGINS_STORAGE_KEY]
+      : [];
+    return list.filter((item) => typeof item === "string");
+  }
+
   async function renderOriginConnectionSection(doc, chromeApi) {
     const panel = doc.getElementById("origin-panel");
     if (!panel) return;
@@ -121,18 +142,18 @@
     if (info.kind === "unsupported" || info.kind === "creator") {
       const hint = doc.createElement("p");
       hint.className = "origin-hint";
-      hint.textContent = "在你的 Frame 工作台标签页打开此弹窗可一键授权非本机域名";
+      hint.textContent = "在你的 Frame 工作台标签页打开此弹窗可一键授权非默认域名或端口";
       panel.appendChild(hint);
       return;
     }
 
-    if (info.kind === "loopback") {
+    if (info.kind === "builtin") {
       const row = doc.createElement("div");
       row.className = "origin-status-row";
       const badge = doc.createElement("span");
       badge.className = "badge";
       badge.dataset.tone = "green";
-      badge.textContent = "本机工作台已默认连接";
+      badge.textContent = info.isLoopback ? "本机工作台已默认连接" : "官方工作台已默认连接";
       const hostSpan = doc.createElement("span");
       hostSpan.className = "origin-host";
       hostSpan.textContent = info.origin;
@@ -142,10 +163,10 @@
       return;
     }
 
-    // 自托管 HTTPS / 局域网工作台域名：检查并支持用户手势动态申请或撤销权限
-    let granted = false;
+    // 非内置工作台来源（含自托管域名或本机其他端口）：必须同时具备浏览器权限与精确 origin 白名单记录
+    let permissionGranted = false;
     if (chromeApi && chromeApi.permissions && typeof chromeApi.permissions.contains === "function") {
-      granted = Boolean(
+      permissionGranted = Boolean(
         await invokeChromeCallbackOrPromise(
           chromeApi,
           chromeApi.permissions.contains.bind(chromeApi.permissions),
@@ -153,12 +174,15 @@
         ),
       );
     }
+    const authorizedOrigins = await readAuthorizedOrigins(chromeApi);
+    const exactOriginAuthorized = permissionGranted && authorizedOrigins.includes(info.origin);
 
-    if (!granted) {
-      const hostLabel = doc.createElement("div");
-      hostLabel.className = "origin-hint";
-      hostLabel.textContent = `检测到未授权工作台域名：${info.origin}`;
-      panel.appendChild(hostLabel);
+    if (!exactOriginAuthorized) {
+      const statusHint = doc.createElement("p");
+      statusHint.id = "origin-status-hint";
+      statusHint.className = "origin-hint";
+      statusHint.textContent = `检测到未授权工作台地址：${info.origin}`;
+      panel.appendChild(statusHint);
 
       const authBtn = doc.createElement("button");
       authBtn.id = "authorize-origin-btn";
@@ -168,6 +192,7 @@
 
       authBtn.addEventListener("click", () => {
         if (!chromeApi.permissions || typeof chromeApi.permissions.request !== "function") {
+          statusHint.textContent = "当前浏览器环境不支持动态权限申请。";
           return;
         }
         authBtn.disabled = true;
@@ -178,6 +203,7 @@
           settled = true;
           if (!allowed) {
             authBtn.disabled = false;
+            statusHint.textContent = "未获得浏览器访问授权，已取消连接。";
             return;
           }
           chromeApi.runtime.sendMessage(
@@ -187,12 +213,13 @@
               tabId: activeTab && typeof activeTab.id === "number" ? activeTab.id : undefined,
             },
             (res) => {
-              void (chromeApi.runtime && chromeApi.runtime.lastError);
-              if (!res || !res.ok) {
+              const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+              if (lastErr || !res || !res.ok) {
                 authBtn.disabled = false;
-                if (res && typeof res.error === "string" && res.error) {
-                  hint.textContent = res.error;
-                }
+                statusHint.textContent =
+                  (res && typeof res.error === "string" && res.error)
+                  || (lastErr && lastErr.message)
+                  || "注册自托管工作台地址失败，请稍后重试。";
                 return;
               }
               void renderOriginConnectionSection(doc, chromeApi);
@@ -211,13 +238,19 @@
           if (reqResult && typeof reqResult.then === "function") {
             reqResult.then(
               (allowed) => handleGrantResult(Boolean(allowed)),
-              () => {
+              (err) => {
+                if (settled) return;
+                settled = true;
                 authBtn.disabled = false;
+                statusHint.textContent =
+                  err instanceof Error && err.message ? err.message : "权限申请失败，请稍后重试。";
               },
             );
           }
-        } catch (_err) {
+        } catch (err) {
           authBtn.disabled = false;
+          statusHint.textContent =
+            err instanceof Error && err.message ? err.message : "权限申请失败，请稍后重试。";
         }
       });
 
@@ -428,6 +461,8 @@
   }
 
   root.FrameCnPublisherPopup = {
+    BUILTIN_WORKBENCH_ORIGINS,
+    AUTHORIZED_ORIGINS_STORAGE_KEY,
     formatBeijingDateTime,
     formatBytes,
     classifyTabOrigin,

@@ -9,10 +9,9 @@
     "activeTab"
   ],
   "host_permissions": [
-    "http://127.0.0.1/*",
-    "http://localhost/*",
-    "https://127.0.0.1/*",
-    "https://localhost/*",
+    "http://127.0.0.1:4317/*",
+    "http://localhost:4317/*",
+    "https://video.wangjinkun333.me/*",
     "https://creator.douyin.com/*",
     "https://channels.weixin.qq.com/*",
     "https://creator.xiaohongshu.com/*",
@@ -33,10 +32,9 @@
   "content_scripts": [
     {
       "matches": [
-        "http://127.0.0.1/*",
-        "http://localhost/*",
-        "https://127.0.0.1/*",
-        "https://localhost/*"
+        "http://127.0.0.1:4317/*",
+        "http://localhost:4317/*",
+        "https://video.wangjinkun333.me/*"
       ],
       "js": [
         "content-frame.js"
