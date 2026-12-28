@@ -1,0 +1,60 @@
+{
+  "manifest_version": 3,
+  "name": "Frame 国内多平台分发助手",
+  "version": "1.0.0",
+  "description": "连接本机或自托管 Frame 视频工作台，在已登录的抖音、微信视频号、小红书、B站与快手官方创作者后台完成大视频分块桥接与文案预填。",
+  "permissions": [
+    "alarms",
+    "storage",
+    "scripting",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:4317/*",
+    "http://localhost:4317/*",
+    "https://video.wangjinkun333.me/*",
+    "https://creator.douyin.com/*",
+    "https://channels.weixin.qq.com/*",
+    "https://creator.xiaohongshu.com/*",
+    "https://member.bilibili.com/*",
+    "https://cp.kuaishou.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Frame 国内多平台分发助手",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1:4317/*",
+        "http://localhost:4317/*",
+        "https://video.wangjinkun333.me/*"
+      ],
+      "js": [
+        "content-frame.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://creator.douyin.com/*",
+        "https://channels.weixin.qq.com/*",
+        "https://creator.xiaohongshu.com/*",
+        "https://member.bilibili.com/*",
+        "https://cp.kuaishou.com/*"
+      ],
+      "js": [
+        "adapters.js",
+        "content-creators.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

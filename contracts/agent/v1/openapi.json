@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Frame Agent first increment",
-    "version": "0.1.69",
+    "version": "0.1.71",
     "description": "Frame Agent HTTP contract; payloads derive from one local JSON Schema authority."
   },
   "servers": [
@@ -5382,6 +5382,445 @@
           },
           "429": {
             "$ref": "#/components/responses/Error429"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/artifacts/{artifactId}/revisions/{revisionId}/social-publish": {
+      "get": {
+        "operationId": "getSocialPublishView",
+        "x-internal": true,
+        "description": "读取当前所有者指定视频修订的国内五平台分发草稿与最近投递记录；首次读取由服务端按视频标题、文稿与字幕合成各平台合规初始草稿。",
+        "parameters": [
+          {
+            "name": "artifactId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "revisionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "国内五平台分发视图",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/SocialPublishView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          }
+        }
+      }
+    },
+    "/artifacts/{artifactId}/revisions/{revisionId}/social-publish/draft": {
+      "post": {
+        "operationId": "saveSocialPublishDraft",
+        "x-internal": true,
+        "description": "保存或重置指定视频修订的国内五平台差异化文案、封面时刻、发布模式与定时发布设置。",
+        "parameters": [
+          {
+            "name": "artifactId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "revisionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/SaveSocialPublishDraftInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新后的分发视图",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/SocialPublishView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          }
+        }
+      }
+    },
+    "/artifacts/{artifactId}/revisions/{revisionId}/social-publish/dispatches": {
+      "post": {
+        "operationId": "createSocialPublishDispatch",
+        "x-internal": true,
+        "description": "经用户显式确认外发后，保存五平台草稿并为已勾选平台创建一次投递记录，签发 15 分钟短效签名只读媒体与封面票据。",
+        "parameters": [
+          {
+            "name": "artifactId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "revisionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/CreateSocialPublishDispatchInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已签发的投递记录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/SocialPublishDispatch"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          }
+        }
+      }
+    },
+    "/social-publish/dispatches/{dispatchId}/receipts": {
+      "post": {
+        "operationId": "recordSocialPublishReceipt",
+        "x-internal": true,
+        "description": "回写某次投递中指定国内平台的浏览器打开、视频注入、预填就绪、已提交或失败回执。",
+        "parameters": [
+          {
+            "name": "dispatchId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/UpdateSocialPublishReceiptInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新后的投递记录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/SocialPublishDispatch"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          }
+        }
+      }
+    },
+    "/social-publish/tickets/{ticket}/dispatch": {
+      "get": {
+        "operationId": "readSocialPublishTicketDispatch",
+        "x-internal": true,
+        "security": [],
+        "description": "凭未过期的视频分发短效只读票据（仅限 kind=video）回源读取服务端权威投递参数，供浏览器扩展核验而非信任网页副本。",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/SocialPublishTicket"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "服务端权威投递参数",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/SocialPublishTicketDispatchResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/social-publish/tickets/{ticket}/video": {
+      "get": {
+        "operationId": "readSocialPublishTicketVideo",
+        "x-internal": true,
+        "security": [],
+        "description": "凭未过期的短效只读投递票据流式读取目标视频字节（支持单段字节 Range 与受控创作者后台/浏览器扩展跨域读取）。",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/SocialPublishTicket"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "完整视频字节流",
+            "content": {
+              "video/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "分片视频字节流",
+            "content": {
+              "video/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "视频未变更"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "416": {
+            "description": "请求的字节范围不可满足",
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/social-publish/tickets/{ticket}/poster": {
+      "get": {
+        "operationId": "readSocialPublishTicketPoster",
+        "x-internal": true,
+        "security": [],
+        "description": "凭未过期的短效只读投递票据读取目标平台冻结的关键帧 JPEG 封面。",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/SocialPublishTicket"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JPEG 视频封面",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "封面未变更"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
           },
           "503": {
             "$ref": "#/components/responses/Error503"

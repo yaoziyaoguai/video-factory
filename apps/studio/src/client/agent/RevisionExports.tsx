@@ -1,24 +1,78 @@
+import "./social-publish-trigger.css";
+import { lazy, Suspense, useRef, useState } from "react";
 import { revisionFileName } from "../../shared/agent/download-name.js";
-import { Download } from "lucide-react";
+import { Download, Share2 } from "lucide-react";
 import type { ArtifactRevision, RevisionRef } from "../../shared/agent/generated/contracts.js";
 import { blobUrl } from "./review-content.js";
 import { subtitleDownloadUrl } from "./review-edits.js";
+
+const loadSocialPublishDrawer = () => import("./SocialPublishDrawer.js");
+const LazySocialPublishDrawer = lazy(() =>
+  loadSocialPublishDrawer().then(mod => ({ default: mod.SocialPublishDrawer })),
+);
 
 const timelines = [["fcpxml", "Final Cut Pro XML"], ["otio", "OpenTimelineIO"], ["jianying", "剪映草稿"]] as const;
 
 export function RevisionExports({ title, revision, mainProject, projects = [], finalized = false, hideDirectDownload = false }: {
   title?: string | undefined; revision: ArtifactRevision; mainProject?: RevisionRef | null | undefined; projects?: RevisionRef[] | undefined; finalized?: boolean | undefined; hideDirectDownload?: boolean | undefined;
 }) {
+  const [publishOpen, setPublishOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const { content, creationBinding, runId } = revision;
   const media = content.format === "media" ? content : null;
+  const canSocialPublish = Boolean(media && media.mimeType.startsWith("video/") && !revision.archivedAt);
   const filename = media && revisionFileName(media.upload?.fileName ?? title ?? "Frame", revision, media.mimeType);
   const primary = content.format === "project" ? revision : creationBinding?.projectRevision ?? mainProject;
   const all = new Map<string, RevisionRef>();
   if (primary) all.set(primary.revisionId, primary);
   for (const ref of [...(creationBinding?.projectRevisions ?? []), ...projects]) all.set(ref.revisionId, ref);
+  const publishTrigger = canSocialPublish ? (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="frame-social-publish-trigger"
+        aria-haspopup="dialog"
+        aria-expanded={publishOpen}
+        onMouseEnter={() => { void loadSocialPublishDrawer(); }}
+        onFocus={() => { void loadSocialPublishDrawer(); }}
+        onClick={() => setPublishOpen(true)}
+      >
+        <Share2 aria-hidden="true" />
+        国内分发
+      </button>
+      {publishOpen ? (
+        <Suspense fallback={null}>
+          <LazySocialPublishDrawer
+            artifactId={revision.artifactId}
+            revisionId={revision.revisionId}
+            revisionNumber={revision.revisionNumber}
+            fallbackTitle={title}
+            fallbackFinalized={finalized}
+            onClose={() => {
+              setPublishOpen(false);
+              triggerRef.current?.focus();
+            }}
+          />
+        </Suspense>
+      ) : null}
+    </>
+  ) : null;
   if (media && !finalized && (!media.mimeType.startsWith("video/") || (!media.subtitles && !runId && !all.size))) {
-    if (hideDirectDownload) return null;
-    return <a className="frame-direct-download" href={`${blobUrl(media.blobId)}?download=1`} download={filename ?? undefined}><Download aria-hidden="true" />下载文件</a>;
+    if (hideDirectDownload && !canSocialPublish) return null;
+    const directLink = !hideDirectDownload ? (
+      <a className="frame-direct-download" href={`${blobUrl(media.blobId)}?download=1`} download={filename ?? undefined}>
+        <Download aria-hidden="true" />
+        下载文件
+      </a>
+    ) : null;
+    if (!canSocialPublish) return directLink;
+    return (
+      <span className="frame-export-bar">
+        {directLink}
+        {publishTrigger}
+      </span>
+    );
   }
   const hasSecondaryExports = Boolean(
     media?.subtitles
@@ -26,7 +80,7 @@ export function RevisionExports({ title, revision, mainProject, projects = [], f
     || all.size > 0
     || (finalized && !runId),
   );
-  if (hideDirectDownload && !hasSecondaryExports) return null;
+  if (hideDirectDownload && !hasSecondaryExports && !canSocialPublish) return null;
   return <span className="frame-export-bar">
     {media && !hideDirectDownload ? <a className="frame-direct-download" download={filename ?? undefined} href={`${blobUrl(media.blobId)}?download=1`}><Download aria-hidden="true" />{media.mimeType === "video/mp4" ? "下载 MP4 成片" : "下载原始文件"}</a> : null}
     {hasSecondaryExports ? <details className="frame-export-menu" onToggle={event => {
@@ -48,5 +102,6 @@ export function RevisionExports({ title, revision, mainProject, projects = [], f
         {finalized && !runId ? <small>未记录这版成片的制作来源，无法导出剪辑时间线。</small> : null}
       </div>
     </details> : null}
+    {publishTrigger}
   </span>;
 }

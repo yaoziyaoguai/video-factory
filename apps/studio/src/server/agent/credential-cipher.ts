@@ -30,7 +30,14 @@ function cipherFor(secret: string) {
   };
 }
 
-function rewriteKeys(db: AgentDatabase, transform: (value: string) => string): void {
+const SEALED_PREFIX = "enc:v1:";
+
+function hasTable(db: AgentDatabase, name: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+}
+
+function rewriteKeys(db: AgentDatabase, transform: (value: string) => string, options?: { isRotation?: boolean }): void {
+  const isRotation = options?.isRotation === true;
   for (const table of tables) {
     const update = db.prepare(`UPDATE ${table} SET api_key=? WHERE rowid=?`);
     const rows = db.prepare(`SELECT rowid,api_key FROM ${table} WHERE api_key IS NOT NULL`).all() as { rowid: number; api_key: string }[];
@@ -39,6 +46,43 @@ function rewriteKeys(db: AgentDatabase, transform: (value: string) => string): v
   const connections = db.prepare("SELECT id,json_extract(configuration_json,'$.apiKey') AS key FROM provider_connections WHERE json_extract(configuration_json,'$.apiKey') IS NOT NULL").all() as { id: string; key: string }[];
   const update = db.prepare("UPDATE provider_connections SET configuration_json=json_set(configuration_json,'$.apiKey',?) WHERE id=?");
   for (const row of connections) update.run(transform(row.key), row.id);
+
+  // 国内分发投递单与命令回执同样包含敏感能力票据，纳入主密钥迁移与轮换事务（旧 schema 迁移场景按表存在性保护）。
+  if (hasTable(db, "social_publish_dispatches")) {
+    const rows = db.prepare(
+      "SELECT dispatch_id, video_ticket, targets_json FROM social_publish_dispatches WHERE (video_ticket IS NOT NULL AND video_ticket != 'expired') OR targets_json IS NOT NULL",
+    ).all() as { dispatch_id: string; video_ticket: string | null; targets_json: string | null }[];
+    const updateTicket = db.prepare("UPDATE social_publish_dispatches SET video_ticket=? WHERE dispatch_id=?");
+    const updateTargets = db.prepare("UPDATE social_publish_dispatches SET targets_json=? WHERE dispatch_id=?");
+    for (const row of rows) {
+      if (row.video_ticket !== null && row.video_ticket !== "expired") {
+        // 首次密封跳过已有 enc:v1: 防双重加密；轮换时原样交给 transform，保留密文认证失败报错。
+        const nextTicket = !isRotation && row.video_ticket.startsWith(SEALED_PREFIX)
+          ? row.video_ticket
+          : transform(row.video_ticket);
+        if (nextTicket !== row.video_ticket) updateTicket.run(nextTicket, row.dispatch_id);
+      }
+      if (row.targets_json !== null) {
+        // 已过期并脱敏清扫后的 targets_json 以明文 JSON 保存，轮换时仅重加密 enc:v1: 密文。
+        const nextTargets = row.targets_json.startsWith(SEALED_PREFIX)
+          ? (isRotation ? transform(row.targets_json) : row.targets_json)
+          : (isRotation ? row.targets_json : transform(row.targets_json));
+        if (nextTargets !== row.targets_json) updateTargets.run(nextTargets, row.dispatch_id);
+      }
+    }
+  }
+  if (hasTable(db, "social_publish_command_receipts")) {
+    const rows = db.prepare(
+      "SELECT rowid, response_json FROM social_publish_command_receipts WHERE response_json IS NOT NULL",
+    ).all() as { rowid: number; response_json: string }[];
+    const updateReceipt = db.prepare("UPDATE social_publish_command_receipts SET response_json=? WHERE rowid=?");
+    for (const row of rows) {
+      const nextResponse = !isRotation && row.response_json.startsWith(SEALED_PREFIX)
+        ? row.response_json
+        : transform(row.response_json);
+      if (nextResponse !== row.response_json) updateReceipt.run(nextResponse, row.rowid);
+    }
+  }
 }
 
 function scrub(db: AgentDatabase): void {
@@ -78,7 +122,7 @@ export function rotateCredentialSecret(db: AgentDatabase, current: string, next:
   db.transaction(() => {
     const row = db.prepare("SELECT verifier FROM credential_encryption_state WHERE id=1").pluck().get() as string | undefined;
     if (!row || from.open(row) !== sentinel) throw new Error("旧凭据主密钥校验失败。");
-    rewriteKeys(db, value => to.seal(from.open(value)));
+    rewriteKeys(db, value => to.seal(from.open(value)), { isRotation: true });
     db.prepare("UPDATE credential_encryption_state SET verifier=?,needs_scrub=1 WHERE id=1").run(to.seal(sentinel));
   }).exclusive();
   configureCredentialCipher(db, next);

@@ -19,7 +19,7 @@ export function mediaRetentionDays(raw: string | undefined): number {
   return days;
 }
 
-function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
+function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string, now: string) {
   const finals = new Set<string>(), drafts = new Set<string>();
   function pin(target: Set<string>) {
     const visited = new Set<string>();
@@ -283,11 +283,20 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string) {
       for (const file of content.files) drafts.add(file.blobId);
     }
   }
+  // 正在分发中的未过期短效票据所指向的视频 blob 受保护，避免在途分发时被存储清理回收。
+  const activeSocialTickets = db.prepare(
+    `SELECT DISTINCT blob_id AS id
+       FROM social_publish_tickets
+      WHERE owner_id = ? AND expires_at >= ?`,
+  ).all(ownerId, now) as { id: string }[];
+  for (const row of activeSocialTickets) {
+    drafts.add(row.id);
+  }
   return { finals, drafts };
 }
 
-function storagePlan(db: AgentDatabase, ownerId: string, cutoff: string) {
-  const { finals, drafts } = protectedBlobs(db, ownerId, cutoff);
+function storagePlan(db: AgentDatabase, ownerId: string, cutoff: string, now: string) {
+  const { finals, drafts } = protectedBlobs(db, ownerId, cutoff, now);
   const rows = db.prepare(`SELECT b.id,b.digest,b.size_bytes,b.created_at, EXISTS(SELECT 1 FROM production_blobs other
     WHERE other.digest=b.digest AND other.owner_id<>b.owner_id AND other.purged_at IS NULL) AS shared
     FROM production_blobs b WHERE b.owner_id=? AND b.purged_at IS NULL`).all(ownerId) as LiveBlob[];
@@ -316,7 +325,8 @@ export class MediaRetention {
     private readonly days: number) {}
 
   usage(ownerId: string): StorageUsage {
-    return this.db.transaction(() => storagePlan(this.db, ownerId, this.cutoff(this.clock())).usage)();
+    const now = this.clock();
+    return this.db.transaction(() => storagePlan(this.db, ownerId, this.cutoff(now), now).usage)();
   }
 
   sweepUnpinnedDraftBlobs(ownerId: string, command?: CleanupStorage): StorageCleanupReceipt {
@@ -327,7 +337,7 @@ export class MediaRetention {
         const replay = checkCommandReceipt<StorageCleanupReceipt>(db, key, command);
         if (replay.kind === "replay") return replay.receipt;
       }
-      const plan = storagePlan(db, ownerId, cutoff);
+      const plan = storagePlan(db, ownerId, cutoff, now);
       if (command && command.expectedRevision !== plan.usage.revision) throw new AgentError("STALE_REVISION", "清理记录已更新，请刷新存储用量。");
       const mark = db.prepare("UPDATE production_blobs SET purged_at=? WHERE owner_id=? AND id=? AND purged_at IS NULL");
       for (const id of plan.candidates) mark.run(now, ownerId, id);
@@ -338,7 +348,7 @@ export class MediaRetention {
       }
       if (command || plan.candidates.length) db.prepare(`INSERT INTO storage_cleanups(owner_id,revision) VALUES(?,1)
         ON CONFLICT(owner_id) DO UPDATE SET revision=revision+1`).run(ownerId);
-      const result = { usage: storagePlan(db, ownerId, cutoff).usage, freedBytes, freedFiles };
+      const result = { usage: storagePlan(db, ownerId, cutoff, now).usage, freedBytes, freedFiles };
       if (key && command) storeCommandReceipt(db, now, key, command, result);
       return result;
     });

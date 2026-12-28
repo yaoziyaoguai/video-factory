@@ -6,6 +6,7 @@ import type {
   ToolStartWork, ToolPublishProject, ToolRenderProject, CodeProjectParameters, RenderParameters,
   ProjectRenderRequestOperation, LocalRenderOperation,
   LocalCreationSpec, LibrarySelection, LibraryRunInputSource, LibraryMaterial, Run, Proposal, ToolEditVideo,
+  SocialPublishView, SocialPublishTicketDispatchResponse, SaveSocialPublishDraftInput, CreateSocialPublishDispatchInput, UpdateSocialPublishReceiptInput,
 } from "../../../apps/studio/src/shared/agent/generated/contracts.js";
 
 export const requestPrompts = {
@@ -339,3 +340,89 @@ export const sourceBoundContinueMessage = {
 // @ts-expect-error 明确继续绑定的 source 复用 ContentSourceInput，不能省略 digest。
 const continueWithoutDigest: MessageInput = { ...requestPrompts, reviewContext: { workId: "work_1", groupId: "visual_1", intent: "continue", itemId: "character_item", source: { kind: "artifact_revision", artifactId: "character_1", revisionId: "character_v1" } } };
 void continueWithoutDigest;
+
+export const socialPublishPlatforms: SaveSocialPublishDraftInput["platforms"] = [
+  { platform: "douyin", enabled: true, title: "雾林红缆车穿行记", description: "二十秒看穿山雾里的红缆车。", tags: ["旅行短片", "雾林"], declareOriginal: true, bilibiliTid: null, posterAtMs: 1000 },
+  { platform: "weixin_channels", enabled: true, title: "雾林红缆车二十秒实录", description: "穿过山雾的那一刻太安静了。", tags: ["视频号旅行", "自然风景"], declareOriginal: true, bilibiliTid: null, posterAtMs: 1000 },
+  { platform: "xiaohongshu", enabled: true, title: "雾林里的红色缆车太出片了", description: "整理了机位与光线时间。", tags: ["小众旅行地", "摄影日常"], declareOriginal: true, bilibiliTid: null, posterAtMs: 1000 },
+  { platform: "bilibili", enabled: true, title: "【4K短片】穿过浓雾的红色山谷缆车 20秒混剪成片", description: "00:00 山谷远景\n00:08 缆车穿雾", tags: ["旅行", "短片", "混剪"], declareOriginal: true, bilibiliTid: 21, posterAtMs: 1000 },
+  { platform: "kuaishou", enabled: false, title: "雾林红缆车", description: "山谷缆车实拍混剪", tags: ["旅行", "风景"], declareOriginal: true, bilibiliTid: null, posterAtMs: null },
+];
+
+export const saveSocialDraftExample = {
+  commandId: "cmd_social_draft_1",
+  mode: "prefill_review",
+  scheduledPublishAt: null,
+  platforms: socialPublishPlatforms,
+} satisfies SaveSocialPublishDraftInput;
+
+export const createSocialDispatchExample = {
+  commandId: "cmd_social_dispatch_1",
+  confirmExternalPublish: true,
+  mode: "prefill_review",
+  scheduledPublishAt: null,
+  platforms: socialPublishPlatforms,
+} satisfies CreateSocialPublishDispatchInput;
+
+export const updateSocialReceiptExample = {
+  commandId: "cmd_social_receipt_1",
+  platform: "weixin_channels",
+  status: "prefilled",
+  note: "已填入视频号助手并停在发表按钮前等待人工核对。",
+} satisfies UpdateSocialPublishReceiptInput;
+
+export const socialPublishViewExample = {
+  draft: {
+    artifactId: "video_1",
+    revisionId: "video_v1",
+    revisionNumber: 1,
+    videoTitle: "雾林红缆车",
+    blobId: "blob_video_1",
+    mimeType: "video/mp4",
+    sizeBytes: 4194304,
+    durationMs: 20000,
+    width: 1080,
+    height: 1920,
+    finalized: true,
+    mode: "prefill_review",
+    scheduledPublishAt: null,
+    platforms: socialPublishPlatforms,
+    updatedAt: "2026-12-27T01:00:00Z",
+  },
+  recentDispatches: [],
+} satisfies SocialPublishView;
+
+export const socialPublishTicketDispatchExample = {
+  dispatch: {
+    dispatchId: "sp_disp_1",
+    artifactId: "video_1",
+    revisionId: "video_v1",
+    mode: "prefill_review",
+    scheduledPublishAt: null,
+    videoUrl: "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/video",
+    videoFileName: "雾林红缆车-v1.mp4",
+    mimeType: "video/mp4",
+    sizeBytes: 4194304,
+    ticketExpiresAt: "2026-12-27T01:15:00Z",
+    targets: [
+      {
+        platform: "douyin",
+        creatorUploadUrl: "https://creator.douyin.com/creator-micro/content/upload",
+        title: "雾林红缆车穿行记",
+        description: "二十秒看穿山雾里的红缆车。",
+        tags: ["旅行短片", "雾林"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterUrl: "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef_dy/poster",
+        status: "pending",
+        note: null,
+        updatedAt: "2026-12-27T01:00:00Z",
+      },
+    ],
+    createdAt: "2026-12-27T01:00:00Z",
+  },
+} satisfies SocialPublishTicketDispatchResponse;
+
+// @ts-expect-error 创建外发投递必须显式传 confirmExternalPublish: true。
+const illegalUnconfirmedDispatch: CreateSocialPublishDispatchInput = { ...saveSocialDraftExample, confirmExternalPublish: false };
+void illegalUnconfirmedDispatch;

@@ -11,6 +11,7 @@ import { createReadStream, statSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { extractVideoFrames, InvalidVideoFile } from "./media-probe.js";
 import { resolveOwnerBlobDownloadDisposition } from "./library-assets.js";
+import { isAllowedSocialPublishTicketOrigin, resolveVideoDurationMs } from "./social-publish.js";
 import { DRAFT_SEND_HEADER, DRAFT_SEND_VERSION } from "../../shared/agent/draft-send-protocol.js";
 
 // /api/agent/v1 的路由与传输层：自鉴权（不依赖旧 app.ts 的 {error} 钩子）、
@@ -44,6 +45,14 @@ const REPLAY_STALL_MS = 15_000;
 const REPLAY_WRITE_BYTES = 4_096;
 // SSE 握手期间只保留有限个草稿身份的最新状态，避免重放缓冲无界增长。
 const MAX_REPLAY_DRAFTS = 32;
+// 仅精确放行已声明的短效能力票据端点，避免未来在 /tickets/ 下新增路由意外绕过会话鉴权。
+const SOCIAL_PUBLISH_TICKET_ROUTE_RE =
+  /^\/api\/agent\/v1\/social-publish\/tickets\/[^/]+\/(?:video|poster|dispatch)$/;
+const SOCIAL_PUBLISH_TICKET_ROUTE_URLS = new Set([
+  "/api/agent/v1/social-publish/tickets/:ticket/video",
+  "/api/agent/v1/social-publish/tickets/:ticket/poster",
+  "/api/agent/v1/social-publish/tickets/:ticket/dispatch",
+]);
 const inlineMedia = new Map([
   ["video/mp4", "mp4"], ["video/webm", "webm"], ["video/quicktime", "mov"], ["audio/mpeg", "mp3"], ["audio/wav", "wav"],
   ["image/png", "png"], ["image/jpeg", "jpg"], ["image/webp", "webp"],
@@ -105,7 +114,38 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
 
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-content-type-options", "nosniff");
-    if (request.url.split("?", 1)[0]!.startsWith("/api/agent/v1/blobs/")) {
+    const pathname = request.url.split("?", 1)[0]!;
+    const routeUrl = request.routeOptions.url;
+    if (
+      SOCIAL_PUBLISH_TICKET_ROUTE_RE.test(pathname)
+      && (routeUrl === undefined || SOCIAL_PUBLISH_TICKET_ROUTE_URLS.has(routeUrl))
+    ) {
+      if (options.localOwnerOnly && !isLoopback(request.ip)) {
+        throw new AgentError("FORBIDDEN", "本地单用户模式只允许本机访问。");
+      }
+      const origin = typeof request.headers.origin === "string" ? request.headers.origin : undefined;
+      if (!isAllowedSocialPublishTicketOrigin(origin, options.uiOrigin)) {
+        throw new AgentError("FORBIDDEN", "不允许从未知站点读取分发媒体票据。");
+      }
+      reply.header("content-security-policy", "default-src 'none'; sandbox");
+      reply.header("cache-control", "private, no-store");
+      if (origin) {
+        reply
+          .header("access-control-allow-origin", origin)
+          .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
+          .header("access-control-allow-headers", "Range, If-None-Match, Content-Type")
+          .header("access-control-expose-headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag")
+          .header("access-control-allow-private-network", "true")
+          .header("vary", "Origin");
+      }
+      if (request.method === "OPTIONS") {
+        return reply.code(204).send();
+      }
+      if (request.method === "GET" || request.method === "HEAD") {
+        return;
+      }
+    }
+    if (pathname.startsWith("/api/agent/v1/blobs/")) {
       reply.header("content-security-policy", "default-src 'none'; sandbox");
       reply.header("vary", "Cookie").header("cache-control", "private, no-store");
     }
@@ -116,6 +156,12 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     }
     guardMutation(request);
     requireOwner(request);
+  });
+
+  app.setNotFoundHandler(async (request, reply) => {
+    reply.header("x-content-type-options", "nosniff");
+    requireOwner(request);
+    throw new AgentError("NOT_FOUND", "没有找到请求的接口。");
   });
 
   app.setErrorHandler((error, request, reply) => {
@@ -565,11 +611,60 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   });
 
   app.get("/blobs/:blobId/poster", async (request, reply) => {
-    const blob = service.readBlob(requireOwner(request), (request.params as { blobId: string }).blobId);
+    const ownerId = requireOwner(request);
+    const blob = service.readBlob(ownerId, (request.params as { blobId: string }).blobId);
     if (!blob.mime_type.startsWith("video/")) throw new AgentError("NOT_FOUND", "这份媒体没有视频封面。");
-    const point = (request.query as { atMs?: string }).atMs;
-    if (point !== undefined && (typeof point !== "string" || !/^\d{1,8}$/.test(point) || blob.duration_ms === null || Number(point) >= blob.duration_ms))
-      throw new AgentError("INVALID_INPUT", "关键帧时刻超出视频范围。");
+    const query = request.query as { atMs?: string; artifactId?: string; revisionId?: string };
+    const point = query.atMs;
+    const db = service.database();
+    let revisionDurationMs: unknown = null;
+    if (query.artifactId !== undefined || query.revisionId !== undefined) {
+      if (!query.artifactId || !query.revisionId) {
+        throw new AgentError("INVALID_INPUT", "查询修订封面时必须同时提供 artifactId 与 revisionId。");
+      }
+      const revRow = db.prepare(
+        `SELECT r.content_json
+         FROM artifact_revisions r
+         JOIN artifacts a ON a.id = r.artifact_id
+         WHERE a.owner_id = ? AND a.id = ? AND r.id = ? AND json_extract(r.content_json, '$.blobId') = ?`,
+      ).get(ownerId, query.artifactId, query.revisionId, blob.id) as { content_json: string } | undefined;
+      if (!revRow) throw new AgentError("NOT_FOUND", "没有找到匹配的视频修订。");
+      try {
+        const parsed = JSON.parse(revRow.content_json) as { format?: string; durationMs?: unknown };
+        if (parsed.format === "media") revisionDurationMs = parsed.durationMs ?? null;
+      } catch {
+        // 忽略异常修订 JSON，回退使用 blob.duration_ms。
+      }
+    } else if (blob.duration_ms === null) {
+      // 未传修订身份且 blob 缺时长时，沿用同所有者最新匹配修订的 durationMs，保持与投递单一致。
+      const revRow = db.prepare(
+        `SELECT r.content_json
+         FROM artifact_revisions r
+         JOIN artifacts a ON a.id = r.artifact_id
+         WHERE a.owner_id = ? AND json_extract(r.content_json, '$.format') = 'media' AND json_extract(r.content_json, '$.blobId') = ?
+         ORDER BY r.created_at DESC, r.revision_number DESC
+         LIMIT 1`,
+      ).get(ownerId, blob.id) as { content_json: string } | undefined;
+      if (revRow) {
+        try {
+          const parsed = JSON.parse(revRow.content_json) as { durationMs?: unknown };
+          revisionDurationMs = parsed.durationMs ?? null;
+        } catch {
+          // 忽略异常修订 JSON，回退使用 blob.duration_ms。
+        }
+      }
+    }
+    const durationMs = resolveVideoDurationMs(revisionDurationMs, blob.duration_ms);
+    if (point !== undefined) {
+      if (typeof point !== "string" || !/^\d{1,8}$/.test(point)) {
+        throw new AgentError("INVALID_INPUT", "关键帧时刻超出视频范围。");
+      }
+      const pointMs = Number(point);
+      const allowZeroFirstFrame = pointMs === 0 && (durationMs === null || durationMs === 0);
+      if (!allowZeroFirstFrame && (durationMs === null || durationMs <= 0 || pointMs >= durationMs)) {
+        throw new AgentError("INVALID_INPUT", "关键帧时刻超出视频范围。");
+      }
+    }
     const key = point === undefined ? blob.digest : `${blob.digest}-${Number(point)}`;
     const etag = `"poster-1-${key}"`;
     reply.header("cache-control", "private, max-age=86400, immutable").header("etag", etag);
@@ -584,7 +679,7 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
       let pending = pendingPosters.get(key);
       if (!pending) {
         pending = posterQueue.then(async () => {
-          const time = point === undefined ? Math.min(1000, Math.floor((blob.duration_ms ?? 0) / 4)) : Number(point);
+          const time = point === undefined ? Math.min(1000, Math.floor((durationMs ?? 0) / 4)) : Number(point);
           let frames: Buffer[];
           try { frames = await extractVideoFrames(blob.path, [time], undefined, "poster"); }
           catch (error) {
@@ -694,6 +789,80 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   app.get("/messages/:messageId", async request => {
     const params = request.params as { messageId: string };
     return service.readMessage(requireOwner(request), params.messageId);
+  });
+
+  app.get("/artifacts/:artifactId/revisions/:revisionId/social-publish", async request => {
+    const { artifactId, revisionId } = request.params as { artifactId: string; revisionId: string };
+    return service.getSocialPublishView(requireOwner(request), artifactId, revisionId);
+  });
+
+  app.post("/artifacts/:artifactId/revisions/:revisionId/social-publish/draft", async request => {
+    const { artifactId, revisionId } = request.params as { artifactId: string; revisionId: string };
+    return service.saveSocialPublishDraft(requireOwner(request), artifactId, revisionId, body(request));
+  });
+
+  app.post("/artifacts/:artifactId/revisions/:revisionId/social-publish/dispatches", async request => {
+    const { artifactId, revisionId } = request.params as { artifactId: string; revisionId: string };
+    return service.createSocialPublishDispatch(requireOwner(request), artifactId, revisionId, body(request));
+  });
+
+  app.post("/social-publish/dispatches/:dispatchId/receipts", async request => {
+    const { dispatchId } = request.params as { dispatchId: string };
+    return service.recordSocialPublishReceipt(requireOwner(request), dispatchId, body(request));
+  });
+
+  app.options("/social-publish/tickets/:ticket/dispatch", async (_request, reply) => reply.code(204).send());
+  app.options("/social-publish/tickets/:ticket/video", async (_request, reply) => reply.code(204).send());
+  app.options("/social-publish/tickets/:ticket/poster", async (_request, reply) => reply.code(204).send());
+
+  app.get("/social-publish/tickets/:ticket/dispatch", async request => {
+    const { ticket } = request.params as { ticket: string };
+    return service.readSocialPublishTicketDispatch(ticket);
+  });
+
+  app.get("/social-publish/tickets/:ticket/video", async (request, reply) => {
+    const { ticket } = request.params as { ticket: string };
+    const { blob, fileName, mimeType } = service.resolveSocialPublishTicketVideo(ticket);
+    let actualSize: number;
+    try {
+      actualSize = statSync(blob.path).size;
+    } catch {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "媒体文件缺失或内容校验失败。");
+    }
+    if (actualSize !== blob.size_bytes) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "媒体文件缺失或内容校验失败。");
+    }
+    const safeAscii = fileName.replace(/[^\x20-\x7e]|["\\]/g, "_");
+    reply.type(mimeType);
+    reply.header("content-disposition", `inline; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`);
+    const etag = `"${blob.digest}"`;
+    reply.header("accept-ranges", "bytes").header("etag", etag);
+    const matches = request.headers["if-none-match"]?.split(",").some(value => value.trim() === "*" || value.trim().replace(/^W\//, "") === etag);
+    if (matches) return reply.code(304).send();
+    const range = !request.headers["if-range"] || request.headers["if-range"] === etag ? request.headers.range : undefined;
+    if (range) {
+      const trimmed = range.trim();
+      if (trimmed.startsWith("bytes=") && !trimmed.includes(",")) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(trimmed);
+        const suffixZero = Boolean(match && !match[1] && match[2] && Number(match[2]) === 0);
+        const start = match?.[1] ? Number(match[1]) : Math.max(0, blob.size_bytes - Number(match?.[2]));
+        const end = match?.[1] && match[2] ? Math.min(Number(match[2]), blob.size_bytes - 1) : blob.size_bytes - 1;
+        if (!match || (!match[1] && !match[2]) || suffixZero || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= blob.size_bytes) {
+          return reply.code(416).header("content-range", `bytes */${blob.size_bytes}`).send();
+        }
+        return reply.code(206).header("content-range", `bytes ${start}-${end}/${blob.size_bytes}`).header("content-length", end - start + 1).send(createReadStream(blob.path, { start, end }));
+      }
+    }
+    return reply.header("content-length", blob.size_bytes).send(createReadStream(blob.path));
+  });
+
+  app.get("/social-publish/tickets/:ticket/poster", async (request, reply) => {
+    const { ticket } = request.params as { ticket: string };
+    const { bytes, etag } = await service.readSocialPublishTicketPoster(ticket);
+    reply.header("etag", etag);
+    const matches = request.headers["if-none-match"]?.split(",").some(value => value.trim() === "*" || value.trim().replace(/^W\//, "") === etag);
+    if (matches) return reply.code(304).send();
+    return reply.type("image/jpeg").send(bytes);
   });
 
   app.get<{ Params: { conversationId: string }; Querystring: { cursor?: string; deltaReplay?: string } }>(

@@ -23,6 +23,9 @@ import type {
   SkillPackagesView, InstallSkillPackage, RemoveSkillPackage, UploadForm, UploadReceipt,
   CreateSubtitleTrack, SaveSubtitleRevision, SubtitleReceipt, RemixTimeline, RemixCommand, LocalCreationReceipt,
   StudioAccounts, CreateStudioAccount, UpdateStudioAccount, SaveBudgetPolicy, BudgetPolicies, BudgetPolicy, BudgetSummary,
+  DomesticVideoPlatform, SocialPublishMode, SocialPublishPlatformCopy, SocialPublishDraft,
+  SocialPublishDispatchTargetStatus, SocialPublishDispatchTarget, SocialPublishDispatch,
+  SocialPublishView, SaveSocialPublishDraftInput, CreateSocialPublishDispatchInput, UpdateSocialPublishReceiptInput,
 } from "../../shared/agent/generated/contracts.js";
 
 // /api/agent/v1 的浏览器客户端：类型全部来自生成契约，不手写第二份 DTO。
@@ -1587,6 +1590,36 @@ export const agentApi = {
     const suffix = query.toString() ? `?${query.toString()}` : "";
     return requestJson<LibraryAssetPage>("GET", `/api/agent/v1/library/assets${suffix}`, undefined, "no-store", signal);
   },
+
+  getSocialPublishView: (artifactId: string, revisionId: string, signal?: AbortSignal): Promise<SocialPublishView> =>
+    requestJson<SocialPublishView>(
+      "GET",
+      `/api/agent/v1/artifacts/${encodeURIComponent(artifactId)}/revisions/${encodeURIComponent(revisionId)}/social-publish`,
+      undefined,
+      "no-store",
+      signal,
+    ),
+
+  saveSocialPublishDraft: (artifactId: string, revisionId: string, input: SaveSocialPublishDraftInput): Promise<SocialPublishView> =>
+    requestJson<SocialPublishView>(
+      "POST",
+      `/api/agent/v1/artifacts/${encodeURIComponent(artifactId)}/revisions/${encodeURIComponent(revisionId)}/social-publish/draft`,
+      input,
+    ),
+
+  createSocialPublishDispatch: (artifactId: string, revisionId: string, input: CreateSocialPublishDispatchInput): Promise<SocialPublishDispatch> =>
+    requestJson<SocialPublishDispatch>(
+      "POST",
+      `/api/agent/v1/artifacts/${encodeURIComponent(artifactId)}/revisions/${encodeURIComponent(revisionId)}/social-publish/dispatches`,
+      input,
+    ),
+
+  recordSocialPublishReceipt: (dispatchId: string, input: UpdateSocialPublishReceiptInput): Promise<SocialPublishDispatch> =>
+    requestJson<SocialPublishDispatch>(
+      "POST",
+      `/api/agent/v1/social-publish/dispatches/${encodeURIComponent(dispatchId)}/receipts`,
+      input,
+    ),
 };
 
 export function messageInput(text: string, target: Target | null): MessageInput {
@@ -1718,4 +1751,4 @@ export function subscribeEvents(
   return { close };
 }
 
-export type { ArtifactHead, ArtifactRevision, Bootstrap, Conversation, Message, Proposal, Snapshot, Target, UserProfile, SaveUserProfile, PexelsSettings, NewsNowSettings, KeyedMaterialSettings, KeylessMaterialSettings, EdgeTtsSettings, SavePexelsSettings, SaveNewsNowSettings, SaveKeylessServiceSettings, SaveEdgeTtsSettings, SaveFreeServiceSettingsReceipt, Work, MaterialBatch, LibraryVideo, LibraryAsset, LibraryAssetMediaKind, LibraryAssetSourceCategory, LibraryAssetRef, LibraryAssetVersion };
+export type { ArtifactHead, ArtifactRevision, Bootstrap, Conversation, Message, Proposal, Snapshot, Target, UserProfile, SaveUserProfile, PexelsSettings, NewsNowSettings, KeyedMaterialSettings, KeylessMaterialSettings, EdgeTtsSettings, SavePexelsSettings, SaveNewsNowSettings, SaveKeylessServiceSettings, SaveEdgeTtsSettings, SaveFreeServiceSettingsReceipt, Work, MaterialBatch, LibraryVideo, LibraryAsset, LibraryAssetMediaKind, LibraryAssetSourceCategory, LibraryAssetRef, LibraryAssetVersion, DomesticVideoPlatform, SocialPublishMode, SocialPublishPlatformCopy, SocialPublishDraft, SocialPublishDispatchTargetStatus, SocialPublishDispatchTarget, SocialPublishDispatch, SocialPublishView, SaveSocialPublishDraftInput, CreateSocialPublishDispatchInput, UpdateSocialPublishReceiptInput };
