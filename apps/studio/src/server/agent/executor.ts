@@ -2764,7 +2764,8 @@ export class ConversationRunner {
                   // 仅限回合中途（已执行过工具）且本步零输出零副作用时，放行 SDK 固定首包超时 "Request timed out." 有界重试；
                   // 首步无工具进展（currentToolCount === 0）与 "Connection error." 保持原立即失败契约（含 M7）与跨商副作用边界不变。
                   const midTurnTransportCategory: DiagnosticFailureCategory | null =
-                    currentToolCount > 0 && stepHadNoOutput && !selfAborted && !stopRequested && rawError === "Request timed out."
+                    currentToolCount > 0 && stepHadNoOutput && !selfAborted && !stopRequested
+                      && normalizeSdkTransportError(rawError) === "Request timed out."
                       ? "request_timeout"
                       : null;
                   const retryFailureCategory: DiagnosticFailureCategory | undefined =
@@ -3553,6 +3554,17 @@ export interface ClassifiedProviderFailure {
 // 供应商正文和回调错误都可能回显凭据或私有内容。日志只放行 SDK 固定错误文本或脱敏分类标签。
 const SAFE_ERROR_TEXTS = new Set(["Request timed out.", "Connection error.", "Request was aborted."]);
 
+// pi-ai 1.12+ 的 withCauseDetail 会在无 HTTP 状态码/正文的连接与超时异常后追加 ": <cause detail>"
+// （可能携带内网/代理地址或端口）。在分类、通知与日志边界先还原为规范固定文案，保持失败语义与脱敏边界一致。
+function normalizeSdkTransportError(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return raw;
+  for (const canonical of SAFE_ERROR_TEXTS) {
+    if (trimmed === canonical || trimmed.startsWith(`${canonical}: `)) return canonical;
+  }
+  return raw;
+}
+
 // 仅在缺失真实 HTTP 状态码时匹配正文中的显式 HTTP 402 状态语义，禁止把普通数字 402（如 "in 402 seconds"、"by 402 tokens"、"request 402"）误认作欠费。
 // 仅接受明确的 HTTP 状态码语境（SDK 开头错误码、pi-ai "<provider> API error (NNN):"、HTTP/status 标注或 JSON status/code 字段），
 // 严格避免正文数字（如 "in 402 seconds" / "by 402 tokens" / "(request 402)"）或 URL 里的数字被误判为状态码。
@@ -3696,7 +3708,7 @@ export function classifyProviderFailure(
   providerError: string | undefined,
   responseStatus?: number | null,
 ): ClassifiedProviderFailure | null {
-  const text = providerError?.trim() ?? "";
+  const text = normalizeSdkTransportError(providerError)?.trim() ?? "";
   if (text && SAFE_ERROR_TEXTS.has(text)) return null;
 
   // 1) 确凿 HTTP 402：归入供应商账户余额不足。
@@ -3847,9 +3859,10 @@ export function noticeFor(
     return "本回合因同一操作连续多次因同一原因失败且无新进展已中止，已提交的内容保持不变；请调整指令或切换模型后重试。";
   }
   if (outcome === "failed" && stopReason === "length") return "本回合输出长度达到上限，已提交的内容保持不变；请拆分任务或调大最大输出长度后重试。";
-  if (outcome === "failed" && providerError === "Request timed out.") return "文本模型请求超时，消息已保留；请稍后重试，或检查网络与代理。";
+  const normalizedError = normalizeSdkTransportError(providerError);
+  if (outcome === "failed" && normalizedError === "Request timed out.") return "文本模型请求超时，消息已保留；请稍后重试，或检查网络与代理。";
   if (outcome === "failed") {
-    if (providerError === "Connection error.") return "暂时无法连接文本模型，消息已保留；请稍后重试。";
+    if (normalizedError === "Connection error.") return "暂时无法连接文本模型，消息已保留；请稍后重试。";
     const classified = classifyProviderFailure(providerError, responseStatus);
     if (classified) return classified.notice;
     return "本回合执行失败，已提交的内容保持不变；请稍后重试。";
@@ -3858,7 +3871,8 @@ export function noticeFor(
 }
 
 export function safeErrorText(message: string | undefined, responseStatus?: number | null): string {
-  if (message !== undefined && SAFE_ERROR_TEXTS.has(message)) return message;
+  const normalized = normalizeSdkTransportError(message);
+  if (normalized !== undefined && SAFE_ERROR_TEXTS.has(normalized)) return normalized;
   const classified = classifyProviderFailure(message, responseStatus);
   return classified ? `本回合执行失败 [category=${classified.category}]` : "本回合执行失败";
 }
