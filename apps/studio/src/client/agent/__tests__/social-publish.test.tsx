@@ -11,17 +11,23 @@ import { FRAME_CN_PUBLISHER_CHANNEL } from "../../../shared/agent/social-publish
 import { agentApi } from "../api.js";
 import { RevisionExports } from "../RevisionExports.js";
 import {
+  BRIDGE_TOKEN_PATTERN,
   detectPublishBridge,
   dispatchViaFrameExtension,
   dispatchViaMultiPost,
   formatPlatformCopyBundle,
+  generateBridgeToken,
   MULTIPOST_ACTION_CHECK_STATUS,
   MULTIPOST_ACTION_PUBLISH,
   MULTIPOST_ACTION_TRUST_DOMAIN,
   requestMultiPostTrustDomain,
   resetActiveBridgeListenersForTests,
 } from "../social-publish-bridge.js";
-import { SocialPublishDrawer } from "../SocialPublishDrawer.js";
+import {
+  beijingDatetimeLocalToIso,
+  isoToBeijingDatetimeLocal,
+  SocialPublishDrawer,
+} from "../SocialPublishDrawer.js";
 
 function makePlatformCopies(): [
   SocialPublishPlatformCopy,
@@ -86,6 +92,8 @@ function makePlatformCopies(): [
 
 function makeSocialPublishView(overrides?: {
   finalized?: boolean;
+  mode?: SocialPublishView["draft"]["mode"];
+  scheduledPublishAt?: string | null;
   recentDispatches?: SocialPublishDispatch[];
 }): SocialPublishView {
   return {
@@ -101,8 +109,8 @@ function makeSocialPublishView(overrides?: {
       width: 1080,
       height: 1920,
       finalized: overrides?.finalized ?? true,
-      mode: "prefill_review",
-      scheduledPublishAt: null,
+      mode: overrides?.mode ?? "prefill_review",
+      scheduledPublishAt: overrides?.scheduledPublishAt ?? null,
       platforms: makePlatformCopies(),
       updatedAt: "2026-12-27T01:00:00.000Z",
     },
@@ -313,8 +321,9 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("桥接模式 1（Frame CN Publisher）：优先探测、绝对票据 URL 转换、TARGET_PROGRESS 实时回调与并发去重落库", async () => {
+  it("桥接模式 1（Frame CN Publisher）：优先探测、绝对票据 URL 转换、bridgeToken 校验、TARGET_PROGRESS 实时回调与并发去重落库", async () => {
     let capturedDispatchPayload: Record<string, unknown> | null = null;
+    let capturedBridgeToken: string | null = null;
     installMockExtensionResponder(data => {
       if (data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension") {
         if (data.type === "PING") {
@@ -340,12 +349,14 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
           });
         } else if (data.type === "DISPATCH") {
           capturedDispatchPayload = data.payload as Record<string, unknown>;
+          capturedBridgeToken = typeof data.bridgeToken === "string" ? data.bridgeToken : null;
           dispatchWindowExtensionMessage({
             channel: FRAME_CN_PUBLISHER_CHANNEL,
             direction: "from-extension",
             type: "DISPATCH_ACK",
             requestId: data.requestId,
             dispatchId: (data.payload as { dispatchId: string }).dispatchId,
+            bridgeToken: capturedBridgeToken,
             ok: true,
           });
         }
@@ -380,7 +391,9 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
       });
     });
 
-    // 验证相对票据路径已转为带 origin 的完整绝对 URL
+    // 验证顶层 bridgeToken 满足 24 字节 base64url 规范且相对票据路径已转为带 origin 的完整绝对 URL
+    expect(capturedBridgeToken).toBeTruthy();
+    expect(capturedBridgeToken!).toMatch(BRIDGE_TOKEN_PATTERN);
     expect(capturedDispatchPayload).toBeTruthy();
     expect(capturedDispatchPayload!.videoUrl).toBe(
       `${window.location.origin}/api/agent/v1/social-publish/tickets/tkt_video_123456/video`,
@@ -390,7 +403,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
       `${window.location.origin}/api/agent/v1/social-publish/tickets/tkt_poster_dy/poster`,
     );
 
-    // 推送进度帧，并连续发送两条完全重复的状态帧测试并发去重
+    // 缺失或伪造 bridgeToken 的 TARGET_PROGRESS 必须被严格丢弃，既不触发回调也不写回执
     act(() => {
       dispatchWindowExtensionMessage({
         channel: FRAME_CN_PUBLISHER_CHANNEL,
@@ -398,14 +411,32 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
         type: "TARGET_PROGRESS",
         dispatchId: "dsp-001",
         platform: "douyin",
-        status: "uploading",
-        note: "正在注入视频字节流",
+        status: "submitted",
+        note: "缺失 bridgeToken 应丢弃",
       });
       dispatchWindowExtensionMessage({
         channel: FRAME_CN_PUBLISHER_CHANNEL,
         direction: "from-extension",
         type: "TARGET_PROGRESS",
         dispatchId: "dsp-001",
+        bridgeToken: "forged-invalid-bridge-token-0000",
+        platform: "douyin",
+        status: "submitted",
+        note: "错误 bridgeToken 应丢弃",
+      });
+    });
+    await handle.flushReceipts();
+    expect(progressEvents).toHaveLength(0);
+    expect(receiptSpy).toHaveBeenCalledTimes(0);
+
+    // 推送合法 bridgeToken 的进度帧，并连续发送两条完全重复的状态帧测试并发去重
+    act(() => {
+      dispatchWindowExtensionMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        direction: "from-extension",
+        type: "TARGET_PROGRESS",
+        dispatchId: "dsp-001",
+        bridgeToken: capturedBridgeToken,
         platform: "douyin",
         status: "uploading",
         note: "正在注入视频字节流",
@@ -415,6 +446,17 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
         direction: "from-extension",
         type: "TARGET_PROGRESS",
         dispatchId: "dsp-001",
+        bridgeToken: capturedBridgeToken,
+        platform: "douyin",
+        status: "uploading",
+        note: "正在注入视频字节流",
+      });
+      dispatchWindowExtensionMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        direction: "from-extension",
+        type: "TARGET_PROGRESS",
+        dispatchId: "dsp-001",
+        bridgeToken: capturedBridgeToken,
         platform: "douyin",
         status: "prefilled",
         note: "已填入抖音投稿表单，等待人工点击发布",
@@ -442,6 +484,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
         direction: "from-extension",
         type: "TARGET_PROGRESS",
         dispatchId: "dsp-001",
+        bridgeToken: capturedBridgeToken,
         platform: "douyin",
         status: "submitted",
         note: "不应在退订后触发",
@@ -580,12 +623,14 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
             capabilities: ["douyin", "weixin_channels"],
           });
         } else if (data.type === "DISPATCH") {
+          const bridgeToken = data.bridgeToken;
           dispatchWindowExtensionMessage({
             channel: FRAME_CN_PUBLISHER_CHANNEL,
             direction: "from-extension",
             type: "DISPATCH_ACK",
             requestId: data.requestId,
             dispatchId: "dsp-001",
+            bridgeToken,
             ok: true,
           });
           dispatchWindowExtensionMessage({
@@ -593,6 +638,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
             direction: "from-extension",
             type: "TARGET_PROGRESS",
             dispatchId: "dsp-001",
+            bridgeToken,
             platform: "weixin_channels",
             status: "prefilled",
             note: "视频号短标题与视频已填妥，请核对发表",
@@ -659,13 +705,11 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
       "/api/agent/v1/blobs/blob-video-3/poster?atMs=2500",
     );
 
-    // 5. 官方定时发布：开启后默认填入 +3h 合规时间；改为 30 分钟后立即报提前 2 小时错误
+    // 5. 官方定时发布：开启后默认填入 +3h 合规北京时间；改为 30 分钟后立即报提前 2 小时错误
     await userEvent.click(screen.getByRole("checkbox", { name: /官方定时发布/ }));
-    const dtInput = screen.getByLabelText("定时发布时间");
+    const dtInput = screen.getByLabelText("定时发布时间（北京时间 UTC+8）");
     expect((dtInput as HTMLInputElement).value).not.toBe("");
-    const tooSoon = new Date(Date.now() + 30 * 60 * 1000);
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const tooSoonStr = `${tooSoon.getFullYear()}-${pad(tooSoon.getMonth() + 1)}-${pad(tooSoon.getDate())}T${pad(tooSoon.getHours())}:${pad(tooSoon.getMinutes())}`;
+    const tooSoonStr = isoToBeijingDatetimeLocal(new Date(Date.now() + 30 * 60 * 1000).toISOString());
     fireEvent.change(dtInput, { target: { value: tooSoonStr } });
     expect(screen.getByText("国内各平台定时发布需至少提前 2 小时。")).toBeInTheDocument();
 
@@ -683,10 +727,12 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
       expect.objectContaining({ resetToGenerated: true }),
     );
 
-    // 6. 未装扩展时勾选确认并生成手动投递单：如实提示手动粘贴，不伪造已自动填表
-    await userEvent.click(screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ }));
+    // 6. 未装扩展时勾选确认并生成手动投递单：如实提示手动粘贴，投递后自动复位确认勾选
+    const confirmCheckbox = screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ });
+    await userEvent.click(confirmCheckbox);
     await userEvent.click(screen.getByRole("button", { name: "生成投递单并手动打开后台" }));
     expect(await screen.findByText(/当前未连接浏览器扩展/)).toBeInTheDocument();
+    expect(confirmCheckbox).not.toBeChecked();
     expect(screen.getAllByText("等待打开")).toHaveLength(2);
     expect(screen.getAllByRole("button", { name: "复制标题+正文+#话题" })).toHaveLength(2);
 
@@ -695,10 +741,12 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
     await userEvent.click(screen.getByRole("button", { name: "重新检测" }));
     expect(await screen.findByText(/已连接 Frame 国内分发扩展 v1\.0\.0/)).toBeInTheDocument();
 
-    // 主按钮切换为「一键推送到 4 个平台」
+    // P1-6：投递一次后确认勾选已复位，未重新显式勾选前必须禁用再次外发
     const pushBtn = screen.getByRole("button", { name: "一键推送到 4 个平台" });
-    expect(pushBtn).not.toBeDisabled();
+    expect(pushBtn).toBeDisabled();
 
+    await userEvent.click(confirmCheckbox);
+    expect(pushBtn).not.toBeDisabled();
     await userEvent.click(pushBtn);
 
     expect(createDispatchSpy).toHaveBeenCalledWith(
@@ -711,6 +759,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
     );
     expect(await screen.findByText("已填妥待核对")).toBeInTheDocument();
     expect(screen.getByText("视频号短标题与视频已填妥，请核对发表")).toBeInTheDocument();
+    expect(confirmCheckbox).not.toBeChecked();
     await waitFor(() => expect(receiptSpy).toHaveBeenCalledTimes(1));
   });
 
@@ -871,6 +920,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
   });
 
   it("审计回归 [P1-6]：推送后立即关闭抽屉不中断后台 TARGET_PROGRESS 落库，且超 600 字 note 安全截断至 <= 500 字", async () => {
+    let capturedBridgeToken: string | null = null;
     installMockExtensionResponder(data => {
       if (data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension") {
         if (data.type === "PING") {
@@ -883,12 +933,14 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
             capabilities: ["douyin", "weixin_channels"],
           });
         } else if (data.type === "DISPATCH") {
+          capturedBridgeToken = typeof data.bridgeToken === "string" ? data.bridgeToken : null;
           dispatchWindowExtensionMessage({
             channel: FRAME_CN_PUBLISHER_CHANNEL,
             direction: "from-extension",
             type: "DISPATCH_ACK",
             requestId: data.requestId,
             dispatchId: "dsp-001",
+            bridgeToken: capturedBridgeToken,
             ok: true,
           });
         }
@@ -924,6 +976,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
         direction: "from-extension",
         type: "TARGET_PROGRESS",
         dispatchId: "dsp-001",
+        bridgeToken: capturedBridgeToken,
         platform: "douyin",
         status: "failed",
         note: hugeNote,
@@ -933,6 +986,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
         direction: "from-extension",
         type: "TARGET_PROGRESS",
         dispatchId: "dsp-001",
+        bridgeToken: capturedBridgeToken,
         platform: "weixin_channels",
         status: "prefilled",
         note: "抽屉关闭后后台仍成功落库视频号预填状态",
@@ -1005,5 +1059,451 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
     } finally {
       window.removeEventListener("keydown", bubbleEscapeSpy, false);
     }
+  });
+
+  it("WP-WEB [P1-6]：任意发布参数变更（模式/定时/平台勾选/原创/分区/标题/描述/标签）均强制复位确认勾选", async () => {
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(makeSocialPublishView());
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-video-1"
+        revisionId="rev-video-3"
+        revisionNumber={3}
+        onClose={() => undefined}
+      />,
+    );
+
+    await screen.findByRole("button", { name: "生成投递单并手动打开后台" });
+    await screen.findByRole("button", { name: "重新检测" });
+
+    const getConfirmBox = () =>
+      screen.getByRole("checkbox", {
+        name: /确认将本版成片外发至所选创作者后台|高风险自动发布确认/,
+      });
+
+    // 1. 切换模式复位确认
+    await userEvent.click(getConfirmBox());
+    expect(getConfirmBox()).toBeChecked();
+    await userEvent.click(screen.getByRole("radio", { name: /上传填妥后自动点击发布/ }));
+    expect(getConfirmBox()).not.toBeChecked();
+
+    // 切回预填模式
+    await userEvent.click(screen.getByRole("radio", { name: /预填后由我核对点击发布/ }));
+
+    // 2. 切换定时发布与修改定时时间复位确认
+    await userEvent.click(getConfirmBox());
+    await userEvent.click(screen.getByRole("checkbox", { name: /官方定时发布/ }));
+    expect(getConfirmBox()).not.toBeChecked();
+
+    await userEvent.click(getConfirmBox());
+    const scheduleInput = screen.getByLabelText("定时发布时间（北京时间 UTC+8）");
+    const validLater = isoToBeijingDatetimeLocal(new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString());
+    fireEvent.change(scheduleInput, { target: { value: validLater } });
+    expect(getConfirmBox()).not.toBeChecked();
+
+    // 关闭定时恢复后续测试
+    await userEvent.click(screen.getByRole("checkbox", { name: /官方定时发布/ }));
+
+    // 3. 切换目标平台勾选复位确认
+    await userEvent.click(getConfirmBox());
+    const pillsGroup = screen.getByRole("group", { name: "目标平台勾选" });
+    await userEvent.click(within(pillsGroup).getByRole("checkbox", { name: "快手" }));
+    expect(getConfirmBox()).not.toBeChecked();
+
+    // 4. 修改标题、描述、标签、原创声明与 B站分区均复位确认
+    await userEvent.click(screen.getByRole("tab", { name: /哔哩哔哩/ }));
+
+    await userEvent.click(getConfirmBox());
+    fireEvent.change(screen.getByLabelText("哔哩哔哩标题"), { target: { value: "更新后的B站标题" } });
+    expect(getConfirmBox()).not.toBeChecked();
+
+    await userEvent.click(getConfirmBox());
+    fireEvent.change(screen.getByLabelText("哔哩哔哩正文描述"), { target: { value: "更新后的B站简介" } });
+    expect(getConfirmBox()).not.toBeChecked();
+
+    await userEvent.click(getConfirmBox());
+    await userEvent.type(screen.getByLabelText("添加话题标签"), "新标签{Enter}");
+    expect(getConfirmBox()).not.toBeChecked();
+
+    await userEvent.click(getConfirmBox());
+    await userEvent.click(screen.getByRole("checkbox", { name: /声明原创/ }));
+    expect(getConfirmBox()).not.toBeChecked();
+
+    await userEvent.click(getConfirmBox());
+    await userEvent.selectOptions(screen.getByLabelText("B站投稿分区"), "230");
+    expect(getConfirmBox()).not.toBeChecked();
+  });
+
+  it("WP-WEB [P1-7]：失败重试复用同一 commandId、改载荷或成功后换新 commandId，且同步防连击锁阻止并发双发", async () => {
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(makeSocialPublishView());
+    const createDispatchSpy = vi.spyOn(agentApi, "createSocialPublishDispatch");
+
+    let resolveInFlight: ((value: SocialPublishDispatch) => void) | null = null;
+    createDispatchSpy
+      .mockRejectedValueOnce(new Error("网络瞬断，响应丢失"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<SocialPublishDispatch>(resolve => {
+            resolveInFlight = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(makeDispatch({ dispatchId: "dsp-002" }));
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-video-1"
+        revisionId="rev-video-3"
+        revisionNumber={3}
+        onClose={() => undefined}
+      />,
+    );
+
+    const dispatchBtn = await screen.findByRole("button", { name: "生成投递单并手动打开后台" });
+    await screen.findByRole("button", { name: "重新检测" });
+
+    const confirmBox = screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ });
+    await userEvent.click(confirmBox);
+
+    // 验证保存草稿期间主推送按钮处于禁用态
+    let resolveSave: ((v: SocialPublishView) => void) | null = null;
+    vi.spyOn(agentApi, "saveSocialPublishDraft").mockImplementationOnce(
+      () =>
+        new Promise<SocialPublishView>(resolve => {
+          resolveSave = resolve;
+        }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    expect(dispatchBtn).toBeDisabled();
+    act(() => {
+      resolveSave?.(makeSocialPublishView());
+    });
+    await screen.findByText("五平台分发草稿已保存。");
+
+    // 保存后确认勾选被复位，重新勾选再发起第 1 次投递
+    await userEvent.click(confirmBox);
+
+    // 第 1 次点击：模拟响应丢失报错
+    await userEvent.click(dispatchBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent("网络瞬断，响应丢失");
+    const firstCommandId = createDispatchSpy.mock.calls[0]![2].commandId;
+
+    // 第 2 次点击（完全相同载荷重试）同时连续双击：必须复用同一 commandId 且防连击只发 1 次请求
+    fireEvent.click(dispatchBtn);
+    fireEvent.click(dispatchBtn);
+    await waitFor(() => expect(createDispatchSpy).toHaveBeenCalledTimes(2));
+    expect(createDispatchSpy.mock.calls[1]![2].commandId).toBe(firstCommandId);
+
+    // 放行在途请求完成
+    act(() => {
+      resolveInFlight?.(makeDispatch({ dispatchId: "dsp-001" }));
+    });
+    expect(await screen.findByText(/当前未连接浏览器扩展/)).toBeInTheDocument();
+    expect(confirmBox).not.toBeChecked();
+
+    // 第 3 次：成功后重新勾选确认再次推送，必须生成全新 commandId
+    await userEvent.click(confirmBox);
+    await userEvent.click(dispatchBtn);
+    await waitFor(() => expect(createDispatchSpy).toHaveBeenCalledTimes(3));
+    const thirdCommandId = createDispatchSpy.mock.calls[2]![2].commandId;
+    expect(thirdCommandId).not.toBe(firstCommandId);
+
+    // 第 4 次：模拟失败后修改参数再重试，必须生成新的 commandId
+    createDispatchSpy.mockRejectedValueOnce(new Error("临时超时")).mockResolvedValueOnce(makeDispatch({ dispatchId: "dsp-004" }));
+    await userEvent.click(confirmBox);
+    await userEvent.click(dispatchBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent("临时超时");
+    const failedCommandId = createDispatchSpy.mock.calls[3]![2].commandId;
+
+    fireEvent.change(screen.getByLabelText("抖音标题"), { target: { value: "修改标题后生成新命令" } });
+    await userEvent.click(confirmBox);
+    await userEvent.click(dispatchBtn);
+    await waitFor(() => expect(createDispatchSpy).toHaveBeenCalledTimes(5));
+    expect(createDispatchSpy.mock.calls[4]![2].commandId).not.toBe(failedCommandId);
+  });
+
+  it("WP-WEB [P1-8]：草稿 mode=auto_submit 打开不自动恢复，需显式切换+高危文案勾选+应用内二次确认面板才发单", async () => {
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(
+      makeSocialPublishView({ mode: "auto_submit" }),
+    );
+    const createDispatchSpy = vi
+      .spyOn(agentApi, "createSocialPublishDispatch")
+      .mockResolvedValue(makeDispatch({ mode: "auto_submit" }));
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-video-1"
+        revisionId="rev-video-3"
+        revisionNumber={3}
+        onClose={() => undefined}
+      />,
+    );
+
+    await screen.findByRole("button", { name: "生成投递单并手动打开后台" });
+    await screen.findByRole("button", { name: "重新检测" });
+
+    // 即使服务端草稿 mode 为 auto_submit，抽屉打开必须强制初始化为 prefill_review
+    expect(screen.getByRole("radio", { name: /预填后由我核对点击发布/ })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /上传填妥后自动点击发布/ })).not.toBeChecked();
+
+    // 显式切换到 auto_submit 后展示高风险确认文案
+    await userEvent.click(screen.getByRole("radio", { name: /上传填妥后自动点击发布/ }));
+    const dangerConfirm = screen.getByRole("checkbox", {
+      name: /高风险自动发布确认.*扩展弹窗确认.*无法撤回/,
+    });
+    expect(dangerConfirm).not.toBeChecked();
+
+    await userEvent.click(dangerConfirm);
+    const primaryBtn = screen.getByRole("button", { name: "生成投递单并手动打开后台" });
+    await userEvent.click(primaryBtn);
+
+    // 点击主按钮后不得直接发单，而是弹出二次确认面板列出目标平台与发布时机
+    expect(createDispatchSpy).not.toHaveBeenCalled();
+    const confirmPanel = screen.getByRole("alertdialog", { name: "自动发布二次确认" });
+    expect(within(confirmPanel).getByText(/目标平台（4 个）：抖音、微信视频号、小红书、哔哩哔哩/)).toBeInTheDocument();
+    expect(within(confirmPanel).getByText(/发布时机：立即公开发布/)).toBeInTheDocument();
+
+    // 点「返回修改」关闭确认面板且不发单
+    await userEvent.click(within(confirmPanel).getByRole("button", { name: "返回修改" }));
+    expect(screen.queryByRole("alertdialog", { name: "自动发布二次确认" })).toBeNull();
+    expect(createDispatchSpy).not.toHaveBeenCalled();
+
+    // 再次点击并选择「确认进入扩展自动发布」后才调用 createSocialPublishDispatch
+    await userEvent.click(primaryBtn);
+    const confirmPanel2 = screen.getByRole("alertdialog", { name: "自动发布二次确认" });
+    await userEvent.click(within(confirmPanel2).getByRole("button", { name: "确认进入扩展自动发布" }));
+
+    await waitFor(() => expect(createDispatchSpy).toHaveBeenCalledTimes(1));
+    expect(createDispatchSpy).toHaveBeenCalledWith(
+      "art-video-1",
+      "rev-video-3",
+      expect.objectContaining({ mode: "auto_submit", confirmExternalPublish: true }),
+    );
+  });
+
+  it("WP-WEB [P1-9]：MultiPost 与 Frame 扩展在卸载/AbortSignal 中止时不伪造 failed 回执；回执瞬态失败自动重试一次，持续失败显示非阻塞提示", async () => {
+    // 1. MultiPost 在途时中止信号触发：绝不调用 recordSocialPublishReceipt 写入 failed
+    const receiptSpy = vi.spyOn(agentApi, "recordSocialPublishReceipt").mockResolvedValue(makeDispatch());
+    const mpAbort = new AbortController();
+    const mpProgress = vi.fn();
+
+    const mpPromise = dispatchViaMultiPost(makeDispatch(), mpProgress, {
+      perTargetTimeoutMs: 5_000,
+      signal: mpAbort.signal,
+    });
+    mpAbort.abort();
+    await mpPromise;
+
+    expect(mpProgress).not.toHaveBeenCalled();
+    expect(receiptSpy).not.toHaveBeenCalled();
+
+    // 2. Frame 扩展等待 DISPATCH_ACK 时中止：不写 failed 回执
+    const frameAbort = new AbortController();
+    const framePromise = dispatchViaFrameExtension(makeDispatch(), undefined, {
+      ackTimeoutMs: 5_000,
+      signal: frameAbort.signal,
+    });
+    frameAbort.abort();
+    await expect(framePromise).rejects.toThrow(/已中止/);
+    expect(receiptSpy).not.toHaveBeenCalled();
+
+    // 3. 回执持久化瞬态失败自动重试一次（复用同一 commandId）；若重试仍失败在抽屉展示非阻塞警告条
+    let activeToken: string | null = null;
+    installMockExtensionResponder(data => {
+      if (data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension") {
+        if (data.type === "PING") {
+          dispatchWindowExtensionMessage({
+            channel: FRAME_CN_PUBLISHER_CHANNEL,
+            direction: "from-extension",
+            type: "PONG",
+            requestId: data.requestId,
+            version: "1.0.0",
+            capabilities: ["douyin"],
+          });
+        } else if (data.type === "DISPATCH") {
+          activeToken = typeof data.bridgeToken === "string" ? data.bridgeToken : null;
+          dispatchWindowExtensionMessage({
+            channel: FRAME_CN_PUBLISHER_CHANNEL,
+            direction: "from-extension",
+            type: "DISPATCH_ACK",
+            requestId: data.requestId,
+            dispatchId: "dsp-001",
+            bridgeToken: activeToken,
+            ok: true,
+          });
+        }
+      }
+    });
+
+    // 先验证瞬态失败一次后重试成功且复用 commandId
+    receiptSpy.mockReset();
+    receiptSpy
+      .mockRejectedValueOnce(new Error("503 transient"))
+      .mockResolvedValueOnce(makeDispatch());
+
+    const handle = await dispatchViaFrameExtension(makeDispatch(), undefined, {
+      receiptRetryDelayMs: 10,
+    });
+    act(() => {
+      dispatchWindowExtensionMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        direction: "from-extension",
+        type: "TARGET_PROGRESS",
+        dispatchId: "dsp-001",
+        bridgeToken: activeToken,
+        platform: "douyin",
+        status: "uploading",
+        note: "重试验证",
+      });
+    });
+    await handle.flushReceipts();
+    expect(receiptSpy).toHaveBeenCalledTimes(2);
+    expect(receiptSpy.mock.calls[0]![1].commandId).toBe(receiptSpy.mock.calls[1]![1].commandId);
+    handle.unsubscribe();
+
+    // 再验证抽屉中连续两次回执失败时显示非阻塞警告条且可关闭
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(makeSocialPublishView());
+    vi.spyOn(agentApi, "createSocialPublishDispatch").mockResolvedValue(makeDispatch());
+    receiptSpy.mockReset();
+    receiptSpy.mockRejectedValue(new Error("SQLite busy"));
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-video-1"
+        revisionId="rev-video-3"
+        revisionNumber={3}
+        onClose={() => undefined}
+      />,
+    );
+
+    const pushBtn = await screen.findByRole("button", { name: "一键推送到 4 个平台" });
+    await userEvent.click(screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ }));
+    await userEvent.click(pushBtn);
+    await screen.findByText(/已向 Frame 国内分发扩展投递 2 个平台任务/);
+
+    act(() => {
+      dispatchWindowExtensionMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        direction: "from-extension",
+        type: "TARGET_PROGRESS",
+        dispatchId: "dsp-001",
+        bridgeToken: activeToken,
+        platform: "douyin",
+        status: "prefilled",
+        note: "已预填",
+      });
+    });
+
+    expect(
+      await screen.findByText(/抖音状态回执持久化失败（已自动重试一次）：SQLite busy/, {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "知道了" }));
+    expect(screen.queryByText(/抖音状态回执持久化失败/)).toBeNull();
+  });
+
+  it("WP-WEB [P2]：显式北京时间（UTC+8）换算与时区无关、bridgeToken 熵格式校验", async () => {
+    // 纯函数校验：2026-12-30T18:30 北京时间精确等于 2026-12-30T10:30:00.000Z
+    expect(beijingDatetimeLocalToIso("2026-12-30T18:30")).toBe("2026-12-30T10:30:00.000Z");
+    expect(isoToBeijingDatetimeLocal("2026-12-30T10:30:00.000Z")).toBe("2026-12-30T18:30");
+    expect(beijingDatetimeLocalToIso("2026-02-31T10:00")).toBe("invalid");
+
+    // bridgeToken 生成校验
+    const tokenA = generateBridgeToken();
+    const tokenB = generateBridgeToken();
+    expect(tokenA).toMatch(BRIDGE_TOKEN_PATTERN);
+    expect(tokenB).toMatch(BRIDGE_TOKEN_PATTERN);
+    expect(tokenA).not.toBe(tokenB);
+
+    // 抽屉保存草稿端到端验证精确提交 2026-12-30T10:30:00.000Z
+    const fixedNow = Date.parse("2026-12-30T00:00:00.000Z");
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const view = makeSocialPublishView({ scheduledPublishAt: "2026-12-30T10:30:00.000Z" });
+      vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(view);
+      const saveDraftSpy = vi.spyOn(agentApi, "saveSocialPublishDraft").mockResolvedValue(view);
+
+      render(
+        <SocialPublishDrawer
+          artifactId="art-video-1"
+          revisionId="rev-video-3"
+          revisionNumber={3}
+          onClose={() => undefined}
+        />,
+      );
+
+      const dtInput = (await screen.findByLabelText("定时发布时间（北京时间 UTC+8）")) as HTMLInputElement;
+      expect(dtInput.value).toBe("2026-12-30T18:30");
+
+      fireEvent.change(dtInput, { target: { value: "2026-12-30T18:30" } });
+      await userEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+      await waitFor(() => expect(saveDraftSpy).toHaveBeenCalledTimes(1));
+      expect(saveDraftSpy.mock.calls[0]![2].scheduledPublishAt).toBe("2026-12-30T10:30:00.000Z");
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("WP-WEB [P2]：IME 组合键忽略回车、多分隔符拆词、超长/超量标签可见反馈、aria-describedby 与未保存关闭确认", async () => {
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(makeSocialPublishView());
+    const onClose = vi.fn();
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-video-1"
+        revisionId="rev-video-3"
+        revisionNumber={3}
+        onClose={onClose}
+      />,
+    );
+
+    const tagInput = await screen.findByLabelText("添加话题标签");
+    await screen.findByRole("button", { name: "重新检测" });
+
+    // 1. 中文输入法组合态（keyCode=229 / isComposing）按 Enter 不提交标签
+    fireEvent.change(tagInput, { target: { value: "zhengzaishuru" } });
+    fireEvent.keyDown(tagInput, { key: "Enter", keyCode: 229, isComposing: true });
+    expect(screen.queryByText("#zhengzaishuru")).toBeNull();
+    expect((tagInput as HTMLInputElement).value).toBe("zhengzaishuru");
+
+    // 2. 校验统一标签长度（> 20 码点或 > 24 UTF-16 单元如 13 个代理对表情）给出内联可见反馈并关联 aria-describedby
+    const thirteenEmoji = "🎬".repeat(13); // 13 个码点但 26 个 UTF-16 编码单元 > 24
+    fireEvent.change(tagInput, { target: { value: thirteenEmoji } });
+    fireEvent.keyDown(tagInput, { key: "Enter" });
+    expect(screen.getByText(/未添加超长标签/)).toBeInTheDocument();
+    const describedById = tagInput.getAttribute("aria-describedby");
+    expect(describedById).toBeTruthy();
+    expect(document.getElementById(describedById!)?.textContent).toContain("未添加超长标签");
+
+    // 3. 粘贴含 #, 逗号、中文逗号、空格的多标签字符串：按上限保留 5 个并明确提示超出部分，绝不静默丢弃
+    fireEvent.change(tagInput, { target: { value: "" } });
+    fireEvent.paste(tagInput, {
+      clipboardData: {
+        getData: () => "#标签一，标签二,标签三 标签四 #标签五",
+      },
+    });
+    // 抖音原有 2 个标签，最多 5 个 -> 添加前 3 个，余下 2 个在可见内联反馈中列出
+    expect(screen.getByText("#标签一")).toBeInTheDocument();
+    expect(screen.getByText("#标签二")).toBeInTheDocument();
+    expect(screen.getByText("#标签三")).toBeInTheDocument();
+    expect(screen.getByText(/抖音最多支持 5 个话题标签，已达上限，未添加：#标签四、#标签五/)).toBeInTheDocument();
+
+    // 4. 校验控件错误通过 aria-describedby 关联（清空抖音标题）
+    const titleInput = screen.getByLabelText("抖音标题");
+    fireEvent.change(titleInput, { target: { value: "" } });
+    const titleDescId = titleInput.getAttribute("aria-describedby");
+    expect(titleDescId).toBeTruthy();
+    expect(document.getElementById(titleDescId!)?.textContent).toContain("抖音标题不能为空");
+
+    // 5. 未保存更改关闭拦截：点击关闭 / Esc 均弹出内联确认，点「继续编辑」保留抽屉，点「放弃更改并关闭」才调用 onClose
+    await userEvent.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+    const unsavedDialog = screen.getByRole("alertdialog", { name: "未保存更改确认" });
+    await userEvent.click(within(unsavedDialog).getByRole("button", { name: "继续编辑" }));
+    expect(screen.queryByRole("alertdialog", { name: "未保存更改确认" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "关闭国内分发面板" }));
+    const unsavedDialog2 = screen.getByRole("alertdialog", { name: "未保存更改确认" });
+    await userEvent.click(within(unsavedDialog2).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

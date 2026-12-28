@@ -1,0 +1,35 @@
+/* 导出条「国内分发」触发按钮轻量样式（主包常驻；抽屉样式随 SocialPublishDrawer 懒加载） */
+.frame-export-bar .frame-social-publish-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--frame-line-strong);
+  background: var(--frame-surface);
+  color: var(--frame-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.frame-export-bar .frame-social-publish-trigger:hover:not(:disabled) {
+  background: var(--frame-soft);
+  border-color: var(--frame-accent-border);
+  color: var(--frame-accent);
+}
+.frame-export-bar .frame-social-publish-trigger svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+@media (pointer: coarse) {
+  .frame-export-bar .frame-social-publish-trigger {
+    min-height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .frame-export-bar .frame-social-publish-trigger {
+    transition: none;
+  }
+}
