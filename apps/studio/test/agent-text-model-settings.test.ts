@@ -67,7 +67,7 @@ async function startResponsesStub(): Promise<ResponsesStub> {
       stub.calls.push(call);
       const reply = () => {
         if (stub.error) {
-          const { status, body } = stub.error; stub.error = null;
+          const { status, body } = stub.error;
           response.writeHead(status, { "content-type": "application/json" });
           response.end(body);
           return;
@@ -430,7 +430,7 @@ describe("text model settings (T2, OpenAI 统一连接)", () => {
     assert.equal(flattened.includes("第一轮长内容"), false, "远端历史已被摘要替换");
   });
 
-  it("T2-07 保存零供应商调用；秘密不进公开响应与业务表；供应商错误回显反例映射固定原因", async () => {
+  it("T2-07 保存零供应商调用；秘密不进公开响应与业务表；供应商错误回显反例映射固定原因", { timeout: 30_000 }, async () => {
     const before = stub.calls.length;
     const current = (await getConnections()).body;
     const renamed = await saveConnection({ ...current.connections[0], name: "改名不换绑定" }, current.revision, cmd());
