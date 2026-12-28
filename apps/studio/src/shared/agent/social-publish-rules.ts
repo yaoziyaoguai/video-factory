@@ -127,14 +127,21 @@ export const BILIBILI_CATEGORIES: readonly BilibiliCategoryOption[] = [
   { tid: 207, label: "知识 · 财经商业" },
   { tid: 95, label: "科技 · 数码" },
   { tid: 230, label: "科技 · 软件应用 / AI" },
-  { tid: 182, label: "影视 · 影视剪辑" },
-  { tid: 181, label: "影视 · 影视杂谈" },
-  { tid: 212, label: "美食 · 美食记录" },
+  { tid: 183, label: "影视 · 影视剪辑" },
+  { tid: 182, label: "影视 · 影视杂谈" },
+  { tid: 215, label: "美食 · 美食记录" },
   { tid: 250, label: "生活 · 出行" },
   { tid: 130, label: "音乐 · 音乐综合" },
   { tid: 138, label: "生活 · 搞笑" },
   { tid: 17, label: "游戏 · 单机游戏" },
 ] as const;
+
+/** 已核验可直接投稿的 B站叶子分区白名单（排除不可投稿主分区如 181）。 */
+export const ALLOWED_BILIBILI_TIDS: ReadonlySet<number> = new Set(BILIBILI_CATEGORIES.map(item => item.tid));
+
+export function isAllowedBilibiliTid(tid: number | null): tid is number {
+  return typeof tid === "number" && Number.isSafeInteger(tid) && ALLOWED_BILIBILI_TIDS.has(tid);
+}
 
 /** 按 Unicode 码点计数（与国内各创作者后台字数统计口径一致）。 */
 export function countChars(text: string): number {
@@ -156,13 +163,35 @@ export const WEIXIN_CHANNELS_TITLE_PATTERN =
 
 const TAG_CLEAN_PATTERN = /[#\r\n\t]/g;
 
-/** 严格校验单个话题标签（禁止首尾空白、禁止 # 号与换行控制符、1..maxChars 字）。 */
+export const TOPIC_TAG_MAX_CODEPOINTS = 20;
+export const TOPIC_TAG_MAX_UTF16_LENGTH = 24;
+
+/** 严格校验单个话题标签（禁止首尾空白、禁止 # 号与换行控制符、1..maxChars 码点且 <= 24 UTF-16 码元）。 */
 export const VALID_TOPIC_TAG_PATTERN = /^[^#\s\r\n](?:[^#\r\n]*[^#\s\r\n])?$/u;
 
-/** 清洗并规范化单个话题标签（去除开头的 # 与换行符，截断到上限）。 */
-export function sanitizeTopicTag(raw: string, maxChars = 20): string {
+export function isValidTopicTag(tag: string, maxChars = TOPIC_TAG_MAX_CODEPOINTS): boolean {
+  const limit = Math.min(Math.max(1, maxChars), TOPIC_TAG_MAX_CODEPOINTS);
+  const codepoints = Array.from(tag).length;
+  return (
+    codepoints >= 1
+    && codepoints <= limit
+    && tag.length <= TOPIC_TAG_MAX_UTF16_LENGTH
+    && VALID_TOPIC_TAG_PATTERN.test(tag)
+  );
+}
+
+/** 清洗并规范化单个话题标签（去除开头的 # 与换行符，同时按码点上限与 24 UTF-16 码元上限安全截断）。 */
+export function sanitizeTopicTag(raw: string, maxChars = TOPIC_TAG_MAX_CODEPOINTS): string {
   const cleaned = raw.replace(TAG_CLEAN_PATTERN, "").trim().replace(/\s+/g, " ");
-  return sliceChars(cleaned, maxChars).trim();
+  const limit = Math.min(Math.max(0, maxChars), TOPIC_TAG_MAX_CODEPOINTS);
+  const chars = Array.from(cleaned);
+  let out = "";
+  for (let i = 0; i < chars.length && i < limit; i++) {
+    const next = out + chars[i]!;
+    if (next.length > TOPIC_TAG_MAX_UTF16_LENGTH) break;
+    out = next;
+  }
+  return out.trim();
 }
 
 /** 将平台文案做提交前首尾空白与标签清洗归一化，保持前后端与 Schema 边界严格一致。 */
@@ -336,11 +365,11 @@ export function validateSocialPublishPlatforms(
       });
     }
     for (const tag of item.tags) {
-      if (!VALID_TOPIC_TAG_PATTERN.test(tag) || countChars(tag) > spec.tagMaxChars || tag.length > 24) {
+      if (!isValidTopicTag(tag, spec.tagMaxChars)) {
         issues.push({
           platform: item.platform,
           field: "tags",
-          message: `${spec.label}标签“${tag}”无效（无需输入 # 号、不能含首尾空白或换行，单标签 1–${spec.tagMaxChars} 字）。`,
+          message: `${spec.label}标签“${tag}”无效（无需输入 # 号、不能含首尾空白或换行，单标签 1–${spec.tagMaxChars} 字且不超过 ${TOPIC_TAG_MAX_UTF16_LENGTH} 个 UTF-16 字符）。`,
         });
         break;
       }
@@ -351,6 +380,12 @@ export function validateSocialPublishPlatforms(
         platform: item.platform,
         field: "bilibiliTid",
         message: `${spec.label}不支持设置 B站分区 ID。`,
+      });
+    } else if (item.platform === "bilibili" && item.bilibiliTid !== null && !isAllowedBilibiliTid(item.bilibiliTid)) {
+      issues.push({
+        platform: "bilibili",
+        field: "bilibiliTid",
+        message: `B站分区 ID ${item.bilibiliTid} 不在已核验的可投稿叶子分区列表中，请重新选择分区。`,
       });
     }
 
@@ -390,7 +425,7 @@ export function validateSocialPublishPlatforms(
       });
     }
 
-    if (item.platform === "bilibili" && (item.bilibiliTid === null || item.bilibiliTid < 1)) {
+    if (item.platform === "bilibili" && item.bilibiliTid === null) {
       issues.push({
         platform: "bilibili",
         field: "bilibiliTid",

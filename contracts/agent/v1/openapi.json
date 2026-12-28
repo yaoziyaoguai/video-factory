@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Frame Agent first increment",
-    "version": "0.1.70",
+    "version": "0.1.71",
     "description": "Frame Agent HTTP contract; payloads derive from one local JSON Schema authority."
   },
   "servers": [
@@ -5589,6 +5589,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
           }
         }
       }
@@ -5664,6 +5667,48 @@
         }
       }
     },
+    "/social-publish/tickets/{ticket}/dispatch": {
+      "get": {
+        "operationId": "readSocialPublishTicketDispatch",
+        "x-internal": true,
+        "security": [],
+        "description": "凭未过期的视频分发短效只读票据（仅限 kind=video）回源读取服务端权威投递参数，供浏览器扩展核验而非信任网页副本。",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/SocialPublishTicket"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "服务端权威投递参数",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/SocialPublishTicketDispatchResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
     "/social-publish/tickets/{ticket}/video": {
       "get": {
         "operationId": "readSocialPublishTicketVideo",
@@ -5684,7 +5729,7 @@
           "200": {
             "description": "完整视频字节流",
             "content": {
-              "application/octet-stream": {
+              "video/*": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
@@ -5695,7 +5740,7 @@
           "206": {
             "description": "分片视频字节流",
             "content": {
-              "application/octet-stream": {
+              "video/*": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
@@ -5706,14 +5751,27 @@
           "304": {
             "description": "视频未变更"
           },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
           "403": {
             "$ref": "#/components/responses/Error403"
           },
           "404": {
             "$ref": "#/components/responses/Error404"
           },
-          "400": {
-            "$ref": "#/components/responses/Error400"
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "416": {
+            "description": "请求的字节范围不可满足",
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "503": {
             "$ref": "#/components/responses/Error503"
@@ -5752,14 +5810,17 @@
           "304": {
             "description": "封面未变更"
           },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
           "403": {
             "$ref": "#/components/responses/Error403"
           },
           "404": {
             "$ref": "#/components/responses/Error404"
           },
-          "400": {
-            "$ref": "#/components/responses/Error400"
+          "410": {
+            "$ref": "#/components/responses/Error410"
           },
           "503": {
             "$ref": "#/components/responses/Error503"

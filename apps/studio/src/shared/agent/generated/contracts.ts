@@ -2102,6 +2102,7 @@ export interface ContractPayloads {
   SocialPublishDispatchTarget: SocialPublishDispatchTarget;
   SocialPublishDispatch: SocialPublishDispatch;
   SocialPublishView: SocialPublishView;
+  SocialPublishTicketDispatchResponse: SocialPublishTicketDispatchResponse;
   SaveSocialPublishDraftInput: SaveSocialPublishDraftInput;
   CreateSocialPublishDispatchInput: CreateSocialPublishDispatchInput;
   UpdateSocialPublishReceiptInput: UpdateSocialPublishReceiptInput;
@@ -6681,6 +6682,13 @@ export interface SocialPublishView {
    * @maxItems 10
    */
   recentDispatches: SocialPublishDispatch[];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishTicketDispatchResponse".
+ */
+export interface SocialPublishTicketDispatchResponse {
+  dispatch: SocialPublishDispatch;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema

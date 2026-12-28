@@ -1,6 +1,11 @@
 # Frame v1 的行为约定
 
-本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.70**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.71**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+
+**0.1.71 国内五平台分发权威查询与安全加固**
+
+- 新增免会话能力端点 `GET /social-publish/tickets/{ticket}/dispatch`（及对应受控 CORS `OPTIONS` 预检），仅接受未过期的视频分发票据（`kind=video`），返回 `{ dispatch: SocialPublishDispatch }` 供浏览器扩展回源核验服务端权威发布参数；封面票据或未知票据返回 404，已过期票据返回 410，账号已停用或来源不在白名单返回 403。
+- 票据端点在 OpenAPI 中补齐 `410`/`416`/`503` 与 `video/*`、`image/jpeg` 媒体类型声明；票据在持久化表按 SHA-256 哈希保存，服务端请求日志对票据路径段做脱敏；重放已过期投递单的同 `commandId` 返回 409；单账号创建投递受 60 秒窗口限流（429）；B站分区校验限定已核验叶子分区（215 美食记录、183 影视剪辑、182 影视杂谈，拒绝不可投稿主分区 181）。
 
 **0.1.70 国内五平台视频分发**
 

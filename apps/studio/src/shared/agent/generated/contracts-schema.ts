@@ -2,7 +2,7 @@
 export const contractsSchema: Record<string, unknown> = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frame.invalid/contracts/v1/payloads",
-  "title": "Frame contract payloads 0.1.70",
+  "title": "Frame contract payloads 0.1.71",
   "$defs": {
     "FreeServiceSettings": {
       "oneOf": [
@@ -18519,6 +18519,18 @@ export const contractsSchema: Record<string, unknown> = {
           "items": {
             "$ref": "#/$defs/SocialPublishDispatch"
           }
+        }
+      }
+    },
+    "SocialPublishTicketDispatchResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dispatch"
+      ],
+      "properties": {
+        "dispatch": {
+          "$ref": "#/$defs/SocialPublishDispatch"
         }
       }
     },

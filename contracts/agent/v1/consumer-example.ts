@@ -6,7 +6,7 @@ import type {
   ToolStartWork, ToolPublishProject, ToolRenderProject, CodeProjectParameters, RenderParameters,
   ProjectRenderRequestOperation, LocalRenderOperation,
   LocalCreationSpec, LibrarySelection, LibraryRunInputSource, LibraryMaterial, Run, Proposal, ToolEditVideo,
-  SocialPublishView, SaveSocialPublishDraftInput, CreateSocialPublishDispatchInput, UpdateSocialPublishReceiptInput,
+  SocialPublishView, SocialPublishTicketDispatchResponse, SaveSocialPublishDraftInput, CreateSocialPublishDispatchInput, UpdateSocialPublishReceiptInput,
 } from "../../../apps/studio/src/shared/agent/generated/contracts.js";
 
 export const requestPrompts = {
@@ -391,6 +391,37 @@ export const socialPublishViewExample = {
   },
   recentDispatches: [],
 } satisfies SocialPublishView;
+
+export const socialPublishTicketDispatchExample = {
+  dispatch: {
+    dispatchId: "sp_disp_1",
+    artifactId: "video_1",
+    revisionId: "video_v1",
+    mode: "prefill_review",
+    scheduledPublishAt: null,
+    videoUrl: "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/video",
+    videoFileName: "雾林红缆车-v1.mp4",
+    mimeType: "video/mp4",
+    sizeBytes: 4194304,
+    ticketExpiresAt: "2026-12-27T01:15:00Z",
+    targets: [
+      {
+        platform: "douyin",
+        creatorUploadUrl: "https://creator.douyin.com/creator-micro/content/upload",
+        title: "雾林红缆车穿行记",
+        description: "二十秒看穿山雾里的红缆车。",
+        tags: ["旅行短片", "雾林"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterUrl: "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef_dy/poster",
+        status: "pending",
+        note: null,
+        updatedAt: "2026-12-27T01:00:00Z",
+      },
+    ],
+    createdAt: "2026-12-27T01:00:00Z",
+  },
+} satisfies SocialPublishTicketDispatchResponse;
 
 // @ts-expect-error 创建外发投递必须显式传 confirmExternalPublish: true。
 const illegalUnconfirmedDispatch: CreateSocialPublishDispatchInput = { ...saveSocialDraftExample, confirmExternalPublish: false };

@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { revisionFileName } from "../../shared/agent/download-name.js";
 import type {
   ContentSource,
@@ -14,16 +14,18 @@ import type {
   SocialPublishDraft,
   SocialPublishMode,
   SocialPublishPlatformCopy,
+  SocialPublishTicketDispatchResponse,
   SocialPublishView,
   SubtitleCue,
   UpdateSocialPublishReceiptInput,
 } from "../../shared/agent/generated/contracts.js";
 import {
-  BILIBILI_CATEGORIES,
+  ALLOWED_BILIBILI_TIDS,
   DOMESTIC_PLATFORM_ORDER,
   DOMESTIC_PLATFORM_SPECS,
   WEIXIN_CHANNELS_TITLE_PATTERN,
   countChars,
+  isValidTopicTag,
   normalizeWeixinChannelsShortTitle,
   sanitizeTopicTag,
   sliceChars,
@@ -85,18 +87,39 @@ export interface ResolvedTicketVideo {
 
 const TICKET_TTL_MS = 15 * 60 * 1000;
 const COMMAND_RECEIPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const DISPATCH_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const DISPATCH_RATE_LIMIT_MAX = 10;
 const RECENT_DISPATCH_LIMIT = 10;
 const TICKET_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
 const VIDEO_MIME_PATTERN = /^video\/[a-z0-9.+-]+$/;
 const MEDIA_EXT_STRIP_RE = /\.(mp4|mov|webm|mkv|avi|m4v)$/iu;
-const SENSITIVE_SECRET_RE =
-  /(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{12,}|Bearer\s+[A-Za-z0-9._~+/=-]{12,}|(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|authorization)\s*[:=]\s*[^\s,;'"`]{6,})/gi;
+const SEALED_VALUE_PREFIX = "enc:v1:";
+const EXPIRED_TICKET_PLACEHOLDER = "expired";
+const TICKET_URL_SCRUB_RE = /(\/api\/agent\/v1\/social-publish\/tickets\/)[^/]+(\/(?:video|poster|dispatch))/g;
+
+// 显式键值/Bearer 形式的凭据与中英文口令（不区分大小写，停在常见中英文标点与空白前）。
+const SENSITIVE_KV_SECRET_RE =
+  /(?<![A-Za-z0-9_-])(?:authorization\s*[:=：]\s*)?Bearer\s+[A-Za-z0-9._~+/-]{16,}=*|(?<![A-Za-z0-9_])(?:api[_-]?key|access[_-]?key|access[_-]?token|secret[_-]?key|secret|token|password|passwd)\s*[:=：]\s*(?:['"`])?[^\s,;'"`，。！？；）】》]+(?:['"`])?|(?:密钥|口令|密码)\s*[:=：]\s*(?:['"`])?[^\s,;'"`，。！？；）】》]+(?:['"`])?/gi;
+
+// 词边界分隔的高熵凭据令牌（区分大小写，避免误伤 desk-organizer、risk-management、Task-Scheduler教程 等正常连字符词组）。
+const SENSITIVE_TOKEN_SECRET_RE =
+  /(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{16,}|[pr]k_[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])|AKIA[0-9A-Z]{16}(?![A-Za-z0-9_]))/g;
+
+export function redactSensitiveSecrets(raw: string): string {
+  return raw.replace(SENSITIVE_KV_SECRET_RE, " ").replace(SENSITIVE_TOKEN_SECRET_RE, " ");
+}
+
+export function hashSocialPublishTicket(rawTicket: string): string {
+  return createHash("sha256").update(rawTicket).digest("hex");
+}
 
 const MAX_POSTER_CACHE_ENTRIES = 64;
+const MAX_CONCURRENT_POSTER_EXTRACTIONS = 2;
 
 interface PosterExtractionCoordinator {
   pending: Map<string, Promise<Buffer>>;
-  queue: Promise<void>;
+  active: number;
+  waiters: Array<() => void>;
 }
 
 const posterCoordinators = new WeakMap<Map<string, Buffer>, PosterExtractionCoordinator>();
@@ -104,10 +127,26 @@ const posterCoordinators = new WeakMap<Map<string, Buffer>, PosterExtractionCoor
 function getPosterCoordinator(cache: Map<string, Buffer>): PosterExtractionCoordinator {
   let coord = posterCoordinators.get(cache);
   if (!coord) {
-    coord = { pending: new Map(), queue: Promise.resolve() };
+    coord = { pending: new Map(), active: 0, waiters: [] };
     posterCoordinators.set(cache, coord);
   }
   return coord;
+}
+
+async function withPosterSemaphore<T>(coord: PosterExtractionCoordinator, task: () => Promise<T>): Promise<T> {
+  if (coord.active >= MAX_CONCURRENT_POSTER_EXTRACTIONS) {
+    await new Promise<void>(resolve => {
+      coord.waiters.push(resolve);
+    });
+  }
+  coord.active += 1;
+  try {
+    return await task();
+  } finally {
+    coord.active -= 1;
+    const next = coord.waiters.shift();
+    if (next) next();
+  }
 }
 
 const PROGRESS_STATUS_RANK: Record<Exclude<SocialPublishDispatchTargetStatus, "failed">, number> = {
@@ -211,6 +250,29 @@ function generateMediaTicket(): string {
   return `tkt_${randomBytes(24).toString("base64url")}`;
 }
 
+function openStoredSecret(db: AgentDatabase, value: string): string {
+  if (!value.startsWith(SEALED_VALUE_PREFIX)) return value;
+  return stmt(db, "SELECT frame_open(?)").pluck().get(value) as string;
+}
+
+function sealStoredSecret(db: AgentDatabase, value: string): string {
+  return stmt(db, "SELECT frame_seal(?)").pluck().get(value) as string;
+}
+
+function scrubTicketUrlInString(url: string): string {
+  return url.replace(TICKET_URL_SCRUB_RE, `$1${EXPIRED_TICKET_PLACEHOLDER}$2`);
+}
+
+function resolveUnifiedVideoDurationMs(revisionDurationMs: unknown, blobDurationMs: unknown): number | null {
+  const rawDuration = revisionDurationMs ?? blobDurationMs ?? null;
+  return typeof rawDuration === "number"
+    && Number.isSafeInteger(rawDuration)
+    && rawDuration >= 0
+    && rawDuration <= 86_400_000
+    ? rawDuration
+    : null;
+}
+
 function checkSocialCommandReceipt<T>(
   db: AgentDatabase,
   ownerId: string,
@@ -230,7 +292,7 @@ function checkSocialCommandReceipt<T>(
   if (row.request_digest !== requestDigest) {
     throw new AgentError("IDEMPOTENCY_CONFLICT", "同一命令 ID 已绑定不同请求内容。");
   }
-  return JSON.parse(row.response_json) as T;
+  return JSON.parse(openStoredSecret(db, row.response_json)) as T;
 }
 
 function storeSocialCommandReceipt(
@@ -247,7 +309,7 @@ function storeSocialCommandReceipt(
     `INSERT INTO social_publish_command_receipts(
        owner_id, scope_key, command_id, request_digest, response_json, created_at
      ) VALUES (?, ?, ?, ?, ?, ?)`,
-  ).run(ownerId, scopeKey, commandId, requestDigest, canonicalJson(response), nowIso);
+  ).run(ownerId, scopeKey, commandId, requestDigest, sealStoredSecret(db, canonicalJson(response)), nowIso);
 }
 
 function assertContractShape<T>(schemaName: string, value: T): T {
@@ -259,8 +321,7 @@ function assertContractShape<T>(schemaName: string, value: T): T {
 }
 
 function sanitizeLine(raw: string): string {
-  return raw
-    .replace(SENSITIVE_SECRET_RE, " ")
+  return redactSensitiveSecrets(raw)
     .replace(/[\p{Cc}\p{Cf}\p{Cs}]+/gu, " ")
     .replace(/\s+/gu, " ")
     .trim();
@@ -457,11 +518,7 @@ function resolveVideoRevisionContext(
     throw new AgentError("CAPABILITY_UNAVAILABLE", "视频文件大小异常，无法用于外发投递。");
   }
 
-  const rawDuration = revision.content.durationMs ?? blob.duration_ms ?? null;
-  const durationMs =
-    typeof rawDuration === "number" && Number.isSafeInteger(rawDuration) && rawDuration >= 0 && rawDuration <= 86_400_000
-      ? rawDuration
-      : null;
+  const durationMs = resolveUnifiedVideoDurationMs(revision.content.durationMs, blob.duration_ms);
   const { width, height } = resolveVideoDimensions(ctx.db, ownerId, revisionRow, revision.content, blob.id);
   const finalized = isVideoRevisionFinalized(ctx.db, ownerId, artifactId, revisionId);
   const { workId, videoTitle } = resolveVideoTitle(ctx.db, ownerId, artifact, revisionRow, revision.content);
@@ -608,7 +665,7 @@ function stripMarkdownSyntax(markdown: string): string {
 }
 
 function extractSentencesFromText(raw: string, maxItems = 6): string[] {
-  const plain = stripMarkdownSyntax(raw).replace(SENSITIVE_SECRET_RE, " ");
+  const plain = redactSensitiveSecrets(stripMarkdownSyntax(raw));
   const pieces = plain
     .split(/[\r\n。！？!?；;]+/u)
     .map(line => sanitizeLine(line))
@@ -774,20 +831,18 @@ const BILIBILI_KEYWORD_RULES: ReadonlyArray<{ tid: number; pattern: RegExp }> = 
   { tid: 208, pattern: /(?:教程|校园|学习|考研|课程|备考|教学|入门指南)/iu },
   { tid: 228, pattern: /(?:人文|历史|古迹|博物馆|非遗|传统文化|朝代)/iu },
   { tid: 207, pattern: /(?:财经|商业|经济|创业|投资|金融|市场分析)/iu },
-  { tid: 212, pattern: /(?:美食|咖啡|探店|食谱|烹饪|烘焙|料理|下午茶|茶饮)/iu },
+  { tid: 215, pattern: /(?:美食|咖啡|探店|食谱|烹饪|烘焙|料理|下午茶|茶饮)/iu },
   { tid: 250, pattern: /(?:旅行|旅游|缆车|风景|出行|徒步|自驾|航拍|漫步|山海|\bvlog\b)/iu },
-  { tid: 182, pattern: /(?:影视剪辑|混剪|高燃剪辑|名场面)/iu },
-  { tid: 181, pattern: /(?:影评|电影解说|影视杂谈|剧情解析)/iu },
+  { tid: 183, pattern: /(?:影视剪辑|混剪|高燃剪辑|名场面)/iu },
+  { tid: 182, pattern: /(?:影评|电影解说|影视杂谈|剧情解析)/iu },
   { tid: 130, pattern: /(?:音乐|\bMV\b|演奏|翻唱|编曲|纯音乐)/iu },
   { tid: 138, pattern: /(?:搞笑|段子|沙雕|整活|喜剧)/iu },
   { tid: 17, pattern: /(?:游戏|单机|实况|通关|攻略)/iu },
 ];
 
-const VALID_BILIBILI_TIDS = new Set(BILIBILI_CATEGORIES.map(item => item.tid));
-
 function inferBilibiliTid(corpus: string): number {
   for (const rule of BILIBILI_KEYWORD_RULES) {
-    if (rule.pattern.test(corpus) && VALID_BILIBILI_TIDS.has(rule.tid)) {
+    if (rule.pattern.test(corpus) && ALLOWED_BILIBILI_TIDS.has(rule.tid)) {
       return rule.tid;
     }
   }
@@ -830,10 +885,9 @@ function normalizeCandidateTag(raw: string): string | null {
     .replace(/\s+/g, "");
   const clean = sanitizeTopicTag(stripped, 14);
   const len = countChars(clean);
-  if (len < 2 || len > 14 || clean.length > 20) return null;
+  if (len < 2 || len > 14 || !isValidTopicTag(clean, 14)) return null;
   if (/^\d+$/.test(clean)) return null;
   if (STOP_TAG_WORDS.has(clean)) return null;
-  if (!/^[^#\s][^#\r\n]{0,23}$/.test(clean)) return null;
   return clean;
 }
 
@@ -902,8 +956,7 @@ function clampPlatformTitle(raw: string, maxChars: number, fallback = "精彩视
 }
 
 function clampPlatformDescription(raw: string, maxChars: number): string {
-  const cleaned = raw
-    .replace(SENSITIVE_SECRET_RE, " ")
+  const cleaned = redactSensitiveSecrets(raw)
     .replace(/\r\n/g, "\n")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
@@ -1086,19 +1139,21 @@ function normalizePlatformCopies(
   })) as SocialPublishDraft["platforms"];
 }
 
-function rowToDispatch(row: DispatchRow): SocialPublishDispatch {
+function rowToDispatch(db: AgentDatabase, row: DispatchRow): SocialPublishDispatch {
+  const videoTicket = openStoredSecret(db, row.video_ticket);
+  const targetsJson = openStoredSecret(db, row.targets_json);
   return {
     dispatchId: row.dispatch_id,
     artifactId: row.artifact_id,
     revisionId: row.revision_id,
     mode: row.mode,
     scheduledPublishAt: row.scheduled_publish_at,
-    videoUrl: `/api/agent/v1/social-publish/tickets/${row.video_ticket}/video`,
+    videoUrl: `/api/agent/v1/social-publish/tickets/${videoTicket}/video`,
     videoFileName: row.video_file_name,
     mimeType: row.mime_type,
     sizeBytes: row.size_bytes,
     ticketExpiresAt: row.ticket_expires_at,
-    targets: JSON.parse(row.targets_json) as SocialPublishDispatch["targets"],
+    targets: JSON.parse(targetsJson) as SocialPublishDispatch["targets"],
     createdAt: row.created_at,
   };
 }
@@ -1116,7 +1171,128 @@ function listRecentDispatches(
      ORDER BY created_at DESC, rowid DESC
      LIMIT ?`,
   ).all(ownerId, artifactId, revisionId, RECENT_DISPATCH_LIMIT) as DispatchRow[];
-  return rows.map(rowToDispatch);
+  const dispatches: SocialPublishDispatch[] = [];
+  for (const row of rows) {
+    try {
+      const dispatch = rowToDispatch(db, row);
+      const verdict = validatorFor("SocialPublishDispatch")(dispatch);
+      if (!verdict.ok) {
+        console.warn(
+          `[social-publish] skipping invalid dispatch row dispatchId=${row.dispatch_id}: ${verdict.message}`,
+        );
+        continue;
+      }
+      dispatches.push(dispatch);
+    } catch (error) {
+      console.warn(
+        `[social-publish] skipping corrupt dispatch row dispatchId=${row.dispatch_id}:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+  return dispatches;
+}
+
+/**
+ * 周期清扫过期媒体票据、脱敏已过期投递单中的能力 URL，并回收超过 30 天的陈旧回执与终态历史投递单。
+ */
+export function sweepExpiredSocialPublishTickets(
+  db: AgentDatabase,
+  nowIso: string,
+): {
+  expiredTickets: number;
+  scrubbedDispatches: number;
+  prunedDispatches: number;
+  prunedReceipts: number;
+} {
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(nowMs)) {
+    throw new Error(`Invalid timestamp for social publish sweep: ${String(nowIso)}`);
+  }
+  const retentionCutoffIso = new Date(nowMs - COMMAND_RECEIPT_RETENTION_MS).toISOString();
+
+  const expiredTickets = stmt(
+    db,
+    "DELETE FROM social_publish_tickets WHERE expires_at <= ?",
+  ).run(nowIso).changes;
+
+  const expiredDispatches = stmt(
+    db,
+    `SELECT dispatch_id, video_ticket, targets_json
+     FROM social_publish_dispatches
+     WHERE ticket_expires_at <= ? AND video_ticket <> ?`,
+  ).all(nowIso, EXPIRED_TICKET_PLACEHOLDER) as Array<{
+    dispatch_id: string;
+    video_ticket: string;
+    targets_json: string;
+  }>;
+
+  let scrubbedDispatches = 0;
+  const updateScrubbed = stmt(
+    db,
+    "UPDATE social_publish_dispatches SET video_ticket = ?, targets_json = ? WHERE dispatch_id = ?",
+  );
+  for (const row of expiredDispatches) {
+    let nextTargetsJson = row.targets_json;
+    try {
+      const openedTargets = openStoredSecret(db, row.targets_json);
+      const parsed = JSON.parse(openedTargets) as SocialPublishDispatchTarget[];
+      if (Array.isArray(parsed)) {
+        const scrubbedTargets = parsed.map(target => ({
+          ...target,
+          posterUrl:
+            typeof target.posterUrl === "string"
+              ? scrubTicketUrlInString(target.posterUrl)
+              : target.posterUrl,
+        }));
+        nextTargetsJson = canonicalJson(scrubbedTargets);
+      }
+    } catch (error) {
+      console.warn(
+        `[social-publish] failed to scrub targets_json for expired dispatchId=${row.dispatch_id}:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    updateScrubbed.run(EXPIRED_TICKET_PLACEHOLDER, nextTargetsJson, row.dispatch_id);
+    scrubbedDispatches += 1;
+  }
+
+  const prunedReceipts = stmt(
+    db,
+    "DELETE FROM social_publish_command_receipts WHERE created_at <= ?",
+  ).run(retentionCutoffIso).changes;
+
+  const oldDispatchCandidates = stmt(
+    db,
+    `SELECT d.dispatch_id, d.targets_json
+     FROM social_publish_dispatches d
+     WHERE d.created_at <= ?
+       AND d.ticket_expires_at <= ?
+       AND NOT EXISTS (
+         SELECT 1 FROM social_publish_tickets t WHERE t.dispatch_id = d.dispatch_id
+       )`,
+  ).all(retentionCutoffIso, nowIso) as Array<{ dispatch_id: string; targets_json: string }>;
+
+  let prunedDispatches = 0;
+  const deleteDispatch = stmt(db, "DELETE FROM social_publish_dispatches WHERE dispatch_id = ?");
+  for (const row of oldDispatchCandidates) {
+    let isTerminal = false;
+    try {
+      const opened = openStoredSecret(db, row.targets_json);
+      const targets = JSON.parse(opened) as SocialPublishDispatchTarget[];
+      isTerminal =
+        Array.isArray(targets)
+        && targets.length > 0
+        && targets.every(target => target.status === "submitted" || target.status === "failed");
+    } catch {
+      isTerminal = true;
+    }
+    if (isTerminal) {
+      prunedDispatches += deleteDispatch.run(row.dispatch_id).changes;
+    }
+  }
+
+  return { expiredTickets, scrubbedDispatches, prunedDispatches, prunedReceipts };
 }
 
 function assembleDraftDto(
@@ -1301,6 +1477,7 @@ export function createSocialPublishDispatch(
   const input = rawBody as CreateSocialPublishDispatchInput;
   const scopeKey = `dispatch:${artifactId}:${revisionId}`;
   const requestDigest = digestOf(input);
+  const { nowIso, nowMs } = nowFacts(ctx.clock);
 
   const prior = checkSocialCommandReceipt<SocialPublishDispatch>(
     ctx.db,
@@ -1309,7 +1486,13 @@ export function createSocialPublishDispatch(
     input.commandId,
     requestDigest,
   );
-  if (prior) return prior;
+  if (prior) {
+    const priorExpiresMs = Date.parse(prior.ticketExpiresAt);
+    if (!Number.isFinite(priorExpiresMs) || priorExpiresMs <= nowMs) {
+      throw new AgentError("STALE_REVISION", "原分发投递票据已过期，请使用新的命令重新发起分发。");
+    }
+    return prior;
+  }
 
   const resolved = resolveVideoRevisionContext(ctx, ownerId, artifactId, revisionId, {
     requirePhysicalVerify: true,
@@ -1319,7 +1502,6 @@ export function createSocialPublishDispatch(
   }
   ctx.blobs.verify(resolved.blob);
 
-  const { nowIso, nowMs } = nowFacts(ctx.clock);
   const scheduleIssue = validateScheduledPublishAt(input.scheduledPublishAt, nowMs);
   if (scheduleIssue) {
     throw new AgentError("INVALID_INPUT", scheduleIssue.message);
@@ -1336,7 +1518,7 @@ export function createSocialPublishDispatch(
   const enabledPlatforms = normalizedPlatforms.filter(item => item.enabled);
   const dispatchId = newAgentId("spd");
   const ticketExpiresAt = new Date(nowMs + TICKET_TTL_MS).toISOString();
-  const receiptRetentionCutoffIso = new Date(nowMs - COMMAND_RECEIPT_RETENTION_MS).toISOString();
+  const rateWindowStartIso = new Date(nowMs - DISPATCH_RATE_LIMIT_WINDOW_MS).toISOString();
   const videoTicket = generateMediaTicket();
   const videoFileName = revisionFileName(
     resolved.videoTitle,
@@ -1385,11 +1567,29 @@ export function createSocialPublishDispatch(
       input.commandId,
       requestDigest,
     );
-    if (replay) return replay;
+    if (replay) {
+      const replayExpiresMs = Date.parse(replay.ticketExpiresAt);
+      if (!Number.isFinite(replayExpiresMs) || replayExpiresMs <= nowMs) {
+        throw new AgentError("STALE_REVISION", "原分发投递票据已过期，请使用新的命令重新发起分发。");
+      }
+      return replay;
+    }
 
-    // 顺带执行有界清理：清扫已过期的媒体票据与超过 30 天的陈旧幂等回执。
-    stmt(ctx.db, "DELETE FROM social_publish_tickets WHERE expires_at <= ?").run(nowIso);
-    stmt(ctx.db, "DELETE FROM social_publish_command_receipts WHERE created_at <= ?").run(receiptRetentionCutoffIso);
+    const recentDispatchCount = Number(
+      stmt(
+        ctx.db,
+        `SELECT COUNT(*) FROM social_publish_dispatches
+         WHERE owner_id = ? AND created_at > ?`,
+      )
+        .pluck()
+        .get(ownerId, rateWindowStartIso),
+    );
+    if (recentDispatchCount >= DISPATCH_RATE_LIMIT_MAX) {
+      throw new AgentError("QUEUE_FULL", "创建分发投递过于频繁，请稍后再试。", { retryAction: "wait" });
+    }
+
+    // 顺带执行有界清理：清扫过期票据、脱敏已过期投递单并回收陈旧终态记录。
+    sweepExpiredSocialPublishTickets(ctx.db, nowIso);
 
     stmt(
       ctx.db,
@@ -1410,6 +1610,8 @@ export function createSocialPublishDispatch(
       nowIso,
     );
 
+    const sealedVideoTicket = sealStoredSecret(ctx.db, videoTicket);
+    const sealedTargetsJson = sealStoredSecret(ctx.db, canonicalJson(targets));
     stmt(
       ctx.db,
       `INSERT INTO social_publish_dispatches(
@@ -1426,9 +1628,9 @@ export function createSocialPublishDispatch(
       videoFileName,
       resolved.mimeType,
       resolved.sizeBytes,
-      videoTicket,
+      sealedVideoTicket,
       ticketExpiresAt,
-      canonicalJson(targets),
+      sealedTargetsJson,
       nowIso,
     );
 
@@ -1439,7 +1641,7 @@ export function createSocialPublishDispatch(
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     insertTicket.run(
-      videoTicket,
+      hashSocialPublishTicket(videoTicket),
       dispatchId,
       ownerId,
       resolved.blob.id,
@@ -1452,7 +1654,7 @@ export function createSocialPublishDispatch(
     );
     for (const poster of posterTickets) {
       insertTicket.run(
-        poster.ticket,
+        hashSocialPublishTicket(poster.ticket),
         dispatchId,
         ownerId,
         resolved.blob.id,
@@ -1527,14 +1729,15 @@ export function recordSocialPublishReceipt(
       throw new AgentError("NOT_FOUND", "没有找到这条国内分发投递记录。");
     }
 
-    const targets = JSON.parse(row.targets_json) as SocialPublishDispatchTarget[];
+    const openedTargetsJson = openStoredSecret(ctx.db, row.targets_json);
+    const targets = JSON.parse(openedTargetsJson) as SocialPublishDispatchTarget[];
     const idx = targets.findIndex(item => item.platform === input.platform);
     if (idx < 0) {
       throw new AgentError("INVALID_INPUT", `本次分发投递未包含目标平台 ${input.platform}。`);
     }
 
     const currentTarget = targets[idx]!;
-    let nextTargetsJson = row.targets_json;
+    let nextTargetsPlainJson = openedTargetsJson;
     if (canTransitionReceiptStatus(currentTarget.status, input.status)) {
       const nextTargets = targets.map((item, i) =>
         i === idx
@@ -1546,23 +1749,40 @@ export function recordSocialPublishReceipt(
             }
           : item,
       ) as SocialPublishDispatch["targets"];
-      nextTargetsJson = canonicalJson(nextTargets);
+      nextTargetsPlainJson = canonicalJson(nextTargets);
+      const isDispatchStillActive = Date.parse(row.ticket_expires_at) > Date.parse(nowIso);
+      const storedTargetsJson = isDispatchStillActive
+        ? sealStoredSecret(ctx.db, nextTargetsPlainJson)
+        : nextTargetsPlainJson;
       stmt(
         ctx.db,
         "UPDATE social_publish_dispatches SET targets_json = ? WHERE dispatch_id = ? AND owner_id = ?",
-      ).run(nextTargetsJson, dispatchId, ownerId);
+      ).run(storedTargetsJson, dispatchId, ownerId);
+    } else {
+      console.warn(
+        `[social-publish] ignored receipt status transition: dispatchId=${dispatchId} platform=${input.platform} current=${currentTarget.status} incoming=${input.status}`,
+      );
     }
 
     const updatedDispatch = assertContractShape(
       "SocialPublishDispatch",
-      rowToDispatch({
+      rowToDispatch(ctx.db, {
         ...row,
-        targets_json: nextTargetsJson,
+        targets_json: nextTargetsPlainJson,
       }),
     );
     storeSocialCommandReceipt(ctx.db, nowIso, ownerId, scopeKey, input.commandId, requestDigest, updatedDispatch);
     return updatedDispatch;
   }).immediate();
+}
+
+function assertTicketOwnerNotDisabled(db: AgentDatabase, ownerId: string): void {
+  const user = stmt(db, "SELECT disabled_at FROM studio_users WHERE id = ?").get(ownerId) as
+    | { disabled_at: string | null }
+    | undefined;
+  if (user && user.disabled_at !== null) {
+    throw new AgentError("FORBIDDEN", "该账号已停用，分发票据已失效。");
+  }
 }
 
 function requireValidActiveTicket(
@@ -1574,18 +1794,45 @@ function requireValidActiveTicket(
   if (!TICKET_PATTERN.test(ticket)) {
     throw new AgentError("NOT_FOUND", notFoundMessage);
   }
-  const row = stmt(ctx.db, "SELECT * FROM social_publish_tickets WHERE ticket = ?").get(ticket) as
+  const ticketHash = hashSocialPublishTicket(ticket);
+  let row = stmt(ctx.db, "SELECT * FROM social_publish_tickets WHERE ticket = ?").get(ticketHash) as
     | TicketRow
     | undefined;
+  if (!row) {
+    // 兼容升级前存量未哈希票据记录，避免滚升级瞬间中断在途分发。
+    row = stmt(ctx.db, "SELECT * FROM social_publish_tickets WHERE ticket = ?").get(ticket) as
+      | TicketRow
+      | undefined;
+  }
   if (!row || row.kind !== expectedKind) {
     throw new AgentError("NOT_FOUND", notFoundMessage);
   }
+  assertTicketOwnerNotDisabled(ctx.db, row.owner_id);
   const { nowMs } = nowFacts(ctx.clock);
   const expiresMs = Date.parse(row.expires_at);
   if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
-    throw new AgentError("NOT_FOUND", notFoundMessage);
+    throw new AgentError("CURSOR_EXPIRED", "分发媒体票据已过期，请重新发起分发。");
   }
   return row;
+}
+
+export function readSocialPublishTicketDispatch(
+  ctx: SocialPublishContext,
+  ticket: string,
+): SocialPublishTicketDispatchResponse {
+  const row = requireValidActiveTicket(ctx, ticket, "video", "分发投递票据不存在或已过期。");
+  const dispatchRow = stmt(
+    ctx.db,
+    "SELECT * FROM social_publish_dispatches WHERE dispatch_id = ? AND owner_id = ?",
+  ).get(row.dispatch_id, row.owner_id) as DispatchRow | undefined;
+  if (!dispatchRow) {
+    throw new AgentError("NOT_FOUND", "没有找到这条国内分发投递记录。");
+  }
+  const dispatch: SocialPublishDispatch = {
+    ...rowToDispatch(ctx.db, dispatchRow),
+    videoUrl: `/api/agent/v1/social-publish/tickets/${ticket}/video`,
+  };
+  return assertContractShape("SocialPublishTicketDispatchResponse", { dispatch });
 }
 
 export function resolveSocialPublishTicketVideo(
@@ -1605,6 +1852,25 @@ export function resolveSocialPublishTicketVideo(
   };
 }
 
+function resolveTicketRevisionDurationMs(db: AgentDatabase, ownerId: string, dispatchId: string): number | null {
+  const ref = stmt(
+    db,
+    "SELECT artifact_id, revision_id FROM social_publish_dispatches WHERE dispatch_id = ? AND owner_id = ?",
+  ).get(dispatchId, ownerId) as { artifact_id: string; revision_id: string } | undefined;
+  if (!ref) return null;
+  const rev = getRevisionRow(db, ref.artifact_id, ref.revision_id);
+  if (!rev) return null;
+  try {
+    const parsed = JSON.parse(rev.content_json) as { format?: string; durationMs?: unknown };
+    if (parsed.format === "media" && typeof parsed.durationMs === "number") {
+      return parsed.durationMs;
+    }
+  } catch {
+    // 忽略异常修订内容，回退使用 blob.duration_ms。
+  }
+  return null;
+}
+
 export async function readSocialPublishTicketPoster(
   ctx: SocialPublishContext,
   ticket: string,
@@ -1621,7 +1887,8 @@ export async function readSocialPublishTicketPoster(
 
   const filePath = ctx.blobs.filePath(blobRow.digest);
   const point = row.poster_at_ms;
-  const durationMs = blobRow.duration_ms;
+  const revisionDurationMs = resolveTicketRevisionDurationMs(ctx.db, row.owner_id, row.dispatch_id);
+  const durationMs = resolveUnifiedVideoDurationMs(revisionDurationMs, blobRow.duration_ms);
 
   if (point !== null) {
     if (!Number.isSafeInteger(point) || point < 0) {
@@ -1647,38 +1914,32 @@ export async function readSocialPublishTicketPoster(
   const coord = getPosterCoordinator(cache);
   let pending = coord.pending.get(key);
   if (!pending) {
-    pending = coord.queue
-      .then(async () => {
-        const recheck = cache.get(key);
-        if (recheck) return recheck;
-        const time =
-          point === null
-            ? durationMs === null || durationMs <= 0
-              ? 0
-              : Math.min(1000, Math.floor(durationMs / 4))
-            : point;
-        let frames: Buffer[];
-        try {
-          frames = await extractVideoFrames(filePath, [time], undefined, "poster");
-        } catch (error) {
-          if (!(error instanceof InvalidVideoFile)) throw error;
-          if (point !== null || !time) throw new AgentError("INVALID_INPUT", error.message);
-          frames = await extractVideoFrames(filePath, [0], undefined, "poster");
-        }
-        const image = frames[0]!;
-        if (cache.size >= MAX_POSTER_CACHE_ENTRIES) {
-          const oldest = cache.keys().next().value;
-          if (oldest !== undefined) cache.delete(oldest);
-        }
-        cache.set(key, image);
-        return image;
-      })
-      .finally(() => coord.pending.delete(key));
+    pending = withPosterSemaphore(coord, async () => {
+      const recheck = cache.get(key);
+      if (recheck) return recheck;
+      const time =
+        point === null
+          ? durationMs === null || durationMs <= 0
+            ? 0
+            : Math.min(1000, Math.floor(durationMs / 4))
+          : point;
+      let frames: Buffer[];
+      try {
+        frames = await extractVideoFrames(filePath, [time], undefined, "poster");
+      } catch (error) {
+        if (!(error instanceof InvalidVideoFile)) throw error;
+        if (point !== null || !time) throw new AgentError("INVALID_INPUT", error.message);
+        frames = await extractVideoFrames(filePath, [0], undefined, "poster");
+      }
+      const image = frames[0]!;
+      if (cache.size >= MAX_POSTER_CACHE_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(key, image);
+      return image;
+    }).finally(() => coord.pending.delete(key));
     coord.pending.set(key, pending);
-    coord.queue = pending.then(
-      () => {},
-      () => {},
-    );
   }
 
   const bytes = await pending;

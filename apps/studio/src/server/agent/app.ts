@@ -1,17 +1,57 @@
-import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import type { Writable } from "node:stream";
+import Fastify, {
+  type FastifyReply,
+  type FastifyRequest,
+  type FastifyServerOptions,
+} from "fastify";
 import { StudioAuthenticator, type StudioAuthOptions } from "../auth.js";
 import { agentRoutes, mutationOriginError, type AgentPluginOptions } from "./routes.js";
+
+const SOCIAL_PUBLISH_TICKET_URL_RE = /(\/api\/agent\/v1\/social-publish\/tickets\/)[^/?#\s'"]+/g;
+
+/** 脱敏日志中的短效分发媒体票据路径段，防止能力 URL 泄漏进生产日志。 */
+export function redactSocialPublishTicketUrl(value: string): string {
+  return value.replace(SOCIAL_PUBLISH_TICKET_URL_RE, "$1[REDACTED]");
+}
 
 function isLoopback(ip: string | undefined): boolean {
   return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
 }
 
-export function buildFrameApp(options: { agent: AgentPluginOptions; auth?: StudioAuthOptions; logger?: boolean }) {
+export function buildFrameApp(options: {
+  agent: AgentPluginOptions;
+  auth?: StudioAuthOptions;
+  logger?: boolean | { stream?: Writable; level?: string };
+}) {
   // 反代场景只信任显式配置的代理追加的 X-Forwarded-For，使 request.ip 是真实客户端地址，
   // 避免外部扫描者用伪造头把管理员锁出登录限流。默认按裸机/systemd 直反代取环回；
   // Docker Compose 发布端口时容器内对端是网桥网关，需经 STUDIO_TRUST_PROXY 显式放行对应网段。
   const trustProxy = process.env.STUDIO_TRUST_PROXY?.trim() || "127.0.0.1";
-  const app = Fastify({ logger: options.logger ?? false, trustProxy });
+  const loggerConfig: NonNullable<FastifyServerOptions["logger"]> = options.logger
+    ? {
+        ...(typeof options.logger === "object" && options.logger.stream ? { stream: options.logger.stream } : {}),
+        ...(typeof options.logger === "object" && options.logger.level ? { level: options.logger.level } : {}),
+        serializers: {
+          req(request: FastifyRequest) {
+            return {
+              method: request.method,
+              url: redactSocialPublishTicketUrl(request.url),
+              hostname: request.hostname,
+              remoteAddress: request.ip,
+              remotePort: request.socket?.remotePort ?? 0,
+            };
+          },
+          err(error: Error) {
+            return {
+              type: error.name,
+              message: redactSocialPublishTicketUrl(error.message),
+              stack: typeof error.stack === "string" ? redactSocialPublishTicketUrl(error.stack) : "",
+            };
+          },
+        },
+      }
+    : false;
+  const app = Fastify({ logger: loggerConfig, trustProxy });
   const accounts=options.agent.service.accounts;
   if(options.auth) accounts.bootstrap(options.auth.username,options.auth.passwordHash);
   const auth=options.auth ? new StudioAuthenticator({...options.auth,findAccount:name=>accounts.find(name)}) : undefined;

@@ -45,6 +45,14 @@ const REPLAY_STALL_MS = 15_000;
 const REPLAY_WRITE_BYTES = 4_096;
 // SSE 握手期间只保留有限个草稿身份的最新状态，避免重放缓冲无界增长。
 const MAX_REPLAY_DRAFTS = 32;
+// 仅精确放行已声明的短效能力票据端点，避免未来在 /tickets/ 下新增路由意外绕过会话鉴权。
+const SOCIAL_PUBLISH_TICKET_ROUTE_RE =
+  /^\/api\/agent\/v1\/social-publish\/tickets\/[^/]+\/(?:video|poster|dispatch)$/;
+const SOCIAL_PUBLISH_TICKET_ROUTE_URLS = new Set([
+  "/api/agent/v1/social-publish/tickets/:ticket/video",
+  "/api/agent/v1/social-publish/tickets/:ticket/poster",
+  "/api/agent/v1/social-publish/tickets/:ticket/dispatch",
+]);
 const inlineMedia = new Map([
   ["video/mp4", "mp4"], ["video/webm", "webm"], ["video/quicktime", "mov"], ["audio/mpeg", "mp3"], ["audio/wav", "wav"],
   ["image/png", "png"], ["image/jpeg", "jpg"], ["image/webp", "webp"],
@@ -107,7 +115,11 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-content-type-options", "nosniff");
     const pathname = request.url.split("?", 1)[0]!;
-    if (pathname.startsWith("/api/agent/v1/social-publish/tickets/")) {
+    const routeUrl = request.routeOptions.url;
+    if (
+      SOCIAL_PUBLISH_TICKET_ROUTE_RE.test(pathname)
+      && (routeUrl === undefined || SOCIAL_PUBLISH_TICKET_ROUTE_URLS.has(routeUrl))
+    ) {
       if (options.localOwnerOnly && !isLoopback(request.ip)) {
         throw new AgentError("FORBIDDEN", "本地单用户模式只允许本机访问。");
       }
@@ -144,6 +156,12 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     }
     guardMutation(request);
     requireOwner(request);
+  });
+
+  app.setNotFoundHandler(async (request, reply) => {
+    reply.header("x-content-type-options", "nosniff");
+    requireOwner(request);
+    throw new AgentError("NOT_FOUND", "没有找到请求的接口。");
   });
 
   app.setErrorHandler((error, request, reply) => {
@@ -744,8 +762,14 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
     return service.recordSocialPublishReceipt(requireOwner(request), dispatchId, body(request));
   });
 
+  app.options("/social-publish/tickets/:ticket/dispatch", async (_request, reply) => reply.code(204).send());
   app.options("/social-publish/tickets/:ticket/video", async (_request, reply) => reply.code(204).send());
   app.options("/social-publish/tickets/:ticket/poster", async (_request, reply) => reply.code(204).send());
+
+  app.get("/social-publish/tickets/:ticket/dispatch", async request => {
+    const { ticket } = request.params as { ticket: string };
+    return service.readSocialPublishTicketDispatch(ticket);
+  });
 
   app.get("/social-publish/tickets/:ticket/video", async (request, reply) => {
     const { ticket } = request.params as { ticket: string };

@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
+import { Writable } from "node:stream";
 import type { FastifyInstance } from "fastify";
-import { buildFrameApp } from "../src/server/agent/app.js";
+import { buildFrameApp, redactSocialPublishTicketUrl } from "../src/server/agent/app.js";
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
 import { nextSeq } from "../src/server/agent/conversation-store.js";
 import { createWork } from "../src/server/agent/creative-work.js";
@@ -23,19 +24,28 @@ import {
   OFFLINE_QUOTE_CATALOG,
 } from "../src/server/agent/offline.js";
 import type { ProductionBlobs } from "../src/server/agent/production-blobs.js";
+import {
+  hashSocialPublishTicket,
+  redactSensitiveSecrets,
+} from "../src/server/agent/social-publish.js";
 import { canonicalJson, digestOf, newAgentId } from "../src/server/agent/util.js";
+import { createPasswordHash } from "../src/server/auth.js";
 import type {
   MediaContent,
   SocialPublishDispatch,
   SocialPublishDraft,
   SocialPublishPlatformCopy,
+  SocialPublishTicketDispatchResponse,
   SocialPublishView,
   SubtitleTrack,
 } from "../src/shared/agent/generated/contracts.js";
 import {
+  ALLOWED_BILIBILI_TIDS,
   DOMESTIC_PLATFORM_ORDER,
   WEIXIN_CHANNELS_TITLE_PATTERN,
   countChars,
+  isValidTopicTag,
+  sanitizeTopicTag,
   validateSocialPublishPlatforms,
 } from "../src/shared/agent/social-publish-rules.js";
 
@@ -470,7 +480,7 @@ test("2. 草稿保存、重置与五平台业务规则拒绝（视频号过短/�
   });
 
   const initial = h.runtime.service.getSocialPublishView(owner, seed.artifactId, seed.revisionId);
-  assert.equal(initial.draft.platforms.find(p => p.platform === "bilibili")!.bilibiliTid, 212); // 美食/咖啡 -> 212
+  assert.equal(initial.draft.platforms.find(p => p.platform === "bilibili")!.bilibiliTid, 215); // 美食/咖啡 -> 215 (美食记录)
 
   // 1) 保存自定义草稿（草稿保存允许全部暂时取消勾选 enabled: false，也支持合法定时 > 2h）
   const validScheduleIso = new Date(h.nowMs() + 3 * 60 * 60 * 1000).toISOString();
@@ -643,7 +653,7 @@ test("2. 草稿保存、重置与五平台业务规则拒绝（视频号过短/�
   assert.equal((badPosterRes.json() as { code: string }).code, "INVALID_INPUT");
 });
 
-test("3. 幂等重放与冲突 409、跨用户 404 隔离、票据免 Cookie 全文 200 / Range 206 / 海报抽帧、GET CORS 白名单与 403 拦截、16 分钟过期 404 与回执状态流转", async t => {
+test("3. 幂等重放与冲突 409、跨用户 404 隔离、票据免 Cookie 全文 200 / Range 206 / 海报抽帧、GET CORS 白名单与 403 拦截、16 分钟过期 410 与回执状态流转", async t => {
   const h = await createSocialPublishHarness(t);
   const mp4Path = path.join(h.dataDir, "dispatch-video.mp4");
   const videoBytes = await makeMinimalMp4(mp4Path, 3);
@@ -997,7 +1007,7 @@ test("3. 幂等重放与冲突 409、跨用户 404 隔离、票据免 Cookie 全
     "failed",
   );
 
-  // —— 时钟推进 16 分钟后（总超过 15 分钟有效期），视频与封面票据统一失效返回 404 NOT_FOUND ——
+  // —— 时钟推进 16 分钟后（总超过 15 分钟有效期），视频、封面与权威投递查询票据统一失效返回 410 CURSOR_EXPIRED ——
   h.advanceClockMs(16 * 60 * 1000);
 
   const expiredVideoRes = await h.app.inject({
@@ -1005,16 +1015,24 @@ test("3. 幂等重放与冲突 409、跨用户 404 隔离、票据免 Cookie 全
     url: dispatch.videoUrl,
     headers: { origin: "https://creator.douyin.com" },
   });
-  assert.equal(expiredVideoRes.statusCode, 404);
-  assert.equal((expiredVideoRes.json() as { code: string }).code, "NOT_FOUND");
+  assert.equal(expiredVideoRes.statusCode, 410);
+  assert.equal((expiredVideoRes.json() as { code: string }).code, "CURSOR_EXPIRED");
 
   const expiredPosterRes = await h.app.inject({
     method: "GET",
     url: douyinPosterUrl,
     headers: { origin: "chrome-extension://abc" },
   });
-  assert.equal(expiredPosterRes.statusCode, 404);
-  assert.equal((expiredPosterRes.json() as { code: string }).code, "NOT_FOUND");
+  assert.equal(expiredPosterRes.statusCode, 410);
+  assert.equal((expiredPosterRes.json() as { code: string }).code, "CURSOR_EXPIRED");
+
+  const expiredDispatchRes = await h.app.inject({
+    method: "GET",
+    url: dispatch.videoUrl.replace(/\/video$/, "/dispatch"),
+    headers: { origin: "chrome-extension://abc" },
+  });
+  assert.equal(expiredDispatchRes.statusCode, 410);
+  assert.equal((expiredDispatchRes.json() as { code: string }).code, "CURSOR_EXPIRED");
 });
 
 test("4. 票据 CORS OPTIONS 预检：放行受信任创作者后台与浏览器扩展返回 204，拦截未知第三方站点返回 403", async t => {
@@ -1187,11 +1205,12 @@ test("5. 审计回归：回执乱序状态单调防倒退、不同 dispatchId �
 
     // 若数据库历史票据含非零 poster_at_ms，在无时长 blob 上读取也抛 400 INVALID_INPUT（而 poster_at_ms = 0 允许首帧）
     const posterTicket = okDispatch.targets[0].posterUrl.split("/").at(-2)!;
-    h.db.prepare("UPDATE social_publish_tickets SET poster_at_ms = 0 WHERE ticket = ?").run(posterTicket);
+    const posterTicketHash = hashSocialPublishTicket(posterTicket);
+    h.db.prepare("UPDATE social_publish_tickets SET poster_at_ms = 0 WHERE ticket = ?").run(posterTicketHash);
     const zeroPointRes = await h.app.inject({ method: "GET", url: okDispatch.targets[0].posterUrl });
     assert.equal(zeroPointRes.statusCode, 200);
 
-    h.db.prepare("UPDATE social_publish_tickets SET poster_at_ms = 500 WHERE ticket = ?").run(posterTicket);
+    h.db.prepare("UPDATE social_publish_tickets SET poster_at_ms = 500 WHERE ticket = ?").run(posterTicketHash);
     const nonZeroPointRes = await h.app.inject({ method: "GET", url: okDispatch.targets[0].posterUrl });
     assert.equal(nonZeroPointRes.statusCode, 400);
     assert.equal((nonZeroPointRes.json() as { code: string }).code, "INVALID_INPUT");
@@ -1310,4 +1329,790 @@ test("5. 审计回归：回执乱序状态单调防倒退、不同 dispatchId �
     .pluck()
     .all() as string[];
   assert.deepEqual(remainingDispatchIds, [d3.dispatchId]);
+});
+
+test("6. 权威投递回源端点 GET/OPTIONS /tickets/:ticket/dispatch 与精确路由免鉴权边界", async t => {
+  const h = await createSocialPublishHarness(t);
+  const mp4Path = path.join(h.dataDir, "dispatch-auth.mp4");
+  const videoBytes = await makeMinimalMp4(mp4Path, 3);
+
+  const owner = "owner-dispatch-endpoint";
+  const conv = h.runtime.service.createConversation(owner, {
+    commandId: "cmd-conv-dispatch-ep",
+    title: "权威回源端点测试",
+  }).conversation;
+  const seed = seedVideoWithSubtitlesAndScript({
+    db: h.db,
+    blobs: h.blobs,
+    ownerId: owner,
+    conversationId: conv.id,
+    videoBytes,
+    workTitle: "高燃影视剪辑混剪合集",
+    artifactTitle: "成片",
+    durationMs: 3000,
+    nowIso: new Date(h.nowMs()).toISOString(),
+  });
+
+  const view = h.runtime.service.getSocialPublishView(owner, seed.artifactId, seed.revisionId);
+  const scheduleIso = new Date(h.nowMs() + 4 * 60 * 60 * 1000).toISOString();
+  const dispatch = h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
+    commandId: "cmd-create-auth-dispatch",
+    confirmExternalPublish: true,
+    mode: "auto_submit",
+    scheduledPublishAt: scheduleIso,
+    platforms: view.draft.platforms,
+  });
+
+  const videoTicket = dispatch.videoUrl.split("/").at(-2)!;
+  const posterTicket = dispatch.targets[0].posterUrl.split("/").at(-2)!;
+  const dispatchUrl = `/api/agent/v1/social-publish/tickets/${videoTicket}/dispatch`;
+
+  // 1) OPTIONS 预检放行白名单，拦截未知站点
+  const okOptions = await h.app.inject({
+    method: "OPTIONS",
+    url: dispatchUrl,
+    headers: { origin: "chrome-extension://ext123" },
+  });
+  assert.equal(okOptions.statusCode, 204);
+  assert.equal(okOptions.headers["access-control-allow-origin"], "chrome-extension://ext123");
+
+  const badOptions = await h.app.inject({
+    method: "OPTIONS",
+    url: dispatchUrl,
+    headers: { origin: "https://attacker.example.com" },
+  });
+  assert.equal(badOptions.statusCode, 403);
+
+  // 2) 免会话读取权威投递参数返回精确 { dispatch }
+  const okGet = await h.app.inject({
+    method: "GET",
+    url: dispatchUrl,
+    headers: { origin: "chrome-extension://ext123" },
+  });
+  assert.equal(okGet.statusCode, 200);
+  const body = okGet.json() as SocialPublishTicketDispatchResponse;
+  assert.deepEqual(body, { dispatch });
+  assert.equal(body.dispatch.mode, "auto_submit");
+  assert.equal(body.dispatch.scheduledPublishAt, scheduleIso);
+  assert.equal(body.dispatch.targets.find(x => x.platform === "bilibili")!.bilibiliTid, 183);
+
+  // 3) 恶意 Origin 被拒 403
+  const badOriginGet = await h.app.inject({
+    method: "GET",
+    url: dispatchUrl,
+    headers: { origin: "https://attacker.example.com" },
+  });
+  assert.equal(badOriginGet.statusCode, 403);
+
+  // 4) 封面票据访问 /dispatch 必须返回 404
+  const posterAsDispatch = await h.app.inject({
+    method: "GET",
+    url: `/api/agent/v1/social-publish/tickets/${posterTicket}/dispatch`,
+  });
+  assert.equal(posterAsDispatch.statusCode, 404);
+  assert.equal((posterAsDispatch.json() as { code: string }).code, "NOT_FOUND");
+
+  // 5) 未知或格式错误票据返回 404
+  for (const badTicket of ["tkt_nonexistent_0123456789abcdef01234567", "short"]) {
+    const unknownRes = await h.app.inject({
+      method: "GET",
+      url: `/api/agent/v1/social-publish/tickets/${badTicket}/dispatch`,
+    });
+    assert.equal(unknownRes.statusCode, 404);
+  }
+
+  // 6) 精确免鉴权路由匹配：/tickets/ 下的非声明子路径绝不绕过会话鉴权，返回 401 UNAUTHENTICATED
+  for (const nonTicketRoute of [
+    "/api/agent/v1/social-publish/tickets/anything/other",
+    "/api/agent/v1/social-publish/tickets/a/b/video",
+    "/api/agent/v1/social-publish/tickets/anything",
+  ]) {
+    const res = await h.app.inject({ method: "GET", url: nonTicketRoute });
+    assert.equal(res.statusCode, 401, `expected 401 for ${nonTicketRoute}`);
+    assert.equal((res.json() as { code: string }).code, "UNAUTHENTICATED");
+  }
+
+  // 7) 过期后返回 410 CURSOR_EXPIRED
+  h.advanceClockMs(16 * 60 * 1000);
+  const expiredRes = await h.app.inject({ method: "GET", url: dispatchUrl });
+  assert.equal(expiredRes.statusCode, 410);
+  assert.equal((expiredRes.json() as { code: string }).code, "CURSOR_EXPIRED");
+});
+
+test("7. P1-10 B站叶子分区映射与白名单校验、P1-11 凭据脱敏正反向用例及标签码点/UTF-16 统一边界", async t => {
+  const h = await createSocialPublishHarness(t);
+  const mp4Path = path.join(h.dataDir, "rules-check.mp4");
+  const videoBytes = await makeMinimalMp4(mp4Path, 3);
+  const owner = "owner-rules";
+  const conv = h.runtime.service.createConversation(owner, {
+    commandId: "cmd-conv-rules",
+    title: "规则校验会话",
+  }).conversation;
+  const nowIso = new Date(h.nowMs()).toISOString();
+
+  // —— P1-10 B站分区推理与非法分区拦截 ——
+  assert.equal(ALLOWED_BILIBILI_TIDS.has(215), true);
+  assert.equal(ALLOWED_BILIBILI_TIDS.has(183), true);
+  assert.equal(ALLOWED_BILIBILI_TIDS.has(182), true);
+  assert.equal(ALLOWED_BILIBILI_TIDS.has(181), false);
+  assert.equal(ALLOWED_BILIBILI_TIDS.has(212), false);
+
+  const cases: Array<{ title: string; expectedTid: number }> = [
+    { title: "深夜食堂手冲咖啡与美食探店", expectedTid: 215 },
+    { title: "年度电影高燃影视剪辑混剪", expectedTid: 183 },
+    { title: "经典科幻影评与深度剧情解析", expectedTid: 182 },
+  ];
+  for (const item of cases) {
+    const seed = seedVideoWithSubtitlesAndScript({
+      db: h.db,
+      blobs: h.blobs,
+      ownerId: owner,
+      conversationId: conv.id,
+      videoBytes,
+      workTitle: item.title,
+      artifactTitle: item.title,
+      nowIso,
+    });
+    const view = h.runtime.service.getSocialPublishView(owner, seed.artifactId, seed.revisionId);
+    assert.equal(
+      view.draft.platforms.find(p => p.platform === "bilibili")!.bilibiliTid,
+      item.expectedTid,
+      `expected tid=${item.expectedTid} for "${item.title}"`,
+    );
+  }
+
+  // 提交非叶子/非白名单 B站分区（如 181、212、9999）必须被 400 INVALID_INPUT 拒绝
+  const seed = seedVideoWithSubtitlesAndScript({
+    db: h.db,
+    blobs: h.blobs,
+    ownerId: owner,
+    conversationId: conv.id,
+    videoBytes,
+    workTitle: "desk-organizer 与 Task-Scheduler教程 实战",
+    artifactTitle: "成片",
+    cues: [
+      { id: "c1", startMs: 0, endMs: 1500, text: "用 risk-management 与 api-design 做好 monkey-patch 和 author-notes。" },
+    ],
+    scriptMarkdown:
+      "正文含正常词 desk-organizer、risk-management、Task-Scheduler教程、api-design、monkey-patch、author-notes；"
+      + "敏感值 sk-proj-1234567890abcdef1234 与 AKIAIOSFODNN7EXAMPLE 以及 密码：MySecretPass99，应脱敏。",
+    nowIso,
+  });
+  const baseView = h.runtime.service.getSocialPublishView(owner, seed.artifactId, seed.revisionId);
+
+  for (const invalidTid of [181, 212, 9999]) {
+    const badPlatforms = baseView.draft.platforms.map(p =>
+      p.platform === "bilibili" ? { ...p, bilibiliTid: invalidTid } : p,
+    );
+    const res = await h.app.inject({
+      method: "POST",
+      url: `/api/agent/v1/artifacts/${seed.artifactId}/revisions/${seed.revisionId}/social-publish/draft`,
+      headers: studioMutationHeaders(owner),
+      payload: {
+        commandId: `cmd-invalid-tid-${invalidTid}`,
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        platforms: badPlatforms,
+      },
+    });
+    assert.equal(res.statusCode, 400, `expected 400 for invalid tid ${invalidTid}`);
+    assert.equal((res.json() as { code: string }).code, "INVALID_INPUT");
+  }
+
+  // —— P1-11 脱敏正则：正常连字符英文/中英混合绝不截坏，各类真实密钥全部清除 ——
+  const safeTexts = [
+    "desk-organizer",
+    "risk-management",
+    "Task-Scheduler教程",
+    "api-design",
+    "monkey-patch",
+    "author-notes",
+    "SK-II-facial-treatment-essence",
+    "flask-restful-api-design",
+  ];
+  for (const safe of safeTexts) {
+    assert.equal(redactSensitiveSecrets(safe), safe, `safe phrase corrupted: ${safe}`);
+  }
+
+  const secretSamples = [
+    "sk-proj-1234567890abcdef1234",
+    "pk_live_1234567890abcdef1234",
+    "rk_live_1234567890abcdef1234",
+    "ghp_1234567890abcdefghij123456",
+    "github_pat_1234567890abcdefghij1234",
+    "xoxb-1234567890-abcdefghij",
+    "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+    "AKIAIOSFODNN7EXAMPLE",
+    "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+    "api_key: supersecretvalue123",
+    "API-Key=supersecretvalue123",
+    "secret: my_top_secret",
+    "token=abc123456789",
+    "password: hunter2value",
+    "passwd=rootpass123",
+    "access_key: AK_123456789",
+    "密钥：mySecretKey123",
+    "口令: myPasscode99",
+    "密码：12345678",
+  ];
+  for (const secret of secretSamples) {
+    const redacted = redactSensitiveSecrets(`前缀 ${secret} 后缀`).trim();
+    assert.ok(!redacted.includes(secret), `secret was not redacted: ${secret} -> ${redacted}`);
+    assert.ok(redacted.includes("前缀") && redacted.includes("后缀"), `surrounding text lost for ${secret}`);
+  }
+
+  // 端到端验证：初稿标题与简介完整保留 desk-organizer / Task-Scheduler教程 / risk-management，且绝不包含泄露密钥
+  const biliDraft = baseView.draft.platforms.find(p => p.platform === "bilibili")!;
+  assert.ok(biliDraft.title.includes("desk-organizer"));
+  assert.ok(biliDraft.title.includes("Task-Scheduler教程"));
+  assert.ok(biliDraft.description.includes("risk-management"));
+  assert.ok(biliDraft.description.includes("api-design"));
+  assert.ok(biliDraft.description.includes("monkey-patch"));
+  assert.ok(biliDraft.description.includes("author-notes"));
+  assert.ok(!biliDraft.description.includes("sk-proj-1234567890abcdef1234"));
+  assert.ok(!biliDraft.description.includes("AKIAIOSFODNN7EXAMPLE"));
+  assert.ok(!biliDraft.description.includes("MySecretPass99"));
+
+  // —— 标签长度口径统一：<= 20 Unicode 码点 AND <= 24 UTF-16 码元 ——
+  const thirteenEmojis = "🎉".repeat(13); // 13 codepoints <= 20, 但 26 UTF-16 code units > 24
+  assert.equal(Array.from(thirteenEmojis).length, 13);
+  assert.equal(thirteenEmojis.length, 26);
+  assert.equal(isValidTopicTag(thirteenEmojis), false);
+  const sanitizedEmojiTag = sanitizeTopicTag(`#${thirteenEmojis}`);
+  assert.equal(Array.from(sanitizedEmojiTag).length, 12);
+  assert.equal(sanitizedEmojiTag.length, 24);
+  assert.equal(isValidTopicTag(sanitizedEmojiTag), true);
+});
+
+test("8. P2 服务端加固：Fastify 日志票据脱敏、库内哈希/加密存储、media-retention 保护、过期重放 409、损坏行容错、统一封面时长、每账号 429 限流与 30 天清扫", async t => {
+  const previousSecret = process.env.FRAME_CREDENTIAL_SECRET;
+  process.env.FRAME_CREDENTIAL_SECRET = "0123456789abcdef0123456789abcdef-social-publish-test";
+  t.after(() => {
+    if (previousSecret === undefined) delete process.env.FRAME_CREDENTIAL_SECRET;
+    else process.env.FRAME_CREDENTIAL_SECRET = previousSecret;
+  });
+
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-social-hardening-"));
+  let currentMs = Date.parse("2026-12-28T02:00:00.000Z");
+  const clock = () => new Date(currentMs).toISOString();
+  const logChunks: string[] = [];
+  const logStream = new Writable({
+    write(chunk, _encoding, callback) {
+      logChunks.push(String(chunk));
+      callback();
+    },
+  });
+
+  const runtime = await createAgentRuntime({
+    dataDir,
+    skillsRoot: defaultSkillsRoot,
+    providerConnections: true,
+    importedSettings: [],
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
+    models: [
+      {
+        binding: {
+          providerId: FAUX_PROVIDER,
+          modelId: FAUX_TEXT_MODEL,
+          connectionId: "offline-fixture",
+          configurationRevisionId: "increment-a-offline",
+        },
+        name: "Faux 文本模型（离线）",
+        kind: "text",
+        features: ["chat", "tools", "offline-fixture"],
+        availability: "configured",
+        verificationNote: "离线测试专用",
+        isDefault: true,
+      },
+    ],
+    defaultModelId: FAUX_TEXT_MODEL,
+    catalog: () => OFFLINE_QUOTE_CATALOG,
+    clock,
+  });
+
+  const app = buildFrameApp({
+    logger: { stream: logStream, level: "info" },
+    agent: {
+      service: runtime.service,
+      resolveOwner: request => {
+        const raw = request.headers["x-test-owner"];
+        return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+      },
+      uiOrigin: UI_ORIGIN,
+      localOwnerOnly: true,
+    },
+  });
+  app.addHook("onClose", runtime.close);
+  t.after(async () => {
+    clearProbeVideoCache();
+    clearExtractedFrameCache();
+    await app.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const db = runtime.database;
+  const blobs = runtime.production!.blobs;
+  const mp4Path = path.join(dataDir, "hardening.mp4");
+  const videoBytes = await makeMinimalMp4(mp4Path, 3);
+  const owner = "owner-hardening";
+  const ownerOther = "owner-hardening-2";
+  const conv = runtime.service.createConversation(owner, { commandId: "cmd-h-conv", title: "加固测试" }).conversation;
+  const conv2 = runtime.service.createConversation(ownerOther, { commandId: "cmd-h-conv-2", title: "加固测试2" }).conversation;
+
+  // 1) 统一媒体时长源：blob.duration_ms 为 null，但 revision.content.durationMs 为 3000 -> posterAtMs=1500 在创建投递与封面抽帧两端保持一致
+  const blobNoDur = blobs.persist(owner, conv.id, videoBytes, "video/mp4", null);
+  const artUnified = newAgentId("art");
+  const revUnified = newAgentId("rev");
+  const nowIso = clock();
+  const unifiedContent: MediaContent = {
+    format: "media",
+    blobId: blobNoDur.id,
+    mimeType: "video/mp4",
+    durationMs: 3000,
+  };
+  db.prepare(
+    `INSERT INTO artifacts(id, conversation_id, owner_id, title, kind, work_id, head_revision_id, head_revision_number, created_seq, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'video', NULL, NULL, 0, ?, ?, ?)`,
+  ).run(artUnified, conv.id, owner, "统一时长源视频", nextSeq(db, "artifacts", conv.id), nowIso, nowIso);
+  db.prepare(
+    `INSERT INTO artifact_revisions(id, artifact_id, revision_number, base_revision_id, request_id, run_id, digest, content_json, created_at, origin_kind)
+     VALUES (?, ?, 1, NULL, NULL, NULL, ?, ?, ?, 'production_output')`,
+  ).run(revUnified, artUnified, digestOf(unifiedContent), canonicalJson(unifiedContent), nowIso);
+  db.prepare("UPDATE artifacts SET head_revision_id = ?, head_revision_number = 1 WHERE id = ?").run(revUnified, artUnified);
+
+  const unifiedView = runtime.service.getSocialPublishView(owner, artUnified, revUnified);
+  const unifiedPlatforms = unifiedView.draft.platforms.map(p =>
+    p.platform === "douyin" ? { ...p, posterAtMs: 1500 } : { ...p, enabled: false },
+  ) as SocialPublishDraft["platforms"];
+  const dUnified = runtime.service.createSocialPublishDispatch(owner, artUnified, revUnified, {
+    commandId: "cmd-h-unified-1",
+    confirmExternalPublish: true,
+    mode: "prefill_review",
+    scheduledPublishAt: null,
+    platforms: unifiedPlatforms,
+  });
+
+  const rawVideoTicket = dUnified.videoUrl.split("/").at(-2)!;
+  const rawPosterTicket = dUnified.targets[0].posterUrl.split("/").at(-2)!;
+
+  // 2) 库内票据哈希与静态加密：原票据绝不以明文落盘在 tickets / dispatches / command_receipts
+  const ticketIds = db.prepare("SELECT ticket FROM social_publish_tickets").pluck().all() as string[];
+  assert.ok(ticketIds.includes(hashSocialPublishTicket(rawVideoTicket)));
+  assert.ok(ticketIds.includes(hashSocialPublishTicket(rawPosterTicket)));
+  assert.ok(!ticketIds.includes(rawVideoTicket));
+  assert.ok(!ticketIds.includes(rawPosterTicket));
+
+  const rawDispatchRow = db
+    .prepare("SELECT video_ticket, targets_json FROM social_publish_dispatches WHERE dispatch_id = ?")
+    .get(dUnified.dispatchId) as { video_ticket: string; targets_json: string };
+  assert.ok(rawDispatchRow.video_ticket.startsWith("enc:v1:"));
+  assert.ok(rawDispatchRow.targets_json.startsWith("enc:v1:"));
+  assert.ok(!rawDispatchRow.video_ticket.includes(rawVideoTicket));
+  assert.ok(!rawDispatchRow.targets_json.includes(rawPosterTicket));
+
+  const rawReceiptJson = db
+    .prepare("SELECT response_json FROM social_publish_command_receipts WHERE owner_id = ? AND command_id = ?")
+    .pluck()
+    .get(owner, "cmd-h-unified-1") as string;
+  assert.ok(rawReceiptJson.startsWith("enc:v1:"));
+  assert.ok(!rawReceiptJson.includes(rawVideoTicket));
+
+  // 3) Fastify 日志票据脱敏 + 统一时长封面抽帧成功
+  assert.equal(
+    redactSocialPublishTicketUrl(`/api/agent/v1/social-publish/tickets/${rawVideoTicket}/video?a=1`),
+    "/api/agent/v1/social-publish/tickets/[REDACTED]/video?a=1",
+  );
+  const posterGet = await app.inject({ method: "GET", url: dUnified.targets[0].posterUrl });
+  assert.equal(posterGet.statusCode, 200);
+  assert.equal(posterGet.headers["content-type"], "image/jpeg");
+
+  const dispatchGet = await app.inject({
+    method: "GET",
+    url: `/api/agent/v1/social-publish/tickets/${rawVideoTicket}/dispatch`,
+  });
+  assert.equal(dispatchGet.statusCode, 200);
+  const videoGet = await app.inject({ method: "GET", url: dUnified.videoUrl });
+  assert.equal(videoGet.statusCode, 200);
+
+  const combinedLogs = logChunks.join("");
+  assert.ok(combinedLogs.includes("/api/agent/v1/social-publish/tickets/[REDACTED]/dispatch"));
+  assert.ok(combinedLogs.includes("/api/agent/v1/social-publish/tickets/[REDACTED]/video"));
+  assert.ok(combinedLogs.includes("/api/agent/v1/social-publish/tickets/[REDACTED]/poster"));
+  assert.ok(!combinedLogs.includes(rawVideoTicket), "raw video ticket leaked into Fastify logs");
+  assert.ok(!combinedLogs.includes(rawPosterTicket), "raw poster ticket leaked into Fastify logs");
+
+  // 4) media-retention 保护：把关联修订改为超龄且非 head（通常可回收），活跃票据必须阻止回收；票据过期后立即恢复可回收
+  const oldIso = new Date(currentMs - 45 * 24 * 60 * 60 * 1000).toISOString();
+  const newerBlob = blobs.persist(owner, conv.id, Buffer.concat([videoBytes, Buffer.from("v2")]), "video/mp4", 3000);
+  const revNewer = newAgentId("rev");
+  const newerContent: MediaContent = { format: "media", blobId: newerBlob.id, mimeType: "video/mp4", durationMs: 3000 };
+  db.prepare(
+    `INSERT INTO artifact_revisions(id, artifact_id, revision_number, base_revision_id, request_id, run_id, digest, content_json, created_at, origin_kind)
+     VALUES (?, ?, 2, ?, NULL, NULL, ?, ?, ?, 'production_output')`,
+  ).run(revNewer, artUnified, revUnified, digestOf(newerContent), canonicalJson(newerContent), nowIso);
+  db.prepare("UPDATE artifacts SET head_revision_id = ?, head_revision_number = 2 WHERE id = ?").run(revNewer, artUnified);
+  db.prepare("UPDATE production_blobs SET created_at = ? WHERE id = ?").run(oldIso, blobNoDur.id);
+  db.prepare("UPDATE artifact_revisions SET created_at = ? WHERE id = ?").run(oldIso, revUnified);
+
+  const usageWhileActive = runtime.service.storageUsage(owner);
+  assert.equal(usageWhileActive.reclaimableBytes, 0, "active social publish ticket blob must be protected from cleanup");
+
+  // 5) 损坏的 recentDispatches 行容错：单行损坏 JSON 不应导致整个 GET 失败
+  db.prepare(
+    `INSERT INTO social_publish_dispatches(
+       dispatch_id, owner_id, artifact_id, revision_id, mode, scheduled_publish_at,
+       video_file_name, mime_type, size_bytes, video_ticket, ticket_expires_at, targets_json, created_at
+     ) VALUES (?, ?, ?, ?, 'prefill_review', NULL, 'corrupt.mp4', 'video/mp4', 100, 'expired', ?, '{not-json', ?)`,
+  ).run("spd-corrupt-row", owner, artUnified, revUnified, nowIso, new Date(currentMs + 1000).toISOString());
+
+  const tolerantView = runtime.service.getSocialPublishView(owner, artUnified, revUnified);
+  assert.equal(tolerantView.recentDispatches.length, 1);
+  assert.equal(tolerantView.recentDispatches[0]!.dispatchId, dUnified.dispatchId);
+  db.prepare("DELETE FROM social_publish_dispatches WHERE dispatch_id = 'spd-corrupt-row'").run();
+
+  // 6) 票据过期后（16 分钟）：(a) media-retention 允许回收该超龄 blob；(b) 同 commandId 重放返回 409 STALE_REVISION 而非死链
+  currentMs += 16 * 60 * 1000;
+  const usageAfterExpiry = runtime.service.storageUsage(owner);
+  assert.equal(usageAfterExpiry.reclaimableBytes, blobNoDur.size_bytes);
+
+  const expiredReplayRes = await app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${artUnified}/revisions/${revUnified}/social-publish/dispatches`,
+    headers: studioMutationHeaders(owner),
+    payload: {
+      commandId: "cmd-h-unified-1",
+      confirmExternalPublish: true,
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: unifiedPlatforms,
+    },
+  });
+  assert.equal(expiredReplayRes.statusCode, 409);
+  assert.equal((expiredReplayRes.json() as { code: string }).code, "STALE_REVISION");
+
+  // 7) 单账号 60 秒窗口限流（最多 10 次创建，第 11 次 429 QUEUE_FULL；其他账号不受影响；61 秒后恢复）
+  const rlSeed = seedVideoWithSubtitlesAndScript({
+    db,
+    blobs,
+    ownerId: owner,
+    conversationId: conv.id,
+    videoBytes,
+    artifactTitle: "限流测试视频",
+    nowIso: clock(),
+  });
+  const rlSeedOther = seedVideoWithSubtitlesAndScript({
+    db,
+    blobs,
+    ownerId: ownerOther,
+    conversationId: conv2.id,
+    videoBytes,
+    artifactTitle: "其他账号视频",
+    nowIso: clock(),
+  });
+  const rlPlatforms = runtime.service.getSocialPublishView(owner, rlSeed.artifactId, rlSeed.revisionId).draft.platforms;
+  const rlOtherPlatforms = runtime.service.getSocialPublishView(ownerOther, rlSeedOther.artifactId, rlSeedOther.revisionId).draft.platforms;
+
+  for (let i = 0; i < 10; i++) {
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/agent/v1/artifacts/${rlSeed.artifactId}/revisions/${rlSeed.revisionId}/social-publish/dispatches`,
+      headers: studioMutationHeaders(owner),
+      payload: {
+        commandId: `cmd-rl-${i}`,
+        confirmExternalPublish: true,
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        platforms: rlPlatforms,
+      },
+    });
+    assert.equal(res.statusCode, 200, `dispatch #${i + 1} should succeed`);
+  }
+
+  const eleventhRes = await app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${rlSeed.artifactId}/revisions/${rlSeed.revisionId}/social-publish/dispatches`,
+    headers: studioMutationHeaders(owner),
+    payload: {
+      commandId: "cmd-rl-10",
+      confirmExternalPublish: true,
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: rlPlatforms,
+    },
+  });
+  assert.equal(eleventhRes.statusCode, 429);
+  assert.equal((eleventhRes.json() as { code: string }).code, "QUEUE_FULL");
+
+  // 另一账号仍可正常创建
+  const otherOwnerRes = await app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${rlSeedOther.artifactId}/revisions/${rlSeedOther.revisionId}/social-publish/dispatches`,
+    headers: studioMutationHeaders(ownerOther),
+    payload: {
+      commandId: "cmd-rl-other",
+      confirmExternalPublish: true,
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: rlOtherPlatforms,
+    },
+  });
+  assert.equal(otherOwnerRes.statusCode, 200);
+
+  // 推进 61 秒后原账号恢复配额
+  currentMs += 61 * 1000;
+  const afterWindowRes = await app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${rlSeed.artifactId}/revisions/${rlSeed.revisionId}/social-publish/dispatches`,
+    headers: studioMutationHeaders(owner),
+    payload: {
+      commandId: "cmd-rl-after-window",
+      confirmExternalPublish: true,
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: rlPlatforms,
+    },
+  });
+  assert.equal(afterWindowRes.statusCode, 200);
+
+  // 8) 周期清扫 sweepSocialPublish：30 天后清扫终态投递单，保留非终态投递单（且其过期票据 URL 已脱敏为 expired）
+  runtime.service.recordSocialPublishReceipt(owner, dUnified.dispatchId, {
+    commandId: "cmd-mark-terminal-submitted",
+    platform: "douyin",
+    status: "submitted",
+    note: "已完成",
+  });
+  currentMs += 31 * 24 * 60 * 60 * 1000;
+  const sweepStats = runtime.service.sweepSocialPublish();
+  assert.ok(sweepStats.expiredTickets > 0);
+  assert.ok(sweepStats.prunedDispatches >= 1);
+
+  const terminalStillExists = db
+    .prepare("SELECT COUNT(*) FROM social_publish_dispatches WHERE dispatch_id = ?")
+    .pluck()
+    .get(dUnified.dispatchId);
+  assert.equal(terminalStillExists, 0, "terminal dispatch older than 30 days should be pruned");
+
+  const nonTerminalStillExists = db
+    .prepare("SELECT video_ticket FROM social_publish_dispatches WHERE owner_id = ? LIMIT 1")
+    .pluck()
+    .get(ownerOther) as string | undefined;
+  assert.equal(nonTerminalStillExists, "expired", "non-terminal old dispatch should remain with scrubbed ticket");
+});
+
+test("9. 多账号 Cookie 鉴权模式隔离与停用账号即时吊销活跃票据", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-social-cookie-auth-"));
+  let currentMs = Date.parse("2026-12-28T05:00:00.000Z");
+  const clock = () => new Date(currentMs).toISOString();
+
+  const runtime = await createAgentRuntime({
+    dataDir,
+    skillsRoot: defaultSkillsRoot,
+    providerConnections: true,
+    importedSettings: [],
+    host: { faux: { provider: FAUX_PROVIDER, modelIds: [FAUX_TEXT_MODEL] } },
+    models: [
+      {
+        binding: {
+          providerId: FAUX_PROVIDER,
+          modelId: FAUX_TEXT_MODEL,
+          connectionId: "offline-fixture",
+          configurationRevisionId: "increment-a-offline",
+        },
+        name: "Faux 文本模型（离线）",
+        kind: "text",
+        features: ["chat", "tools", "offline-fixture"],
+        availability: "configured",
+        verificationNote: "离线测试专用",
+        isDefault: true,
+      },
+    ],
+    defaultModelId: FAUX_TEXT_MODEL,
+    catalog: () => OFFLINE_QUOTE_CATALOG,
+    clock,
+  });
+
+  const adminPassword = "AdminPassword!2026";
+  const creatorPassword = "CreatorPassword!2026";
+  const app = buildFrameApp({
+    auth: {
+      username: "admin",
+      passwordHash: createPasswordHash(adminPassword),
+      sessionSecret: "0123456789abcdef0123456789abcdef-cookie-session",
+      secureCookie: false,
+      now: () => currentMs,
+    },
+    agent: {
+      service: runtime.service,
+      resolveOwner: () => null,
+      uiOrigin: UI_ORIGIN,
+    },
+  });
+  app.addHook("onClose", runtime.close);
+  t.after(async () => {
+    clearProbeVideoCache();
+    clearExtractedFrameCache();
+    await app.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  const loginAs = async (username: string, password: string): Promise<{ cookie: string; ownerId: string }> => {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      headers: {
+        host: "localhost:5173",
+        origin: UI_ORIGIN,
+        "x-video-factory-request": "studio",
+        "content-type": "application/json",
+      },
+      payload: { username, password },
+    });
+    assert.equal(res.statusCode, 200, `login failed for ${username}: ${res.body}`);
+    const setCookie = res.headers["set-cookie"];
+    const rawCookie = Array.isArray(setCookie) ? setCookie[0]! : String(setCookie);
+    const cookie = rawCookie.split(";", 1)[0]!;
+    const body = res.json() as { ownerId: string };
+    return { cookie, ownerId: body.ownerId };
+  };
+
+  const admin = await loginAs("admin", adminPassword);
+  const accountsList = await app.inject({
+    method: "GET",
+    url: "/api/agent/v1/settings/accounts",
+    headers: { cookie: admin.cookie },
+  });
+  assert.equal(accountsList.statusCode, 200);
+  const initialRev = (accountsList.json() as { revision: number }).revision;
+
+  const createCreatorRes = await app.inject({
+    method: "POST",
+    url: "/api/agent/v1/settings/accounts",
+    headers: {
+      cookie: admin.cookie,
+      origin: UI_ORIGIN,
+      "x-video-factory-request": "studio",
+      "content-type": "application/json",
+    },
+    payload: {
+      commandId: "cmd-create-creator",
+      expectedRevision: initialRev,
+      username: "creator",
+      role: "creator",
+      password: creatorPassword,
+    },
+  });
+  assert.equal(createCreatorRes.statusCode, 201);
+  const afterCreateRev = (createCreatorRes.json() as { revision: number }).revision;
+  const creator = await loginAs("creator", creatorPassword);
+
+  const mp4Path = path.join(dataDir, "cookie-mode.mp4");
+  const videoBytes = await makeMinimalMp4(mp4Path, 2);
+  const conv = runtime.service.createConversation(creator.ownerId, {
+    commandId: "cmd-creator-conv",
+    title: "创作者分发会话",
+  }).conversation;
+  const seed = seedVideoWithSubtitlesAndScript({
+    db: runtime.database,
+    blobs: runtime.production!.blobs,
+    ownerId: creator.ownerId,
+    conversationId: conv.id,
+    videoBytes,
+    workTitle: "创作者专属成片",
+    artifactTitle: "成片",
+    nowIso: clock(),
+  });
+
+  // Creator 凭 Cookie 读取与创建投递成功
+  const creatorViewRes = await app.inject({
+    method: "GET",
+    url: `/api/agent/v1/artifacts/${seed.artifactId}/revisions/${seed.revisionId}/social-publish`,
+    headers: { cookie: creator.cookie },
+  });
+  assert.equal(creatorViewRes.statusCode, 200);
+  const creatorView = creatorViewRes.json() as SocialPublishView;
+
+  const createDispatchRes = await app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${seed.artifactId}/revisions/${seed.revisionId}/social-publish/dispatches`,
+    headers: {
+      cookie: creator.cookie,
+      origin: UI_ORIGIN,
+      "x-video-factory-request": "studio",
+      "content-type": "application/json",
+    },
+    payload: {
+      commandId: "cmd-creator-dispatch",
+      confirmExternalPublish: true,
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: creatorView.draft.platforms,
+    },
+  });
+  assert.equal(createDispatchRes.statusCode, 200);
+  const dispatch = createDispatchRes.json() as SocialPublishDispatch;
+  const videoTicket = dispatch.videoUrl.split("/").at(-2)!;
+  const dispatchUrl = `/api/agent/v1/social-publish/tickets/${videoTicket}/dispatch`;
+
+  // Admin 账号无法跨账号查看或操作 Creator 的分发资源（404）
+  const adminCrossView = await app.inject({
+    method: "GET",
+    url: `/api/agent/v1/artifacts/${seed.artifactId}/revisions/${seed.revisionId}/social-publish`,
+    headers: { cookie: admin.cookie },
+  });
+  assert.equal(adminCrossView.statusCode, 404);
+
+  const adminCrossReceipt = await app.inject({
+    method: "POST",
+    url: `/api/agent/v1/social-publish/dispatches/${dispatch.dispatchId}/receipts`,
+    headers: {
+      cookie: admin.cookie,
+      origin: UI_ORIGIN,
+      "x-video-factory-request": "studio",
+      "content-type": "application/json",
+    },
+    payload: {
+      commandId: "cmd-admin-cross-receipt",
+      platform: "douyin",
+      status: "opened",
+      note: null,
+    },
+  });
+  assert.equal(adminCrossReceipt.statusCode, 404);
+
+  // 未停用时活跃票据免 Cookie 读取 /dispatch、/video、/poster 均成功
+  assert.equal((await app.inject({ method: "GET", url: dispatchUrl })).statusCode, 200);
+  assert.equal((await app.inject({ method: "GET", url: dispatch.videoUrl })).statusCode, 200);
+  assert.equal((await app.inject({ method: "GET", url: dispatch.targets[0].posterUrl })).statusCode, 200);
+
+  // 管理员停用 Creator 账号后，未过期的活跃票据必须立即全部拒绝（403 FORBIDDEN）
+  const disableRes = await app.inject({
+    method: "PATCH",
+    url: "/api/agent/v1/settings/accounts/creator",
+    headers: {
+      cookie: admin.cookie,
+      origin: UI_ORIGIN,
+      "x-video-factory-request": "studio",
+      "content-type": "application/json",
+    },
+    payload: {
+      commandId: "cmd-disable-creator",
+      expectedRevision: afterCreateRev,
+      disabled: true,
+    },
+  });
+  assert.equal(disableRes.statusCode, 200);
+
+  for (const url of [dispatchUrl, dispatch.videoUrl, dispatch.targets[0].posterUrl]) {
+    const res = await app.inject({ method: "GET", url });
+    assert.equal(res.statusCode, 403, `expected 403 after account disabled for ${url}`);
+    assert.equal((res.json() as { code: string }).code, "FORBIDDEN");
+  }
+
+  // 同时 Creator 的会话 Cookie 也立即失效（401）
+  const disabledCookieRes = await app.inject({
+    method: "GET",
+    url: `/api/agent/v1/artifacts/${seed.artifactId}/revisions/${seed.revisionId}/social-publish`,
+    headers: { cookie: creator.cookie },
+  });
+  assert.equal(disabledCookieRes.statusCode, 401);
 });
