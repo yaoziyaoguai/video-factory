@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Frame 国内多平台分发助手</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC",
+          "Microsoft YaHei UI", "Source Han Sans SC", "Noto Sans CJK SC", system-ui, sans-serif;
+        --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+
+        --frame-canvas: #08090a;
+        --frame-paper: #0f1012;
+        --frame-surface: #17181c;
+        --frame-soft: #1e2026;
+        --frame-line: #24262d;
+        --frame-line-strong: #363943;
+
+        --frame-ink: #f4f5f8;
+        --frame-muted: #989fab;
+        --frame-subtle: #6f7684;
+        --frame-cta-bg: #f4f5f8;
+        --frame-cta-ink: #08090a;
+
+        --frame-green: #34d399;
+        --frame-green-tint: #0d2820;
+        --frame-green-border: #1b4d3c;
+
+        --frame-amber: #fbbf24;
+        --frame-amber-tint: #291f09;
+        --frame-amber-border: #573f12;
+
+        --frame-accent: #60a5fa;
+        --frame-accent-tint: #10203b;
+        --frame-accent-border: #1f4278;
+
+        --frame-danger: #fb7185;
+        --frame-danger-tint: #2c1219;
+        --frame-danger-border: #5c2231;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        width: 372px;
+        min-height: 240px;
+        max-height: 560px;
+        overflow-y: auto;
+        background: var(--frame-canvas);
+        color: var(--frame-ink);
+        font-family: var(--font-body);
+        font-size: 13px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .popup-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 12px 14px;
+        background: var(--frame-paper);
+        border-bottom: 1px solid var(--frame-line);
+      }
+
+      .brand-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 9999px;
+        background: var(--frame-green);
+      }
+
+      .brand-title {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+
+      .version-pill {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        color: var(--frame-muted);
+        background: var(--frame-surface);
+        border: 1px solid var(--frame-line);
+        border-radius: 9999px;
+        padding: 2px 8px;
+      }
+
+      .origin-panel {
+        padding: 10px 14px;
+        background: var(--frame-paper);
+        border-bottom: 1px solid var(--frame-line);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .origin-status-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .origin-hint {
+        margin: 0;
+        color: var(--frame-muted);
+        font-size: 12px;
+      }
+
+      .origin-host {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--frame-muted);
+        word-break: break-all;
+      }
+
+      .primary-cta-btn {
+        appearance: none;
+        width: 100%;
+        background: var(--frame-cta-bg);
+        color: var(--frame-cta-ink);
+        border: none;
+        border-radius: 9999px;
+        padding: 6px 12px;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        text-align: center;
+      }
+
+      .primary-cta-btn:hover {
+        background: #ffffff;
+      }
+
+      .toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 14px;
+        border-bottom: 1px solid var(--frame-line);
+        color: var(--frame-muted);
+        font-size: 12px;
+      }
+
+      .ghost-btn {
+        appearance: none;
+        background: transparent;
+        color: var(--frame-muted);
+        border: 1px solid var(--frame-line);
+        border-radius: 9999px;
+        padding: 3px 10px;
+        font-family: inherit;
+        font-size: 11px;
+        cursor: pointer;
+      }
+
+      .ghost-btn:hover {
+        color: var(--frame-ink);
+        border-color: var(--frame-line-strong);
+        background: var(--frame-soft);
+      }
+
+      .ghost-btn:focus-visible,
+      .primary-cta-btn:focus-visible,
+      .target-row-btn:focus-visible {
+        outline: none;
+        box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.42);
+      }
+
+      .main-list {
+        padding: 10px 14px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .empty-box {
+        padding: 20px 14px;
+        background: var(--frame-paper);
+        border: 1px solid var(--frame-line);
+        border-radius: 11px;
+        color: var(--frame-muted);
+        font-size: 12px;
+      }
+
+      .empty-title {
+        margin: 0 0 6px;
+        color: var(--frame-ink);
+        font-size: 13px;
+        font-weight: 600;
+      }
+
+      .dispatch-card {
+        background: var(--frame-paper);
+        border: 1px solid var(--frame-line);
+        border-radius: 11px;
+        overflow: hidden;
+      }
+
+      .dispatch-head {
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--frame-line);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .dispatch-file {
+        font-weight: 600;
+        color: var(--frame-ink);
+        word-break: break-all;
+      }
+
+      .dispatch-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        color: var(--frame-muted);
+        font-size: 11px;
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .targets-group {
+        display: flex;
+        flex-direction: column;
+      }
+
+      .target-item {
+        padding: 8px 12px;
+        border-top: 1px solid var(--frame-line);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .target-item:first-child {
+        border-top: none;
+      }
+
+      .target-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .target-name {
+        font-weight: 500;
+        color: var(--frame-ink);
+      }
+
+      .target-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .target-row-btn {
+        appearance: none;
+        background: var(--frame-cta-bg);
+        color: var(--frame-cta-ink);
+        border: none;
+        border-radius: 9999px;
+        padding: 2px 8px;
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        border-radius: 9999px;
+        padding: 1px 8px;
+        font-size: 11px;
+        font-weight: 500;
+        border: 1px solid var(--frame-line);
+        color: var(--frame-muted);
+        background: var(--frame-surface);
+      }
+
+      .badge[data-tone="green"] {
+        color: var(--frame-green);
+        background: var(--frame-green-tint);
+        border-color: var(--frame-green-border);
+      }
+
+      .badge[data-tone="amber"] {
+        color: var(--frame-amber);
+        background: var(--frame-amber-tint);
+        border-color: var(--frame-amber-border);
+      }
+
+      .badge[data-tone="blue"] {
+        color: var(--frame-accent);
+        background: var(--frame-accent-tint);
+        border-color: var(--frame-accent-border);
+      }
+
+      .badge[data-tone="danger"] {
+        color: var(--frame-danger);
+        background: var(--frame-danger-tint);
+        border-color: var(--frame-danger-border);
+      }
+
+      .target-note {
+        margin: 0;
+        color: var(--frame-muted);
+        font-size: 11px;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="popup-header">
+      <div class="brand-row">
+        <span class="status-dot" aria-hidden="true"></span>
+        <h1 class="brand-title">Frame 国内多平台分发助手</h1>
+      </div>
+      <span id="ext-version" class="version-pill">v1.0.0</span>
+    </header>
+    <section id="origin-panel" class="origin-panel" aria-label="工作台域名连接状态"></section>
+    <div class="toolbar">
+      <span id="summary-label">工作台桥接已就绪</span>
+      <button id="clear-btn" class="ghost-btn" type="button" hidden>清空已完成</button>
+    </div>
+    <main id="dispatch-list" class="main-list" aria-live="polite"></main>
+    <script src="popup.js"></script>
+  </body>
+</html>

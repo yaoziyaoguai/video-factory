@@ -1728,6 +1728,27 @@ export type EditJudgments = [
     exitRole?: "natural_exit" | "redundant" | "unusable";
   }[]
 ];
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "DomesticVideoPlatform".
+ */
+export type DomesticVideoPlatform = "douyin" | "weixin_channels" | "xiaohongshu" | "bilibili" | "kuaishou";
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishMode".
+ */
+export type SocialPublishMode = "prefill_review" | "auto_submit";
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishTicket".
+ */
+export type SocialPublishTicket = string;
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishDispatchTargetStatus".
+ */
+export type SocialPublishDispatchTargetStatus =
+  "pending" | "opened" | "uploading" | "prefilled" | "submitted" | "failed";
 
 export interface ContractPayloads {
   FreeServiceSettings: FreeServiceSettings;
@@ -2072,6 +2093,18 @@ export interface ContractPayloads {
   TextModelThinking: TextModelThinking;
   TextModelCapability: TextModelCapability2;
   TextModelExecution: TextModelExecution;
+  DomesticVideoPlatform: DomesticVideoPlatform;
+  SocialPublishMode: SocialPublishMode;
+  SocialPublishTicket: SocialPublishTicket;
+  SocialPublishPlatformCopy: SocialPublishPlatformCopy;
+  SocialPublishDraft: SocialPublishDraft;
+  SocialPublishDispatchTargetStatus: SocialPublishDispatchTargetStatus;
+  SocialPublishDispatchTarget: SocialPublishDispatchTarget;
+  SocialPublishDispatch: SocialPublishDispatch;
+  SocialPublishView: SocialPublishView;
+  SaveSocialPublishDraftInput: SaveSocialPublishDraftInput;
+  CreateSocialPublishDispatchInput: CreateSocialPublishDispatchInput;
+  UpdateSocialPublishReceiptInput: UpdateSocialPublishReceiptInput;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -6546,4 +6579,160 @@ export interface TextModelCapability2 {
   unavailableReason: string | null;
   requestOutputMinimum: number | null;
   requestOutputUsesProviderDefault: boolean;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishPlatformCopy".
+ */
+export interface SocialPublishPlatformCopy {
+  platform: DomesticVideoPlatform;
+  enabled: boolean;
+  title: string;
+  description: string;
+  /**
+   * @maxItems 10
+   */
+  tags: string[];
+  declareOriginal: boolean;
+  bilibiliTid: number | null;
+  posterAtMs: number | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishDraft".
+ */
+export interface SocialPublishDraft {
+  artifactId: Id;
+  revisionId: Id;
+  revisionNumber: number;
+  videoTitle: string;
+  blobId: Id;
+  mimeType: string;
+  sizeBytes: number;
+  durationMs: number | null;
+  width: number | null;
+  height: number | null;
+  finalized: boolean;
+  mode: SocialPublishMode;
+  scheduledPublishAt: Time | null;
+  /**
+   * @minItems 5
+   * @maxItems 5
+   */
+  platforms: [
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    ...SocialPublishPlatformCopy[]
+  ];
+  updatedAt: Time;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishDispatchTarget".
+ */
+export interface SocialPublishDispatchTarget {
+  platform: DomesticVideoPlatform;
+  creatorUploadUrl: string;
+  title: string;
+  description: string;
+  /**
+   * @maxItems 10
+   */
+  tags: string[];
+  declareOriginal: boolean;
+  bilibiliTid: number | null;
+  posterUrl: string;
+  status: SocialPublishDispatchTargetStatus;
+  note: string | null;
+  updatedAt: Time;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishDispatch".
+ */
+export interface SocialPublishDispatch {
+  dispatchId: Id;
+  artifactId: Id;
+  revisionId: Id;
+  mode: SocialPublishMode;
+  scheduledPublishAt: Time | null;
+  videoUrl: string;
+  videoFileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  ticketExpiresAt: Time;
+  /**
+   * @minItems 1
+   * @maxItems 5
+   */
+  targets: [SocialPublishDispatchTarget, ...SocialPublishDispatchTarget[]];
+  createdAt: Time;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishView".
+ */
+export interface SocialPublishView {
+  draft: SocialPublishDraft;
+  /**
+   * @maxItems 10
+   */
+  recentDispatches: SocialPublishDispatch[];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SaveSocialPublishDraftInput".
+ */
+export interface SaveSocialPublishDraftInput {
+  commandId: Id;
+  mode: SocialPublishMode;
+  scheduledPublishAt: Time | null;
+  /**
+   * @minItems 5
+   * @maxItems 5
+   */
+  platforms: [
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    ...SocialPublishPlatformCopy[]
+  ];
+  resetToGenerated?: boolean;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "CreateSocialPublishDispatchInput".
+ */
+export interface CreateSocialPublishDispatchInput {
+  commandId: Id;
+  confirmExternalPublish: true;
+  mode: SocialPublishMode;
+  scheduledPublishAt: Time | null;
+  /**
+   * @minItems 5
+   * @maxItems 5
+   */
+  platforms: [
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    SocialPublishPlatformCopy,
+    ...SocialPublishPlatformCopy[]
+  ];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "UpdateSocialPublishReceiptInput".
+ */
+export interface UpdateSocialPublishReceiptInput {
+  commandId: Id;
+  platform: DomesticVideoPlatform;
+  status: SocialPublishDispatchTargetStatus;
+  note: string | null;
 }

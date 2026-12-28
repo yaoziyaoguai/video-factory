@@ -11,6 +11,7 @@ import { createReadStream, statSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { extractVideoFrames, InvalidVideoFile } from "./media-probe.js";
 import { resolveOwnerBlobDownloadDisposition } from "./library-assets.js";
+import { isAllowedSocialPublishTicketOrigin } from "./social-publish.js";
 import { DRAFT_SEND_HEADER, DRAFT_SEND_VERSION } from "../../shared/agent/draft-send-protocol.js";
 
 // /api/agent/v1 的路由与传输层：自鉴权（不依赖旧 app.ts 的 {error} 钩子）、
@@ -105,7 +106,34 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
 
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-content-type-options", "nosniff");
-    if (request.url.split("?", 1)[0]!.startsWith("/api/agent/v1/blobs/")) {
+    const pathname = request.url.split("?", 1)[0]!;
+    if (pathname.startsWith("/api/agent/v1/social-publish/tickets/")) {
+      if (options.localOwnerOnly && !isLoopback(request.ip)) {
+        throw new AgentError("FORBIDDEN", "本地单用户模式只允许本机访问。");
+      }
+      const origin = typeof request.headers.origin === "string" ? request.headers.origin : undefined;
+      if (!isAllowedSocialPublishTicketOrigin(origin, options.uiOrigin)) {
+        throw new AgentError("FORBIDDEN", "不允许从未知站点读取分发媒体票据。");
+      }
+      reply.header("content-security-policy", "default-src 'none'; sandbox");
+      reply.header("cache-control", "private, no-store");
+      if (origin) {
+        reply
+          .header("access-control-allow-origin", origin)
+          .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
+          .header("access-control-allow-headers", "Range, If-None-Match, Content-Type")
+          .header("access-control-expose-headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag")
+          .header("access-control-allow-private-network", "true")
+          .header("vary", "Origin");
+      }
+      if (request.method === "OPTIONS") {
+        return reply.code(204).send();
+      }
+      if (request.method === "GET" || request.method === "HEAD") {
+        return;
+      }
+    }
+    if (pathname.startsWith("/api/agent/v1/blobs/")) {
       reply.header("content-security-policy", "default-src 'none'; sandbox");
       reply.header("vary", "Cookie").header("cache-control", "private, no-store");
     }
@@ -694,6 +722,74 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   app.get("/messages/:messageId", async request => {
     const params = request.params as { messageId: string };
     return service.readMessage(requireOwner(request), params.messageId);
+  });
+
+  app.get("/artifacts/:artifactId/revisions/:revisionId/social-publish", async request => {
+    const { artifactId, revisionId } = request.params as { artifactId: string; revisionId: string };
+    return service.getSocialPublishView(requireOwner(request), artifactId, revisionId);
+  });
+
+  app.post("/artifacts/:artifactId/revisions/:revisionId/social-publish/draft", async request => {
+    const { artifactId, revisionId } = request.params as { artifactId: string; revisionId: string };
+    return service.saveSocialPublishDraft(requireOwner(request), artifactId, revisionId, body(request));
+  });
+
+  app.post("/artifacts/:artifactId/revisions/:revisionId/social-publish/dispatches", async request => {
+    const { artifactId, revisionId } = request.params as { artifactId: string; revisionId: string };
+    return service.createSocialPublishDispatch(requireOwner(request), artifactId, revisionId, body(request));
+  });
+
+  app.post("/social-publish/dispatches/:dispatchId/receipts", async request => {
+    const { dispatchId } = request.params as { dispatchId: string };
+    return service.recordSocialPublishReceipt(requireOwner(request), dispatchId, body(request));
+  });
+
+  app.options("/social-publish/tickets/:ticket/video", async (_request, reply) => reply.code(204).send());
+  app.options("/social-publish/tickets/:ticket/poster", async (_request, reply) => reply.code(204).send());
+
+  app.get("/social-publish/tickets/:ticket/video", async (request, reply) => {
+    const { ticket } = request.params as { ticket: string };
+    const { blob, fileName, mimeType } = service.resolveSocialPublishTicketVideo(ticket);
+    let actualSize: number;
+    try {
+      actualSize = statSync(blob.path).size;
+    } catch {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "媒体文件缺失或内容校验失败。");
+    }
+    if (actualSize !== blob.size_bytes) {
+      throw new AgentError("CAPABILITY_UNAVAILABLE", "媒体文件缺失或内容校验失败。");
+    }
+    const safeAscii = fileName.replace(/[^\x20-\x7e]|["\\]/g, "_");
+    reply.type(mimeType);
+    reply.header("content-disposition", `inline; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(fileName)}`);
+    const etag = `"${blob.digest}"`;
+    reply.header("accept-ranges", "bytes").header("etag", etag);
+    const matches = request.headers["if-none-match"]?.split(",").some(value => value.trim() === "*" || value.trim().replace(/^W\//, "") === etag);
+    if (matches) return reply.code(304).send();
+    const range = !request.headers["if-range"] || request.headers["if-range"] === etag ? request.headers.range : undefined;
+    if (range) {
+      const trimmed = range.trim();
+      if (trimmed.startsWith("bytes=") && !trimmed.includes(",")) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(trimmed);
+        const suffixZero = Boolean(match && !match[1] && match[2] && Number(match[2]) === 0);
+        const start = match?.[1] ? Number(match[1]) : Math.max(0, blob.size_bytes - Number(match?.[2]));
+        const end = match?.[1] && match[2] ? Math.min(Number(match[2]), blob.size_bytes - 1) : blob.size_bytes - 1;
+        if (!match || (!match[1] && !match[2]) || suffixZero || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= blob.size_bytes) {
+          return reply.code(416).header("content-range", `bytes */${blob.size_bytes}`).send();
+        }
+        return reply.code(206).header("content-range", `bytes ${start}-${end}/${blob.size_bytes}`).header("content-length", end - start + 1).send(createReadStream(blob.path, { start, end }));
+      }
+    }
+    return reply.header("content-length", blob.size_bytes).send(createReadStream(blob.path));
+  });
+
+  app.get("/social-publish/tickets/:ticket/poster", async (request, reply) => {
+    const { ticket } = request.params as { ticket: string };
+    const { bytes, etag } = await service.readSocialPublishTicketPoster(ticket);
+    reply.header("etag", etag);
+    const matches = request.headers["if-none-match"]?.split(",").some(value => value.trim() === "*" || value.trim().replace(/^W\//, "") === etag);
+    if (matches) return reply.code(304).send();
+    return reply.type("image/jpeg").send(bytes);
   });
 
   app.get<{ Params: { conversationId: string }; Querystring: { cursor?: string; deltaReplay?: string } }>(

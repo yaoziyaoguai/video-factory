@@ -1,5 +1,25 @@
 # 帧间审计执行台账
 
+## 2026-12-27 · 契约 0.1.70 国内五平台视频分发与浏览器扩展桥接
+
+### 范围与核心取舍
+
+围绕已确认/已定稿视频成片补充「最后一公里」国内五平台（抖音、微信视频号、小红书、哔哩哔哩、快手）一键分发链路：
+- **契约与存储（`0.1.70` / SQLite v47）**：新增 `SocialPublishView`、`SocialPublishDraft`、`SocialPublishDispatch` 与 15 分钟短效高熵只读媒体票据（视频支持单段字节 `Range`，封面支持关键帧抽取与实例级 LRU 缓存）；`GET` 首次读取纯本地零费用从标题、关联文稿与字幕时间轴合成五平台差异化初稿（视频号 6–16 字短标题清洗、B站分区匹配与必填标签、各平台字数与标签上限），不隐式调用收费模型；外发必须显式 `confirmExternalPublish: true`。
+- **双模浏览器桥接与原生 MV3 扩展**：配套零构建 Chrome/Edge 扩展 `extensions/frame-cn-publisher`（后台特权 `fetch` + `MEDIA_CHUNK` / `MEDIA_CHUNK_ACK` 滑动窗口背压 + 全局并发流信号量 `<= 2` 绕开本机 `127.0.0.1` 到 HTTPS 创作者后台的 Mixed Content / PNA 限制与 64 MiB IPC 上限；支持微信视频号 `<wujie-app>` Shadow DOM 穿透；`prefill_review` 模式即使带定时时间也严格停在发布按钮前不自动点击），同时兼容 `MultiPost` 按平台拆单投递与无扩展剪贴板保底。
+
+### Carbon High 两轮独立审计与修复收口
+
+- **首轮发现 1 项 P0、10 项 P1、6 项 P2 并全部根治**：
+  - `[P0-1]` 扩展支持 `optional_host_permissions` 与弹窗手势一键动态授权/持久化注册非环回自托管云端 HTTPS 及局域网工作台域名；
+  - `[P1-1]` 票据端点在 `localOwnerOnly` 模式下强制执行环回 IP 门控；
+  - `[P1-2]` 分块流传输增加 2 块滑动窗口 ACK 背压与跨平台 2 路并发上限；
+  - `[P1-3..P1-5]` 清除 MultiPost 缺省 `code` 静默伪报成功与双倍 `#标签`、前后端提交前 `.trim()` 与标签空白/换行对齐、无可用正时长视频禁用非空 `posterAtMs`；
+  - `[P1-6..P1-10]` 服务端回执状态机单调防倒退、超长 `note` 500 字截断、关闭抽屉后台会话级守护续写回执、创作者页同域 SSO 刷新 15s 重连宽限 + `storage.session` 唤醒恢复 + 10s `HEARTBEAT` 保活、统一北京时间（`UTC+8`）格式化、封面未命中诚实回执披露、模态焦点陷阱与 `loadView` `AbortController` 取消；
+  - `[P2-1..P2-6]` 幂等回执表 `(owner_id, scope_key, command_id)` 联合主键与过期票据/回执顺带清扫、移除死字段断言与模块级缓存泄漏、严格扩展 Origin 正则校验。
+- **二轮独立复审**：判定 `PASS`（0 阻塞项），随附的弹窗授权单次 `settled` 守卫、后台管理消息拒绝 `sender.tab` 与提前终止流信号量即时释放 3 处细节已一并收口。
+- **验证边界**：本地完成 `contracts:check`、`typecheck`、客户端 Vitest（含 `social-publish.test.tsx` 9 项）、服务端集成（`agent-social-publish.test.ts` 5 项，含真实 FFmpeg 抽帧、Range 206、CORS/环回门控）、扩展协议与五大平台 JSDOM 适配单测（`frame-cn-publisher-extension.test.ts` 8 项）、`test:ultra`（245 项）及 `studio:build`；未连接真实社交平台线上账号发起公网发布。
+
 ## 2026-12-22 · 一分钟复杂混剪与制作安全
 
 ### 线上基线 `ca66738`

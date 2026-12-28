@@ -87,7 +87,16 @@ import {
   freeServiceIdOf, readFreeServiceSettings, readFreeServiceSettingsDirectory, saveKeyedServiceSettings, saveKeylessServiceSettings,
   saveNewsNowServiceSettings, saveEdgeTtsServiceSettings,
 } from "./free-service-settings.js";
-import type { CleanupStorage, FrameHealth, SaveEdgeTtsSettings, SaveKeylessServiceSettings, SaveNewsNowSettings, SavePexelsSettings } from "../../shared/agent/generated/contracts.js";
+import type { CleanupStorage, FrameHealth, SaveEdgeTtsSettings, SaveKeylessServiceSettings, SaveNewsNowSettings, SavePexelsSettings, SocialPublishDispatch, SocialPublishView } from "../../shared/agent/generated/contracts.js";
+import {
+  createSocialPublishDispatch as createSocialDispatch,
+  getSocialPublishView as readSocialView,
+  readSocialPublishTicketPoster as readSocialTicketPoster,
+  recordSocialPublishReceipt as writeSocialReceipt,
+  resolveSocialPublishTicketVideo as resolveSocialTicketVideo,
+  saveSocialPublishDraft as writeSocialDraft,
+  type ResolvedTicketVideo,
+} from "./social-publish.js";
 import { batchToRuns, runRow, runSegments, type RunRow } from "./production-store.js";
 import { getScopedRunRow } from "./production-index.js";
 import { retainedVideoMaterials } from "./library-materials.js";
@@ -1861,12 +1870,50 @@ export class AgentService {
     return interrupted;
   }
 
+  private readonly socialTicketPosterCache = new Map<string, Buffer>();
+
   async close(): Promise<void> {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
+    this.socialTicketPosterCache.clear();
     await this.options.registry.close();
     this.options.hub.close();
     this.options.host.dispose();
+  }
+
+  // —— 国内五平台分发 ——
+
+  private socialPublishContext() {
+    return {
+      db: this.options.db,
+      blobs: this.options.blobs ?? this.options.production?.blobs,
+      clock: this.options.clock,
+      posterCache: this.socialTicketPosterCache,
+    };
+  }
+
+  getSocialPublishView(ownerId: string, artifactId: string, revisionId: string): SocialPublishView {
+    return readSocialView(this.socialPublishContext(), ownerId, artifactId, revisionId);
+  }
+
+  saveSocialPublishDraft(ownerId: string, artifactId: string, revisionId: string, rawBody: unknown): SocialPublishView {
+    return writeSocialDraft(this.socialPublishContext(), ownerId, artifactId, revisionId, rawBody);
+  }
+
+  createSocialPublishDispatch(ownerId: string, artifactId: string, revisionId: string, rawBody: unknown): SocialPublishDispatch {
+    return createSocialDispatch(this.socialPublishContext(), ownerId, artifactId, revisionId, rawBody);
+  }
+
+  recordSocialPublishReceipt(ownerId: string, dispatchId: string, rawBody: unknown): SocialPublishDispatch {
+    return writeSocialReceipt(this.socialPublishContext(), ownerId, dispatchId, rawBody);
+  }
+
+  resolveSocialPublishTicketVideo(ticket: string): ResolvedTicketVideo {
+    return resolveSocialTicketVideo(this.socialPublishContext(), ticket);
+  }
+
+  readSocialPublishTicketPoster(ticket: string): Promise<{ bytes: Buffer; etag: string }> {
+    return readSocialTicketPoster(this.socialPublishContext(), ticket);
   }
 
   // —— 内部 ——

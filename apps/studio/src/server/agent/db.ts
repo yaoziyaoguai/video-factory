@@ -1095,6 +1095,64 @@ export const MIGRATIONS: readonly {
       }
     },
   },
+  {
+    version: 47,
+    statements: [
+      // 国内五平台（抖音、微信视频号、小红书、B站、快手）视频分发草稿、投递单、短效媒体票据与独立幂等回执。
+      `CREATE TABLE IF NOT EXISTS social_publish_drafts(
+        owner_id TEXT NOT NULL,
+        artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+        revision_id TEXT NOT NULL REFERENCES artifact_revisions(id),
+        mode TEXT NOT NULL CHECK (mode IN ('prefill_review', 'auto_submit')),
+        scheduled_publish_at TEXT,
+        platforms_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(owner_id, artifact_id, revision_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS social_publish_dispatches(
+        dispatch_id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+        revision_id TEXT NOT NULL REFERENCES artifact_revisions(id),
+        mode TEXT NOT NULL CHECK (mode IN ('prefill_review', 'auto_submit')),
+        scheduled_publish_at TEXT,
+        video_file_name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL CHECK (size_bytes >= 1),
+        video_ticket TEXT NOT NULL,
+        ticket_expires_at TEXT NOT NULL,
+        targets_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_social_publish_dispatches_scope
+         ON social_publish_dispatches(owner_id, artifact_id, revision_id, created_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS social_publish_tickets(
+        ticket TEXT PRIMARY KEY,
+        dispatch_id TEXT NOT NULL REFERENCES social_publish_dispatches(dispatch_id),
+        owner_id TEXT NOT NULL,
+        blob_id TEXT NOT NULL REFERENCES production_blobs(id),
+        kind TEXT NOT NULL CHECK (kind IN ('video', 'poster')),
+        poster_at_ms INTEGER,
+        file_name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_social_publish_tickets_expires
+         ON social_publish_tickets(expires_at)`,
+      `CREATE TABLE IF NOT EXISTS social_publish_command_receipts(
+        owner_id TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        command_id TEXT NOT NULL,
+        request_digest TEXT NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(owner_id, scope_key, command_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_social_publish_receipts_created
+         ON social_publish_command_receipts(created_at)`,
+    ],
+  },
 ];
 
 const INSTRUCTION_FACTS_BACKFILL_BATCH_SIZE = 200;
