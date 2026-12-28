@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "连接本机或自托管 Frame 视频工作台，在已登录的抖音、微信视频号、小红书、B站与快手官方创作者后台完成大视频分块桥接与文案预填。",
   "permissions": [
+    "alarms",
     "storage",
     "scripting",
     "activeTab"

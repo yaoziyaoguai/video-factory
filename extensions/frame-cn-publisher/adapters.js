@@ -40,6 +40,16 @@
     "视频仍在上传或发布按钮尚未就绪，已保留全部预填内容，请待上传完成后手动点击发布。";
   const SCHEDULE_VERIFY_FAILED_NOTE =
     "定时发布未能可靠设置并核验，已安全停在预填页供人工确认，未自动点击发布。";
+  const POST_SUBMIT_UNCONFIRMED_NOTE =
+    "已点击发布按钮但未检测到页面跳转或成功提示，请在创作者页确认是否提交成功，勿重复发布。";
+  const UPLOAD_FAILED_NOTE =
+    "检测到视频上传或处理失败提示，已停止自动提交，请在创作者页检查后重试。";
+  const ORIGINAL_DECLARATION_FAILED_NOTE =
+    "原创声明未能可靠确认或页面存在其他弹窗遮挡，已安全停在预填页供人工确认，未自动点击发布。";
+  const BILIBILI_METADATA_FAILED_NOTE =
+    "B站稿件版权或分区未能可靠生效，已安全停在预填页供人工确认，未自动点击投稿。";
+  const COVER_REQUIRED_FAILED_NOTE =
+    "自定义封面未能自动注入，已安全停在预填页供人工确认封面，未自动点击发布。";
   const STRICT_SELECTOR_DOWNGRADE_NOTE =
     "未匹配到高置信度平台表单控件，已安全降级为预填核对模式，未自动点击发布。";
   const DUPLICATE_SUBMIT_GUARD_NOTE =
@@ -81,7 +91,17 @@
       .replace(/[#\r\n\t]/g, "")
       .trim()
       .replace(/\s+/g, " ");
-    return sliceChars(cleaned, maxChars).trim();
+    // 与服务端/前端契约一致：同时满足 Unicode 字符数 <= maxChars（默认 20）与 UTF-16 码元 <= 24
+    const maxUtf16 = 24;
+    let out = "";
+    let count = 0;
+    for (const ch of cleaned) {
+      if (count >= maxChars) break;
+      if (out.length + ch.length > maxUtf16) break;
+      out += ch;
+      count += 1;
+    }
+    return out.trim();
   }
 
   function sanitizeTagList(tags, maxTags, tagMaxChars = 20) {
@@ -626,12 +646,56 @@
     return String(text || "").replace(/\s+/g, "").trim();
   }
 
-  function isElementHidden(el) {
+  function isElementHidden(el, win) {
     if (!el) return true;
-    if (el.hidden === true) return true;
-    if (el.getAttribute && el.getAttribute("aria-hidden") === "true") return true;
-    if (el.style) {
-      if (el.style.display === "none" || el.style.visibility === "hidden") return true;
+    let curr = el;
+    let depth = 0;
+    while (curr && depth < 64) {
+      depth += 1;
+      if (curr.hidden === true) return true;
+      if (curr.getAttribute && curr.getAttribute("aria-hidden") === "true") return true;
+      if (curr.style) {
+        if (curr.style.display === "none" || curr.style.visibility === "hidden") return true;
+      }
+      if (win && typeof win.getComputedStyle === "function" && curr.nodeType === 1) {
+        try {
+          const style = win.getComputedStyle(curr);
+          if (style && (style.display === "none" || style.visibility === "hidden")) {
+            return true;
+          }
+        } catch (_err) {
+          // 忽略脱离文档节点的样式读取异常
+        }
+      }
+      // 存在真实布局盒模型（至少有非零滚动或文档尺寸）时检查零宽高
+      if (curr === el && typeof curr.getBoundingClientRect === "function") {
+        const docEl = curr.ownerDocument && curr.ownerDocument.documentElement;
+        const hasLayout = Boolean(
+          docEl
+          && (
+            (typeof docEl.clientWidth === "number" && docEl.clientWidth > 0)
+            || (typeof docEl.clientHeight === "number" && docEl.clientHeight > 0)
+          ),
+        );
+        if (hasLayout) {
+          try {
+            const rect = curr.getBoundingClientRect();
+            if (rect && rect.width === 0 && rect.height === 0 && curr.offsetParent === null) {
+              return true;
+            }
+          } catch (_err) {
+            // ignore
+          }
+        }
+      }
+      if (curr.parentElement) {
+        curr = curr.parentElement;
+      } else if (curr.parentNode && curr.parentNode.host) {
+        // 穿透 Shadow DOM 宿主继续检查祖先可见性
+        curr = curr.parentNode.host;
+      } else {
+        break;
+      }
     }
     return false;
   }
@@ -657,21 +721,35 @@
     const inputs = queryDeepSelectorAll(doc, 'input[type="file"]');
     if (inputs.length === 0) return null;
 
+    const isAcceptExplicitlyNonVideo = (rawAccept) => {
+      const accept = String(rawAccept || "").trim().toLowerCase();
+      if (!accept) return false;
+      const tokens = accept.split(",").map((t) => t.trim()).filter(Boolean);
+      if (tokens.length === 0) return false;
+      const videoLike = (tok) =>
+        tok === "*/*"
+        || tok.startsWith("video/")
+        || tok === "video"
+        || /\.(?:mp4|mov|mkv|webm|flv|avi|m4v)$/.test(tok);
+      return !tokens.some(videoLike);
+    };
+
     for (let i = 0; i < inputs.length; i++) {
       const accept = String(inputs[i].getAttribute("accept") || "").toLowerCase();
-      if (accept.includes("video") || accept.includes(".mp4") || accept.includes(".mov") || accept.includes(".mkv")) {
+      if (
+        accept.includes("video")
+        || accept.includes(".mp4")
+        || accept.includes(".mov")
+        || accept.includes(".mkv")
+        || accept.includes(".webm")
+      ) {
         return inputs[i];
       }
     }
 
     for (let i = 0; i < inputs.length; i++) {
       const accept = String(inputs[i].getAttribute("accept") || "").toLowerCase();
-      const isImageOnly =
-        accept.length > 0
-        && (accept.includes("image") || accept.includes(".png") || accept.includes(".jpg") || accept.includes(".jpeg"))
-        && !accept.includes("video")
-        && !accept.includes(".mp4");
-      if (!isImageOnly) {
+      if (!isAcceptExplicitlyNonVideo(accept)) {
         return inputs[i];
       }
     }
@@ -943,6 +1021,41 @@
 
   // —— 单选框 / 复选框 / 开关 / 定时发布（Fail-Closed 核验） ——
 
+  function isControlDisabled(el) {
+    if (!el) return true;
+    if (el.disabled === true) return true;
+    if (el.getAttribute && el.hasAttribute && el.hasAttribute("disabled")) {
+      const attrVal = String(el.getAttribute("disabled") || "").toLowerCase();
+      if (attrVal !== "false") return true;
+    }
+    const ariaDisabled = String(el.getAttribute?.("aria-disabled") || "").toLowerCase();
+    if (ariaDisabled === "true") return true;
+    return false;
+  }
+
+  function hasExactClassToken(el, tokens) {
+    if (!el) return false;
+    const rawTokens = el.classList
+      ? Array.from(el.classList).map((c) => String(c).toLowerCase())
+      : String(el.className || "").toLowerCase().split(/\s+/).filter(Boolean);
+    const negativeTokens = new Set(["inactive", "unchecked", "off", "disabled", "is-disabled", "not-active"]);
+    if (rawTokens.some((t) => negativeTokens.has(t))) return false;
+    return rawTokens.some((t) => tokens.has(t));
+  }
+
+  const TOGGLE_ACTIVE_CLASS_TOKENS = new Set([
+    "active",
+    "is-active",
+    "checked",
+    "is-checked",
+    "selected",
+    "is-selected",
+    "ant-switch-checked",
+    "semi-switch-checked",
+    "el-switch--checked",
+    "weui-desktop-switch_checked",
+  ]);
+
   function isToggleEnabled(el) {
     if (!el) return false;
     const tag = String(el.tagName || "").toUpperCase();
@@ -955,15 +1068,17 @@
     if (el.getAttribute && el.hasAttribute && el.hasAttribute("aria-checked")) {
       return el.getAttribute("aria-checked") === "true";
     }
-    const cls = String(el.className || "").toLowerCase();
-    if (cls.includes("checked") || cls.includes("active") || cls.includes("selected")) {
-      return true;
+    if (el.getAttribute && el.hasAttribute && el.hasAttribute("aria-selected")) {
+      return el.getAttribute("aria-selected") === "true";
     }
-    return false;
+    if (el.getAttribute && el.hasAttribute && el.hasAttribute("data-checked")) {
+      return el.getAttribute("data-checked") === "true";
+    }
+    return hasExactClassToken(el, TOGGLE_ACTIVE_CLASS_TOKENS);
   }
 
   function activateToggleElement(el, win) {
-    if (!el) return false;
+    if (!el || isControlDisabled(el)) return false;
     const tag = String(el.tagName || "").toUpperCase();
     if (tag === "INPUT") {
       const type = String(el.type || "").toLowerCase();
@@ -972,7 +1087,7 @@
           if (typeof el.click === "function") {
             el.click();
           }
-          if (!el.checked) {
+          if (!el.checked && !isControlDisabled(el)) {
             el.checked = true;
             el.dispatchEvent(makeEvent(win, "input"));
             el.dispatchEvent(makeEvent(win, "change"));
@@ -986,10 +1101,7 @@
     }
     if (typeof el.click === "function") {
       el.click();
-      if (el.getAttribute && el.hasAttribute && el.hasAttribute("aria-checked")) {
-        return el.getAttribute("aria-checked") === "true";
-      }
-      return true;
+      return isToggleEnabled(el);
     }
     return false;
   }
@@ -1119,9 +1231,68 @@
     return actualDate === expectedDate && actualTime === expectedTime;
   }
 
+  function verifyScheduleStateNow(doc, scheduledPublishAt, options) {
+    if (!scheduledPublishAt) {
+      return { verified: true };
+    }
+    const formatted = formatScheduledDateTime(scheduledPublishAt);
+    if (!formatted) {
+      return { verified: false, reason: "定时发布时间格式无效" };
+    }
+    const [expectedDate, expectedTime] = formatted.split(" ");
+    const strictSelectors = Boolean(options && options.strictSelectors);
+
+    const toggle = findScheduleToggle(doc);
+    if (!toggle || !toggle.isConnected) {
+      return { verified: false, reason: "未找到有效的定时发布开关控件" };
+    }
+    if (isControlDisabled(toggle)) {
+      return { verified: false, reason: "定时控件处于禁用状态" };
+    }
+    if (!isToggleEnabled(toggle)) {
+      return { verified: false, reason: "定时发布开关未处于开启状态" };
+    }
+
+    const found = findScheduleInputs(doc, strictSelectors);
+    if (!found) {
+      return { verified: false, reason: "未找到定时发布时间输入框" };
+    }
+
+    let readback = "";
+    if (found.kind === "split") {
+      if (!found.dateInput.isConnected || !found.timeInput.isConnected) {
+        return { verified: false, reason: "定时日期或时间输入框已脱离文档" };
+      }
+      if (isControlDisabled(found.dateInput) || isControlDisabled(found.timeInput)) {
+        return { verified: false, reason: "定时控件处于禁用状态" };
+      }
+      readback = `${String(found.dateInput.value || "").trim()} ${String(found.timeInput.value || "").trim()}`.trim();
+    } else {
+      if (!found.input.isConnected) {
+        return { verified: false, reason: "定时时间输入框已脱离文档" };
+      }
+      if (isControlDisabled(found.input)) {
+        return { verified: false, reason: "定时控件处于禁用状态" };
+      }
+      const directVal = String(found.input.value || "").trim();
+      const pickerReadout = found.input.getAttribute?.("data-schedule-readback") || "";
+      readback = directVal || pickerReadout;
+    }
+
+    if (!verifyScheduleReadback(readback, expectedDate, expectedTime)) {
+      return {
+        verified: false,
+        reason: `定时发布时间回读核验失败（期望 ${formatted}，实际 ${readback || "空"}）`,
+        readback,
+      };
+    }
+
+    return { verified: true, readback };
+  }
+
   /**
    * Fail-closed 定时发布设置与回读核验（统一北京时间 UTC+8）：
-   * 只有当定时开关已开启、日期时间输入框已写入且回读值精确匹配目标 YYYY-MM-DD 与 HH:mm 时，
+   * 只有当定时开关可用且已开启、日期时间输入框可用且已写入、回读值精确匹配目标 YYYY-MM-DD 与 HH:mm 时，
    * 才返回 { applied: true, verified: true, readback }。
    */
   async function applyScheduleIfNeeded(doc, win, scheduledPublishAt, options) {
@@ -1138,20 +1309,26 @@
     const pollIntervalMs = options && typeof options.pollIntervalMs === "number" ? options.pollIntervalMs : 40;
     const fieldTimeoutMs = options && typeof options.fieldTimeoutMs === "number" ? options.fieldTimeoutMs : 2500;
 
-    // (a) 查找并开启定时发布开关
+    // (a) 查找并开启定时发布开关（禁用控件直接拒绝）
     const toggle = findScheduleToggle(doc);
     if (!toggle) {
       return { applied: false, verified: false, reason: "未找到定时发布开关控件" };
+    }
+    if (isControlDisabled(toggle)) {
+      return { applied: false, verified: false, reason: "定时控件处于禁用状态" };
     }
     activateToggleElement(toggle, win);
     if (!isToggleEnabled(toggle)) {
       await sleep(Math.min(pollIntervalMs, 25));
     }
+    if (isControlDisabled(toggle)) {
+      return { applied: false, verified: false, reason: "定时控件处于禁用状态" };
+    }
     if (!isToggleEnabled(toggle)) {
       return { applied: false, verified: false, reason: "定时发布开关未能确认开启" };
     }
 
-    // (b) 查找定时日期/时间输入框
+    // (b) 查找定时日期/时间输入框（禁用控件直接拒绝）
     const found = await waitForDeepElement(
       doc,
       () => findScheduleInputs(doc, strictSelectors),
@@ -1161,42 +1338,38 @@
       return { applied: false, verified: false, reason: "未找到定时发布时间输入框" };
     }
 
-    // (c) 写入目标北京时间并派发 input / change / blur
     if (found.kind === "split") {
+      if (isControlDisabled(found.dateInput) || isControlDisabled(found.timeInput)) {
+        return { applied: false, verified: false, reason: "定时控件处于禁用状态" };
+      }
       setNativeControlValue(found.dateInput, expectedDate, win);
       setNativeControlValue(found.timeInput, expectedTime, win);
     } else {
+      if (isControlDisabled(found.input)) {
+        return { applied: false, verified: false, reason: "定时控件处于禁用状态" };
+      }
       const inputType = String(found.input.type || "").toLowerCase();
       const valueToSet = inputType === "datetime-local" ? `${expectedDate}T${expectedTime}` : formatted;
       setNativeControlValue(found.input, valueToSet, win);
     }
 
-    // 等待受控组件可能的同步/微任务回写，随后执行回读核验
+    // 等待受控组件可能的同步/微任务回写，随后执行统一同步核验
     await sleep(Math.min(pollIntervalMs, 20));
 
-    // (d) 回读核验实际输入框值或选择器显示值
-    let readback = "";
-    if (found.kind === "split") {
-      readback = `${String(found.dateInput.value || "").trim()} ${String(found.timeInput.value || "").trim()}`.trim();
-    } else {
-      const directVal = String(found.input.value || "").trim();
-      const pickerReadout = found.input.getAttribute?.("data-schedule-readback") || "";
-      readback = directVal || pickerReadout;
-    }
-
-    if (!verifyScheduleReadback(readback, expectedDate, expectedTime)) {
+    const check = verifyScheduleStateNow(doc, scheduledPublishAt, { strictSelectors });
+    if (!check.verified) {
       return {
         applied: false,
         verified: false,
-        reason: `定时发布时间回读核验失败（期望 ${formatted}，实际 ${readback || "空"}）`,
-        readback,
+        reason: check.reason,
+        readback: check.readback,
       };
     }
 
     return {
       applied: true,
       verified: true,
-      readback,
+      readback: check.readback,
     };
   }
 
@@ -1217,18 +1390,74 @@
     );
   }
 
-  function hasActiveUploadIndicator(doc) {
+  function hasUploadFailureSignal(doc, win) {
+    const explicitFail = queryDeepSelector(doc, [
+      '[data-upload-state="failed"]',
+      '[data-upload-state="error"]',
+      '[data-testid="upload-failed"]',
+    ]);
+    if (explicitFail && !isElementHidden(explicitFail, win)) {
+      return true;
+    }
+
+    const candidates = queryDeepSelectorAll(
+      doc,
+      'span, div, p, [role="alert"], .semi-toast, .ant-message, .el-message',
+    );
+    const failRe = /(?:上传失败|转码失败|格式不支持|视频处理失败|请重新上传)/;
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (isElementHidden(el, win)) continue;
+      if (el.isContentEditable || el.getAttribute?.("contenteditable") === "true") continue;
+      if (el.children && el.children.length > 3) continue;
+      const text = normalizeText(el.textContent);
+      if (!text || text.length > 80) continue;
+      if (failRe.test(text)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isUploadCompletedText(text) {
+    if (!text) return false;
+    return /(?:上传完成|上传成功|已完成|处理完成|转码完成)/.test(text);
+  }
+
+  function hasPercentageLessThan100(text) {
+    if (!text || !text.includes("%")) return false;
+    const matches = text.match(/(\d+(?:\.\d+)?)%/g);
+    if (!matches) return false;
+    for (let i = 0; i < matches.length; i++) {
+      const num = Number.parseFloat(matches[i].slice(0, -1));
+      if (Number.isFinite(num) && num < 100) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isInsideUploadContainer(node) {
+    if (!node || typeof node.closest !== "function") return false;
+    return Boolean(
+      node.closest(
+        '[class*="upload"], [data-testid*="upload"], [class*="video-uploader"], [class*="file-item"]',
+      ),
+    );
+  }
+
+  function hasActiveUploadIndicator(doc, win) {
     // 1. 显式上传中/未就绪属性（兼容平台标注与单测信号）
     const explicitUploading = queryDeepSelector(doc, [
       '[data-upload-state="uploading"]',
       '[data-testid="upload-in-progress"]',
       '[data-upload-ready="false"]',
     ]);
-    if (explicitUploading && !isElementHidden(explicitUploading)) {
+    if (explicitUploading && !isElementHidden(explicitUploading, win)) {
       return true;
     }
 
-    // 2. 真实创作者页进度条与加载态控件
+    // 2. 真实创作者页进度条与加载态控件（通用 spinner 仅在上传容器内判定）
     const progressNodes = queryDeepSelectorAll(doc, [
       '[role="progressbar"]',
       'progress',
@@ -1241,7 +1470,13 @@
     ]);
     for (let i = 0; i < progressNodes.length; i++) {
       const node = progressNodes[i];
-      if (isElementHidden(node)) continue;
+      if (isElementHidden(node, win)) continue;
+      const cls = String(node.className || "").toLowerCase();
+      const isGenericSpinner =
+        cls.includes("semi-spin") || cls.includes("ant-spin-spinning") || cls.includes("el-loading-mask");
+      if (isGenericSpinner && !isInsideUploadContainer(node)) {
+        continue;
+      }
       const ariaNow = node.getAttribute?.("aria-valuenow");
       const ariaMax = node.getAttribute?.("aria-valuemax") || "100";
       if (ariaNow !== null && ariaNow !== "" && Number(ariaNow) >= Number(ariaMax)) continue;
@@ -1250,23 +1485,25 @@
         const max = Number(node.max || 100);
         if (Number.isFinite(val) && Number.isFinite(max) && val >= max) continue;
       }
-      const cls = String(node.className || "").toLowerCase();
       if (cls.includes("success") || cls.includes("done") || cls.includes("complete")) continue;
       const text = normalizeText(node.textContent);
-      if (text.includes("100%") || text.includes("上传成功") || text.includes("上传完成")) continue;
+      if (isUploadCompletedText(text) || (text.includes("100%") && !hasPercentageLessThan100(text))) {
+        continue;
+      }
       return true;
     }
 
-    // 3. 真实创作者页可见百分比上传提示文本（排除可编辑文本框与输入控件）
+    // 3. 真实创作者页可见百分比上传提示文本（优先识别完成词与真实数值 < 100%）
     const statusCandidates = queryDeepSelectorAll(doc, "span, div, p");
     for (let i = 0; i < statusCandidates.length; i++) {
       const el = statusCandidates[i];
-      if (isElementHidden(el)) continue;
+      if (isElementHidden(el, win)) continue;
       if (el.isContentEditable || el.getAttribute?.("contenteditable") === "true") continue;
       if (el.children && el.children.length > 3) continue;
       const text = normalizeText(el.textContent);
       if (!text || text.length > 60) continue;
-      if (/(?:上传中|正在上传|视频上传|转码中|处理中).*(?:[0-9]|[1-9][0-9])%/.test(text)) {
+      if (isUploadCompletedText(text) && !hasPercentageLessThan100(text)) continue;
+      if (/(?:上传中|正在上传|视频上传|转码中|处理中)/.test(text) && hasPercentageLessThan100(text)) {
         return true;
       }
       if (/^(?:上传中|正在上传|转码中|处理中)\.{0,3}$/.test(text)) {
@@ -1277,14 +1514,16 @@
     return false;
   }
 
-  function hasUploadReadySignal(doc, videoInput) {
+  function hasUploadReadySignal(doc, videoInput, win) {
+    if (hasUploadFailureSignal(doc, win)) return false;
+
     const explicitReady = queryDeepSelector(doc, [
       '[data-upload-ready="true"]',
       '[data-upload-state="ready"]',
       '[data-upload-state="done"]',
       '[data-upload-state="completed"]',
     ]);
-    if (explicitReady && !isElementHidden(explicitReady)) return true;
+    if (explicitReady && !isElementHidden(explicitReady, win)) return true;
 
     const previewOrReupload = queryDeepSelector(doc, [
       'video[src]',
@@ -1292,10 +1531,10 @@
       '[class*="video-preview"]',
       '[class*="upload-success"]',
     ]);
-    if (previewOrReupload && !isElementHidden(previewOrReupload)) return true;
+    if (previewOrReupload && !isElementHidden(previewOrReupload, win)) return true;
 
-    // 若已向视频 input 注入文件且页面无活跃上传进度指示，视作可配合已启用的发布按钮继续
-    return Boolean(videoInput && videoInput.files && videoInput.files.length > 0);
+    // 若已向视频 input 注入文件且页面无活跃上传进度/失败指示，视作可配合已启用的发布按钮继续
+    return Boolean(videoInput && videoInput.files && videoInput.files.length > 0 && !hasActiveUploadIndicator(doc, win));
   }
 
   function hasPostSubmitTransitionSignal(doc, win, initialUrl, submitBtn) {
@@ -1305,10 +1544,13 @@
     if (!submitBtn || !submitBtn.isConnected || isButtonDisabled(submitBtn)) {
       return true;
     }
-    const toastCandidates = queryDeepSelectorAll(doc, '[role="alert"], [role="status"], .semi-toast, .ant-message, .el-message, [class*="toast"], [class*="message"]');
+    const toastCandidates = queryDeepSelectorAll(
+      doc,
+      '[role="alert"], [role="status"], .semi-toast, .ant-message, .el-message, [class*="toast"], [class*="message"]',
+    );
     for (let i = 0; i < toastCandidates.length; i++) {
       const node = toastCandidates[i];
-      if (isElementHidden(node)) continue;
+      if (isElementHidden(node, win)) continue;
       const text = normalizeText(node.textContent);
       if (/(?:发布成功|投稿成功|发表成功|已提交|审核中|定时发布成功|定时投稿成功)/.test(text)) {
         return true;
@@ -1317,13 +1559,13 @@
     return false;
   }
 
-  function findPrimarySubmitButton(doc, exactLabels) {
+  function findPrimarySubmitButton(doc, exactLabels, win) {
     const candidates = queryDeepSelectorAll(doc, 'button, [role="button"]');
     for (let l = 0; l < exactLabels.length; l++) {
       const targetText = exactLabels[l];
       for (let i = 0; i < candidates.length; i++) {
         const btn = candidates[i];
-        if (isElementHidden(btn)) continue;
+        if (isElementHidden(btn, win)) continue;
         if (btn.closest && btn.closest('[role="dialog"], .weui-desktop-dialog')) continue;
         const typeAttr = String(btn.getAttribute?.("type") || "").toLowerCase();
         if (typeAttr === "reset") continue;
@@ -1378,6 +1620,22 @@
       };
     }
 
+    // F26：请求了自定义封面但未成功注入时，auto_submit 安全降级为 prefilled
+    if (ctx.posterExpected && !ctx.posterInjected) {
+      return {
+        status: "prefilled",
+        note: decorateNoteWithCoverStatus(COVER_REQUIRED_FAILED_NOTE, ctx),
+      };
+    }
+
+    // F10：检测到显式上传/处理失败提示时，立即中止自动提交
+    if (hasUploadFailureSignal(doc, win)) {
+      return {
+        status: "prefilled",
+        note: decorateNoteWithCoverStatus(UPLOAD_FAILED_NOTE, ctx),
+      };
+    }
+
     // P0-2 Fail-Closed：请求了定时发布但定时未能设置并回读核验通过，绝对禁止点击发布！
     if (scheduledPublishAt && (!scheduleResult || !scheduleResult.verified)) {
       return {
@@ -1391,17 +1649,29 @@
     const pollIntervalMs =
       options && typeof options.pollIntervalMs === "number" ? options.pollIntervalMs : 50;
 
+    let uploadFailed = false;
     const readyButton = await waitForDeepElement(
       doc,
       () => {
-        if (hasActiveUploadIndicator(doc)) return null;
-        if (!hasUploadReadySignal(doc, videoInput)) return null;
-        const btn = findPrimarySubmitButton(doc, submitLabels);
+        if (hasUploadFailureSignal(doc, win)) {
+          uploadFailed = true;
+          return "__UPLOAD_FAILED__";
+        }
+        if (hasActiveUploadIndicator(doc, win)) return null;
+        if (!hasUploadReadySignal(doc, videoInput, win)) return null;
+        const btn = findPrimarySubmitButton(doc, submitLabels, win);
         if (!btn || isButtonDisabled(btn)) return null;
         return btn;
       },
       { timeoutMs: submitTimeoutMs, pollIntervalMs },
     );
+
+    if (uploadFailed || readyButton === "__UPLOAD_FAILED__" || hasUploadFailureSignal(doc, win)) {
+      return {
+        status: "prefilled",
+        note: decorateNoteWithCoverStatus(UPLOAD_FAILED_NOTE, ctx),
+      };
+    }
 
     if (!readyButton) {
       return {
@@ -1421,20 +1691,58 @@
       }
     }
 
-    const initialUrl = win && win.location ? win.location.href : "";
-    readyButton.click();
+    // F01 + F11：获取提交锁后与 click() 之间严禁插入任何 await！同步重新核验定时状态、上传状态与按钮可见可用性
+    if (scheduledPublishAt) {
+      const finalScheduleCheck = verifyScheduleStateNow(doc, scheduledPublishAt, { strictSelectors: true });
+      if (!finalScheduleCheck.verified) {
+        return {
+          status: "prefilled",
+          note: decorateNoteWithCoverStatus(
+            finalScheduleCheck.reason ? `${SCHEDULE_VERIFY_FAILED_NOTE}（${finalScheduleCheck.reason}）` : SCHEDULE_VERIFY_FAILED_NOTE,
+            ctx,
+          ),
+        };
+      }
+    }
 
-    // P1-4：点击发布后短暂观测页面跳转 / 成功提示 / 按钮状态切换，但仍诚实提示用户在创作者页确认终态
+    if (hasUploadFailureSignal(doc, win)) {
+      return {
+        status: "prefilled",
+        note: decorateNoteWithCoverStatus(UPLOAD_FAILED_NOTE, ctx),
+      };
+    }
+
+    const finalButton = findPrimarySubmitButton(doc, submitLabels, win);
+    if (!finalButton || !finalButton.isConnected || isElementHidden(finalButton, win) || isButtonDisabled(finalButton)) {
+      return {
+        status: "prefilled",
+        note: decorateNoteWithCoverStatus(SUBMIT_TIMEOUT_FALLBACK_NOTE, ctx),
+      };
+    }
+
+    const initialUrl = win && win.location ? win.location.href : "";
+    finalButton.click();
+
+    // F11 + P1-4：点击发布后观测页面跳转 / 成功提示 / 按钮禁用或卸载，只有真实观测到过渡信号才返回 submitted
     const postSubmitWaitMs =
-      options && typeof options.postSubmitWaitMs === "number" ? options.postSubmitWaitMs : 300;
-    if (postSubmitWaitMs > 0) {
+      options && typeof options.postSubmitWaitMs === "number" ? options.postSubmitWaitMs : 1500;
+    let sawTransition = hasPostSubmitTransitionSignal(doc, win, initialUrl, finalButton);
+    if (!sawTransition && postSubmitWaitMs > 0) {
       const deadline = Date.now() + postSubmitWaitMs;
       while (Date.now() < deadline) {
-        if (hasPostSubmitTransitionSignal(doc, win, initialUrl, readyButton)) {
+        await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+        if (hasPostSubmitTransitionSignal(doc, win, initialUrl, finalButton)) {
+          sawTransition = true;
           break;
         }
-        await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
       }
+    }
+
+    if (!sawTransition) {
+      return {
+        status: "prefilled",
+        note: decorateNoteWithCoverStatus(POST_SUBMIT_UNCONFIRMED_NOTE, ctx),
+      };
     }
 
     return {
@@ -1550,7 +1858,23 @@
   }
 
   /** 2. 微信视频号助手（channels.weixin.qq.com，含 wujie-app Shadow DOM 穿透） */
-  function findActiveOriginalDeclarationDialog(doc) {
+  function isOriginalDeclarationDialog(dialog) {
+    if (!dialog) return false;
+    const text = normalizeText(dialog.textContent);
+    const ariaLabel = normalizeText(dialog.getAttribute?.("aria-label") || "");
+    const combined = `${ariaLabel} ${text}`;
+    // F12：严禁匹配含「删除 / 非原创 / 搬运」的弹窗，防止误点删除原创草稿确认
+    if (combined.includes("删除") || combined.includes("非原创") || combined.includes("搬运")) {
+      return false;
+    }
+    return (
+      combined.includes("原创声明")
+      || combined.includes("声明原创")
+      || combined.includes("原创协议")
+    );
+  }
+
+  function findActiveOriginalDeclarationDialog(doc, win) {
     const dialogs = queryDeepSelectorAll(doc, [
       '[data-testid="original-confirm-dialog"]',
       '[role="dialog"]',
@@ -1559,15 +1883,30 @@
     ]);
     for (let i = 0; i < dialogs.length; i++) {
       const dialog = dialogs[i];
-      if (isElementHidden(dialog)) continue;
-      // P1-3：严格限定仅匹配标题或内容包含「原创」的弹窗，绝不误点任意无关弹窗的「确定/确认」
-      const text = normalizeText(dialog.textContent);
-      const ariaLabel = normalizeText(dialog.getAttribute?.("aria-label") || "");
-      if (text.includes("原创") || ariaLabel.includes("原创")) {
+      if (isElementHidden(dialog, win)) continue;
+      if (isOriginalDeclarationDialog(dialog)) {
         return dialog;
       }
     }
     return null;
+  }
+
+  function hasBlockingUnrelatedDialog(doc, win) {
+    const dialogs = queryDeepSelectorAll(doc, [
+      '[role="dialog"]',
+      '.weui-desktop-dialog',
+      '.ant-modal',
+      '.semi-modal',
+      '.el-dialog',
+    ]);
+    for (let i = 0; i < dialogs.length; i++) {
+      const dialog = dialogs[i];
+      if (isElementHidden(dialog, win)) continue;
+      if (!isOriginalDeclarationDialog(dialog)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async function applyWeixinOriginalDeclaration(doc, win, options, mode) {
@@ -1599,7 +1938,7 @@
     };
 
     const checkbox = findOriginalCheckbox();
-    if (!checkbox) return false;
+    if (!checkbox || isControlDisabled(checkbox)) return false;
 
     const alreadyChecked =
       checkbox.checked === true || checkbox.getAttribute?.("aria-checked") === "true";
@@ -1611,7 +1950,7 @@
     const pollIntervalMs = options && typeof options.pollIntervalMs === "number" ? options.pollIntervalMs : 30;
     const dialog = await waitForDeepElement(
       doc,
-      () => findActiveOriginalDeclarationDialog(doc),
+      () => findActiveOriginalDeclarationDialog(doc, win),
       { timeoutMs: modalTimeoutMs, pollIntervalMs },
     );
 
@@ -1619,22 +1958,29 @@
       // 仅在已确认属于「原创声明」的弹窗容器内部查找勾选框与确认按钮，绝不执行全文档搜索
       const agreeBox = dialog.querySelector('input[type="checkbox"], [role="checkbox"]');
       if (agreeBox) {
-        activateToggleElement(agreeBox, win);
+        if (!activateToggleElement(agreeBox, win)) {
+          return false;
+        }
       }
       const buttons = dialog.querySelectorAll('button, [role="button"]');
       const confirmTexts = ["声明原创", "同意并声明", "确定", "确认"];
+      let clickedConfirm = false;
       for (let i = 0; i < buttons.length; i++) {
         const btn = buttons[i];
         if (isButtonDisabled(btn)) continue;
         const text = normalizeText(btn.textContent);
         if (confirmTexts.includes(text)) {
           btn.click();
+          clickedConfirm = true;
           break;
         }
       }
+      if (!clickedConfirm) {
+        return false;
+      }
     }
 
-    return true;
+    return checkbox.checked === true || checkbox.getAttribute?.("aria-checked") === "true";
   }
 
   async function adaptWeixinChannels(ctx) {
@@ -1707,13 +2053,23 @@
       await fillDescriptionAndTags(descEditor, description, tags, doc, win, options);
     }
 
+    let originalOk = true;
     if (target.declareOriginal === true) {
-      await applyWeixinOriginalDeclaration(doc, win, options, mode);
+      originalOk = await applyWeixinOriginalDeclaration(doc, win, options, mode);
     }
 
     const scheduleResult = scheduledPublishAt
       ? await applyScheduleIfNeeded(doc, win, scheduledPublishAt, Object.assign({}, options, { strictSelectors: isAutoSubmit }))
       : null;
+
+    // F12：auto_submit 下若要求原创声明但未能确认，或存在无关遮挡弹窗，则强制降级预填
+    if (isAutoSubmit && ((target.declareOriginal === true && !originalOk) || hasBlockingUnrelatedDialog(doc, win))) {
+      await tryEnsureCoverInjected(ctx, mediaStep.videoInput);
+      return {
+        status: "prefilled",
+        note: decorateNoteWithCoverStatus(ORIGINAL_DECLARATION_FAILED_NOTE, ctx),
+      };
+    }
 
     return finalizeByMode(ctx, mediaStep.videoInput, ["发表", "发布"], { scheduleResult });
   }
@@ -1790,45 +2146,107 @@
   }
 
   /** 4. 哔哩哔哩创作中心（member.bilibili.com） */
+  function isLikelySearchInput(el) {
+    if (!el) return false;
+    const type = String(el.getAttribute?.("type") || el.type || "").toLowerCase();
+    if (type === "search") return true;
+    const placeholder = String(el.getAttribute?.("placeholder") || "").toLowerCase();
+    const ariaLabel = String(el.getAttribute?.("aria-label") || "").toLowerCase();
+    const nameAttr = String(el.getAttribute?.("name") || "").toLowerCase();
+    const cls = String(el.className || "").toLowerCase();
+    if (
+      placeholder.includes("搜索")
+      || ariaLabel.includes("搜索")
+      || nameAttr.includes("search")
+      || nameAttr === "keyword"
+      || cls.includes("search")
+    ) {
+      return true;
+    }
+    if (
+      typeof el.closest === "function"
+      && el.closest('header, nav, [role="search"], .nav-search-box, .header-search, [class*="search-bar"]')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function findBilibiliTitleInput(doc, isAutoSubmit) {
+    const titleHigh = [
+      '[data-testid="bili-title-input"]',
+      'input[placeholder*="标题"][maxlength="80"]',
+      'input[placeholder*="请输入稿件标题"]',
+      'input[maxlength="80"]',
+    ];
+    const titleFallback = ['input[placeholder*="标题"]'];
+    const selectors = isAutoSubmit ? titleHigh : [...titleHigh, ...titleFallback];
+    const candidates = queryDeepSelectorAll(doc, selectors);
+    for (let i = 0; i < candidates.length; i++) {
+      if (!isLikelySearchInput(candidates[i])) {
+        return candidates[i];
+      }
+    }
+    return null;
+  }
+
   function applyBilibiliCopyright(doc, win, declareOriginal) {
     const wantOriginal = declareOriginal !== false;
     const directSelectors = wantOriginal
       ? ['[data-testid="bili-copyright-original"]', 'input[type="radio"][value="1"]', 'input[type="radio"][value="original"]']
       : ['[data-testid="bili-copyright-repost"]', 'input[type="radio"][value="2"]', 'input[type="radio"][value="repost"]'];
 
-    const direct = queryDeepSelector(doc, directSelectors);
-    if (direct) {
-      return activateToggleElement(direct, win);
-    }
-
-    const keyword = wantOriginal ? "自制" : "转载";
-    const candidates = queryDeepSelectorAll(doc, 'label, [role="radio"], .check-radio-v2-container');
-    for (let i = 0; i < candidates.length; i++) {
-      const el = candidates[i];
-      const text = normalizeText(el.textContent);
-      if (text === keyword || text.startsWith(keyword)) {
-        const inner = findAssociatedControl(el, doc);
-        return activateToggleElement(inner || el, win);
+    let ctrl = queryDeepSelector(doc, directSelectors);
+    if (!ctrl) {
+      const keyword = wantOriginal ? "自制" : "转载";
+      const candidates = queryDeepSelectorAll(doc, 'label, [role="radio"], .check-radio-v2-container');
+      for (let i = 0; i < candidates.length; i++) {
+        const el = candidates[i];
+        const text = normalizeText(el.textContent);
+        if (text === keyword || text.startsWith(keyword)) {
+          ctrl = findAssociatedControl(el, doc) || el;
+          break;
+        }
       }
     }
-    return false;
+    if (!ctrl || isControlDisabled(ctrl)) return false;
+    activateToggleElement(ctrl, win);
+    return isToggleEnabled(ctrl);
   }
 
   function applyBilibiliCategoryIfPresent(doc, win, bilibiliTid) {
-    if (typeof bilibiliTid !== "number" || bilibiliTid < 1) return false;
+    if (typeof bilibiliTid !== "number" || bilibiliTid < 1) return true;
     const tidStr = String(bilibiliTid);
     const optionEl = queryDeepSelector(doc, [
       `[data-tid="${tidStr}"]`,
       `[data-testid="bili-tid-${tidStr}"]`,
     ]);
-    if (optionEl && typeof optionEl.click === "function") {
-      optionEl.click();
+    if (optionEl) {
+      if (isControlDisabled(optionEl)) return false;
+      if (typeof optionEl.click === "function") {
+        optionEl.click();
+      }
+      // 若页面使用选中标记（aria-selected / data-selected / active），核验目标节点确实被选中而非停留在其他分区
+      const allTidOptions = queryDeepSelectorAll(doc, '[data-tid], [data-testid^="bili-tid-"]');
+      const hasSelectionMarker = (el) =>
+        el.getAttribute?.("aria-selected") === "true"
+        || el.getAttribute?.("aria-checked") === "true"
+        || el.getAttribute?.("data-selected") === "true"
+        || hasExactClassToken(el, TOGGLE_ACTIVE_CLASS_TOKENS);
+      const anyMarked = allTidOptions.some(hasSelectionMarker);
+      if (anyMarked && !hasSelectionMarker(optionEl)) {
+        return false;
+      }
       return true;
     }
     const selectEl = queryDeepSelector(doc, ['select[name="tid"]', '[data-testid="bili-tid-select"]']);
     if (selectEl) {
+      if (isControlDisabled(selectEl)) return false;
+      const options = selectEl.options ? Array.from(selectEl.options) : [];
+      const hasMatchingOption = options.length === 0 || options.some((opt) => String(opt.value) === tidStr && !opt.disabled);
+      if (!hasMatchingOption) return false;
       setNativeControlValue(selectEl, tidStr, win);
-      return true;
+      return String(selectEl.value || "") === tidStr;
     }
     return false;
   }
@@ -1842,14 +2260,6 @@
     const fieldTimeoutMs = options && typeof options.fieldTimeoutMs === "number" ? options.fieldTimeoutMs : 12000;
     const pollIntervalMs = options && typeof options.pollIntervalMs === "number" ? options.pollIntervalMs : 50;
     const tagSettleMs = options && typeof options.tagSettleMs === "number" ? options.tagSettleMs : 80;
-
-    const titleHigh = [
-      '[data-testid="bili-title-input"]',
-      'input[placeholder*="标题"][maxlength="80"]',
-      'input[maxlength="80"]',
-      'input[placeholder*="请输入稿件标题"]',
-    ];
-    const titleFallback = ['input[placeholder*="标题"]'];
 
     const tagHigh = [
       '[data-testid="bili-tag-input"]',
@@ -1868,11 +2278,11 @@
     ];
     const descFallback = ['textarea'];
 
-    const titleMatch = await waitForScopedField(doc, titleHigh, titleFallback, isAutoSubmit, {
-      timeoutMs: fieldTimeoutMs,
-      pollIntervalMs,
-    });
-    const titleInput = titleMatch.element;
+    const titleInput = await waitForDeepElement(
+      doc,
+      () => findBilibiliTitleInput(doc, isAutoSubmit),
+      { timeoutMs: fieldTimeoutMs, pollIntervalMs },
+    );
 
     const descInput = queryDeepSelector(doc, isAutoSubmit ? descHigh : [...descHigh, ...descFallback]);
     if (isAutoSubmit && (!titleInput || !descInput)) {
@@ -1886,8 +2296,8 @@
       return { status: "failed", note: LOGIN_REQUIRED_NOTE };
     }
 
-    applyBilibiliCopyright(doc, win, target.declareOriginal);
-    applyBilibiliCategoryIfPresent(doc, win, target.bilibiliTid);
+    const copyrightOk = applyBilibiliCopyright(doc, win, target.declareOriginal);
+    const categoryOk = applyBilibiliCategoryIfPresent(doc, win, target.bilibiliTid);
 
     const title = sliceChars(String(target.title || "").trim(), PLATFORM_LIMITS.bilibili.titleMax);
     const description = sliceChars(String(target.description || "").trim(), PLATFORM_LIMITS.bilibili.descMax);
@@ -1924,6 +2334,15 @@
     const scheduleResult = scheduledPublishAt
       ? await applyScheduleIfNeeded(doc, win, scheduledPublishAt, Object.assign({}, options, { strictSelectors: isAutoSubmit }))
       : null;
+
+    // F13：auto_submit 下若版权或目标叶子分区未能可靠生效，严禁自动点击投稿
+    if (isAutoSubmit && (!copyrightOk || !categoryOk)) {
+      await tryEnsureCoverInjected(ctx, mediaStep.videoInput);
+      return {
+        status: "prefilled",
+        note: decorateNoteWithCoverStatus(BILIBILI_METADATA_FAILED_NOTE, ctx),
+      };
+    }
 
     // P0-2：B站设了定时发布时只允许匹配「定时投稿 / 定时发布」，绝不点击「立即投稿」！
     const submitLabels = scheduledPublishAt ? ["定时投稿", "定时发布"] : ["立即投稿"];
@@ -1976,15 +2395,18 @@
       '[data-testid="kuaishou-title-input"]',
       'input[placeholder*="标题"]',
     ]);
+    let separateTitleFilled = false;
     if (optionalTitleInput && title) {
       setNativeControlValue(optionalTitleInput, title, win);
+      separateTitleFilled = String(optionalTitleInput.value || "").trim().length > 0;
     }
 
-    const combinedBody = sliceChars(
-      [title, rawDesc].filter(Boolean).join("\n"),
+    // F27：存在独立标题框并已填写时，不再将标题重复拼入描述正文，避免截断末尾正文
+    const descBody = sliceChars(
+      separateTitleFilled ? rawDesc : [title, rawDesc].filter(Boolean).join("\n"),
       PLATFORM_LIMITS.kuaishou.descMax,
     );
-    await fillDescriptionAndTags(descEditor, combinedBody, tags, doc, win, options);
+    await fillDescriptionAndTags(descEditor, descBody, tags, doc, win, options);
 
     const scheduleResult = scheduledPublishAt
       ? await applyScheduleIfNeeded(doc, win, scheduledPublishAt, Object.assign({}, options, { strictSelectors: isAutoSubmit }))
@@ -2054,6 +2476,11 @@
     AUTO_SUBMITTED_NOTE,
     SUBMIT_TIMEOUT_FALLBACK_NOTE,
     SCHEDULE_VERIFY_FAILED_NOTE,
+    POST_SUBMIT_UNCONFIRMED_NOTE,
+    UPLOAD_FAILED_NOTE,
+    ORIGINAL_DECLARATION_FAILED_NOTE,
+    BILIBILI_METADATA_FAILED_NOTE,
+    COVER_REQUIRED_FAILED_NOTE,
     STRICT_SELECTOR_DOWNGRADE_NOTE,
     DUPLICATE_SUBMIT_GUARD_NOTE,
     COVER_NOT_INJECTED_SUFFIX,
@@ -2081,8 +2508,11 @@
     assignFileToInput,
     setNativeControlValue,
     fillDescriptionAndTags,
+    isToggleEnabled,
+    verifyScheduleStateNow,
     applyScheduleIfNeeded,
     applyScheduledPublish: applyScheduleIfNeeded,
+    hasUploadFailureSignal,
     hasActiveUploadIndicator,
     runPlatformAdapter,
   };

@@ -48,13 +48,22 @@ interface ExtensionAdaptersApi {
   readonly PREFILLED_REVIEW_NOTE: string;
   readonly AUTO_SUBMITTED_NOTE: string;
   readonly SCHEDULE_VERIFY_FAILED_NOTE: string;
+  readonly POST_SUBMIT_UNCONFIRMED_NOTE: string;
+  readonly UPLOAD_FAILED_NOTE: string;
+  readonly ORIGINAL_DECLARATION_FAILED_NOTE: string;
+  readonly BILIBILI_METADATA_FAILED_NOTE: string;
+  readonly COVER_REQUIRED_FAILED_NOTE: string;
   readonly STRICT_SELECTOR_DOWNGRADE_NOTE: string;
   readonly DUPLICATE_SUBMIT_GUARD_NOTE: string;
   readonly COVER_NOT_INJECTED_SUFFIX: string;
   readonly CREATOR_ORIGINS_BY_PLATFORM: Readonly<Record<DomesticVideoPlatform, string>>;
   uint8ToBase64Chunk(bytes: Uint8Array): string;
   base64ChunkToUint8(base64: string): Uint8Array;
+  sanitizeTopicTag(raw: string, maxChars?: number): string;
   formatScheduledDateTime(iso: string | null): string | null;
+  isToggleEnabled(el: Element | null): boolean;
+  hasActiveUploadIndicator(doc: Document, win?: Window): boolean;
+  hasUploadFailureSignal(doc: Document, win?: Window): boolean;
   applyScheduleIfNeeded(
     doc: Document,
     win: Window & typeof globalThis,
@@ -106,6 +115,9 @@ interface ExtensionBackgroundApi {
     confirmTimeoutMs?: number;
   }): {
     attach(): void;
+    handleTabRemoved(tabId: number): void;
+    handleWindowRemoved(windowId: number): void;
+    handleAlarm(alarm: { name: string }): void;
     resolveAutoSubmitConfirmation(dispatchId: string, decision: string): { ok: boolean; error?: string };
     getPopupState(): Promise<{
       version: string;
@@ -245,6 +257,10 @@ interface RegisteredContentScriptEntry {
 function createMockChromeHarness(options?: {
   onExecuteScript?: (tabId: number, files: string[]) => void;
   registerScriptError?: Error | null;
+  localGetDelayMs?: number;
+  localSetError?: Error | null;
+  permissionsRemoveError?: Error | null;
+  throwOnServerPortPostMessage?: (msg: unknown) => boolean;
 }) {
   type RuntimeMsgListener = (
     msg: unknown,
@@ -255,13 +271,17 @@ function createMockChromeHarness(options?: {
   type TabRemovedListener = (tabId: number) => void;
   type TabUpdatedListener = (tabId: number, changeInfo: { status?: string }) => void;
   type WindowRemovedListener = (windowId: number) => void;
+  type AlarmListener = (alarm: { name: string; scheduledTime?: number }) => void;
 
   const bgMessageListeners: RuntimeMsgListener[] = [];
   const bgConnectListeners: PortConnectListener[] = [];
   const tabRemovedListeners: TabRemovedListener[] = [];
   const tabUpdatedListeners: TabUpdatedListener[] = [];
   const windowRemovedListeners: WindowRemovedListener[] = [];
+  const alarmListeners: AlarmListener[] = [];
+  const createdAlarms = new Map<string, { when?: number }>();
   const tabMessageListeners = new Map<number, Array<(msg: unknown) => void>>();
+  const sendMessageFrameIds: Array<{ tabId: number; frameId: number | undefined }> = [];
   const createdTabs: Array<{ id: number; url: string; active: boolean }> = [];
   const createdWindows: Array<{ id: number; url: string; type: string }> = [];
   const removedWindowIds: number[] = [];
@@ -277,6 +297,10 @@ function createMockChromeHarness(options?: {
   let nextTabId = 100;
   let nextWindowId = 500;
   let registerScriptError = options?.registerScriptError ?? null;
+  let localSetError = options?.localSetError ?? null;
+  let localGetDelayMs = options?.localGetDelayMs ?? 0;
+  let permissionsRemoveError = options?.permissionsRemoveError ?? null;
+  let throwOnServerPortPostMessage = options?.throwOnServerPortPostMessage ?? null;
 
   function cloneOverJsonWire<T>(payload: T, enforce4MiB = false): T {
     const serialized = JSON.stringify(payload);
@@ -306,6 +330,10 @@ function createMockChromeHarness(options?: {
       return Promise.resolve(true);
     },
     remove(perms: { origins?: string[] }, cb?: (removed: boolean) => void) {
+      if (permissionsRemoveError) {
+        const err = permissionsRemoveError;
+        return Promise.reject(err);
+      }
       for (const o of perms.origins ?? []) grantedOriginPatterns.delete(o);
       if (cb) cb(true);
       return Promise.resolve(true);
@@ -366,6 +394,10 @@ function createMockChromeHarness(options?: {
     },
     local: {
       set(items: Record<string, unknown>, cb?: () => void) {
+        if (localSetError) {
+          const err = localSetError;
+          return Promise.reject(err);
+        }
         for (const [k, v] of Object.entries(items)) {
           localStore.set(k, cloneOverJsonWire(v));
         }
@@ -373,10 +405,18 @@ function createMockChromeHarness(options?: {
         return Promise.resolve();
       },
       get(key: string, cb?: (res: Record<string, unknown>) => void) {
-        const val = localStore.get(key);
-        const res = { [key]: val === undefined ? undefined : cloneOverJsonWire(val) };
-        if (cb) cb(res);
-        return Promise.resolve(res);
+        const respond = () => {
+          const val = localStore.get(key);
+          const res = { [key]: val === undefined ? undefined : cloneOverJsonWire(val) };
+          if (cb) cb(res);
+          return res;
+        };
+        if (localGetDelayMs > 0) {
+          return new Promise<Record<string, unknown>>((resolve) => {
+            setTimeout(() => resolve(respond()), localGetDelayMs);
+          });
+        }
+        return Promise.resolve(respond());
       },
     },
   };
@@ -428,6 +468,19 @@ function createMockChromeHarness(options?: {
     scripting: scriptingApi,
     storage: storageApi,
     windows: windowsApi,
+    alarms: {
+      create(name: string, alarmInfo: { when?: number }) {
+        createdAlarms.set(name, { ...alarmInfo });
+      },
+      clear(name: string) {
+        return Promise.resolve(createdAlarms.delete(name));
+      },
+      onAlarm: {
+        addListener(fn: AlarmListener) {
+          alarmListeners.push(fn);
+        },
+      },
+    },
     tabs: {
       query(_queryInfo: { active?: boolean; currentWindow?: boolean }, cb?: (tabs: Array<{ id: number; url: string }>) => void) {
         const list = activeQueryTab ? [activeQueryTab] : [];
@@ -440,13 +493,21 @@ function createMockChromeHarness(options?: {
         if (cb) cb(tab);
         return Promise.resolve(tab);
       },
-      sendMessage(tabId: number, msg: unknown, cb?: () => void) {
+      sendMessage(
+        tabId: number,
+        msg: unknown,
+        optionsOrCb?: { frameId?: number } | (() => void),
+        cb?: () => void,
+      ) {
+        const callback = typeof optionsOrCb === "function" ? optionsOrCb : cb;
+        const frameId = typeof optionsOrCb === "object" && optionsOrCb !== null ? optionsOrCb.frameId : undefined;
+        sendMessageFrameIds.push({ tabId, frameId });
         const cloned = cloneOverJsonWire(msg);
         const listeners = tabMessageListeners.get(tabId) ?? [];
         for (const fn of listeners) {
           fn(cloned);
         }
-        if (cb) cb();
+        if (callback) callback();
         return Promise.resolve();
       },
       update(tabId: number, _props: { active: boolean }, cb?: () => void) {
@@ -538,6 +599,9 @@ function createMockChromeHarness(options?: {
             },
             postMessage(msg: unknown) {
               if (closed) return;
+              if (throwOnServerPortPostMessage && throwOnServerPortPostMessage(msg)) {
+                throw new Error("Attempting to use a disconnected port object");
+              }
               const cloned = cloneOverJsonWire(msg, true);
               queueMicrotask(() => {
                 if (closed) return;
@@ -650,8 +714,22 @@ function createMockChromeHarness(options?: {
     executedScripts,
     localStore,
     sessionStore,
+    createdAlarms,
+    sendMessageFrameIds,
     setRegisterScriptError(err: Error | null) {
       registerScriptError = err;
+    },
+    setLocalSetError(err: Error | null) {
+      localSetError = err;
+    },
+    setLocalGetDelayMs(ms: number) {
+      localGetDelayMs = ms;
+    },
+    setPermissionsRemoveError(err: Error | null) {
+      permissionsRemoveError = err;
+    },
+    setThrowOnServerPortPostMessage(fn: ((msg: unknown) => boolean) | null) {
+      throwOnServerPortPostMessage = fn;
     },
     setActiveQueryTab(tab: { id: number; url: string } | null) {
       activeQueryTab = tab;
@@ -665,12 +743,16 @@ function createMockChromeHarness(options?: {
     triggerWindowRemoved(windowId: number) {
       for (const fn of [...windowRemovedListeners]) fn(windowId);
     },
+    triggerAlarm(name: string) {
+      for (const fn of [...alarmListeners]) fn({ name });
+    },
     clearBackgroundListeners() {
       bgMessageListeners.length = 0;
       bgConnectListeners.length = 0;
       tabRemovedListeners.length = 0;
       tabUpdatedListeners.length = 0;
       windowRemovedListeners.length = 0;
+      alarmListeners.length = 0;
     },
     createTabChrome,
     createPopupChrome,
@@ -756,7 +838,7 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
     assert.equal(adapters.FRAME_CN_PUBLISHER_CHANNEL, FRAME_CN_PUBLISHER_CHANNEL);
     assert.equal(adapters.FRAME_CN_PUBLISHER_VERSION, FRAME_CN_PUBLISHER_VERSION);
 
-    assert.deepEqual(manifest.permissions, ["storage", "scripting", "activeTab"]);
+    assert.deepEqual(manifest.permissions, ["alarms", "storage", "scripting", "activeTab"]);
     assert.deepEqual(manifest.optional_host_permissions, ["https://*/*", "http://*/*"]);
 
     // 严禁全网通配符及本机通配端口
@@ -986,11 +1068,14 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
     assert.equal(fetchCalls.length, 0);
 
     // 3. 页面企图篡改 mode="auto_submit" 与文案/标签，扩展以服务端 /dispatch 权威结果为准（并验证 credentials:"omit" + redirect:"error" + bridgeToken 回显）
+    // 同时验证已移除死代码 source:"frame-studio" 包络，统一使用 channel:"frame-cn-publisher" 协议
     frameDom.window.dispatchEvent(
       new frameDom.window.MessageEvent("message", {
         data: {
-          source: "frame-studio",
-          type: "FRAME_SOCIAL_PUBLISH_DISPATCH",
+          channel: FRAME_CN_PUBLISHER_CHANNEL,
+          direction: "to-extension",
+          type: "DISPATCH",
+          requestId: "req-auth-1",
           bridgeToken: VALID_BRIDGE_TOKEN,
           payload: {
             dispatchId: "disp-auth-1",
@@ -1049,7 +1134,7 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
     const deadline = Date.now() + 2000;
     while (
       Date.now() < deadline
-      && !pageReceived.some((m) => m.type === "FRAME_SOCIAL_PUBLISH_TARGET_PROGRESS" && (m.target as { status?: string })?.status === "prefilled")
+      && !pageReceived.some((m) => m.type === "TARGET_PROGRESS" && m.status === "prefilled")
     ) {
       await new Promise((r) => setTimeout(r, 20));
     }
@@ -1061,10 +1146,10 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
     assert.equal(pubClicks, 0);
 
     // 验证每条进度消息都原样回显顶层 bridgeToken
-    const progressMsgs = pageReceived.filter((m) => m.type === "FRAME_SOCIAL_PUBLISH_TARGET_PROGRESS");
+    const progressMsgs = pageReceived.filter((m) => m.type === "TARGET_PROGRESS");
     assert.ok(progressMsgs.length >= 3);
     for (const msg of progressMsgs) {
-      assert.equal(msg.source, FRAME_CN_PUBLISHER_CHANNEL);
+      assert.equal(msg.channel, FRAME_CN_PUBLISHER_CHANNEL);
       assert.equal(msg.dispatchId, "disp-auth-1");
       assert.equal(msg.bridgeToken, VALID_BRIDGE_TOKEN);
     }
@@ -1186,7 +1271,11 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
         { url: tab.url },
       );
       let clicks = 0;
-      dyDom.window.document.getElementById("pub")!.addEventListener("click", () => { clicks += 1; });
+      const pubBtn = dyDom.window.document.getElementById("pub") as HTMLButtonElement;
+      pubBtn.addEventListener("click", () => {
+        clicks += 1;
+        pubBtn.disabled = true; // 模拟真实点击后的按钮禁用过渡信号
+      });
       contentCreatorsModule.startCreatorContentClient({
         win: dyDom.window as unknown as Window,
         doc: dyDom.window.document,
@@ -1233,7 +1322,11 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
         { url: tab.url },
       );
       let clicks = 0;
-      dyDom.window.document.getElementById("pub")!.addEventListener("click", () => { clicks += 1; });
+      const pubBtn = dyDom.window.document.getElementById("pub") as HTMLButtonElement;
+      pubBtn.addEventListener("click", () => {
+        clicks += 1;
+        pubBtn.disabled = true; // 模拟真实点击后的按钮禁用过渡信号
+      });
       contentCreatorsModule.startCreatorContentClient({
         win: dyDom.window as unknown as Window,
         doc: dyDom.window.document,
@@ -1448,6 +1541,7 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
         `<!doctype html><html><body>
           <input type="file" accept="video/mp4" />
           <input data-testid="${platform === "douyin" ? "douyin-title-input" : platform === "weixin_channels" ? "weixin-short-title" : platform === "xiaohongshu" ? "xhs-title-input" : platform === "bilibili" ? "bili-title-input" : "kuaishou-title-input"}" type="text" />
+          ${platform === "bilibili" ? '<label><input type="radio" name="copyright" value="2" />转载</label>' : ""}
           <div data-testid="${platform === "douyin" ? "douyin-desc-editor" : platform === "weixin_channels" ? "weixin-desc-editor" : platform === "xiaohongshu" ? "xhs-desc-editor" : platform === "bilibili" ? "bili-desc-input" : "kuaishou-desc-editor"}" contenteditable="true"></div>
           <label><input id="sched-toggle" type="radio" value="schedule" />定时发布</label>
           <input id="sched-input" data-testid="schedule-input" type="text" />
@@ -1468,7 +1562,7 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
         doc: dom.window.document,
         win: dom.window as unknown as Window & typeof globalThis,
         videoFile,
-        target: makeTarget(platform, { posterUrl: "" }),
+        target: makeTarget(platform, { declareOriginal: false, bilibiliTid: null, posterUrl: "" }),
         mode: "auto_submit",
         scheduledPublishAt: scheduledIso,
         options: FAST_ADAPTER_OPTS,
@@ -1502,7 +1596,7 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
         doc: dom.window.document,
         win: dom.window as unknown as Window & typeof globalThis,
         videoFile,
-        target: makeTarget("bilibili", { posterUrl: "" }),
+        target: makeTarget("bilibili", { declareOriginal: false, bilibiliTid: null, posterUrl: "" }),
         mode: "auto_submit",
         scheduledPublishAt: scheduledIso,
         options: { ...FAST_ADAPTER_OPTS, submitReadyTimeoutMs: 40 },
@@ -1741,7 +1835,7 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
       assert.equal((shadow.getElementById("wx-orig") as HTMLInputElement).checked, false, "prefill_review 严禁替用户勾选原创声明");
       assert.equal(unrelatedClicked, 0, "严禁误点无关弹窗的「确定」按钮");
 
-      // 在 auto_submit 下即使页面存在无关弹窗，只应匹配含「原创」的弹窗，绝不点无关弹窗的「确定」
+      // 在 auto_submit 下页面存在无关活动弹窗遮挡时，必须安全降级 prefilled 且绝不点无关弹窗的「确定」
       const autoRes = await adapters.runPlatformAdapter({
         doc: dom.window.document,
         win: dom.window as unknown as Window & typeof globalThis,
@@ -1751,7 +1845,7 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
         scheduledPublishAt: null,
         options: FAST_ADAPTER_OPTS,
       });
-      assert.equal(autoRes.status, "submitted");
+      assert.equal(autoRes.status, "prefilled");
       assert.equal(unrelatedClicked, 0, "auto_submit 也绝不能点击不含「原创」字样的无关弹窗确认按钮");
     }
 
@@ -2384,6 +2478,7 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
       { url: `${douyinTab.url}?sso_refreshed=1` },
     );
     const pubBtn = refreshedDouyinDom.window.document.getElementById("dy-pub") as HTMLButtonElement;
+    pubBtn.addEventListener("click", () => { pubBtn.disabled = true; });
     setTimeout(() => { pubBtn.disabled = false; }, 55);
 
     contentCreatorsModule.startCreatorContentClient({
@@ -2547,7 +2642,7 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
       const doc = dom.window.document;
       let submitClicks = 0;
       const submitBtn = doc.getElementById("dy-submit") as HTMLButtonElement;
-      submitBtn.addEventListener("click", () => { submitClicks += 1; });
+      submitBtn.addEventListener("click", () => { submitClicks += 1; submitBtn.disabled = true; });
       if (mode === "auto_submit") {
         setTimeout(() => { submitBtn.disabled = false; }, 25);
       } else {
@@ -2621,7 +2716,8 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
       });
 
       let submitClicks = 0;
-      shadow.getElementById("wx-submit")!.addEventListener("click", () => { submitClicks += 1; });
+      const wxSubmitBtn = shadow.getElementById("wx-submit") as HTMLButtonElement;
+      wxSubmitBtn.addEventListener("click", () => { submitClicks += 1; wxSubmitBtn.disabled = true; });
 
       const videoFile = new dom.window.File([new Uint8Array([7, 7, 7])], "wx.mp4", { type: "video/mp4" });
       const result = await adapters.runPlatformAdapter({
@@ -2656,7 +2752,8 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
       );
       const doc = dom.window.document;
       let submitClicks = 0;
-      doc.getElementById("xhs-submit")!.addEventListener("click", () => { submitClicks += 1; });
+      const xhsSubmitBtn = doc.getElementById("xhs-submit") as HTMLButtonElement;
+      xhsSubmitBtn.addEventListener("click", () => { submitClicks += 1; xhsSubmitBtn.disabled = true; });
 
       const videoFile = new dom.window.File([new Uint8Array([4, 5])], "xhs.mp4", { type: "video/mp4" });
       const result = await adapters.runPlatformAdapter({
@@ -2700,7 +2797,8 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
       let nowClicks = 0;
       let schedClicks = 0;
       doc.getElementById("bili-now")!.addEventListener("click", () => { nowClicks += 1; });
-      doc.getElementById("bili-sched-submit")!.addEventListener("click", () => { schedClicks += 1; });
+      const biliSchedBtn = doc.getElementById("bili-sched-submit") as HTMLButtonElement;
+      biliSchedBtn.addEventListener("click", () => { schedClicks += 1; biliSchedBtn.disabled = true; });
 
       const videoFile = new dom.window.File([new Uint8Array([1, 3, 5])], "bili.mp4", { type: "video/mp4" });
       const result = await adapters.runPlatformAdapter({
@@ -2732,7 +2830,8 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
       );
       const doc = dom.window.document;
       let submitClicks = 0;
-      doc.getElementById("ks-submit")!.addEventListener("click", () => { submitClicks += 1; });
+      const ksSubmitBtn = doc.getElementById("ks-submit") as HTMLButtonElement;
+      ksSubmitBtn.addEventListener("click", () => { submitClicks += 1; ksSubmitBtn.disabled = true; });
 
       const videoFile = new dom.window.File([new Uint8Array([8, 6, 4])], "ks.mp4", { type: "video/mp4" });
       const result = await adapters.runPlatformAdapter({
@@ -2748,6 +2847,890 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
       assert.equal((doc.getElementById("ks-sched-time") as HTMLInputElement).value, expectedBeijingTime);
       assert.equal(submitClicks, mode === "auto_submit" ? 1 : 0);
       assert.equal(result.status, mode === "auto_submit" ? "submitted" : "prefilled");
+    }
+  });
+
+  it("[S31 Audit Regression] F01/F10/F11/F12/F13/F25/F26/F27 适配器安全加固回归验证", async () => {
+    const scheduledIso = "2027-01-03T05:00:00.000Z";
+
+    // F01-a：isToggleEnabled 不得将 inactive / unchecked 子串误判为已开启
+    {
+      const dom = new JSDOM(`<div id="t1" class="switch inactive"></div><div id="t2" class="unchecked"></div><div id="t3" class="active"></div>`);
+      assert.equal(adapters.isToggleEnabled(dom.window.document.getElementById("t1")), false);
+      assert.equal(adapters.isToggleEnabled(dom.window.document.getElementById("t2")), false);
+      assert.equal(adapters.isToggleEnabled(dom.window.document.getElementById("t3")), true);
+    }
+
+    // F01-b：禁用态定时控件必须被拒绝，不得直接改写 .checked / .value
+    {
+      const dom = new JSDOM(
+        `<!doctype html><html><body>
+          <label><input id="sw" type="radio" value="schedule" disabled />定时发布</label>
+          <input id="ti" data-testid="schedule-input" type="datetime-local" disabled />
+        </body></html>`,
+      );
+      const res = await adapters.applyScheduleIfNeeded(
+        dom.window.document,
+        dom.window as unknown as Window & typeof globalThis,
+        scheduledIso,
+        { fieldTimeoutMs: 30, pollIntervalMs: 10 },
+      );
+      assert.equal(res.applied, false);
+      assert.equal(res.verified, false);
+      assert.match(res.reason ?? "", /禁用/);
+      assert.equal((dom.window.document.getElementById("sw") as HTMLInputElement).checked, false);
+    }
+
+    // F01-c：提交锁返回期间受控组件清空定时时间并关闭开关，点击前同步重检必须中止 click
+    {
+      const dom = new JSDOM(
+        `<!doctype html><html><body>
+          <input type="file" accept="video/mp4" />
+          <input data-testid="douyin-title-input" type="text" />
+          <div data-testid="douyin-desc-editor" contenteditable="true"></div>
+          <label><input id="sw" type="radio" value="schedule" />定时发布</label>
+          <input id="ti" data-testid="schedule-input" type="datetime-local" />
+          <button id="pub" type="button">发布</button>
+        </body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.douyin.creatorUploadUrl },
+      );
+      let clicks = 0;
+      const pubBtn = dom.window.document.getElementById("pub") as HTMLButtonElement;
+      pubBtn.addEventListener("click", () => { clicks += 1; pubBtn.disabled = true; });
+      const videoFile = new dom.window.File([new Uint8Array([1, 2])], "f01.mp4", { type: "video/mp4" });
+      const res = await adapters.runPlatformAdapter({
+        doc: dom.window.document,
+        win: dom.window as unknown as Window & typeof globalThis,
+        videoFile,
+        target: makeTarget("douyin", { posterUrl: "" }),
+        mode: "auto_submit",
+        scheduledPublishAt: scheduledIso,
+        options: FAST_ADAPTER_OPTS,
+        onBeforeSubmit: async () => {
+          (dom.window.document.getElementById("sw") as HTMLInputElement).checked = false;
+          (dom.window.document.getElementById("ti") as HTMLInputElement).value = "";
+          return { allowed: true };
+        },
+      });
+      assert.equal(clicks, 0);
+      assert.equal(res.status, "prefilled");
+      assert.match(res.note ?? "", /定时发布未能可靠设置并核验/);
+    }
+
+    // F10：跳过仅 accept=".srt" 的字幕输入框；检测到「上传失败」停止自动提交
+    {
+      const srtDom = new JSDOM(
+        `<!doctype html><html><body><input id="srt-only" type="file" accept=".srt,.vtt" /></body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.douyin.creatorUploadUrl },
+      );
+      const videoFile = new srtDom.window.File([new Uint8Array([1])], "v.mp4", { type: "video/mp4" });
+      const res = await adapters.runPlatformAdapter({
+        doc: srtDom.window.document,
+        win: srtDom.window as unknown as Window & typeof globalThis,
+        videoFile,
+        target: makeTarget("douyin", { posterUrl: "" }),
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        options: FAST_ADAPTER_OPTS,
+      });
+      assert.equal(res.status, "failed");
+      assert.equal((srtDom.window.document.getElementById("srt-only") as HTMLInputElement).files?.length ?? 0, 0);
+
+      const failDom = new JSDOM(
+        `<!doctype html><html><body>
+          <input type="file" accept="video/mp4" />
+          <input data-testid="douyin-title-input" type="text" />
+          <div data-testid="douyin-desc-editor" contenteditable="true"></div>
+          <div class="upload-error">上传失败，请重新上传</div>
+          <button id="pub" type="button">发布</button>
+        </body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.douyin.creatorUploadUrl },
+      );
+      let clicks = 0;
+      failDom.window.document.getElementById("pub")!.addEventListener("click", () => { clicks += 1; });
+      const failRes = await adapters.runPlatformAdapter({
+        doc: failDom.window.document,
+        win: failDom.window as unknown as Window & typeof globalThis,
+        videoFile: new failDom.window.File([new Uint8Array([1])], "v.mp4", { type: "video/mp4" }),
+        target: makeTarget("douyin", { posterUrl: "" }),
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        options: FAST_ADAPTER_OPTS,
+      });
+      assert.equal(clicks, 0);
+      assert.equal(failRes.status, "prefilled");
+      assert.equal(failRes.note, adapters.UPLOAD_FAILED_NOTE);
+    }
+
+    // F11：隐藏父容器中的同名发布按钮被跳过；锁等待期按钮禁用不返回 submitted；无过渡信号返回诚实 prefilled
+    {
+      const hiddenParentDom = new JSDOM(
+        `<!doctype html><html><body>
+          <input type="file" accept="video/mp4" />
+          <input data-testid="douyin-title-input" type="text" />
+          <div data-testid="douyin-desc-editor" contenteditable="true"></div>
+          <div style="display:none"><button id="hidden-pub" type="button">发布</button></div>
+          <button id="visible-pub" type="button">发布</button>
+        </body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.douyin.creatorUploadUrl },
+      );
+      let hiddenClicks = 0;
+      let visibleClicks = 0;
+      const visBtn = hiddenParentDom.window.document.getElementById("visible-pub") as HTMLButtonElement;
+      hiddenParentDom.window.document.getElementById("hidden-pub")!.addEventListener("click", () => { hiddenClicks += 1; });
+      visBtn.addEventListener("click", () => { visibleClicks += 1; visBtn.disabled = true; });
+      const res = await adapters.runPlatformAdapter({
+        doc: hiddenParentDom.window.document,
+        win: hiddenParentDom.window as unknown as Window & typeof globalThis,
+        videoFile: new hiddenParentDom.window.File([new Uint8Array([1])], "v.mp4", { type: "video/mp4" }),
+        target: makeTarget("douyin", { posterUrl: "" }),
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        options: FAST_ADAPTER_OPTS,
+      });
+      assert.equal(hiddenClicks, 0);
+      assert.equal(visibleClicks, 1);
+      assert.equal(res.status, "submitted");
+
+      // 锁等待期间禁用按钮
+      const raceDom = new JSDOM(
+        `<!doctype html><html><body>
+          <input type="file" accept="video/mp4" />
+          <input data-testid="douyin-title-input" type="text" />
+          <div data-testid="douyin-desc-editor" contenteditable="true"></div>
+          <button id="pub" type="button">发布</button>
+        </body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.douyin.creatorUploadUrl },
+      );
+      let raceClicks = 0;
+      const raceBtn = raceDom.window.document.getElementById("pub") as HTMLButtonElement;
+      raceBtn.addEventListener("click", () => { raceClicks += 1; });
+      const raceRes = await adapters.runPlatformAdapter({
+        doc: raceDom.window.document,
+        win: raceDom.window as unknown as Window & typeof globalThis,
+        videoFile: new raceDom.window.File([new Uint8Array([1])], "v.mp4", { type: "video/mp4" }),
+        target: makeTarget("douyin", { posterUrl: "" }),
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        options: FAST_ADAPTER_OPTS,
+        onBeforeSubmit: async () => {
+          raceBtn.disabled = true;
+          return { allowed: true };
+        },
+      });
+      assert.equal(raceClicks, 0);
+      assert.equal(raceRes.status, "prefilled");
+
+      // 点击后无任何页面过渡信号 -> 返回诚实 prefilled
+      const noTransDom = new JSDOM(
+        `<!doctype html><html><body>
+          <input type="file" accept="video/mp4" />
+          <input data-testid="douyin-title-input" type="text" />
+          <div data-testid="douyin-desc-editor" contenteditable="true"></div>
+          <button id="pub" type="button">发布</button>
+        </body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.douyin.creatorUploadUrl },
+      );
+      let ntClicks = 0;
+      noTransDom.window.document.getElementById("pub")!.addEventListener("click", () => { ntClicks += 1; });
+      const ntRes = await adapters.runPlatformAdapter({
+        doc: noTransDom.window.document,
+        win: noTransDom.window as unknown as Window & typeof globalThis,
+        videoFile: new noTransDom.window.File([new Uint8Array([1])], "v.mp4", { type: "video/mp4" }),
+        target: makeTarget("douyin", { posterUrl: "" }),
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        options: FAST_ADAPTER_OPTS,
+      });
+      assert.equal(ntClicks, 1);
+      assert.equal(ntRes.status, "prefilled");
+      assert.equal(ntRes.note, adapters.POST_SUBMIT_UNCONFIRMED_NOTE);
+    }
+
+    // F12：「是否删除原创草稿？」弹窗绝不被点击确认，并安全降级 prefilled
+    {
+      const dom = new JSDOM(
+        `<!doctype html><html><body>
+          <input type="file" accept="video/mp4" />
+          <div class="input-editor" contenteditable="true" data-placeholder="添加描述"></div>
+          <div class="post-short-title-wrap"><input type="text" placeholder="短标题" /></div>
+          <label class="declare-original-checkbox"><input id="wx-orig" type="checkbox" checked /><span>声明原创</span></label>
+          <div role="dialog"><p>是否删除原创草稿？</p><button id="del-ok" type="button">确认</button></div>
+          <button id="wx-pub" type="button">发表</button>
+        </body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.weixin_channels.creatorUploadUrl },
+      );
+      let delClicks = 0;
+      let pubClicks = 0;
+      dom.window.document.getElementById("del-ok")!.addEventListener("click", () => { delClicks += 1; });
+      dom.window.document.getElementById("wx-pub")!.addEventListener("click", () => { pubClicks += 1; });
+      const res = await adapters.runPlatformAdapter({
+        doc: dom.window.document,
+        win: dom.window as unknown as Window & typeof globalThis,
+        videoFile: new dom.window.File([new Uint8Array([1])], "wx.mp4", { type: "video/mp4" }),
+        target: makeTarget("weixin_channels", { declareOriginal: true, posterUrl: "" }),
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        options: FAST_ADAPTER_OPTS,
+      });
+      assert.equal(delClicks, 0);
+      assert.equal(pubClicks, 0);
+      assert.equal(res.status, "prefilled");
+    }
+
+    // F13：B站排除搜索框；版权或分区未生效时禁止自动投稿
+    {
+      const dom = new JSDOM(
+        `<!doctype html><html><body>
+          <header><input id="nav-search" type="text" maxlength="80" placeholder="搜索稿件" /></header>
+          <input type="file" accept="video/mp4" />
+          <label><input id="repost" type="radio" name="copyright" value="2" checked />转载</label>
+          <select name="tid"><option value="21">日常</option></select>
+          <textarea data-testid="bili-desc-input"></textarea>
+          <button id="bili-now" type="button">立即投稿</button>
+        </body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.bilibili.creatorUploadUrl },
+      );
+      let clicks = 0;
+      dom.window.document.getElementById("bili-now")!.addEventListener("click", () => { clicks += 1; });
+      const res = await adapters.runPlatformAdapter({
+        doc: dom.window.document,
+        win: dom.window as unknown as Window & typeof globalThis,
+        videoFile: new dom.window.File([new Uint8Array([1])], "b.mp4", { type: "video/mp4" }),
+        target: makeTarget("bilibili", { declareOriginal: true, bilibiliTid: 215, posterUrl: "" }),
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        options: FAST_ADAPTER_OPTS,
+      });
+      assert.equal((dom.window.document.getElementById("nav-search") as HTMLInputElement).value, "");
+      assert.equal(clicks, 0);
+      assert.equal(res.status, "prefilled");
+
+      // 有真实标题框但版权/分区失败 -> 仍禁止点击立即投稿
+      const metaFailDom = new JSDOM(
+        `<!doctype html><html><body>
+          <input type="file" accept="video/mp4" />
+          <input data-testid="bili-title-input" type="text" maxlength="80" />
+          <label><input type="radio" name="copyright" value="2" checked />转载</label>
+          <select name="tid"><option value="21">日常</option></select>
+          <textarea data-testid="bili-desc-input"></textarea>
+          <button id="bili-now" type="button">立即投稿</button>
+        </body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.bilibili.creatorUploadUrl },
+      );
+      let mfClicks = 0;
+      metaFailDom.window.document.getElementById("bili-now")!.addEventListener("click", () => { mfClicks += 1; });
+      const mfRes = await adapters.runPlatformAdapter({
+        doc: metaFailDom.window.document,
+        win: metaFailDom.window as unknown as Window & typeof globalThis,
+        videoFile: new metaFailDom.window.File([new Uint8Array([1])], "b.mp4", { type: "video/mp4" }),
+        target: makeTarget("bilibili", { declareOriginal: true, bilibiliTid: 215, posterUrl: "" }),
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        options: FAST_ADAPTER_OPTS,
+      });
+      assert.equal(mfClicks, 0);
+      assert.equal(mfRes.status, "prefilled");
+      assert.equal(mfRes.note, adapters.BILIBILI_METADATA_FAILED_NOTE);
+    }
+
+    // F25：「视频上传完成 100%」不得误判为上传中；页面级无关 spinner 不阻塞上传完成
+    {
+      const dom = new JSDOM(
+        `<!doctype html><html><body>
+          <div class="semi-spin">加载菜单中</div>
+          <div class="upload-status">视频上传完成 100%</div>
+        </body></html>`,
+      );
+      assert.equal(adapters.hasActiveUploadIndicator(dom.window.document, dom.window as unknown as Window), false);
+    }
+
+    // F26：自定义封面注入失败在 auto_submit 必须降级 prefilled
+    {
+      const dom = new JSDOM(
+        `<!doctype html><html><body>
+          <input type="file" accept="video/mp4" />
+          <input data-testid="douyin-title-input" type="text" />
+          <div data-testid="douyin-desc-editor" contenteditable="true"></div>
+          <button id="pub" type="button">发布</button>
+        </body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.douyin.creatorUploadUrl },
+      );
+      let clicks = 0;
+      dom.window.document.getElementById("pub")!.addEventListener("click", () => { clicks += 1; });
+      const res = await adapters.runPlatformAdapter({
+        doc: dom.window.document,
+        win: dom.window as unknown as Window & typeof globalThis,
+        videoFile: new dom.window.File([new Uint8Array([1])], "v.mp4", { type: "video/mp4" }),
+        posterFile: null,
+        posterExpected: true,
+        target: makeTarget("douyin", { posterUrl: makePosterTicketUrl("http://127.0.0.1:4317", makeTicket("f26_p")) }),
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        options: FAST_ADAPTER_OPTS,
+      });
+      assert.equal(clicks, 0);
+      assert.equal(res.status, "prefilled");
+      assert.match(res.note ?? "", /自定义封面未能自动注入/);
+    }
+
+    // F27：快手存在独立标题框时不将标题重复拼入正文，且标签受 20 字 / 24 UTF-16 码元双上限限制
+    {
+      const dom = new JSDOM(
+        `<!doctype html><html><body>
+          <input type="file" accept="video/mp4" />
+          <input id="ks-title" data-testid="kuaishou-title-input" type="text" />
+          <div id="work-description-edit" contenteditable="true"></div>
+          <button id="ks-pub" type="button">发布</button>
+        </body></html>`,
+        { url: DOMESTIC_PLATFORM_SPECS.kuaishou.creatorUploadUrl },
+      );
+      const ksPub = dom.window.document.getElementById("ks-pub") as HTMLButtonElement;
+      ksPub.addEventListener("click", () => { ksPub.disabled = true; });
+      const fullTitle = "标".repeat(50);
+      const fullDesc = "文".repeat(500);
+      const res = await adapters.runPlatformAdapter({
+        doc: dom.window.document,
+        win: dom.window as unknown as Window & typeof globalThis,
+        videoFile: new dom.window.File([new Uint8Array([1])], "ks.mp4", { type: "video/mp4" }),
+        target: makeTarget("kuaishou", { title: fullTitle, description: fullDesc, tags: [], posterUrl: "" }),
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        options: FAST_ADAPTER_OPTS,
+      });
+      assert.equal(res.status, "submitted");
+      assert.equal((dom.window.document.getElementById("ks-title") as HTMLInputElement).value, fullTitle);
+      assert.equal(dom.window.document.getElementById("work-description-edit")!.textContent, fullDesc);
+
+      // UTF-16 上限校验：15 个 emoji = 30 UTF-16 码元 -> 截断到 <= 24 码元（12 个 emoji）
+      const capped = adapters.sanitizeTopicTag("😀".repeat(15));
+      assert.ok(capped.length <= 24);
+      assert.ok(Array.from(capped).length <= 20);
+    }
+  });
+
+  it("[S31 Audit Regression] F03/F04/F05/F06/F07/F18/F19/F20/F22/F23/F24 后台协议与持久化回归验证", async () => {
+    const frameOrigin = "http://127.0.0.1:4317";
+    const videoBytes = makeDeterministicBytes(4096);
+
+    // F22：a-b 与 a.b 产生完全不同的脚本 ID
+    assert.notEqual(
+      backgroundModule.scriptIdForOrigin("https://a-b.example"),
+      backgroundModule.scriptIdForOrigin("https://a.b.example"),
+    );
+
+    // F19：缺少 ticketExpiresAt 或 declareOriginal 为字符串 "false" 均被严格拒绝
+    for (const badOverride of [
+      { ticketExpiresAt: undefined },
+      { scheduledPublishAt: undefined },
+      {
+        targets: [
+          {
+            ...makeTarget("douyin", { posterUrl: "" }),
+            declareOriginal: "false",
+          },
+        ],
+      },
+    ]) {
+      const harness = createMockChromeHarness();
+      const ticket = makeTicket("f19_bad");
+      const payload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-f19",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoFileName: "f19.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: videoBytes.byteLength,
+        targets: [makeTarget("douyin", { posterUrl: "" })],
+      };
+      const bg = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        fetchImpl: async () => new Response(JSON.stringify(makeServerDispatchResponse(payload, badOverride)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      });
+      bg.attach();
+      let ack: { ok?: boolean } | null = null;
+      harness.createTabChrome({ id: 1, url: `${frameOrigin}/` }).runtime.sendMessage(
+        {
+          channel: FRAME_CN_PUBLISHER_CHANNEL,
+          type: "FRAME_BRIDGE_DISPATCH",
+          requestId: "r-f19",
+          bridgeToken: VALID_BRIDGE_TOKEN,
+          payload,
+        },
+        (res) => { ack = res as { ok?: boolean }; },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(ack?.ok, false);
+      assert.equal(harness.createdTabs.length, 0);
+    }
+
+    // F20：confirm.html 初始禁用批准与降级按钮，且 confirm.js 仅在摘要加载且 dispatchId 匹配后启用
+    {
+      const confirmHtml = await readFile(path.join(extDir, "confirm.html"), "utf8");
+      const harness = createMockChromeHarness();
+      const dom = new JSDOM(confirmHtml, { url: `${EXT_ORIGIN}/confirm.html?dispatchId=d-f20` });
+      const approveBtn = dom.window.document.getElementById("btn-approve-auto-submit") as HTMLButtonElement;
+      const downgradeBtn = dom.window.document.getElementById("btn-downgrade-prefill") as HTMLButtonElement;
+      assert.equal(approveBtn.disabled, true);
+      assert.equal(downgradeBtn.disabled, true);
+
+      let delayedCb: ((res: unknown) => void) | null = null;
+      const confirmChrome = {
+        runtime: {
+          lastError: null,
+          sendMessage(_msg: unknown, cb: (res: unknown) => void) { delayedCb = cb; },
+        },
+      };
+      const initPromise = confirmModule.initConfirmDialog({
+        doc: dom.window.document,
+        win: dom.window as unknown as Window,
+        chromeApi: confirmChrome,
+      });
+      assert.equal(approveBtn.disabled, true);
+      assert.equal(downgradeBtn.disabled, true);
+      delayedCb!({
+        ok: true,
+        confirm: {
+          dispatchId: "d-f20",
+          frameOrigin,
+          videoFileName: "clip.mp4",
+          scheduledBeijingTime: null,
+          targets: [{ platform: "douyin", label: "抖音", title: "测试" }],
+        },
+      });
+      const res = await initPromise;
+      assert.equal(res.ok, true);
+      assert.equal(approveBtn.disabled, false);
+      assert.equal(downgradeBtn.disabled, false);
+      void harness;
+    }
+
+    // F03：storage.local.set 失败时 SUBMIT_ATTEMPTING 返回 allowed:false；重启后选用更高 stateVersion 的 session 快照
+    {
+      const harness = createMockChromeHarness();
+      const ticket = makeTicket("f03_lock");
+      const payload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-f03",
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoFileName: "f03.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: videoBytes.byteLength,
+        targets: [makeTarget("douyin", { posterUrl: "" })],
+      };
+      const makeFetch = () => async (url: string) => {
+        if (url === makeDispatchTicketUrl(frameOrigin, ticket)) {
+          return new Response(JSON.stringify(makeServerDispatchResponse(payload)), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(videoBytes, { status: 200, headers: { "content-type": "video/mp4" } });
+      };
+      const bg1 = backgroundModule.createBackgroundController({ chromeApi: harness.backgroundChrome, fetchImpl: makeFetch() });
+      bg1.attach();
+      harness.createTabChrome({ id: 1, url: `${frameOrigin}/` }).runtime.sendMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        type: "FRAME_BRIDGE_DISPATCH",
+        requestId: "r-f03",
+        bridgeToken: VALID_BRIDGE_TOKEN,
+        payload,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      bg1.resolveAutoSubmitConfirmation("disp-f03", "approve_auto_submit");
+      await new Promise((r) => setTimeout(r, 25));
+      const tab = harness.createdTabs[0]!;
+
+      harness.setLocalSetError(new Error("模拟磁盘写入失败"));
+      const port1 = harness.createTabChrome({ id: tab.id, url: tab.url }).runtime.connect({ name: adapters.MEDIA_STREAM_PORT_NAME });
+      let ack1: { allowed?: boolean; reason?: string } | null = null;
+      port1.onMessage.addListener((raw) => {
+        const m = raw as { type?: string; allowed?: boolean; reason?: string };
+        if (m.type === "SUBMIT_ATTEMPT_ACK") ack1 = m;
+      });
+      port1.postMessage({ type: "SUBMIT_ATTEMPTING", ts: Date.now() });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(ack1?.allowed, false);
+      assert.match(ack1?.reason ?? "", /持久化防重锁失败/);
+
+      // 重启 SW，session 快照 stateVersion 高于旧 local 快照，第二次 SUBMIT_ATTEMPTING 仍必须拒绝！
+      harness.setLocalSetError(null);
+      harness.clearBackgroundListeners();
+      const bg2 = backgroundModule.createBackgroundController({ chromeApi: harness.backgroundChrome, fetchImpl: makeFetch() });
+      bg2.attach();
+      const port2 = harness.createTabChrome({ id: tab.id, url: tab.url }).runtime.connect({ name: adapters.MEDIA_STREAM_PORT_NAME });
+      let ack2: { allowed?: boolean } | null = null;
+      port2.onMessage.addListener((raw) => {
+        const m = raw as { type?: string; allowed?: boolean };
+        if (m.type === "SUBMIT_ATTEMPT_ACK") ack2 = m;
+      });
+      port2.postMessage({ type: "SUBMIT_ATTEMPTING", ts: Date.now() });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(ack2?.allowed, false);
+    }
+
+    // F04：清空弹窗历史与超过 10 条未过期投递均不得淘汰活跃去重记录
+    {
+      const harness = createMockChromeHarness();
+      const payloads: FramePublisherBridgeDispatchPayload[] = [];
+      for (let i = 0; i < 12; i++) {
+        const t = makeTicket(`f04_${i}`);
+        payloads.push({
+          dispatchId: `disp-f04-${i}`,
+          mode: "prefill_review",
+          scheduledPublishAt: null,
+          videoUrl: makeVideoTicketUrl(frameOrigin, t),
+          videoFileName: `f04-${i}.mp4`,
+          mimeType: "video/mp4",
+          sizeBytes: videoBytes.byteLength,
+          targets: [makeTarget("douyin", { posterUrl: "" })],
+        });
+      }
+      const bg = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        fetchImpl: async (url) => {
+          const found = payloads.find((p) => url.includes(p.videoUrl.split("/")[7]!));
+          return new Response(
+            JSON.stringify(makeServerDispatchResponse(found!, {
+              targets: [{ ...found!.targets[0]!, status: "prefilled", note: "done", updatedAt: new Date().toISOString() }],
+            })),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      bg.attach();
+      const frameChrome = harness.createTabChrome({ id: 1, url: `${frameOrigin}/` });
+      for (const p of payloads) {
+        frameChrome.runtime.sendMessage({
+          channel: FRAME_CN_PUBLISHER_CHANNEL,
+          type: "FRAME_BRIDGE_DISPATCH",
+          requestId: `r-${p.dispatchId}`,
+          bridgeToken: VALID_BRIDGE_TOKEN,
+          payload: p,
+        });
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const createdBefore = harness.createdTabs.length;
+      // 服务端已返回的终态必须保留，不被重置为 pending
+      const stateBefore = await bg.getPopupState();
+      assert.equal(stateBefore.dispatches[0]?.targets[0]?.status, "prefilled");
+
+      // 清空弹窗历史后展示为空，但重放最早的 disp-f04-0 仍返回 alreadyRegistered:true 且不重开标签页
+      await new Promise<void>((resolve) => {
+        harness.createPopupChrome().runtime.sendMessage({ type: "CLEAR_POPUP_HISTORY" }, () => resolve());
+      });
+      assert.equal((await bg.getPopupState()).dispatches.length, 0);
+
+      let replayAck: { ok?: boolean; alreadyRegistered?: boolean } | null = null;
+      frameChrome.runtime.sendMessage(
+        {
+          channel: FRAME_CN_PUBLISHER_CHANNEL,
+          type: "FRAME_BRIDGE_DISPATCH",
+          requestId: "r-replay-0",
+          bridgeToken: "bt_fresh_token_REPLAY_0123456789",
+          payload: payloads[0],
+        },
+        (res) => { replayAck = res as { ok?: boolean; alreadyRegistered?: boolean }; },
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(replayAck?.ok, true);
+      assert.equal(replayAck?.alreadyRegistered, true);
+      assert.equal(harness.createdTabs.length, createdBefore);
+    }
+
+    // F05：confirm 窗口打开后 SW 重启，关窗取消与超时拒绝均生效
+    {
+      let fakeNow = Date.now();
+      const harness = createMockChromeHarness();
+      const ticket = makeTicket("f05_confirm");
+      const payload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-f05",
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoFileName: "f05.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: videoBytes.byteLength,
+        targets: [makeTarget("douyin", { posterUrl: "" })],
+      };
+      const makeFetch = () => async () => new Response(JSON.stringify(makeServerDispatchResponse(payload)), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+      const bg1 = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        fetchImpl: makeFetch(),
+        now: () => fakeNow,
+        confirmTimeoutMs: 120_000,
+      });
+      bg1.attach();
+      harness.createTabChrome({ id: 1, url: `${frameOrigin}/` }).runtime.sendMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        type: "FRAME_BRIDGE_DISPATCH",
+        requestId: "r-f05",
+        bridgeToken: VALID_BRIDGE_TOKEN,
+        payload,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      const confirmWin = harness.createdWindows[0]!;
+      assert.ok(harness.createdAlarms.has("confirm-timeout:disp-f05"));
+
+      // 模拟 MV3 SW 终止：销毁内存中所有定时器后重建 bg2，且模拟时钟已超过 121s（alarm/定时器未触发）
+      for (const entry of bg1._state.pendingConfirmations.values()) {
+        if (entry.timer) clearTimeout(entry.timer as ReturnType<typeof setTimeout>);
+      }
+      harness.clearBackgroundListeners();
+      const bg2 = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        fetchImpl: makeFetch(),
+        now: () => fakeNow,
+        confirmTimeoutMs: 120_000,
+      });
+      bg2.attach();
+      fakeNow += 121_000;
+      let expiredRes: { ok?: boolean } | null = null;
+      harness.createConfirmChrome(confirmWin.url).runtime.sendMessage(
+        { type: "RESOLVE_AUTO_SUBMIT_CONFIRM", dispatchId: "disp-f05", decision: "approve_auto_submit" },
+        (res) => { expiredRes = res as { ok?: boolean }; },
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(expiredRes?.ok, false);
+      assert.equal(harness.createdTabs.length, 0);
+      assert.equal((await bg2.getPopupState()).dispatches[0]?.confirmationState, "cancelled");
+    }
+
+    // F06：冷启动延迟读盘 + 并发 CREATOR_TAB_READY，两个连接都必须等待同一 hydrationPromise
+    {
+      const harness = createMockChromeHarness({ localGetDelayMs: 30 });
+      const ticket = makeTicket("f06_hydr");
+      const payload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-f06",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoFileName: "f06.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: videoBytes.byteLength,
+        targets: [makeTarget("douyin", { posterUrl: "" })],
+      };
+      const makeFetch = () => async (url: string) => {
+        if (url === makeDispatchTicketUrl(frameOrigin, ticket)) {
+          return new Response(JSON.stringify(makeServerDispatchResponse(payload)), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(videoBytes, { status: 200, headers: { "content-type": "video/mp4" } });
+      };
+      const bg1 = backgroundModule.createBackgroundController({ chromeApi: harness.backgroundChrome, fetchImpl: makeFetch() });
+      bg1.attach();
+      harness.createTabChrome({ id: 1, url: `${frameOrigin}/` }).runtime.sendMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        type: "FRAME_BRIDGE_DISPATCH",
+        requestId: "r-f06",
+        bridgeToken: VALID_BRIDGE_TOKEN,
+        payload,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const tab = harness.createdTabs[0]!;
+
+      harness.clearBackgroundListeners();
+      const bg2 = backgroundModule.createBackgroundController({ chromeApi: harness.backgroundChrome, fetchImpl: makeFetch() });
+      bg2.attach();
+      const pA = harness.createTabChrome({ id: tab.id, url: tab.url }).runtime.connect({ name: adapters.MEDIA_STREAM_PORT_NAME });
+      const pB = harness.createTabChrome({ id: tab.id, url: tab.url }).runtime.connect({ name: adapters.MEDIA_STREAM_PORT_NAME });
+      const msgsA: string[] = [];
+      const msgsB: string[] = [];
+      pA.onMessage.addListener((m) => msgsA.push(String((m as { type?: string }).type)));
+      pB.onMessage.addListener((m) => msgsB.push(String((m as { type?: string }).type)));
+      pA.postMessage({ type: "CREATOR_TAB_READY", url: tab.url, isLoginRedirect: false });
+      await new Promise((r) => setTimeout(r, 5));
+      pB.postMessage({ type: "CREATOR_TAB_READY", url: tab.url, isLoginRedirect: false });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(msgsB.includes("NO_ACTIVE_TASK"), false);
+      assert.equal(msgsB.includes("TASK_ASSIGNED"), true);
+      pA.disconnect();
+      pB.disconnect();
+      harness.triggerTabRemoved(tab.id);
+    }
+
+    // F07：使用全新不同 bridgeToken 重放，DISPATCH_ACK 必须严格先于回放的 TARGET_PROGRESS 且两者均携带新 token
+    {
+      const harness = createMockChromeHarness();
+      const ticket = makeTicket("f07_replay");
+      const tokenA = "bt_FIRST_TOKEN_0123456789abcdef";
+      const tokenB = "bt_SECOND_FRESH_TOKEN_987654321";
+      const payload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-f07",
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoFileName: "f07.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: videoBytes.byteLength,
+        targets: [makeTarget("douyin", { posterUrl: "" })],
+      };
+      const bg = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        fetchImpl: async () => new Response(JSON.stringify(makeServerDispatchResponse(payload)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      });
+      bg.attach();
+      const frameDom = new JSDOM("<!doctype html><html><body></body></html>", { url: `${frameOrigin}/` });
+      contentFrameModule.attachFrameBridge({
+        win: frameDom.window as unknown as Window,
+        chromeApi: harness.createTabChrome({ id: 1, url: `${frameOrigin}/` }),
+      });
+
+      const events: Array<{ type: string; bridgeToken?: string; downgraded?: boolean }> = [];
+      frameDom.window.addEventListener("message", (evt) => {
+        const d = evt.data as { channel?: string; direction?: string; type?: string; bridgeToken?: string; downgraded?: boolean };
+        if (d?.channel === FRAME_CN_PUBLISHER_CHANNEL && d?.direction === "from-extension") {
+          events.push({ type: d.type!, bridgeToken: d.bridgeToken, downgraded: d.downgraded });
+        }
+      });
+
+      frameDom.window.dispatchEvent(new frameDom.window.MessageEvent("message", {
+        data: { channel: FRAME_CN_PUBLISHER_CHANNEL, direction: "to-extension", type: "DISPATCH", requestId: "r-a", bridgeToken: tokenA, payload },
+        origin: frameOrigin,
+        source: frameDom.window as unknown as MessageEventSource,
+      }));
+      await new Promise((r) => setTimeout(r, 25));
+      // 验证 downgrade_prefill 会在后续 TARGET_PROGRESS 上带上 downgraded: true
+      bg.resolveAutoSubmitConfirmation("disp-f07", "downgrade_prefill");
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(harness.sendMessageFrameIds.every((x) => x.frameId === 0), true);
+
+      const beforeReplayLen = events.length;
+      frameDom.window.dispatchEvent(new frameDom.window.MessageEvent("message", {
+        data: { channel: FRAME_CN_PUBLISHER_CHANNEL, direction: "to-extension", type: "DISPATCH", requestId: "r-b", bridgeToken: tokenB, payload },
+        origin: frameOrigin,
+        source: frameDom.window as unknown as MessageEventSource,
+      }));
+      await new Promise((r) => setTimeout(r, 30));
+      const replayEvents = events.slice(beforeReplayLen);
+      assert.equal(replayEvents[0]?.type, "DISPATCH_ACK");
+      assert.equal(replayEvents[0]?.bridgeToken, tokenB);
+      assert.equal(replayEvents[1]?.type, "TARGET_PROGRESS");
+      assert.equal(replayEvents[1]?.bridgeToken, tokenB);
+      assert.equal(replayEvents[1]?.downgraded, true);
+    }
+
+    // F18：撤销授权时 storage.local.set 失败必须返回 ok:false
+    {
+      const harness = createMockChromeHarness();
+      const customOrigin = "https://self-hosted.example";
+      const bg = backgroundModule.createBackgroundController({ chromeApi: harness.backgroundChrome, fetchImpl: async () => new Response() });
+      bg.attach();
+      await new Promise<void>((resolve) => {
+        harness.createPopupChrome().runtime.sendMessage(
+          { type: "REGISTER_CUSTOM_WORKBENCH_ORIGIN", origin: customOrigin },
+          () => resolve(),
+        );
+      });
+      harness.setLocalSetError(new Error("存储只读"));
+      let revokeRes: { ok?: boolean; error?: string } | null = null;
+      harness.createPopupChrome().runtime.sendMessage(
+        { type: "REVOKE_CUSTOM_WORKBENCH_ORIGIN", origin: customOrigin },
+        (res) => { revokeRes = res as { ok?: boolean; error?: string }; },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(revokeRes?.ok, false);
+    }
+
+    // F23：未请求 Range 却返回 206 截断响应 -> 拒绝发送 MEDIA_STREAM_DONE 并记 failed
+    {
+      const harness = createMockChromeHarness();
+      const ticket = makeTicket("f23_206");
+      const payload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-f23",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoFileName: "f23.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: 1024,
+        targets: [makeTarget("douyin", { posterUrl: "" })],
+      };
+      const bg = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        fetchImpl: async (url) => {
+          if (url === makeDispatchTicketUrl(frameOrigin, ticket)) {
+            return new Response(JSON.stringify(makeServerDispatchResponse(payload)), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            status: 206,
+            headers: { "content-type": "video/mp4" },
+          });
+        },
+      });
+      bg.attach();
+      harness.createTabChrome({ id: 1, url: `${frameOrigin}/` }).runtime.sendMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        type: "FRAME_BRIDGE_DISPATCH",
+        requestId: "r-f23",
+        bridgeToken: VALID_BRIDGE_TOKEN,
+        payload,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      const tab = harness.createdTabs[0]!;
+      const port = harness.createTabChrome({ id: tab.id, url: tab.url }).runtime.connect({ name: adapters.MEDIA_STREAM_PORT_NAME });
+      const receivedTypes: string[] = [];
+      port.onMessage.addListener((m) => receivedTypes.push(String((m as { type?: string }).type)));
+      port.postMessage({ type: "CREATOR_TAB_READY", url: tab.url, isLoginRedirect: false });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(receivedTypes.includes("MEDIA_STREAM_DONE"), false);
+      assert.equal((await bg.getPopupState()).dispatches[0]?.targets[0]?.status, "failed");
+    }
+
+    // F24：发送 TASK_ASSIGNED 时 Port 已断开抛错 -> 必须释放并发槽位（activeCount 归零）
+    {
+      const harness = createMockChromeHarness({
+        throwOnServerPortPostMessage: (msg) => (msg as { type?: string })?.type === "TASK_ASSIGNED",
+      });
+      const ticket = makeTicket("f24_port");
+      const payload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-f24",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoFileName: "f24.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: videoBytes.byteLength,
+        targets: [makeTarget("douyin", { posterUrl: "" })],
+      };
+      const bg = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        fetchImpl: async () => new Response(JSON.stringify(makeServerDispatchResponse(payload)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      });
+      bg.attach();
+      harness.createTabChrome({ id: 1, url: `${frameOrigin}/` }).runtime.sendMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        type: "FRAME_BRIDGE_DISPATCH",
+        requestId: "r-f24",
+        bridgeToken: VALID_BRIDGE_TOKEN,
+        payload,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      const tab = harness.createdTabs[0]!;
+      const port = harness.createTabChrome({ id: tab.id, url: tab.url }).runtime.connect({ name: adapters.MEDIA_STREAM_PORT_NAME });
+      port.postMessage({ type: "CREATOR_TAB_READY", url: tab.url, isLoginRedirect: false });
+      await new Promise((r) => setTimeout(r, 40));
+      const sem = (bg._state as unknown as { streamSemaphore: { getActiveCount(): number } }).streamSemaphore;
+      assert.equal(sem.getActiveCount(), 0);
     }
   });
 });

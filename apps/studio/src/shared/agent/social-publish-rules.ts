@@ -279,7 +279,8 @@ export function validateScheduledPublishAt(
 }
 
 /**
- * 校验五平台配列顺序、完整度，以及所有已启用（或草稿保存中的非空越界）字段规则。
+ * 校验五平台数组顺序、基础结构类型安全，以及已启用（enabled）平台的业务字段规则。
+ * 未启用的平台不因字数、标签数或分区限制阻断其他平台的草稿保存或投递。
  * @param requireAtLeastOneEnabled 创建外发投递时为 true，保存草稿时允许暂时全部取消勾选。
  */
 export function validateSocialPublishPlatforms(
@@ -325,10 +326,22 @@ export function validateSocialPublishPlatforms(
     const titleLen = countChars(title);
     const descLen = countChars(desc);
 
-    if (item.posterAtMs !== null) {
-      if (!Number.isSafeInteger(item.posterAtMs) || item.posterAtMs < 0) {
-        issues.push({ platform: item.platform, field: "posterAtMs", message: `${spec.label}封面时刻无效。` });
-      } else if (options.durationMs === undefined || options.durationMs === null || options.durationMs <= 0) {
+    // 基础类型/结构安全对所有平台条目生效；平台业务上限与必填规则仅对 enabled 平台强制校验。
+    if (item.posterAtMs !== null && (!Number.isSafeInteger(item.posterAtMs) || item.posterAtMs < 0)) {
+      issues.push({ platform: item.platform, field: "posterAtMs", message: `${spec.label}封面时刻无效。` });
+    }
+    if (item.platform !== "bilibili" && item.bilibiliTid !== null) {
+      issues.push({
+        platform: item.platform,
+        field: "bilibiliTid",
+        message: `${spec.label}不支持设置 B站分区 ID。`,
+      });
+    }
+
+    if (!item.enabled) continue;
+
+    if (item.posterAtMs !== null && Number.isSafeInteger(item.posterAtMs) && item.posterAtMs >= 0) {
+      if (options.durationMs === undefined || options.durationMs === null || options.durationMs <= 0) {
         issues.push({
           platform: item.platform,
           field: "posterAtMs",
@@ -375,22 +388,13 @@ export function validateSocialPublishPlatforms(
       }
     }
 
-    if (item.platform !== "bilibili" && item.bilibiliTid !== null) {
-      issues.push({
-        platform: item.platform,
-        field: "bilibiliTid",
-        message: `${spec.label}不支持设置 B站分区 ID。`,
-      });
-    } else if (item.platform === "bilibili" && item.bilibiliTid !== null && !isAllowedBilibiliTid(item.bilibiliTid)) {
+    if (item.platform === "bilibili" && item.bilibiliTid !== null && !isAllowedBilibiliTid(item.bilibiliTid)) {
       issues.push({
         platform: "bilibili",
         field: "bilibiliTid",
         message: `B站分区 ID ${item.bilibiliTid} 不在已核验的可投稿叶子分区列表中，请重新选择分区。`,
       });
     }
-
-    // 以下必填/最小长度规则仅对本次勾选启用（enabled）的平台强制校验
-    if (!item.enabled) continue;
 
     if (titleLen < spec.titleMinChars) {
       issues.push({
@@ -476,6 +480,7 @@ export type FramePublisherPageToExtensionMessage =
       direction: "to-extension";
       type: "DISPATCH";
       requestId: string;
+      bridgeToken: string;
       payload: FramePublisherBridgeDispatchPayload;
     };
 
@@ -493,6 +498,7 @@ export type FramePublisherExtensionToPageMessage =
       direction: "from-extension";
       type: "DISPATCH_ACK";
       requestId: string;
+      bridgeToken: string;
       dispatchId: string;
       ok: boolean;
       error?: string;
@@ -501,6 +507,7 @@ export type FramePublisherExtensionToPageMessage =
       channel: typeof FRAME_CN_PUBLISHER_CHANNEL;
       direction: "from-extension";
       type: "TARGET_PROGRESS";
+      bridgeToken: string;
       dispatchId: string;
       platform: DomesticVideoPlatform;
       status: SocialPublishDispatchTargetStatus;

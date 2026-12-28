@@ -90,23 +90,56 @@ const COMMAND_RECEIPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const DISPATCH_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const DISPATCH_RATE_LIMIT_MAX = 10;
 const RECENT_DISPATCH_LIMIT = 10;
-const TICKET_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
+const TICKET_PATTERN = /^tkt_[A-Za-z0-9_-]{24,256}$/;
 const VIDEO_MIME_PATTERN = /^video\/[a-z0-9.+-]+$/;
 const MEDIA_EXT_STRIP_RE = /\.(mp4|mov|webm|mkv|avi|m4v)$/iu;
 const SEALED_VALUE_PREFIX = "enc:v1:";
 const EXPIRED_TICKET_PLACEHOLDER = "expired";
 const TICKET_URL_SCRUB_RE = /(\/api\/agent\/v1\/social-publish\/tickets\/)[^/]+(\/(?:video|poster|dispatch))/g;
 
-// 显式键值/Bearer 形式的凭据与中英文口令（不区分大小写，停在常见中英文标点与空白前）。
+// 显式 Bearer 形式凭据（兼容 "Bearer: eyJ..." / "Bearer=..." / "Bearer ..."）。
+const SENSITIVE_BEARER_RE =
+  /(?<![A-Za-z0-9_-])(?:authorization\s*[:=：]\s*)?Bearer\s*[:=：]?\s+[A-Za-z0-9._~+/-]{8,}=*/gi;
+
+// 带引号的键值对凭据（整体脱敏引号内含空格的口令，如 token: "abc def"）。
+const SENSITIVE_QUOTED_KV_RE =
+  /(?:(?<![A-Za-z0-9_])(?:api[_-]?key|access[_-]?key|access[_-]?token|secret[_-]?key|secret|token|password|passwd)|(?:密钥|口令|密码))\s*[:=：]\s*(?:"[^"\r\n]+"|'[^'\r\n]+'|`[^`\r\n]+`)/gi;
+
+// 显式无引号键值形式凭据与中英文口令（停在常见中英文标点与空白前）。
 const SENSITIVE_KV_SECRET_RE =
-  /(?<![A-Za-z0-9_-])(?:authorization\s*[:=：]\s*)?Bearer\s+[A-Za-z0-9._~+/-]{16,}=*|(?<![A-Za-z0-9_])(?:api[_-]?key|access[_-]?key|access[_-]?token|secret[_-]?key|secret|token|password|passwd)\s*[:=：]\s*(?:['"`])?[^\s,;'"`，。！？；）】》]+(?:['"`])?|(?:密钥|口令|密码)\s*[:=：]\s*(?:['"`])?[^\s,;'"`，。！？；）】》]+(?:['"`])?/gi;
+  /(?:(?<![A-Za-z0-9_])(?:api[_-]?key|access[_-]?key|access[_-]?token|secret[_-]?key|secret|password|passwd)|(?:密钥|口令|密码))\s*[:=：]\s*[^\s,;'"`，。！？；）】》]+/gi;
+
+// 无引号 token 键值：单独处理，避免误伤 "Token: 128k上下文长度" 等大模型用量描述。
+const SENSITIVE_UNQUOTED_TOKEN_KV_RE =
+  /(?<![A-Za-z0-9_])token\s*[:=：]\s*([^\s,;'"`，。！？；）】》]+)/gi;
+
+// 区分 LLM 上下文/计费语境中的 Token 数量说明（如 "128k上下文长度"、"4096个"、"500字"、"2M"）与真实令牌。
+const BENIGN_TOKEN_COUNT_RE = /^\d+(?:\.\d+)?(?:[kKmMbB]|[万亿千百])?(?:[\p{Script=Han}]+|tokens?)?$/u;
+const PURE_NUMBER_MAX_LEN = 7;
+
+function isBenignTokenCount(value: string): boolean {
+  if (/[\p{Script=Han}]/u.test(value)) {
+    return /^\d+(?:\.\d+)?(?:[kKmMbB]|[万亿千百])?[\p{Script=Han}]/u.test(value);
+  }
+  if (/^\d+$/.test(value)) {
+    return value.length <= PURE_NUMBER_MAX_LEN;
+  }
+  return BENIGN_TOKEN_COUNT_RE.test(value) && /^(?:\d+(?:\.\d+)?)(?:[kKmMbB]|tokens?)$/u.test(value);
+}
 
 // 词边界分隔的高熵凭据令牌（区分大小写，避免误伤 desk-organizer、risk-management、Task-Scheduler教程 等正常连字符词组）。
 const SENSITIVE_TOKEN_SECRET_RE =
   /(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{16,}|[pr]k_[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])|AKIA[0-9A-Z]{16}(?![A-Za-z0-9_]))/g;
 
 export function redactSensitiveSecrets(raw: string): string {
-  return raw.replace(SENSITIVE_KV_SECRET_RE, " ").replace(SENSITIVE_TOKEN_SECRET_RE, " ");
+  return raw
+    .replace(SENSITIVE_BEARER_RE, " ")
+    .replace(SENSITIVE_QUOTED_KV_RE, " ")
+    .replace(SENSITIVE_KV_SECRET_RE, " ")
+    .replace(SENSITIVE_UNQUOTED_TOKEN_KV_RE, (full, value: string) =>
+      isBenignTokenCount(value) ? full : " ",
+    )
+    .replace(SENSITIVE_TOKEN_SECRET_RE, " ");
 }
 
 export function hashSocialPublishTicket(rawTicket: string): string {
@@ -263,7 +296,7 @@ function scrubTicketUrlInString(url: string): string {
   return url.replace(TICKET_URL_SCRUB_RE, `$1${EXPIRED_TICKET_PLACEHOLDER}$2`);
 }
 
-function resolveUnifiedVideoDurationMs(revisionDurationMs: unknown, blobDurationMs: unknown): number | null {
+export function resolveVideoDurationMs(revisionDurationMs: unknown, blobDurationMs: unknown): number | null {
   const rawDuration = revisionDurationMs ?? blobDurationMs ?? null;
   return typeof rawDuration === "number"
     && Number.isSafeInteger(rawDuration)
@@ -518,7 +551,7 @@ function resolveVideoRevisionContext(
     throw new AgentError("CAPABILITY_UNAVAILABLE", "视频文件大小异常，无法用于外发投递。");
   }
 
-  const durationMs = resolveUnifiedVideoDurationMs(revision.content.durationMs, blob.duration_ms);
+  const durationMs = resolveVideoDurationMs(revision.content.durationMs, blob.duration_ms);
   const { width, height } = resolveVideoDimensions(ctx.db, ownerId, revisionRow, revision.content, blob.id);
   const finalized = isVideoRevisionFinalized(ctx.db, ownerId, artifactId, revisionId);
   const { workId, videoTitle } = resolveVideoTitle(ctx.db, ownerId, artifact, revisionRow, revision.content);
@@ -584,7 +617,7 @@ function readSubtitleTrackCues(
 }
 
 function extractSubtitleCues(ctx: SocialPublishContext, ownerId: string, resolved: ResolvedVideoRevision): SubtitleCue[] {
-  const { artifact, revisionRow, content, workId } = resolved;
+  const { artifact, revisionRow, content } = resolved;
 
   if (content.subtitles && revisionRow.run_id && ctx.blobs) {
     try {
@@ -604,6 +637,7 @@ function extractSubtitleCues(ctx: SocialPublishContext, ownerId: string, resolve
     if (direct.length > 0) return direct;
   }
 
+  // 仅读取显式指向当前视频产物与修订的字幕轨，禁止跨修订回退拉取其他版本的字幕。
   const linkedBySource = stmt(
     ctx.db,
     `SELECT r.content_json
@@ -612,10 +646,11 @@ function extractSubtitleCues(ctx: SocialPublishContext, ownerId: string, resolve
      WHERE a.owner_id = ?
        AND a.conversation_id = ?
        AND json_extract(r.content_json, '$.format') = 'subtitles'
+       AND json_extract(r.content_json, '$.source.artifactId') = ?
        AND json_extract(r.content_json, '$.source.revisionId') = ?
      ORDER BY r.created_at DESC, r.revision_number DESC
      LIMIT 1`,
-  ).get(ownerId, artifact.conversation_id, revisionRow.id) as { content_json: string } | undefined;
+  ).get(ownerId, artifact.conversation_id, artifact.id, revisionRow.id) as { content_json: string } | undefined;
   if (linkedBySource) {
     try {
       const parsed = JSON.parse(linkedBySource.content_json) as { cues?: SubtitleCue[] };
@@ -623,31 +658,6 @@ function extractSubtitleCues(ctx: SocialPublishContext, ownerId: string, resolve
       if (cues.length > 0) return cues;
     } catch {
       // 忽略异常字幕行。
-    }
-  }
-
-  if (workId) {
-    const workSubRow = stmt(
-      ctx.db,
-      `SELECT r.content_json
-       FROM artifact_revisions r
-       JOIN artifacts a ON a.id = r.artifact_id
-       WHERE a.owner_id = ?
-         AND a.conversation_id = ?
-         AND a.work_id = ?
-         AND a.head_revision_id = r.id
-         AND json_extract(r.content_json, '$.format') = 'subtitles'
-       ORDER BY r.created_at DESC, r.revision_number DESC
-       LIMIT 1`,
-    ).get(ownerId, artifact.conversation_id, workId) as { content_json: string } | undefined;
-    if (workSubRow) {
-      try {
-        const parsed = JSON.parse(workSubRow.content_json) as { cues?: SubtitleCue[] };
-        const cues = normalizeCues(parsed.cues ?? []);
-        if (cues.length > 0) return cues;
-      } catch {
-        // 忽略异常字幕行。
-      }
     }
   }
 
@@ -665,7 +675,8 @@ function stripMarkdownSyntax(markdown: string): string {
 }
 
 function extractSentencesFromText(raw: string, maxItems = 6): string[] {
-  const plain = redactSensitiveSecrets(stripMarkdownSyntax(raw));
+  // 先脱敏再剥离 Markdown（防止下划线被替换为空格导致 api_key / sk_ 等键名漏匹配），剥离后再复检一次。
+  const plain = redactSensitiveSecrets(stripMarkdownSyntax(redactSensitiveSecrets(raw)));
   const pieces = plain
     .split(/[\r\n。！？!?；;]+/u)
     .map(line => sanitizeLine(line))
@@ -687,17 +698,23 @@ function readTextFromContentSource(
   ownerId: string,
   conversationId: string,
   source: ContentSource | null | undefined,
+  options?: { onlyScriptArtifacts?: boolean },
 ): string[] {
   if (!source) return [];
   if (source.kind === "message_text") {
-    return extractSentencesFromText(source.text, 4);
+    return options?.onlyScriptArtifacts ? [] : extractSentencesFromText(source.text, 4);
   }
   const row = stmt(
     db,
-    `SELECT r.content_json
-     FROM artifact_revisions r
-     JOIN artifacts a ON a.id = r.artifact_id
-     WHERE a.owner_id = ? AND a.conversation_id = ? AND a.id = ? AND r.id = ?`,
+    options?.onlyScriptArtifacts
+      ? `SELECT r.content_json
+         FROM artifact_revisions r
+         JOIN artifacts a ON a.id = r.artifact_id
+         WHERE a.owner_id = ? AND a.conversation_id = ? AND a.id = ? AND r.id = ? AND a.kind = 'script'`
+      : `SELECT r.content_json
+         FROM artifact_revisions r
+         JOIN artifacts a ON a.id = r.artifact_id
+         WHERE a.owner_id = ? AND a.conversation_id = ? AND a.id = ? AND r.id = ?`,
   ).get(ownerId, conversationId, source.artifactId, source.revisionId) as { content_json: string } | undefined;
   if (!row) return [];
   try {
@@ -752,37 +769,22 @@ function extractAssociatedScriptLines(
     }
   }
 
+  // 仅从同一作品下已明确认可（approved）的 script 修订补充要点，禁止拉取未认可草稿或 prompt 产物。
   if (collected.length < 4 && workId) {
     const work = getWorkRow(ctx.db, ownerId, workId);
     if (work && work.conversation_id === artifact.conversation_id) {
       const state = parseCreationState(work);
       for (const group of state.groups) {
         for (const item of group.items) {
-          if (item.role !== "content") continue;
-          pushLines(readTextFromContentSource(ctx.db, ownerId, artifact.conversation_id, item.approved ?? item.draft));
+          if (item.role !== "content" || !item.approved) continue;
+          pushLines(
+            readTextFromContentSource(ctx.db, ownerId, artifact.conversation_id, item.approved, {
+              onlyScriptArtifacts: true,
+            }),
+          );
+          if (collected.length >= 6) break;
         }
-      }
-    }
-    if (collected.length < 4) {
-      const scriptRows = stmt(
-        ctx.db,
-        `SELECT r.content_json
-         FROM artifacts a
-         JOIN artifact_revisions r ON r.id = a.head_revision_id AND r.artifact_id = a.id
-         WHERE a.owner_id = ? AND a.conversation_id = ? AND a.work_id = ?
-           AND a.kind IN ('script', 'prompt')
-         ORDER BY a.created_seq DESC
-         LIMIT 2`,
-      ).all(ownerId, artifact.conversation_id, workId) as Array<{ content_json: string }>;
-      for (const row of scriptRows) {
-        try {
-          const parsed = JSON.parse(row.content_json) as { format?: string; markdown?: string };
-          if (parsed.format === "markdown" && typeof parsed.markdown === "string") {
-            pushLines(extractSentencesFromText(parsed.markdown, 5));
-          }
-        } catch {
-          // 忽略异常文稿。
-        }
+        if (collected.length >= 6) break;
       }
     }
   }
@@ -1262,35 +1264,16 @@ export function sweepExpiredSocialPublishTickets(
     "DELETE FROM social_publish_command_receipts WHERE created_at <= ?",
   ).run(retentionCutoffIso).changes;
 
-  const oldDispatchCandidates = stmt(
+  // 票据仅 15 分钟有效；超过 30 天的历史投递单无论终态或停留在预填/打开状态一律回收。
+  const prunedDispatches = stmt(
     db,
-    `SELECT d.dispatch_id, d.targets_json
-     FROM social_publish_dispatches d
-     WHERE d.created_at <= ?
-       AND d.ticket_expires_at <= ?
+    `DELETE FROM social_publish_dispatches
+     WHERE created_at <= ?
+       AND ticket_expires_at <= ?
        AND NOT EXISTS (
-         SELECT 1 FROM social_publish_tickets t WHERE t.dispatch_id = d.dispatch_id
+         SELECT 1 FROM social_publish_tickets t WHERE t.dispatch_id = social_publish_dispatches.dispatch_id
        )`,
-  ).all(retentionCutoffIso, nowIso) as Array<{ dispatch_id: string; targets_json: string }>;
-
-  let prunedDispatches = 0;
-  const deleteDispatch = stmt(db, "DELETE FROM social_publish_dispatches WHERE dispatch_id = ?");
-  for (const row of oldDispatchCandidates) {
-    let isTerminal = false;
-    try {
-      const opened = openStoredSecret(db, row.targets_json);
-      const targets = JSON.parse(opened) as SocialPublishDispatchTarget[];
-      isTerminal =
-        Array.isArray(targets)
-        && targets.length > 0
-        && targets.every(target => target.status === "submitted" || target.status === "failed");
-    } catch {
-      isTerminal = true;
-    }
-    if (isTerminal) {
-      prunedDispatches += deleteDispatch.run(row.dispatch_id).changes;
-    }
-  }
+  ).run(retentionCutoffIso, nowIso).changes;
 
   return { expiredTickets, scrubbedDispatches, prunedDispatches, prunedReceipts };
 }
@@ -1795,15 +1778,9 @@ function requireValidActiveTicket(
     throw new AgentError("NOT_FOUND", notFoundMessage);
   }
   const ticketHash = hashSocialPublishTicket(ticket);
-  let row = stmt(ctx.db, "SELECT * FROM social_publish_tickets WHERE ticket = ?").get(ticketHash) as
+  const row = stmt(ctx.db, "SELECT * FROM social_publish_tickets WHERE ticket = ?").get(ticketHash) as
     | TicketRow
     | undefined;
-  if (!row) {
-    // 兼容升级前存量未哈希票据记录，避免滚升级瞬间中断在途分发。
-    row = stmt(ctx.db, "SELECT * FROM social_publish_tickets WHERE ticket = ?").get(ticket) as
-      | TicketRow
-      | undefined;
-  }
   if (!row || row.kind !== expectedKind) {
     throw new AgentError("NOT_FOUND", notFoundMessage);
   }
@@ -1888,7 +1865,7 @@ export async function readSocialPublishTicketPoster(
   const filePath = ctx.blobs.filePath(blobRow.digest);
   const point = row.poster_at_ms;
   const revisionDurationMs = resolveTicketRevisionDurationMs(ctx.db, row.owner_id, row.dispatch_id);
-  const durationMs = resolveUnifiedVideoDurationMs(revisionDurationMs, blobRow.duration_ms);
+  const durationMs = resolveVideoDurationMs(revisionDurationMs, blobRow.duration_ms);
 
   if (point !== null) {
     if (!Number.isSafeInteger(point) || point < 0) {

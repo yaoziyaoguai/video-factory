@@ -43,15 +43,18 @@ import {
   validateScheduledPublishAt,
   validateSocialPublishPlatforms,
 } from "../../shared/agent/social-publish-rules.js";
-import { agentApi } from "./api.js";
+import { AgentApiError, agentApi } from "./api.js";
 import {
   attachDispatchViewSubscriber,
+  BRIDGE_TIMEOUT_UNKNOWN_MESSAGE,
   copyTextToClipboard,
   detectPublishBridge,
   dispatchViaFrameExtension,
   dispatchViaMultiPost,
   formatPlatformCopyBundle,
+  FrameExtensionTimeoutError,
   requestMultiPostTrustDomain,
+  supportsAutoSubmit,
   type FrameExtensionDispatchHandle,
   type PublishBridgeDetection,
   type SocialPublishTargetProgress,
@@ -230,6 +233,7 @@ export function SocialPublishDrawer({
     version: null,
     capabilities: [],
     multipostTrusted: false,
+    autoSubmitSupported: false,
   });
   const [probingBridge, setProbingBridge] = useState(false);
   const [guideExpanded, setGuideExpanded] = useState(false);
@@ -258,6 +262,10 @@ export function SocialPublishDrawer({
   const dispatchInFlightRef = useRef(false);
   // 同一载荷重试复用 commandId，利用服务端幂等防止响应丢失后的重复投递单
   const pendingDispatchCommandRef = useRef<{ payloadKey: string; commandId: string } | null>(null);
+  // F35：每次用户编辑递增，防止慢返回的 saveDraft 覆盖用户在请求期间的新输入
+  const editVersionRef = useRef(0);
+  // F37：缓存最近一次服务端认可的有效平台配置，供「恢复智能初稿」跳过当前未保存的非法表单值
+  const lastValidPlatformsRef = useRef<SaveSocialPublishDraftInput["platforms"] | null>(null);
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -268,10 +276,21 @@ export function SocialPublishDrawer({
   const closeConfirmOpenRef = useRef(closeConfirmOpen);
   closeConfirmOpenRef.current = closeConfirmOpen;
 
+  const autoSubmitSupported = supportsAutoSubmit(bridge);
+  const effectiveMode: SocialPublishMode = autoSubmitSupported ? mode : "prefill_review";
+
+  useEffect(() => {
+    if (!autoSubmitSupported && mode === "auto_submit") {
+      setMode("prefill_review");
+      setAutoSubmitConfirmOpen(false);
+      setConfirmExternalPublish(false);
+    }
+  }, [autoSubmitSupported, mode]);
+
   const isDirty = useMemo(() => {
     if (!platforms || baselineSnapshot === null) return false;
-    return buildEditableSnapshot(mode, scheduleEnabled, scheduleLocal, platforms) !== baselineSnapshot;
-  }, [baselineSnapshot, mode, platforms, scheduleEnabled, scheduleLocal]);
+    return buildEditableSnapshot(effectiveMode, scheduleEnabled, scheduleLocal, platforms) !== baselineSnapshot;
+  }, [baselineSnapshot, effectiveMode, platforms, scheduleEnabled, scheduleLocal]);
 
   const isDirtyRef = useRef(isDirty);
   isDirtyRef.current = isDirty;
@@ -422,6 +441,7 @@ export function SocialPublishDrawer({
         : "";
       setDraft(view.draft);
       setPlatforms(tuple);
+      lastValidPlatformsRef.current = tuple;
       setMode(hydratedMode);
       setScheduleEnabled(nextScheduleEnabled);
       setScheduleLocal(nextScheduleLocal);
@@ -512,21 +532,20 @@ export function SocialPublishDrawer({
     return validateScheduledPublishAt(scheduledPublishAt, validationNowMs);
   }, [scheduleEnabled, scheduledPublishAt, validationNowMs]);
 
-  const draftPlatformIssues = useMemo(() => {
-    if (!platforms) return [];
-    return validateSocialPublishPlatforms(platforms, {
-      requireAtLeastOneEnabled: false,
-      durationMs: draft?.durationMs ?? null,
-    });
-  }, [draft?.durationMs, platforms]);
-
-  const dispatchPlatformIssues = useMemo(() => {
+  const allPlatformValidationIssues = useMemo(() => {
     if (!platforms) return [];
     return validateSocialPublishPlatforms(platforms, {
       requireAtLeastOneEnabled: true,
       durationMs: draft?.durationMs ?? null,
     });
   }, [draft?.durationMs, platforms]);
+
+  // F38：禁用平台的字数/字段校验错误不得阻断其他已启用平台投递
+  const dispatchPlatformIssues = useMemo(() => {
+    if (!platforms) return [];
+    const enabledSet = new Set(platforms.filter(item => item.enabled).map(item => item.platform));
+    return allPlatformValidationIssues.filter(issue => issue.platform === "global" || enabledSet.has(issue.platform));
+  }, [allPlatformValidationIssues, platforms]);
 
   const allDispatchIssues = useMemo(
     () => (scheduleIssue ? [...dispatchPlatformIssues, scheduleIssue] : dispatchPlatformIssues),
@@ -548,12 +567,13 @@ export function SocialPublishDrawer({
   const isUntrustedMultiPost = bridge.kind === "multipost" && !bridge.multipostTrusted;
 
   const currentPlatformIssues = useMemo(
-    () => dispatchPlatformIssues.filter(issue => issue.platform === activeTab),
-    [activeTab, dispatchPlatformIssues],
+    () => allPlatformValidationIssues.filter(issue => issue.platform === activeTab),
+    [activeTab, allPlatformValidationIssues],
   );
 
   const updatePlatformCopy = useCallback(
     (platform: DomesticVideoPlatform, updater: (prev: SocialPublishPlatformCopy) => SocialPublishPlatformCopy) => {
+      editVersionRef.current += 1;
       setActionFeedback(null);
       setActionError(null);
       resetDispatchConfirmation();
@@ -567,6 +587,7 @@ export function SocialPublishDrawer({
 
   const handleToggleAllPlatforms = () => {
     if (!platforms) return;
+    editVersionRef.current += 1;
     setActionFeedback(null);
     setActionError(null);
     resetDispatchConfirmation();
@@ -583,6 +604,7 @@ export function SocialPublishDrawer({
 
   const handleSelectOnlyCurrent = () => {
     if (!platforms) return;
+    editVersionRef.current += 1;
     setActionFeedback(null);
     setActionError(null);
     resetDispatchConfirmation();
@@ -699,9 +721,9 @@ export function SocialPublishDrawer({
   const handleSaveDraft = async (resetToGenerated = false) => {
     if (!platforms) return;
     const normalizedPlatforms = toPlatformTuple(platforms.map(trimSocialPublishPlatformCopy));
-    setPlatforms(normalizedPlatforms);
 
     if (!resetToGenerated) {
+      setPlatforms(normalizedPlatforms);
       const freshNow = Date.now();
       setValidationNowMs(freshNow);
       const freshScheduleIssue = scheduleEnabled ? validateScheduledPublishAt(scheduledPublishAt, freshNow) : null;
@@ -718,19 +740,44 @@ export function SocialPublishDrawer({
       }
     }
 
+    // F35：记录发起保存时的编辑版本与提交参数；F37：重置初稿使用上一次服务端有效平台配置避免 400
+    const saveStartedVersion = editVersionRef.current;
+    const submittedMode = effectiveMode;
+    const platformsToSubmit = resetToGenerated
+      ? (lastValidPlatformsRef.current ?? normalizedPlatforms)
+      : normalizedPlatforms;
+
     setSavingDraft(true);
     setActionError(null);
     setActionFeedback(null);
     try {
       const view = await agentApi.saveSocialPublishDraft(artifactId, revisionId, {
         commandId: agentApi.newCommandId(),
-        mode,
+        mode: submittedMode,
         scheduledPublishAt: resetToGenerated ? null : scheduledPublishAt,
-        platforms: normalizedPlatforms,
+        platforms: platformsToSubmit,
         ...(resetToGenerated ? { resetToGenerated: true } : {}),
       });
       if (mountAbortRef.current?.signal.aborted) return;
-      applyView(view, { nextMode: resetToGenerated ? "prefill_review" : mode });
+      const savedTuple = toPlatformTuple(view.draft.platforms);
+      lastValidPlatformsRef.current = savedTuple;
+
+      if (!resetToGenerated && editVersionRef.current !== saveStartedVersion) {
+        // 保存请求在途期间用户又有新输入，仅更新服务端元数据与基线快照，绝不覆盖新编辑
+        const savedScheduleEnabled = Boolean(view.draft.scheduledPublishAt);
+        const savedScheduleLocal = view.draft.scheduledPublishAt
+          ? isoToBeijingDatetimeLocal(view.draft.scheduledPublishAt)
+          : "";
+        setDraft(view.draft);
+        setDispatches(view.recentDispatches);
+        setBaselineSnapshot(
+          buildEditableSnapshot(submittedMode, savedScheduleEnabled, savedScheduleLocal, savedTuple),
+        );
+        setActionFeedback("五平台分发草稿已保存（保存期间的新修改已保留）。");
+        return;
+      }
+
+      applyView(view, { nextMode: resetToGenerated ? "prefill_review" : submittedMode });
       setTagDraft("");
       setActionFeedback(resetToGenerated ? "已恢复服务端智能初稿。" : "五平台分发草稿已保存。");
     } catch (error) {
@@ -772,10 +819,11 @@ export function SocialPublishDrawer({
     const freshNow = Date.now();
     setValidationNowMs(freshNow);
     const freshScheduleIssue = scheduleEnabled ? validateScheduledPublishAt(scheduledPublishAt, freshNow) : null;
+    const enabledSet = new Set(normalizedPlatforms.filter(item => item.enabled).map(item => item.platform));
     const freshPlatformIssues = validateSocialPublishPlatforms(normalizedPlatforms, {
       requireAtLeastOneEnabled: true,
       durationMs: draft?.durationMs ?? null,
-    });
+    }).filter(issue => issue.platform === "global" || enabledSet.has(issue.platform));
     const blockingIssues = freshScheduleIssue ? [...freshPlatformIssues, freshScheduleIssue] : freshPlatformIssues;
     if (blockingIssues.length > 0) {
       const first = blockingIssues[0]!;
@@ -804,10 +852,13 @@ export function SocialPublishDrawer({
         }
       }
 
+      const submittedMode = effectiveMode;
+      const submittedScheduleEnabled = scheduleEnabled;
+      const submittedScheduleLocal = scheduleLocal;
       const payloadKey = JSON.stringify({
         artifactId,
         revisionId,
-        mode,
+        mode: submittedMode,
         scheduledPublishAt,
         platforms: normalizedPlatforms,
       });
@@ -825,7 +876,7 @@ export function SocialPublishDrawer({
       const created = await agentApi.createSocialPublishDispatch(artifactId, revisionId, {
         commandId,
         confirmExternalPublish: true,
-        mode,
+        mode: submittedMode,
         scheduledPublishAt,
         platforms: normalizedPlatforms,
       });
@@ -833,6 +884,12 @@ export function SocialPublishDrawer({
       // 投递单创建成功后立即清掉重试令牌，确保后续新投递生成全新的 commandId
       pendingDispatchCommandRef.current = null;
       if (mountAbortRef.current?.signal.aborted) return;
+
+      // F36：用成功提交的规范化载荷更新基线快照，避免投递后立刻关闭抽屉误报未保存更改
+      lastValidPlatformsRef.current = normalizedPlatforms;
+      setBaselineSnapshot(
+        buildEditableSnapshot(submittedMode, submittedScheduleEnabled, submittedScheduleLocal, normalizedPlatforms),
+      );
 
       // 投递成功后强制复位确认勾选与二次确认弹窗，杜绝误点二次外发
       setConfirmExternalPublish(false);
@@ -843,24 +900,50 @@ export function SocialPublishDrawer({
         extensionHandleRef.current?.detachView();
         reattachedUnsubRef.current?.();
         reattachedUnsubRef.current = null;
-        const handle = await dispatchViaFrameExtension(created, handleTargetProgress, {
-          ...(mountAbortRef.current ? { signal: mountAbortRef.current.signal } : {}),
-          onReceiptError: handleReceiptError,
-        });
-        extensionHandleRef.current = handle;
-        setActionFeedback(`已向 Frame 国内分发扩展投递 ${created.targets.length} 个平台任务。`);
+        try {
+          const handle = await dispatchViaFrameExtension(created, handleTargetProgress, {
+            ...(mountAbortRef.current ? { signal: mountAbortRef.current.signal } : {}),
+            onReceiptError: handleReceiptError,
+          });
+          extensionHandleRef.current = handle;
+          setActionFeedback(`已向 Frame 国内分发扩展投递 ${created.targets.length} 个平台任务。`);
+        } catch (bridgeError) {
+          if (bridgeError instanceof FrameExtensionTimeoutError) {
+            // F08：握手超时按结果未知处理，保留已创建的投递单与警示横幅
+            setReceiptWarning(BRIDGE_TIMEOUT_UNKNOWN_MESSAGE);
+            setActionFeedback("投递单已创建，但扩展未及时应答。请先核查扩展弹窗或创作者页，确认未发出后再重试。");
+          } else {
+            throw bridgeError;
+          }
+        }
       } else if (bridge.kind === "multipost") {
-        await dispatchViaMultiPost(created, handleTargetProgress, {
+        const mpResult = await dispatchViaMultiPost(created, handleTargetProgress, {
           ...(mountAbortRef.current ? { signal: mountAbortRef.current.signal } : {}),
           onReceiptError: handleReceiptError,
         });
-        setActionFeedback(`已通过 MultiPost 逐平台发起 ${created.targets.length} 个后台投递请求。`);
+        if (mpResult.outcome === "timeout_unknown") {
+          setReceiptWarning(BRIDGE_TIMEOUT_UNKNOWN_MESSAGE);
+          setActionFeedback("投递单已创建，部分平台扩展未及时应答。请先核查创作者标签页，确认未发出后再重试。");
+        } else {
+          setActionFeedback(`已通过 MultiPost 逐平台发起 ${created.targets.length} 个预填核对请求。`);
+        }
       } else {
         setActionFeedback("已生成投递单。当前未连接浏览器扩展，请使用下方各平台的「复制文案」与「打开创作者上传页」完成粘贴。");
       }
     } catch (error) {
       if (mountAbortRef.current?.signal.aborted) return;
-      setActionError(error instanceof Error ? error.message : "发起平台分发投递失败。");
+      // F30：收到 409 / STALE_REVISION（过期命令回执）时清除旧 commandId 并复位确认勾选，避免用户死循环
+      if (
+        error instanceof AgentApiError
+        && (error.payload.status === 409 || error.payload.code === "STALE_REVISION")
+      ) {
+        pendingDispatchCommandRef.current = null;
+        setConfirmExternalPublish(false);
+        setAutoSubmitConfirmOpen(false);
+        setActionError("上一次投递命令已过期，已重置确认状态。请重新勾选并确认后创建新的投递单。");
+      } else {
+        setActionError(error instanceof Error ? error.message : "发起平台分发投递失败。");
+      }
     } finally {
       dispatchInFlightRef.current = false;
       if (!mountAbortRef.current?.signal.aborted) {
@@ -873,7 +956,7 @@ export function SocialPublishDrawer({
     if (dispatchInFlightRef.current || submitting || savingDraft || probingBridge || !confirmExternalPublish) return;
     const normalizedPlatforms = validateForDispatch();
     if (!normalizedPlatforms) return;
-    if (mode === "auto_submit") {
+    if (effectiveMode === "auto_submit") {
       setAutoSubmitConfirmOpen(true);
       return;
     }
@@ -1102,14 +1185,15 @@ export function SocialPublishDrawer({
                 <div className="frame-social-mode-grid" role="radiogroup" aria-label="投递动作模式">
                   <label
                     className="frame-social-mode-option"
-                    data-selected={mode === "prefill_review" ? "true" : "false"}
+                    data-selected={effectiveMode === "prefill_review" ? "true" : "false"}
                   >
                     <input
                       type="radio"
                       name="social-publish-mode"
                       value="prefill_review"
-                      checked={mode === "prefill_review"}
+                      checked={effectiveMode === "prefill_review"}
                       onChange={() => {
+                        editVersionRef.current += 1;
                         setMode("prefill_review");
                         resetDispatchConfirmation();
                       }}
@@ -1121,21 +1205,32 @@ export function SocialPublishDrawer({
                   </label>
                   <label
                     className="frame-social-mode-option"
-                    data-selected={mode === "auto_submit" ? "true" : "false"}
+                    data-selected={effectiveMode === "auto_submit" ? "true" : "false"}
                   >
                     <input
                       type="radio"
                       name="social-publish-mode"
                       value="auto_submit"
-                      checked={mode === "auto_submit"}
+                      checked={effectiveMode === "auto_submit"}
+                      disabled={!autoSubmitSupported}
                       onChange={() => {
+                        if (!autoSubmitSupported) return;
+                        editVersionRef.current += 1;
                         setMode("auto_submit");
                         resetDispatchConfirmation();
                       }}
                     />
                     <span>
                       <strong>上传填妥后自动点击发布</strong>
-                      <small>视频上传与表单校验通过后，经扩展弹窗确认再尝试触发发布按钮</small>
+                      <small>
+                        {autoSubmitSupported
+                          ? "视频上传与表单校验通过后，经扩展弹窗确认再尝试触发发布按钮"
+                          : bridge.kind === "multipost"
+                            ? "MultiPost 桥接仅支持预填后人工核对，不会弹出扩展自动发布确认"
+                            : bridge.kind === "frame-extension"
+                              ? "当前 Frame 扩展缺少独立确认与权威投递能力，仅支持预填后人工核对"
+                              : "需连接支持独立确认弹窗的 Frame 扩展后才能启用自动发布"}
+                      </small>
                     </span>
                   </label>
                 </div>
@@ -1147,6 +1242,7 @@ export function SocialPublishDrawer({
                       checked={scheduleEnabled}
                       onChange={event => {
                         const checked = event.target.checked;
+                        editVersionRef.current += 1;
                         setActionError(null);
                         setValidationNowMs(Date.now());
                         setScheduleEnabled(checked);
@@ -1171,6 +1267,7 @@ export function SocialPublishDrawer({
                         aria-describedby={scheduleDescribedBy}
                         value={scheduleLocal}
                         onChange={event => {
+                          editVersionRef.current += 1;
                           setActionError(null);
                           setValidationNowMs(Date.now());
                           setScheduleLocal(event.target.value);
@@ -1193,9 +1290,9 @@ export function SocialPublishDrawer({
                   </p>
                 ) : null}
 
-                {bridge.kind === "multipost" && mode === "prefill_review" && scheduleEnabled ? (
+                {bridge.kind === "multipost" && effectiveMode === "prefill_review" && scheduleEnabled ? (
                   <p className="frame-social-amber-note">
-                    兼容说明：原版 MultiPost 传入定时时间会强制触发自动点击发布；在「预填核对」模式下不会向 MultiPost 传定时参数，请在后台核对时手动勾选定时时间。
+                    兼容说明：原版 MultiPost 传入定时时间会强制触发自动点击发布；MultiPost 桥接仅支持「预填核对」模式且不会传入定时参数，请在后台核对时手动勾选定时时间。
                   </p>
                 ) : null}
               </section>
@@ -1808,7 +1905,7 @@ export function SocialPublishDrawer({
               </div>
             ) : null}
 
-            {mode === "auto_submit" ? (
+            {effectiveMode === "auto_submit" ? (
               <label className="frame-social-confirm-danger">
                 <input
                   type="checkbox"

@@ -8,14 +8,17 @@ import type {
   SocialPublishView,
 } from "../../../shared/agent/generated/contracts.js";
 import { FRAME_CN_PUBLISHER_CHANNEL } from "../../../shared/agent/social-publish-rules.js";
-import { agentApi } from "../api.js";
+import { AgentApiError, agentApi } from "../api.js";
 import { RevisionExports } from "../RevisionExports.js";
 import {
+  BRIDGE_TIMEOUT_UNKNOWN_MESSAGE,
   BRIDGE_TOKEN_PATTERN,
   detectPublishBridge,
   dispatchViaFrameExtension,
   dispatchViaMultiPost,
   formatPlatformCopyBundle,
+  FRAME_EXTENSION_REQUIRED_AUTO_SUBMIT_CAPABILITIES,
+  FrameExtensionTimeoutError,
   generateBridgeToken,
   MULTIPOST_ACTION_CHECK_STATUS,
   MULTIPOST_ACTION_PUBLISH,
@@ -369,6 +372,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
       version: "1.0.0",
       capabilities: ["douyin", "weixin_channels"],
       multipostTrusted: false,
+      autoSubmitSupported: false,
     });
 
     const baseDispatch = makeDispatch();
@@ -533,6 +537,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
       version: "2.4.0",
       capabilities: [],
       multipostTrusted: false,
+      autoSubmitSupported: false,
     });
 
     const trustResult = await requestMultiPostTrustDomain(500);
@@ -574,10 +579,11 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
     expect(receiptSpy).toHaveBeenCalledTimes(2);
     expect(receiptSpy.mock.calls[0]![1].note).toContain("未自动传入定时时间");
 
-    // auto_submit 且无定时发布时 isAutoPublish 为 true
+    // F02：即使传入 dispatch.mode === "auto_submit"，MultiPost 也必须强制限制为 prefill_review（isAutoPublish: false 且不传定时时间）
     publishedRequests.length = 0;
-    await dispatchViaMultiPost(makeDispatch({ mode: "auto_submit", scheduledPublishAt: null }));
-    expect(publishedRequests[0]!.isAutoPublish).toBe(true);
+    await dispatchViaMultiPost(makeDispatch({ mode: "auto_submit", scheduledPublishAt: scheduledIso }));
+    expect(publishedRequests[0]!.isAutoPublish).toBe(false);
+    expect("scheduledPublishTime" in publishedRequests[0]!).toBe(false);
   });
 
   it("SocialPublishDrawer 全链路交互：视频号短标题整形、标签去 # 与上限、B站分区、定时窗口校验、草稿保存与显式外发推送", async () => {
@@ -1062,6 +1068,18 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
   });
 
   it("WP-WEB [P1-6]：任意发布参数变更（模式/定时/平台勾选/原创/分区/标题/描述/标签）均强制复位确认勾选", async () => {
+    installMockExtensionResponder(data => {
+      if (data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension" && data.type === "PING") {
+        dispatchWindowExtensionMessage({
+          channel: FRAME_CN_PUBLISHER_CHANNEL,
+          direction: "from-extension",
+          type: "PONG",
+          requestId: data.requestId,
+          version: "1.1.0",
+          capabilities: [...FRAME_EXTENSION_REQUIRED_AUTO_SUBMIT_CAPABILITIES],
+        });
+      }
+    });
     vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(makeSocialPublishView());
 
     render(
@@ -1073,7 +1091,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
       />,
     );
 
-    await screen.findByRole("button", { name: "生成投递单并手动打开后台" });
+    await screen.findByText(/已连接 Frame 国内分发扩展 v1\.1\.0/);
     await screen.findByRole("button", { name: "重新检测" });
 
     const getConfirmBox = () =>
@@ -1222,6 +1240,30 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
   });
 
   it("WP-WEB [P1-8]：草稿 mode=auto_submit 打开不自动恢复，需显式切换+高危文案勾选+应用内二次确认面板才发单", async () => {
+    installMockExtensionResponder(data => {
+      if (data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension") {
+        if (data.type === "PING") {
+          dispatchWindowExtensionMessage({
+            channel: FRAME_CN_PUBLISHER_CHANNEL,
+            direction: "from-extension",
+            type: "PONG",
+            requestId: data.requestId,
+            version: "1.1.0",
+            capabilities: [...FRAME_EXTENSION_REQUIRED_AUTO_SUBMIT_CAPABILITIES],
+          });
+        } else if (data.type === "DISPATCH") {
+          dispatchWindowExtensionMessage({
+            channel: FRAME_CN_PUBLISHER_CHANNEL,
+            direction: "from-extension",
+            type: "DISPATCH_ACK",
+            requestId: data.requestId,
+            dispatchId: "dsp-001",
+            bridgeToken: data.bridgeToken,
+            ok: true,
+          });
+        }
+      }
+    });
     vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(
       makeSocialPublishView({ mode: "auto_submit" }),
     );
@@ -1238,7 +1280,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
       />,
     );
 
-    await screen.findByRole("button", { name: "生成投递单并手动打开后台" });
+    await screen.findByText(/已连接 Frame 国内分发扩展 v1\.1\.0/);
     await screen.findByRole("button", { name: "重新检测" });
 
     // 即使服务端草稿 mode 为 auto_submit，抽屉打开必须强制初始化为 prefill_review
@@ -1253,7 +1295,7 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
     expect(dangerConfirm).not.toBeChecked();
 
     await userEvent.click(dangerConfirm);
-    const primaryBtn = screen.getByRole("button", { name: "生成投递单并手动打开后台" });
+    const primaryBtn = screen.getByRole("button", { name: "一键推送到 4 个平台" });
     await userEvent.click(primaryBtn);
 
     // 点击主按钮后不得直接发单，而是弹出二次确认面板列出目标平台与发布时机
@@ -1504,6 +1546,451 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
     await userEvent.click(screen.getByRole("button", { name: "关闭国内分发面板" }));
     const unsavedDialog2 = screen.getByRole("alertdialog", { name: "未保存更改确认" });
     await userEvent.click(within(unsavedDialog2).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("审计回归 [F02]：仅具备三项安全能力的 Frame 扩展可启用 auto_submit；MultiPost 与旧版 Frame 扩展强制限制 prefill_review 并展示准确提示", async () => {
+    // 1. 具备完整三项能力的 Frame 扩展
+    let caps: string[] = [...FRAME_EXTENSION_REQUIRED_AUTO_SUBMIT_CAPABILITIES];
+    let modeKind: "frame" | "multipost" = "frame";
+    const mpRequests: Array<Record<string, unknown>> = [];
+
+    installMockExtensionResponder(data => {
+      if (modeKind === "frame" && data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension" && data.type === "PING") {
+        dispatchWindowExtensionMessage({
+          channel: FRAME_CN_PUBLISHER_CHANNEL,
+          direction: "from-extension",
+          type: "PONG",
+          requestId: data.requestId,
+          version: "1.2.0",
+          capabilities: caps,
+        });
+      } else if (modeKind === "multipost" && data.type === "request") {
+        if (data.action === MULTIPOST_ACTION_CHECK_STATUS) {
+          dispatchWindowExtensionMessage({
+            type: "response",
+            traceId: data.traceId,
+            action: MULTIPOST_ACTION_CHECK_STATUS,
+            code: 0,
+            data: { version: "2.4.0", trusted: true },
+          });
+        } else if (data.action === MULTIPOST_ACTION_PUBLISH) {
+          mpRequests.push(data.data as Record<string, unknown>);
+          dispatchWindowExtensionMessage({
+            type: "response",
+            traceId: data.traceId,
+            action: MULTIPOST_ACTION_PUBLISH,
+            code: 0,
+            data: { ok: true },
+          });
+        }
+      }
+    });
+
+    const capable = await detectPublishBridge(80);
+    expect(capable.autoSubmitSupported).toBe(true);
+
+    // 缺少任意一项能力（例如缺少 extension_auto_submit_confirm）必须判定为 false
+    caps = ["server_authoritative_dispatch", "bridge_token"];
+    const legacy = await detectPublishBridge(80);
+    expect(legacy.kind).toBe("frame-extension");
+    expect(legacy.autoSubmitSupported).toBe(false);
+
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(makeSocialPublishView());
+    render(
+      <SocialPublishDrawer
+        artifactId="art-video-1"
+        revisionId="rev-video-3"
+        revisionNumber={3}
+        onClose={() => undefined}
+      />,
+    );
+
+    await screen.findByText(/已连接 Frame 国内分发扩展 v1\.2\.0/);
+    const autoRadio = screen.getByRole("radio", { name: /上传填妥后自动点击发布/ });
+    expect(autoRadio).toBeDisabled();
+    expect(screen.getByText(/缺少独立确认与权威投递能力/)).toBeInTheDocument();
+
+    // 切换到 MultiPost（已信任）重新检测：auto_submit 禁用且不再承诺扩展自动发布确认弹窗
+    modeKind = "multipost";
+    await userEvent.click(screen.getByRole("button", { name: "重新检测" }));
+    await screen.findByText(/已连接 MultiPost/);
+    expect(autoRadio).toBeDisabled();
+    expect(screen.getByText(/MultiPost 桥接仅支持预填后人工核对/)).toBeInTheDocument();
+
+    // dispatchViaMultiPost 强制 isAutoPublish: false 且不传 scheduledPublishTime
+    vi.spyOn(agentApi, "recordSocialPublishReceipt").mockResolvedValue(makeDispatch());
+    const mpRes = await dispatchViaMultiPost(
+      makeDispatch({ mode: "auto_submit", scheduledPublishAt: "2026-12-30T10:30:00.000Z" }),
+    );
+    expect(mpRes.outcome).toBe("ok");
+    expect(mpRequests[0]!.isAutoPublish).toBe(false);
+    expect("scheduledPublishTime" in mpRequests[0]!).toBe(false);
+  });
+
+  it("审计回归 [F07/F21]：DISPATCH_ACK 严格校验 bridgeToken 与 ok===true；TARGET_PROGRESS 早到不清理 ACK 监听；downgraded 降级后 prefilled 即终态释放", async () => {
+    let lastRequestId: string | null = null;
+    let lastToken: string | null = null;
+
+    installMockExtensionResponder(data => {
+      if (data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension" && data.type === "DISPATCH") {
+        lastRequestId = data.requestId as string;
+        lastToken = data.bridgeToken as string;
+      }
+    });
+
+    const singleDispatch = makeDispatch({
+      mode: "auto_submit",
+      targets: [makeDispatch().targets[0]!],
+    });
+    vi.spyOn(agentApi, "recordSocialPublishReceipt").mockResolvedValue(singleDispatch);
+
+    // 1. 缺失或错误 bridgeToken 的 DISPATCH_ACK 必须被忽略，直到收到正确 token 且 ok === true 才 resolve
+    let resolved = false;
+    const p = dispatchViaFrameExtension(singleDispatch, undefined, { ackTimeoutMs: 500 }).then(h => {
+      resolved = true;
+      return h;
+    });
+
+    await waitFor(() => expect(lastToken).toBeTruthy());
+
+    // 先发送缺失 token 的 ACK、错误 token 的 ACK、ok: "true" 非布尔 ACK
+    dispatchWindowExtensionMessage({
+      channel: FRAME_CN_PUBLISHER_CHANNEL,
+      direction: "from-extension",
+      type: "DISPATCH_ACK",
+      requestId: lastRequestId,
+      dispatchId: singleDispatch.dispatchId,
+      ok: true,
+    });
+    dispatchWindowExtensionMessage({
+      channel: FRAME_CN_PUBLISHER_CHANNEL,
+      direction: "from-extension",
+      type: "DISPATCH_ACK",
+      requestId: lastRequestId,
+      dispatchId: singleDispatch.dispatchId,
+      bridgeToken: "wrong-token-1234567890",
+      ok: true,
+    });
+    // 早到的 TARGET_PROGRESS（带 downgraded: true + prefilled）也不得提前销毁 ACK 监听
+    dispatchWindowExtensionMessage({
+      channel: FRAME_CN_PUBLISHER_CHANNEL,
+      direction: "from-extension",
+      type: "TARGET_PROGRESS",
+      dispatchId: singleDispatch.dispatchId,
+      bridgeToken: lastToken,
+      platform: "douyin",
+      status: "prefilled",
+      downgraded: true,
+      note: "已降级预填",
+    });
+
+    await Promise.resolve();
+    await new Promise(r => setTimeout(r, 20));
+    expect(resolved).toBe(false);
+
+    // 发送合法 ACK（匹配 token + ok === true）
+    dispatchWindowExtensionMessage({
+      channel: FRAME_CN_PUBLISHER_CHANNEL,
+      direction: "from-extension",
+      type: "DISPATCH_ACK",
+      requestId: lastRequestId,
+      dispatchId: singleDispatch.dispatchId,
+      bridgeToken: lastToken,
+      ok: true,
+    });
+
+    const handle = await p;
+    expect(resolved).toBe(true);
+    await handle.flushReceipts();
+
+    // 验证 downgraded: true 使 guardian.mode 变为 prefill_review，prefilled 到达后监听器已释放（后续事件不再落库）
+    const callsBefore = vi.mocked(agentApi.recordSocialPublishReceipt).mock.calls.length;
+    dispatchWindowExtensionMessage({
+      channel: FRAME_CN_PUBLISHER_CHANNEL,
+      direction: "from-extension",
+      type: "TARGET_PROGRESS",
+      dispatchId: singleDispatch.dispatchId,
+      bridgeToken: lastToken,
+      platform: "douyin",
+      status: "submitted",
+      note: "释放后应忽略",
+    });
+    await handle.flushReceipts();
+    expect(vi.mocked(agentApi.recordSocialPublishReceipt).mock.calls.length).toBe(callsBefore);
+  });
+
+  it("审计回归 [F08]：Frame ACK 超时与 MultiPost 超时按结果未知处理（绝不伪造 failed 回执），抽屉保留已创建投递单与警示横幅", async () => {
+    const singleDispatch = makeDispatch({ targets: [makeDispatch().targets[0]!] });
+    const receiptSpy = vi.spyOn(agentApi, "recordSocialPublishReceipt").mockResolvedValue(singleDispatch);
+
+    // 1. MultiPost 超时不写 failed 回执，返回 timeout_unknown
+    const mpRes = await dispatchViaMultiPost(singleDispatch, undefined, { perTargetTimeoutMs: 60 });
+    expect(mpRes.outcome).toBe("timeout_unknown");
+    expect(mpRes.timedOutPlatforms).toEqual(["douyin"]);
+    expect(receiptSpy).not.toHaveBeenCalled();
+
+    // 2. Frame ACK 超时抛出 FrameExtensionTimeoutError，不写 failed 回执
+    await expect(dispatchViaFrameExtension(singleDispatch, undefined, { ackTimeoutMs: 60 })).rejects.toBeInstanceOf(
+      FrameExtensionTimeoutError,
+    );
+    expect(receiptSpy).not.toHaveBeenCalled();
+
+    // 3. 抽屉内 Frame 握手超时：保留已创建投递单并展示结果未知警示横幅
+    installMockExtensionResponder(data => {
+      if (data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension" && data.type === "PING") {
+        dispatchWindowExtensionMessage({
+          channel: FRAME_CN_PUBLISHER_CHANNEL,
+          direction: "from-extension",
+          type: "PONG",
+          requestId: data.requestId,
+          version: "1.0.0",
+          capabilities: ["douyin"],
+        });
+      }
+      // 故意不回复 DISPATCH_ACK 模拟超时
+    });
+
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(makeSocialPublishView());
+    vi.spyOn(agentApi, "createSocialPublishDispatch").mockResolvedValue(singleDispatch);
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-video-1"
+        revisionId="rev-video-3"
+        revisionNumber={3}
+        onClose={() => undefined}
+      />,
+    );
+
+    const pushBtn = await screen.findByRole("button", { name: "一键推送到 4 个平台" });
+    await userEvent.click(screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ }));
+    await userEvent.click(pushBtn);
+
+    expect(await screen.findByText(BRIDGE_TIMEOUT_UNKNOWN_MESSAGE, {}, { timeout: 6500 })).toBeInTheDocument();
+    // 已创建投递单仍保留在列表中供核查
+    expect(screen.getByText(/最近投递执行（1 个平台）/)).toBeInTheDocument();
+    expect(receiptSpy).not.toHaveBeenCalled();
+  }, 10_000);
+
+  it("审计回归 [F09]：单平台连续收到 opened 与 prefilled 且末条回执连续失败两次时，pendingReceiptWrites 阻止提前销毁监听并确保 onReceiptError 触发", async () => {
+    let activeToken: string | null = null;
+    installMockExtensionResponder(data => {
+      if (data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension" && data.type === "DISPATCH") {
+        activeToken = data.bridgeToken as string;
+        dispatchWindowExtensionMessage({
+          channel: FRAME_CN_PUBLISHER_CHANNEL,
+          direction: "from-extension",
+          type: "DISPATCH_ACK",
+          requestId: data.requestId,
+          dispatchId: "dsp-001",
+          bridgeToken: activeToken,
+          ok: true,
+        });
+      }
+    });
+
+    const singleDispatch = makeDispatch({ targets: [makeDispatch().targets[0]!] });
+    let resolveOpened!: (d: SocialPublishDispatch) => void;
+    const receiptSpy = vi
+      .spyOn(agentApi, "recordSocialPublishReceipt")
+      .mockImplementationOnce(
+        () =>
+          new Promise<SocialPublishDispatch>(resolve => {
+            resolveOpened = resolve;
+          }),
+      )
+      .mockRejectedValue(new Error("prefilled write failed"));
+
+    const onReceiptError = vi.fn();
+    const handle = await dispatchViaFrameExtension(singleDispatch, undefined, {
+      receiptRetryDelayMs: 5,
+      onReceiptError,
+    });
+
+    // 背靠背发送 opened 和 prefilled
+    dispatchWindowExtensionMessage({
+      channel: FRAME_CN_PUBLISHER_CHANNEL,
+      direction: "from-extension",
+      type: "TARGET_PROGRESS",
+      dispatchId: "dsp-001",
+      bridgeToken: activeToken,
+      platform: "douyin",
+      status: "opened",
+      note: "已打开",
+    });
+    dispatchWindowExtensionMessage({
+      channel: FRAME_CN_PUBLISHER_CHANNEL,
+      direction: "from-extension",
+      type: "TARGET_PROGRESS",
+      dispatchId: "dsp-001",
+      bridgeToken: activeToken,
+      platform: "douyin",
+      status: "prefilled",
+      note: "已预填",
+    });
+
+    // 等待第一条 opened 的异步回执请求真正发出后，再放行它（此时 prefilled 仍在队列中）
+    await waitFor(() => expect(resolveOpened).toBeTypeOf("function"));
+    resolveOpened(singleDispatch);
+    await handle.flushReceipts();
+
+    // opened 1 次 + prefilled 重试 2 次 = 3 次调用，且 onReceiptError 必须被触发
+    expect(receiptSpy).toHaveBeenCalledTimes(3);
+    expect(onReceiptError).toHaveBeenCalledTimes(1);
+    expect(onReceiptError).toHaveBeenCalledWith("douyin", expect.objectContaining({ message: "prefilled write failed" }));
+  });
+
+  it("审计回归 [F28/F29]：MultiPost 手动定时提示固定显示北京时间（10:30Z -> 18:30）；已中止 AbortSignal 调用不抛 TDZ 错误", async () => {
+    // F28
+    installMockExtensionResponder(data => {
+      if (data.type === "request" && data.action === MULTIPOST_ACTION_PUBLISH) {
+        dispatchWindowExtensionMessage({
+          type: "response",
+          traceId: data.traceId,
+          action: MULTIPOST_ACTION_PUBLISH,
+          code: 0,
+          data: { ok: true },
+        });
+      }
+    });
+    const scheduledDispatch = makeDispatch({
+      mode: "prefill_review",
+      scheduledPublishAt: "2026-12-30T10:30:00.000Z",
+      targets: [makeDispatch().targets[0]!],
+    });
+    const receiptSpy = vi.spyOn(agentApi, "recordSocialPublishReceipt").mockResolvedValue(scheduledDispatch);
+    await dispatchViaMultiPost(scheduledDispatch);
+    expect(receiptSpy.mock.calls[0]![1].note).toContain("北京时间 2026-12-30 18:30");
+
+    // F29：传入预先 aborted 的 AbortSignal 必须干净 reject AbortError，不得抛出 ReferenceError
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      dispatchViaFrameExtension(scheduledDispatch, undefined, { signal: preAborted.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("审计回归 [F30]：createSocialPublishDispatch 返回 409 STALE_REVISION 时清除旧 commandId 并复位确认勾选", async () => {
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(makeSocialPublishView());
+    const createDispatchSpy = vi
+      .spyOn(agentApi, "createSocialPublishDispatch")
+      .mockRejectedValueOnce(
+        new AgentApiError({
+          code: "STALE_REVISION",
+          message: "原分发投递票据已过期，请使用新的命令重新发起分发。",
+          requestId: "req-exp",
+          retryAction: "reload",
+          currentRevisionId: null,
+          status: 409,
+        }),
+      )
+      .mockResolvedValueOnce(makeDispatch({ dispatchId: "dsp-fresh" }));
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-video-1"
+        revisionId="rev-video-3"
+        revisionNumber={3}
+        onClose={() => undefined}
+      />,
+    );
+
+    const dispatchBtn = await screen.findByRole("button", { name: "生成投递单并手动打开后台" });
+    await screen.findByRole("button", { name: "重新检测" });
+    const confirmBox = screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ });
+
+    await userEvent.click(confirmBox);
+    await userEvent.click(dispatchBtn);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/上一次投递命令已过期/);
+    expect(confirmBox).not.toBeChecked();
+    const expiredCommandId = createDispatchSpy.mock.calls[0]![2].commandId;
+
+    // 重新勾选后再次发起必须使用全新 commandId
+    await userEvent.click(confirmBox);
+    await userEvent.click(dispatchBtn);
+    await waitFor(() => expect(createDispatchSpy).toHaveBeenCalledTimes(2));
+    expect(createDispatchSpy.mock.calls[1]![2].commandId).not.toBe(expiredCommandId);
+  });
+
+  it("审计回归 [F35/F36/F37/F38]：保存期间不覆盖新编辑、投递成功后更新基线不误报未保存、重置初稿跳过非法表单值、禁用平台错误不阻断已启用平台", async () => {
+    const baseView = makeSocialPublishView();
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(baseView);
+
+    let resolveSave!: (v: SocialPublishView) => void;
+    const saveDraftSpy = vi
+      .spyOn(agentApi, "saveSocialPublishDraft")
+      .mockImplementationOnce(
+        () =>
+          new Promise<SocialPublishView>(resolve => {
+            resolveSave = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(baseView);
+    const createDispatchSpy = vi.spyOn(agentApi, "createSocialPublishDispatch").mockResolvedValue(makeDispatch());
+
+    const onClose = vi.fn();
+    render(
+      <SocialPublishDrawer
+        artifactId="art-video-1"
+        revisionId="rev-video-3"
+        revisionNumber={3}
+        onClose={onClose}
+      />,
+    );
+
+    const douyinTitle = (await screen.findByLabelText("抖音标题")) as HTMLInputElement;
+    await screen.findByRole("button", { name: "重新检测" });
+
+    // F35：修改为标题甲并保存，在保存请求未返回前继续修改为标题乙，响应返回后不得把标题乙覆盖回标题甲
+    fireEvent.change(douyinTitle, { target: { value: "标题甲" } });
+    await userEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    fireEvent.change(douyinTitle, { target: { value: "标题乙" } });
+    act(() => {
+      resolveSave({
+        ...baseView,
+        draft: {
+          ...baseView.draft,
+          platforms: baseView.draft.platforms.map(p =>
+            p.platform === "douyin" ? { ...p, title: "标题甲" } : p,
+          ) as SocialPublishView["draft"]["platforms"],
+        },
+      });
+    });
+    expect(await screen.findByText(/保存期间的新修改已保留/)).toBeInTheDocument();
+    expect(douyinTitle.value).toBe("标题乙");
+
+    // F37：在抖音标题填入 81 字非法值后点击「恢复智能初稿」，请求体必须发送 lastValidPlatformsRef（标题甲）而非 81 字非法值
+    fireEvent.change(douyinTitle, { target: { value: "超".repeat(81) } });
+    await userEvent.click(screen.getByRole("button", { name: "恢复智能初稿" }));
+    expect(await screen.findByText("已恢复服务端智能初稿。")).toBeInTheDocument();
+    const resetSubmittedDouyin = saveDraftSpy.mock.calls[1]![2].platforms.find(p => p.platform === "douyin")!;
+    expect(resetSubmittedDouyin.title).toBe("标题甲");
+    expect(douyinTitle.value).toBe("雾林红缆车穿行记");
+
+    // F38：禁用快手（默认已禁用），在快手填入超长 51 字标题，字符计数标红提示但已启用的抖音等平台主按钮仍可用
+    await userEvent.click(screen.getByRole("tab", { name: /快手/ }));
+    const ksTitle = screen.getByLabelText("快手标题");
+    fireEvent.change(ksTitle, { target: { value: "快".repeat(51) } });
+    expect(screen.getByText("51 / 50")).toHaveAttribute("data-invalid", "true");
+
+    const confirmBox = screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ });
+    await userEvent.click(confirmBox);
+    const dispatchBtn = screen.getByRole("button", { name: "生成投递单并手动打开后台" });
+    expect(dispatchBtn).not.toBeDisabled();
+
+    // F36：恢复快手合法值后修改抖音标题并成功投递，立刻关闭抽屉不应再弹出未保存更改确认框
+    fireEvent.change(ksTitle, { target: { value: "雾林红缆车" } });
+    await userEvent.click(screen.getByRole("tab", { name: /抖音/ }));
+    fireEvent.change(screen.getByLabelText("抖音标题"), { target: { value: "发布前最终标题" } });
+    await userEvent.click(confirmBox);
+    await userEvent.click(dispatchBtn);
+    await waitFor(() => expect(createDispatchSpy).toHaveBeenCalledTimes(1));
+    await screen.findByText(/当前未连接浏览器扩展/);
+
+    await userEvent.click(screen.getByRole("button", { name: "关闭国内分发面板" }));
+    expect(screen.queryByRole("alertdialog", { name: "未保存更改确认" })).toBeNull();
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

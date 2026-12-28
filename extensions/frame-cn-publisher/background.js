@@ -60,6 +60,8 @@
   const MAX_RECENT_DISPATCHES = 10;
   const MAX_DISPATCH_TTL_MS = 20 * 60 * 1000;
   const DEFAULT_CONFIRM_TIMEOUT_MS = 2 * 60 * 1000;
+  const CONFIRM_ALARM_PREFIX = "confirm-timeout:";
+  const DEFAULT_DISPATCH_FETCH_TIMEOUT_MS = 8000;
   const DEFAULT_MAX_CONCURRENT_MEDIA_STREAMS = 2;
   const DEFAULT_RECONNECT_GRACE_MS = 15000;
   const DEFAULT_MAX_RECONNECTS = 2;
@@ -141,11 +143,42 @@
   }
 
   function scriptIdForOrigin(origin) {
-    const slug = String(origin || "")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "");
-    return `frame-cn-bridge-${slug}`;
+    // 使用完整 origin 的 UTF-16 定长十六进制编码，确保 https://a-b.example 与 https://a.b.example 绝不碰撞
+    const str = String(origin || "");
+    let hex = "";
+    for (let i = 0; i < str.length; i++) {
+      hex += str.charCodeAt(i).toString(16).padStart(4, "0");
+    }
+    return `frame-cn-bridge-${hex}`;
+  }
+
+  async function computeTicketDigest(ticket) {
+    const raw = String(ticket || "");
+    if (!raw) return "";
+    const subtle = root.crypto && root.crypto.subtle;
+    if (subtle && typeof subtle.digest === "function" && typeof TextEncoder === "function") {
+      try {
+        const encoded = new TextEncoder().encode(raw);
+        const hashBuf = await subtle.digest("SHA-256", encoded);
+        const bytes = new Uint8Array(hashBuf);
+        let hex = "";
+        for (let i = 0; i < bytes.length; i++) {
+          hex += bytes[i].toString(16).padStart(2, "0");
+        }
+        return `sha256:${hex}`;
+      } catch (_err) {
+        // 降级到轻量确定性摘要（仅用于重放同票据比对，绝不替代服务端鉴权）
+      }
+    }
+    // 64-bit 双路 FNV-1a 降级摘要
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < raw.length; i++) {
+      const c = raw.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c + i), 0x01000193) >>> 0;
+    }
+    return `fnv:${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
   }
 
   function resolveSenderOrigin(sender) {
@@ -378,13 +411,14 @@
       return { ok: false, error: "服务端返回了不支持的分发模式（仅支持 prefill_review 或 auto_submit）。" };
     }
 
-    if (serverDispatch.scheduledPublishAt !== null && serverDispatch.scheduledPublishAt !== undefined) {
-      if (
+    if (
+      serverDispatch.scheduledPublishAt !== null
+      && (
         typeof serverDispatch.scheduledPublishAt !== "string"
         || !Number.isFinite(Date.parse(serverDispatch.scheduledPublishAt))
-      ) {
-        return { ok: false, error: "服务端 scheduledPublishAt 定时时间格式无效。" };
-      }
+      )
+    ) {
+      return { ok: false, error: "服务端 scheduledPublishAt 必须为 null 或有效 ISO 时间字符串。" };
     }
 
     const videoFileName = typeof serverDispatch.videoFileName === "string" && serverDispatch.videoFileName.trim()
@@ -411,15 +445,15 @@
       return { ok: false, error: `成片体积（${sizeBytes} 字节）超过扩展安全上限（${maxVideoBytes} 字节）。` };
     }
 
-    const rawServerExpires =
-      typeof serverDispatch.expiresAt === "string"
-        ? serverDispatch.expiresAt
-        : (typeof serverDispatch.ticketExpiresAt === "string" ? serverDispatch.ticketExpiresAt : null);
-    const parsedServerExpiresMs = rawServerExpires ? Date.parse(rawServerExpires) : Number.NaN;
+    if (typeof serverDispatch.ticketExpiresAt !== "string" || !serverDispatch.ticketExpiresAt.trim()) {
+      return { ok: false, error: "服务端分发单缺少必填字段 ticketExpiresAt。" };
+    }
+    const parsedServerExpiresMs = Date.parse(serverDispatch.ticketExpiresAt);
+    if (!Number.isFinite(parsedServerExpiresMs)) {
+      return { ok: false, error: "服务端 ticketExpiresAt 时间格式无效。" };
+    }
     const hardCapMs = nowMs + MAX_DISPATCH_TTL_MS;
-    const expiresAtMs = Number.isFinite(parsedServerExpiresMs)
-      ? Math.min(parsedServerExpiresMs, hardCapMs)
-      : hardCapMs;
+    const expiresAtMs = Math.min(parsedServerExpiresMs, hardCapMs);
     if (expiresAtMs <= nowMs) {
       return { ok: false, error: "该分发单票据已过期，请重新生成分发单。" };
     }
@@ -453,17 +487,27 @@
         return { ok: false, error: `posterUrl 校验失败（${platform}）：${posterCheck.error}` };
       }
 
+      if (typeof item.declareOriginal !== "boolean") {
+        return { ok: false, error: `服务端 targets[${i}].declareOriginal 必须为布尔值。` };
+      }
+
+      // F04：保留服务端已返回的终态（prefilled / submitted / failed），禁止重置回 pending
+      const serverTargetStatus =
+        typeof item.status === "string" && TERMINAL_TARGET_STATUSES.has(item.status)
+          ? item.status
+          : "pending";
+
       normalizedTargets.push({
         platform,
         creatorUploadUrl: creatorCheck.href,
         title: typeof item.title === "string" ? item.title : "",
         description: typeof item.description === "string" ? item.description : "",
         tags: Array.isArray(item.tags) ? item.tags.filter((t) => typeof t === "string") : [],
-        declareOriginal: Boolean(item.declareOriginal),
+        declareOriginal: item.declareOriginal,
         bilibiliTid: typeof item.bilibiliTid === "number" ? item.bilibiliTid : null,
         posterUrl: posterCheck.href,
-        status: "pending",
-        note: null,
+        status: serverTargetStatus,
+        note: typeof item.note === "string" ? sanitizeProgressNote(item.note) : null,
         tabId: null,
         submitAttemptedAt: null,
         updatedAt: new Date(nowMs).toISOString(),
@@ -478,8 +522,10 @@
         frameTabId: envelope.frameTabId,
         frameOrigin: envelope.frameOrigin,
         mode: serverDispatch.mode,
-        scheduledPublishAt: serverDispatch.scheduledPublishAt || null,
+        scheduledPublishAt: serverDispatch.scheduledPublishAt,
         videoUrl: serverVideoCheck.href,
+        videoTicket: envelope.videoTicket,
+        videoTicketDigest: "",
         videoFileName,
         mimeType,
         sizeBytes,
@@ -487,6 +533,7 @@
         expiresAt: new Date(expiresAtMs).toISOString(),
         expiresAtMs,
         expired: false,
+        hiddenFromPopup: false,
         confirmationState: serverDispatch.mode === "auto_submit" ? "pending" : "not_required",
         targets: normalizedTargets,
       },
@@ -626,13 +673,21 @@
       options && typeof options.confirmTimeoutMs === "number" && options.confirmTimeoutMs > 0
         ? options.confirmTimeoutMs
         : DEFAULT_CONFIRM_TIMEOUT_MS;
+    const dispatchFetchTimeoutMs =
+      options && typeof options.dispatchFetchTimeoutMs === "number" && options.dispatchFetchTimeoutMs > 0
+        ? options.dispatchFetchTimeoutMs
+        : DEFAULT_DISPATCH_FETCH_TIMEOUT_MS;
 
     const streamSemaphore = createStreamSemaphore(maxConcurrentStreams);
     const dispatches = new Map();
     const dispatchOrder = [];
     const tabAssignments = new Map();
     const pendingConfirmations = new Map();
-    let hydratedRuntimeSession = false;
+    // F06：单一共享 hydrationPromise，确保所有并发冷启动事件等待同一次存储恢复
+    let hydrationPromise = null;
+    // F03：单调递增快照版本与串行写入链，防止旧快照覆盖新防重锁
+    let stateVersion = 0;
+    let persistChain = Promise.resolve();
 
     function isRecordTerminal(record) {
       if (!record) return true;
@@ -647,6 +702,7 @@
     function scrubSensitiveFieldsIfTerminal(record) {
       if (!record || !isRecordTerminal(record)) return false;
       record.videoUrl = "";
+      record.videoTicket = "";
       record.bridgeToken = null;
       if (Array.isArray(record.targets)) {
         for (let i = 0; i < record.targets.length; i++) {
@@ -656,10 +712,19 @@
       return true;
     }
 
+    function isRecordExpiredAt(record, currentMs) {
+      if (!record) return true;
+      if (record.expired) return true;
+      const expiresAtMs = typeof record.expiresAtMs === "number"
+        ? record.expiresAtMs
+        : Date.parse(record.expiresAt || "");
+      return Number.isFinite(expiresAtMs) && currentMs > expiresAtMs;
+    }
+
     function snapshotDispatchesForPopup() {
       return dispatchOrder.map((id) => {
         const d = dispatches.get(id);
-        if (!d) return null;
+        if (!d || d.hiddenFromPopup === true) return null;
         return {
           dispatchId: d.dispatchId,
           frameOrigin: d.frameOrigin,
@@ -683,10 +748,10 @@
             updatedAt: t.updatedAt,
           })),
         };
-      }).filter(Boolean);
+      }).filter(Boolean).slice(0, MAX_RECENT_DISPATCHES);
     }
 
-    function snapshotRuntimeSession() {
+    function snapshotRuntimeSession(nextVersion) {
       const runtimeDispatches = dispatchOrder
         .map((id) => dispatches.get(id))
         .filter(Boolean);
@@ -702,40 +767,109 @@
           lastHeartbeatAt: a.lastHeartbeatAt || nowFn(),
         });
       }
+      const runtimePendingConfirmations = [];
+      for (const [dispatchId, p] of pendingConfirmations.entries()) {
+        runtimePendingConfirmations.push({
+          dispatchId,
+          windowId: typeof p.windowId === "number" ? p.windowId : null,
+          expiresAtMs: typeof p.expiresAtMs === "number" ? p.expiresAtMs : (nowFn() + confirmTimeoutMs),
+        });
+      }
       return {
+        stateVersion: nextVersion,
         dispatchOrder: [...dispatchOrder],
         dispatches: runtimeDispatches,
         tabAssignments: runtimeAssignments,
+        pendingConfirmations: runtimePendingConfirmations,
       };
     }
 
-    async function persistRuntimeState() {
-      const popupSnap = snapshotDispatchesForPopup();
-      const runtimeSnap = snapshotRuntimeSession();
-      if (chromeApi && chromeApi.storage && chromeApi.storage.session) {
-        try {
-          await chromeApi.storage.session.set({
-            [SESSION_STORAGE_KEY]: popupSnap,
-            [SESSION_RUNTIME_KEY]: runtimeSnap,
-          });
-        } catch (_err) {
-          // ignore session storage error
+    function persistRuntimeState() {
+      const task = persistChain.then(async () => {
+        stateVersion += 1;
+        const versionToWrite = stateVersion;
+        const popupSnap = snapshotDispatchesForPopup();
+        const runtimeSnap = snapshotRuntimeSession(versionToWrite);
+        let sessionOk = true;
+        let localOk = true;
+        let localError = null;
+        if (chromeApi && chromeApi.storage && chromeApi.storage.session) {
+          try {
+            await chromeApi.storage.session.set({
+              [SESSION_STORAGE_KEY]: popupSnap,
+              [SESSION_RUNTIME_KEY]: runtimeSnap,
+            });
+          } catch (_err) {
+            sessionOk = false;
+          }
         }
-      }
-      if (chromeApi && chromeApi.storage && chromeApi.storage.local) {
+        if (chromeApi && chromeApi.storage && chromeApi.storage.local) {
+          try {
+            await callChromeAsync(
+              chromeApi,
+              chromeApi.storage.local.set.bind(chromeApi.storage.local),
+              { [RUNTIME_LOCAL_STORAGE_KEY]: runtimeSnap },
+            );
+          } catch (err) {
+            localOk = false;
+            localError = err instanceof Error ? err : new Error("storage.local.set 失败");
+          }
+        }
+        return { version: versionToWrite, sessionOk, localOk, localError };
+      });
+      // 保持写入链不断裂，同时允许调用方 await 本次写入的真实结果
+      persistChain = task.catch(() => {});
+      return task;
+    }
+
+    function clearConfirmAlarm(dispatchId) {
+      if (
+        chromeApi
+        && chromeApi.alarms
+        && typeof chromeApi.alarms.clear === "function"
+      ) {
         try {
-          await callChromeAsync(
-            chromeApi,
-            chromeApi.storage.local.set.bind(chromeApi.storage.local),
-            { [RUNTIME_LOCAL_STORAGE_KEY]: runtimeSnap },
-          );
+          const maybePromise = chromeApi.alarms.clear(`${CONFIRM_ALARM_PREFIX}${dispatchId}`);
+          if (maybePromise && typeof maybePromise.catch === "function") {
+            maybePromise.catch(() => {});
+          }
         } catch (_err) {
-          // ignore local storage error
+          // ignore
         }
       }
     }
 
+    function scheduleConfirmTimeout(record, pendingEntry) {
+      const remainingMs = Math.max(0, pendingEntry.expiresAtMs - nowFn());
+      if (
+        chromeApi
+        && chromeApi.alarms
+        && typeof chromeApi.alarms.create === "function"
+      ) {
+        try {
+          chromeApi.alarms.create(`${CONFIRM_ALARM_PREFIX}${record.dispatchId}`, {
+            when: pendingEntry.expiresAtMs,
+          });
+        } catch (_err) {
+          // ignore
+        }
+      }
+      if (pendingEntry.timer !== null) {
+        clearTimeout(pendingEntry.timer);
+      }
+      pendingEntry.timer = setTimeout(() => {
+        if (pendingConfirmations.has(record.dispatchId)) {
+          cancelPendingConfirmation(
+            record,
+            "自动发布确认弹窗已超时未确认，已安全取消本次发布，未打开任何创作者页面。",
+            true,
+          );
+        }
+      }, remainingMs);
+    }
+
     function clearPendingConfirmation(dispatchId, closeWindow) {
+      clearConfirmAlarm(dispatchId);
       const pending = pendingConfirmations.get(dispatchId);
       if (!pending) return;
       pendingConfirmations.delete(dispatchId);
@@ -785,10 +919,19 @@
           status,
           note: safeNote,
         };
+        if (dispatchRecord.confirmationState === "downgraded") {
+          message.downgraded = true;
+          message.mode = "prefill_review";
+        }
         try {
-          const maybePromise = chromeApi.tabs.sendMessage(dispatchRecord.frameTabId, message, () => {
-            void (chromeApi.runtime && chromeApi.runtime.lastError);
-          });
+          const maybePromise = chromeApi.tabs.sendMessage(
+            dispatchRecord.frameTabId,
+            message,
+            { frameId: 0 },
+            () => {
+              void (chromeApi.runtime && chromeApi.runtime.lastError);
+            },
+          );
           if (maybePromise && typeof maybePromise.catch === "function") {
             maybePromise.catch(() => {});
           }
@@ -815,6 +958,22 @@
     function purgeExpiredDispatches() {
       const currentMs = nowFn();
       let mutated = false;
+      // F05：清理已超时的确认弹窗记录（即使 alarm/setTimeout 尚未触发）
+      for (const [dispatchId, pending] of [...pendingConfirmations.entries()]) {
+        if (typeof pending.expiresAtMs === "number" && currentMs > pending.expiresAtMs) {
+          const record = dispatches.get(dispatchId);
+          if (record && record.confirmationState === "pending") {
+            cancelPendingConfirmation(
+              record,
+              "自动发布确认弹窗已超时未确认，已安全取消本次发布，未打开任何创作者页面。",
+              true,
+            );
+          } else {
+            clearPendingConfirmation(dispatchId, true);
+          }
+          mutated = true;
+        }
+      }
       for (const record of dispatches.values()) {
         const expiresAtMs = typeof record.expiresAtMs === "number"
           ? record.expiresAtMs
@@ -859,10 +1018,13 @@
     }
 
     async function ensureRuntimeHydrated() {
-      if (!hydratedRuntimeSession) {
-        hydratedRuntimeSession = true;
-        if (dispatches.size === 0 && chromeApi && chromeApi.storage) {
-          let snap = null;
+      if (!hydrationPromise) {
+        hydrationPromise = (async () => {
+          if (dispatches.size > 0 || !chromeApi || !chromeApi.storage) {
+            return;
+          }
+          let localSnap = null;
+          let sessionSnap = null;
           if (chromeApi.storage.local) {
             try {
               const storedLocal = await callChromeAsync(
@@ -871,21 +1033,35 @@
                 RUNTIME_LOCAL_STORAGE_KEY,
               );
               if (storedLocal && isPlainObject(storedLocal[RUNTIME_LOCAL_STORAGE_KEY])) {
-                snap = storedLocal[RUNTIME_LOCAL_STORAGE_KEY];
+                localSnap = storedLocal[RUNTIME_LOCAL_STORAGE_KEY];
               }
             } catch (_err) {
               // ignore
             }
           }
-          if (!snap && chromeApi.storage.session) {
+          if (chromeApi.storage.session) {
             try {
               const storedSession = await chromeApi.storage.session.get(SESSION_RUNTIME_KEY);
               if (storedSession && isPlainObject(storedSession[SESSION_RUNTIME_KEY])) {
-                snap = storedSession[SESSION_RUNTIME_KEY];
+                sessionSnap = storedSession[SESSION_RUNTIME_KEY];
               }
             } catch (_err) {
               // ignore
             }
+          }
+
+          // F03：比较 local 与 session 的 stateVersion，选用版本更高的有效快照
+          const localVer = localSnap && typeof localSnap.stateVersion === "number" ? localSnap.stateVersion : 0;
+          const sessionVer = sessionSnap && typeof sessionSnap.stateVersion === "number" ? sessionSnap.stateVersion : 0;
+          let snap = null;
+          if (localSnap && sessionSnap) {
+            snap = sessionVer > localVer ? sessionSnap : localSnap;
+          } else {
+            snap = localSnap || sessionSnap;
+          }
+          const chosenVer = Math.max(localVer, sessionVer);
+          if (chosenVer > stateVersion) {
+            stateVersion = chosenVer;
           }
 
           if (snap) {
@@ -930,47 +1106,52 @@
                 }
               }
             }
+            // F05：恢复 pendingConfirmations 及其 windowId / expiresAtMs，并重排超时保护
+            if (Array.isArray(snap.pendingConfirmations)) {
+              for (const item of snap.pendingConfirmations) {
+                if (
+                  isPlainObject(item)
+                  && typeof item.dispatchId === "string"
+                  && dispatches.has(item.dispatchId)
+                  && !pendingConfirmations.has(item.dispatchId)
+                ) {
+                  const rec = dispatches.get(item.dispatchId);
+                  if (!rec || rec.confirmationState !== "pending") continue;
+                  const entry = {
+                    dispatchId: item.dispatchId,
+                    windowId: typeof item.windowId === "number" ? item.windowId : null,
+                    expiresAtMs: typeof item.expiresAtMs === "number"
+                      ? item.expiresAtMs
+                      : (typeof rec.expiresAtMs === "number" ? rec.expiresAtMs : (nowFn() + confirmTimeoutMs)),
+                    timer: null,
+                  };
+                  pendingConfirmations.set(item.dispatchId, entry);
+                  if (nowFn() <= entry.expiresAtMs) {
+                    scheduleConfirmTimeout(rec, entry);
+                  }
+                }
+              }
+            }
           }
-        }
+        })();
       }
+      await hydrationPromise;
       purgeExpiredDispatches();
     }
 
     async function getPopupState() {
       await ensureRuntimeHydrated();
-      const liveList = snapshotDispatchesForPopup();
-      if (liveList.length > 0) {
-        return {
-          version: FRAME_CN_PUBLISHER_VERSION,
-          capabilities: CAPABILITIES,
-          dispatches: liveList,
-        };
-      }
-      if (chromeApi && chromeApi.storage && chromeApi.storage.session) {
-        try {
-          const stored = await chromeApi.storage.session.get(SESSION_STORAGE_KEY);
-          const list = stored && Array.isArray(stored[SESSION_STORAGE_KEY])
-            ? stored[SESSION_STORAGE_KEY]
-            : [];
-          return {
-            version: FRAME_CN_PUBLISHER_VERSION,
-            capabilities: CAPABILITIES,
-            dispatches: list,
-          };
-        } catch (_err) {
-          // ignore
-        }
-      }
       return {
         version: FRAME_CN_PUBLISHER_VERSION,
         capabilities: CAPABILITIES,
-        dispatches: [],
+        dispatches: snapshotDispatchesForPopup(),
       };
     }
 
     // —— 自托管 HTTPS / 非默认端口 Frame 工作台精确来源白名单管理 ——
 
-    async function readAuthorizedOriginsFromLocal() {
+    async function readAuthorizedOriginsFromLocal(options) {
+      const throwOnError = Boolean(options && options.throwOnError);
       if (!chromeApi || !chromeApi.storage || !chromeApi.storage.local) return [];
       try {
         const stored = await callChromeAsync(
@@ -982,23 +1163,22 @@
           ? stored[AUTHORIZED_ORIGINS_STORAGE_KEY]
           : [];
         return list.filter((item) => typeof item === "string" && classifyWorkbenchOrigin(item).kind === "custom");
-      } catch (_err) {
+      } catch (err) {
+        if (throwOnError) throw err;
         return [];
       }
     }
 
     async function writeAuthorizedOriginsToLocal(origins) {
-      if (!chromeApi || !chromeApi.storage || !chromeApi.storage.local) return;
-      const unique = [...new Set(origins)];
-      try {
-        await callChromeAsync(
-          chromeApi,
-          chromeApi.storage.local.set.bind(chromeApi.storage.local),
-          { [AUTHORIZED_ORIGINS_STORAGE_KEY]: unique },
-        );
-      } catch (_err) {
-        // ignore
+      if (!chromeApi || !chromeApi.storage || !chromeApi.storage.local) {
+        throw new Error("当前环境不支持 chrome.storage.local 持久化。");
       }
+      const unique = [...new Set(origins)];
+      await callChromeAsync(
+        chromeApi,
+        chromeApi.storage.local.set.bind(chromeApi.storage.local),
+        { [AUTHORIZED_ORIGINS_STORAGE_KEY]: unique },
+      );
     }
 
     async function isSenderOriginAllowed(origin) {
@@ -1097,9 +1277,14 @@
           { ids: [scriptId] },
         ).catch(() => {});
       }
-      const current = await readAuthorizedOriginsFromLocal();
+      const current = await readAuthorizedOriginsFromLocal({ throwOnError: true });
       const filtered = current.filter((item) => item !== info.origin);
       await writeAuthorizedOriginsToLocal(filtered);
+      // F18：写入后重新读取核验，确保存储中已真实移除该来源
+      const verified = await readAuthorizedOriginsFromLocal({ throwOnError: true });
+      if (verified.includes(info.origin)) {
+        return { ok: false, error: "撤销授权未生效：本地授权白名单仍保留该来源。" };
+      }
       return { ok: true, origin: info.origin, scriptId };
     }
 
@@ -1136,15 +1321,22 @@
     // —— 投递单注册、服务端权威拉取与扩展侧 auto_submit 确认 ——
 
     function registerDispatch(record) {
-      hydratedRuntimeSession = true;
       if (dispatches.has(record.dispatchId)) {
         return false;
       }
       dispatches.set(record.dispatchId, record);
       dispatchOrder.unshift(record.dispatchId);
-      while (dispatchOrder.length > MAX_RECENT_DISPATCHES) {
-        const evicted = dispatchOrder.pop();
-        if (evicted) dispatches.delete(evicted);
+      // F04：超过展示数量上限时仅淘汰已过期且终态的记录，绝不淘汰未过期去重记录与防重锁
+      const currentMs = nowFn();
+      if (dispatchOrder.length > MAX_RECENT_DISPATCHES) {
+        for (let i = dispatchOrder.length - 1; i >= 0 && dispatchOrder.length > MAX_RECENT_DISPATCHES; i--) {
+          const candidateId = dispatchOrder[i];
+          const candidate = dispatches.get(candidateId);
+          if (!candidate || (isRecordExpiredAt(candidate, currentMs) && isRecordTerminal(candidate))) {
+            dispatchOrder.splice(i, 1);
+            if (candidateId) dispatches.delete(candidateId);
+          }
+        }
       }
       void persistRuntimeState();
       return true;
@@ -1156,11 +1348,37 @@
       }
       const dispatchEndpoint =
         `${envelope.frameOrigin}/api/agent/v1/social-publish/tickets/${envelope.videoTicket}/dispatch`;
-      const response = await fetchImpl(dispatchEndpoint, {
-        method: "GET",
-        credentials: "omit",
-        redirect: "error",
-      });
+      // F08：为权威分发单拉取增加 8 秒 AbortController 超时，避免迟到响应继续打开创作者页
+      const abortController = typeof AbortController === "function" ? new AbortController() : null;
+      let timeoutId = null;
+      if (abortController) {
+        timeoutId = setTimeout(() => {
+          try {
+            abortController.abort();
+          } catch (_err) {
+            // ignore
+          }
+        }, dispatchFetchTimeoutMs);
+      }
+      let response;
+      try {
+        response = await fetchImpl(dispatchEndpoint, {
+          method: "GET",
+          credentials: "omit",
+          redirect: "error",
+          signal: abortController ? abortController.signal : undefined,
+        });
+      } catch (err) {
+        if (abortController && abortController.signal && abortController.signal.aborted) {
+          throw new Error("拉取服务端权威分发单超时，请稍后重试。");
+        }
+        throw err;
+      } finally {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+      }
       if (response.url) {
         const finalOrigin = extractHttpOrigin(response.url);
         if (finalOrigin && finalOrigin !== envelope.frameOrigin) {
@@ -1220,6 +1438,10 @@
       }
       for (let i = 0; i < record.targets.length; i++) {
         const target = record.targets[i];
+        // F04：服务端已返回终态的目标绝不重开标签页或覆盖状态为 opened
+        if (TERMINAL_TARGET_STATUSES.has(target.status)) {
+          continue;
+        }
         try {
           const tab = await createTabAsync({
             url: target.creatorUploadUrl,
@@ -1291,22 +1513,16 @@
           ? chromeApi.runtime.getURL(`confirm.html?dispatchId=${encodeURIComponent(record.dispatchId)}`)
           : `chrome-extension://frame-cn-publisher/confirm.html?dispatchId=${encodeURIComponent(record.dispatchId)}`;
 
+      const confirmExpiresAtMs = Math.min(nowFn() + confirmTimeoutMs, record.expiresAtMs);
       const pendingEntry = {
         dispatchId: record.dispatchId,
         windowId: null,
+        expiresAtMs: confirmExpiresAtMs,
         timer: null,
       };
       pendingConfirmations.set(record.dispatchId, pendingEntry);
-
-      pendingEntry.timer = setTimeout(() => {
-        if (pendingConfirmations.has(record.dispatchId)) {
-          cancelPendingConfirmation(
-            record,
-            "自动发布确认弹窗已超时未确认，已安全取消本次发布，未打开任何创作者页面。",
-            true,
-          );
-        }
-      }, confirmTimeoutMs);
+      scheduleConfirmTimeout(record, pendingEntry);
+      await persistRuntimeState();
 
       try {
         const win = await callChromeAsync(
@@ -1327,6 +1543,7 @@
           return { ok: false, error: "自动发布确认已被取消。" };
         }
         pendingEntry.windowId = win.id;
+        await persistRuntimeState();
         return { ok: true, windowId: win.id };
       } catch (err) {
         const msg = err instanceof Error
@@ -1344,9 +1561,15 @@
       if (!record || !pending || record.confirmationState !== "pending") {
         return { ok: false, error: "该确认请求已处理或已过期。" };
       }
-      if (record.expired || nowFn() > record.expiresAtMs) {
-        cancelPendingConfirmation(record, "分发任务已超过有效期，已安全取消自动发布。", true);
-        return { ok: false, error: "该分发单已超过有效期，已取消自动发布。" };
+      // F05：同步核对确认截止时间与任务 TTL，即使定时器/alarm 尚未触发也立即拒绝
+      const currentMs = nowFn();
+      if (
+        record.expired
+        || currentMs > record.expiresAtMs
+        || (typeof pending.expiresAtMs === "number" && currentMs > pending.expiresAtMs)
+      ) {
+        cancelPendingConfirmation(record, "自动发布确认弹窗已超时或分发单已过期，已安全取消自动发布。", true);
+        return { ok: false, error: "该确认请求已超时或分发单已过期，已取消自动发布。" };
       }
 
       if (decision === "approve_auto_submit") {
@@ -1521,35 +1744,37 @@
         return;
       }
 
-      assignment.streaming = true;
-      notifyFrameProgress(record, target.platform, "uploading", "正在分块流式传输成片与封面至创作者页面…");
-
-      const posterRequested = Boolean(target.posterUrl);
-      port.postMessage({
-        type: "TASK_ASSIGNED",
-        dispatchId: record.dispatchId,
-        mode: record.mode,
-        scheduledPublishAt: record.scheduledPublishAt,
-        target: {
-          platform: target.platform,
-          creatorUploadUrl: target.creatorUploadUrl,
-          title: target.title,
-          description: target.description,
-          tags: target.tags,
-          declareOriginal: target.declareOriginal,
-          bilibiliTid: target.bilibiliTid,
-          hasPoster: posterRequested,
-        },
-      });
-
       try {
+        assignment.streaming = true;
+        notifyFrameProgress(record, target.platform, "uploading", "正在分块流式传输成片与封面至创作者页面…");
+
+        const posterRequested = Boolean(target.posterUrl);
+        // F24：将 TASK_ASSIGNED 发送纳入同一 try/finally，Port 断连抛错时也能释放并发槽位
+        port.postMessage({
+          type: "TASK_ASSIGNED",
+          dispatchId: record.dispatchId,
+          mode: record.mode,
+          scheduledPublishAt: record.scheduledPublishAt,
+          target: {
+            platform: target.platform,
+            creatorUploadUrl: target.creatorUploadUrl,
+            title: target.title,
+            description: target.description,
+            tags: target.tags,
+            declareOriginal: target.declareOriginal,
+            bilibiliTid: target.bilibiliTid,
+            hasPoster: posterRequested,
+          },
+        });
+
         const videoResponse = await fetchSameOriginMedia(
           record.videoUrl,
           record.frameOrigin,
           abortController ? abortController.signal : undefined,
         );
-        if (!videoResponse.ok) {
-          throw new Error(`读取工作台成片流失败（HTTP ${videoResponse.status}）。`);
+        // F23：未请求 Range 时必须收到完整 HTTP 200 响应，拒绝 206 部分响应
+        if (videoResponse.status !== 200) {
+          throw new Error(`读取工作台成片流失败（期望 HTTP 200，实际 HTTP ${videoResponse.status}）。`);
         }
 
         const rawVideoContentType =
@@ -1574,6 +1799,12 @@
         });
         if (totalVideoBytes <= 0) {
           throw new Error("读取到的成片媒体流为空（0 字节）。");
+        }
+        // F23：权威 sizeBytes > 0 时严格核对实际累计字节数，截断响应绝不发送 MEDIA_STREAM_DONE
+        if (typeof record.sizeBytes === "number" && record.sizeBytes > 0 && totalVideoBytes !== record.sizeBytes) {
+          throw new Error(
+            `成片媒体流字节数与权威声明不一致（期望 ${record.sizeBytes} 字节，实际 ${totalVideoBytes} 字节）。`,
+          );
         }
 
         let posterStreamed = false;
@@ -1677,7 +1908,7 @@
 
       await ensureRuntimeHydrated();
 
-      // P1-1 投递单幂等：已存在且未过期时绝不覆盖、绝不重开标签页，仅回放当前目标状态
+      // P1-1 / F07 投递单幂等重放：核验同源及票据，绑定新 tabId/bridgeToken，先回 ACK 再异步回放 PROGRESS
       const existing = dispatches.get(envelope.dispatchId);
       if (existing && !existing.expired && nowFn() <= existing.expiresAtMs) {
         if (existing.frameOrigin !== envelope.frameOrigin) {
@@ -1688,22 +1919,47 @@
             error: "该分发单归属来源不匹配，已拒绝访问。",
           };
         }
-        const replayToken = existing.bridgeToken || envelope.bridgeToken;
-        for (const target of existing.targets) {
-          sendTargetProgressMessage(existing, target.platform, target.status, target.note, replayToken);
+        const incomingTicketDigest = await computeTicketDigest(envelope.videoTicket);
+        const ticketMismatch =
+          (typeof existing.videoTicket === "string" && existing.videoTicket.length > 0 && existing.videoTicket !== envelope.videoTicket)
+          || (typeof existing.videoTicketDigest === "string" && existing.videoTicketDigest.length > 0 && existing.videoTicketDigest !== incomingTicketDigest);
+        if (ticketMismatch) {
+          return {
+            ok: false,
+            dispatchId: envelope.dispatchId,
+            bridgeToken: envelope.bridgeToken,
+            error: "该分发单票据与既有记录不匹配，已拒绝重放。",
+          };
         }
+
+        const freshToken = envelope.bridgeToken;
+        existing.frameTabId = envelope.frameTabId;
+        if (!isRecordTerminal(existing)) {
+          existing.bridgeToken = freshToken;
+        }
+        void persistRuntimeState();
+
+        const replayTargets = existing.targets.map((t) => ({
+          platform: t.platform,
+          status: t.status,
+          note: t.note,
+          tabId: t.tabId,
+        }));
+
+        // 确保 DISPATCH_ACK（携新 bridgeToken）严格先于回放的 TARGET_PROGRESS（携新 bridgeToken）到达页面
+        setTimeout(() => {
+          for (const target of replayTargets) {
+            sendTargetProgressMessage(existing, target.platform, target.status, target.note, freshToken);
+          }
+        }, 0);
+
         return {
           ok: true,
           dispatchId: existing.dispatchId,
-          bridgeToken: replayToken,
+          bridgeToken: freshToken,
           alreadyRegistered: true,
           awaitingConfirmation: existing.confirmationState === "pending",
-          targets: existing.targets.map((t) => ({
-            platform: t.platform,
-            status: t.status,
-            note: t.note,
-            tabId: t.tabId,
-          })),
+          targets: replayTargets,
         };
       }
 
@@ -1733,6 +1989,7 @@
       }
 
       const record = serverValidation.normalized;
+      record.videoTicketDigest = await computeTicketDigest(envelope.videoTicket);
       // 如果旧记录已过期，移除后再注册新记录；否则若并发竞态期间已注册则按幂等返回
       if (dispatches.has(record.dispatchId)) {
         const current = dispatches.get(record.dispatchId);
@@ -1740,7 +1997,7 @@
           return {
             ok: true,
             dispatchId: current.dispatchId,
-            bridgeToken: current.bridgeToken || envelope.bridgeToken,
+            bridgeToken: envelope.bridgeToken,
             alreadyRegistered: true,
             awaitingConfirmation: current.confirmationState === "pending",
           };
@@ -1751,6 +2008,24 @@
       }
 
       registerDispatch(record);
+
+      // F04：若服务端权威分发单所有目标已达终态，直接脱敏并返回，不再弹窗或打开创作者标签页
+      if (isRecordTerminal(record)) {
+        const tokenBeforeScrub = record.bridgeToken;
+        scrubSensitiveFieldsIfTerminal(record);
+        void persistRuntimeState();
+        return {
+          ok: true,
+          dispatchId: record.dispatchId,
+          bridgeToken: tokenBeforeScrub,
+          targets: record.targets.map((t) => ({
+            platform: t.platform,
+            status: t.status,
+            note: t.note,
+            tabId: t.tabId,
+          })),
+        };
+      }
 
       // P0-1：auto_submit 必须经扩展独立确认窗口人工确认，绝不直接打开创作者标签页并点击发布！
       if (record.mode === "auto_submit") {
@@ -1832,8 +2107,19 @@
         if (message.type === "GET_CONFIRM_DISPATCH") {
           void ensureRuntimeHydrated().then(() => {
             const record = dispatches.get(dispatchId);
-            if (!record || !pendingConfirmations.has(dispatchId) || record.confirmationState !== "pending") {
+            const pending = pendingConfirmations.get(dispatchId);
+            if (!record || !pending || record.confirmationState !== "pending") {
               sendResponse({ ok: false, error: "未找到待确认的分发任务，可能已取消或超时。" });
+              return;
+            }
+            const currentMs = nowFn();
+            if (
+              record.expired
+              || currentMs > record.expiresAtMs
+              || (typeof pending.expiresAtMs === "number" && currentMs > pending.expiresAtMs)
+            ) {
+              cancelPendingConfirmation(record, "自动发布确认弹窗已超时或分发单已过期，已安全取消自动发布。", true);
+              sendResponse({ ok: false, error: "自动发布确认弹窗已超时，已安全取消本次发布。" });
               return;
             }
             sendResponse({
@@ -1922,14 +2208,13 @@
 
       if (message.type === "CLEAR_POPUP_HISTORY") {
         void ensureRuntimeHydrated().then(() => {
-          for (const [id, record] of dispatches.entries()) {
+          // F04：清空弹窗历史仅隐藏已完成记录，绝不删除活跃去重记录与 submitAttemptedAt 防重锁
+          for (const record of dispatches.values()) {
             const hasInFlight =
               record.confirmationState === "pending"
               || record.targets.some((t) => t.status === "opened" || t.status === "uploading");
             if (!hasInFlight) {
-              dispatches.delete(id);
-              const idx = dispatchOrder.indexOf(id);
-              if (idx !== -1) dispatchOrder.splice(idx, 1);
+              record.hiddenFromPopup = true;
             }
           }
           return persistRuntimeState();
@@ -1963,23 +2248,25 @@
         }
 
         if (msg.type === "HEARTBEAT") {
-          if (tabId !== null) {
-            const assignment = tabAssignments.get(tabId);
-            if (assignment) {
-              assignment.lastHeartbeatAt = nowFn();
+          void ensureRuntimeHydrated().then(() => {
+            if (tabId !== null) {
+              const assignment = tabAssignments.get(tabId);
+              if (assignment) {
+                assignment.lastHeartbeatAt = nowFn();
+              }
             }
-          }
-          if (chromeApi && chromeApi.storage && chromeApi.storage.session) {
-            try {
-              void chromeApi.storage.session.get(SESSION_STORAGE_KEY);
-            } catch (_err) {
-              // ignore
+            if (chromeApi && chromeApi.storage && chromeApi.storage.session) {
+              try {
+                void chromeApi.storage.session.get(SESSION_STORAGE_KEY);
+              } catch (_err) {
+                // ignore
+              }
             }
-          }
+          });
           return;
         }
 
-        // P1-2：在点击发布按钮前持久化 submitAttemptedAt，防止页面刷新或后台重启后重复提交
+        // P1-2 / F03：在点击发布按钮前可靠持久化 submitAttemptedAt，storage.local 失败则拒绝自动点击
         if (msg.type === "SUBMIT_ATTEMPTING") {
           void ensureRuntimeHydrated().then(async () => {
             if (tabId === null) {
@@ -2020,7 +2307,15 @@
               return;
             }
             target.submitAttemptedAt = new Date(nowFn()).toISOString();
-            await persistRuntimeState();
+            const persisted = await persistRuntimeState();
+            if (!persisted || !persisted.localOk) {
+              port.postMessage({
+                type: "SUBMIT_ATTEMPT_ACK",
+                allowed: false,
+                reason: "持久化防重锁失败，已停止自动提交以避免重复发布",
+              });
+              return;
+            }
             port.postMessage({ type: "SUBMIT_ATTEMPT_ACK", allowed: true });
           });
           return;
@@ -2092,55 +2387,59 @@
         }
 
         if (msg.type === "ADAPTER_RESULT" && tabId !== null) {
-          const assignment = tabAssignments.get(tabId);
-          if (!assignment || assignment.consumed) return;
-          clearAssignmentGraceTimer(assignment);
-          const record = dispatches.get(assignment.dispatchId);
-          if (!record) return;
+          void ensureRuntimeHydrated().then(() => {
+            const assignment = tabAssignments.get(tabId);
+            if (!assignment || assignment.consumed) return;
+            clearAssignmentGraceTimer(assignment);
+            const record = dispatches.get(assignment.dispatchId);
+            if (!record) return;
 
-          const validStatuses = ["prefilled", "submitted", "failed"];
-          const nextStatus = validStatuses.includes(msg.status) ? msg.status : "failed";
-          const nextNote = sanitizeProgressNote(msg.note);
+            const validStatuses = ["prefilled", "submitted", "failed"];
+            const nextStatus = validStatuses.includes(msg.status) ? msg.status : "failed";
+            const nextNote = sanitizeProgressNote(msg.note);
 
-          assignment.consumed = true;
-          assignment.streaming = false;
-          assignment.queued = false;
-          const abortInFlight = assignment.abortCurrentPort;
-          assignment.abortCurrentPort = null;
-          if (typeof abortInFlight === "function") {
-            abortInFlight();
-          }
-          tabAssignments.delete(tabId);
-          notifyFrameProgress(record, assignment.platform, nextStatus, nextNote);
-          try {
-            if (typeof port.disconnect === "function") {
-              port.disconnect();
+            assignment.consumed = true;
+            assignment.streaming = false;
+            assignment.queued = false;
+            const abortInFlight = assignment.abortCurrentPort;
+            assignment.abortCurrentPort = null;
+            if (typeof abortInFlight === "function") {
+              abortInFlight();
             }
-          } catch (_err) {
-            // ignore
-          }
+            tabAssignments.delete(tabId);
+            notifyFrameProgress(record, assignment.platform, nextStatus, nextNote);
+            try {
+              if (typeof port.disconnect === "function") {
+                port.disconnect();
+              }
+            } catch (_err) {
+              // ignore
+            }
+          });
         }
       });
     }
 
     function handleTabRemoved(closedTabId) {
-      const assignment = tabAssignments.get(closedTabId);
-      if (!assignment) return;
-      const record = dispatches.get(assignment.dispatchId);
-      if (record) {
-        const target = record.targets.find((item) => item.platform === assignment.platform);
-        if (target && target.submitAttemptedAt) {
+      void ensureRuntimeHydrated().then(() => {
+        const assignment = tabAssignments.get(closedTabId);
+        if (!assignment) return;
+        const record = dispatches.get(assignment.dispatchId);
+        if (record) {
+          const target = record.targets.find((item) => item.platform === assignment.platform);
+          if (target && target.submitAttemptedAt) {
+            clearAssignmentGraceTimer(assignment);
+            assignment.consumed = true;
+            tabAssignments.delete(closedTabId);
+            notifyFrameProgress(record, target.platform, "prefilled", DUPLICATE_SUBMIT_GUARD_NOTE);
+            return;
+          }
+          finalizeTabFailure(closedTabId, assignment, record, "创作者标签页已关闭或连接中断。");
+        } else {
           clearAssignmentGraceTimer(assignment);
-          assignment.consumed = true;
           tabAssignments.delete(closedTabId);
-          notifyFrameProgress(record, target.platform, "prefilled", DUPLICATE_SUBMIT_GUARD_NOTE);
-          return;
         }
-        finalizeTabFailure(closedTabId, assignment, record, "创作者标签页已关闭或连接中断。");
-      } else {
-        clearAssignmentGraceTimer(assignment);
-        tabAssignments.delete(closedTabId);
-      }
+      });
     }
 
     function handleTabUpdated(updatedTabId, changeInfo) {
@@ -2163,21 +2462,40 @@
     }
 
     function handleWindowRemoved(closedWindowId) {
-      for (const [dispatchId, pending] of pendingConfirmations.entries()) {
-        if (pending.windowId === closedWindowId) {
-          const record = dispatches.get(dispatchId);
-          if (record) {
-            cancelPendingConfirmation(
-              record,
-              "自动发布确认窗口已关闭，已安全取消本次发布，未打开任何创作者页面。",
-              false,
-            );
-          } else {
-            clearPendingConfirmation(dispatchId, false);
+      void ensureRuntimeHydrated().then(() => {
+        for (const [dispatchId, pending] of pendingConfirmations.entries()) {
+          if (pending.windowId === closedWindowId) {
+            const record = dispatches.get(dispatchId);
+            if (record) {
+              cancelPendingConfirmation(
+                record,
+                "自动发布确认窗口已关闭，已安全取消本次发布，未打开任何创作者页面。",
+                false,
+              );
+            } else {
+              clearPendingConfirmation(dispatchId, false);
+            }
+            break;
           }
-          break;
         }
-      }
+      });
+    }
+
+    function handleAlarm(alarm) {
+      if (!alarm || typeof alarm.name !== "string") return;
+      if (!alarm.name.startsWith(CONFIRM_ALARM_PREFIX)) return;
+      const dispatchId = alarm.name.slice(CONFIRM_ALARM_PREFIX.length);
+      if (!dispatchId) return;
+      void ensureRuntimeHydrated().then(() => {
+        const record = dispatches.get(dispatchId);
+        if (record && record.confirmationState === "pending" && pendingConfirmations.has(dispatchId)) {
+          cancelPendingConfirmation(
+            record,
+            "自动发布确认弹窗已超时未确认，已安全取消本次发布，未打开任何创作者页面。",
+            true,
+          );
+        }
+      });
     }
 
     function attach() {
@@ -2207,6 +2525,9 @@
       if (chromeApi.windows && chromeApi.windows.onRemoved && typeof chromeApi.windows.onRemoved.addListener === "function") {
         chromeApi.windows.onRemoved.addListener(handleWindowRemoved);
       }
+      if (chromeApi.alarms && chromeApi.alarms.onAlarm && typeof chromeApi.alarms.onAlarm.addListener === "function") {
+        chromeApi.alarms.onAlarm.addListener(handleAlarm);
+      }
     }
 
     return {
@@ -2216,6 +2537,8 @@
       handleTabRemoved,
       handleTabUpdated,
       handleWindowRemoved,
+      handleAlarm,
+      ensureRuntimeHydrated,
       registerCustomWorkbenchOrigin,
       revokeCustomWorkbenchOrigin,
       restoreAuthorizedWorkbenchOrigins,

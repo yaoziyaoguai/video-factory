@@ -10,6 +10,7 @@ import {
   countChars,
   DOMESTIC_PLATFORM_ORDER,
   DOMESTIC_PLATFORM_SPECS,
+  formatBeijingDateTime,
   FRAME_CN_PUBLISHER_CHANNEL,
   sanitizeTopicTag,
   sliceChars,
@@ -25,10 +26,29 @@ export const MULTIPOST_ACTION_PUBLISH = "MULTIPOST_EXTENSION_PUBLISH" as const;
 
 export const RECEIPT_NOTE_MAX_CHARS = 500;
 export const BRIDGE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+/** Frame 扩展进入 auto_submit 模式必须同时具备的三项能力声明。 */
+export const FRAME_EXTENSION_REQUIRED_AUTO_SUBMIT_CAPABILITIES = [
+  "server_authoritative_dispatch",
+  "extension_auto_submit_confirm",
+  "bridge_token",
+] as const;
+export const BRIDGE_TIMEOUT_UNKNOWN_MESSAGE =
+  "扩展未及时应答，请先核查扩展弹窗或创作者页，确认未发出后再重试。" as const;
 const DISPATCH_GUARD_MAX_TTL_MS = 15 * 60 * 1000;
 const RECEIPT_RETRY_DELAY_MS = 500;
 
 export type PublishBridgeKind = "frame-extension" | "multipost" | "none";
+export type BridgeDispatchOutcome = "ok" | "timeout_unknown" | "failed";
+
+/** 握手或回执超时代表结果未知，调用方绝不能据此伪造 failed 回执或盲目重发。 */
+export class FrameExtensionTimeoutError extends Error {
+  readonly outcome = "timeout_unknown" as const;
+  readonly timedOut = true as const;
+  constructor(message: string = BRIDGE_TIMEOUT_UNKNOWN_MESSAGE) {
+    super(message);
+    this.name = "FrameExtensionTimeoutError";
+  }
+}
 
 export interface PublishBridgeDetection {
   readonly kind: PublishBridgeKind;
@@ -36,6 +56,23 @@ export interface PublishBridgeDetection {
   readonly capabilities: readonly string[];
   /** MultiPost 模式下当前域名是否已获扩展信任；未信任时须先完成信任授权。 */
   readonly multipostTrusted: boolean;
+  /** 仅当检测到具备全部三项安全能力的 Frame 扩展时才为 true。 */
+  readonly autoSubmitSupported: boolean;
+}
+
+export interface MultiPostDispatchResult {
+  readonly outcome: BridgeDispatchOutcome;
+  readonly timedOutPlatforms: DomesticVideoPlatform[];
+  readonly failedPlatforms: DomesticVideoPlatform[];
+}
+
+export function hasFrameAutoSubmitCapabilities(capabilities: readonly string[]): boolean {
+  const capSet = new Set(capabilities);
+  return FRAME_EXTENSION_REQUIRED_AUTO_SUBMIT_CAPABILITIES.every(cap => capSet.has(cap));
+}
+
+export function supportsAutoSubmit(bridge: PublishBridgeDetection): boolean {
+  return bridge.kind === "frame-extension" && hasFrameAutoSubmitCapabilities(bridge.capabilities);
 }
 
 export interface SocialPublishTargetProgress {
@@ -311,6 +348,7 @@ function probeFrameExtension(timeoutMs: number): Promise<PublishBridgeDetection 
         version: typeof msg.version === "string" && msg.version.trim() ? msg.version.trim() : null,
         capabilities,
         multipostTrusted: false,
+        autoSubmitSupported: hasFrameAutoSubmitCapabilities(capabilities),
       });
     };
     const timer = window.setTimeout(() => finish(null), Math.max(10, timeoutMs));
@@ -361,6 +399,7 @@ function probeMultiPostExtension(timeoutMs: number): {
             version,
             capabilities: [],
             multipostTrusted: false,
+            autoSubmitSupported: false,
           });
           return;
         }
@@ -376,6 +415,7 @@ function probeMultiPostExtension(timeoutMs: number): {
         version,
         capabilities: [],
         multipostTrusted: evaluated.ok,
+        autoSubmitSupported: false,
       });
     };
     const timer = window.setTimeout(() => finish(null), Math.max(10, timeoutMs));
@@ -414,6 +454,7 @@ export async function detectPublishBridge(timeoutMs = 350): Promise<PublishBridg
     version: null,
     capabilities: [],
     multipostTrusted: false,
+    autoSubmitSupported: false,
   };
 }
 
@@ -466,7 +507,7 @@ export function requestMultiPostTrustDomain(
 
 interface ActiveFrameDispatchGuardian {
   readonly dispatchId: string;
-  readonly mode: SocialPublishMode;
+  mode: SocialPublishMode;
   readonly expectedPlatforms: ReadonlySet<DomesticVideoPlatform>;
   readonly terminalPlatforms: Set<DomesticVideoPlatform>;
   readonly subscribers: Set<DispatchViewSubscriber>;
@@ -521,6 +562,10 @@ export function dispatchViaFrameExtension(
   if (typeof window === "undefined") {
     return Promise.reject(new Error("当前环境不支持浏览器扩展通信。"));
   }
+  // F29：在注册任何监听、定时器或替换旧守护之前先检查已中止信号，避免 TDZ
+  if (options.signal?.aborted) {
+    return Promise.reject(new DOMException("投递握手已中止", "AbortError"));
+  }
 
   // 若同一 dispatchId 已有旧守护先清理，避免重复监听
   activeDispatchGuardians.get(dispatch.dispatchId)?.dispose();
@@ -551,6 +596,7 @@ export function dispatchViaFrameExtension(
 
   const expectedPlatforms = new Set<DomesticVideoPlatform>(dispatch.targets.map(t => t.platform));
   const terminalPlatforms = new Set<DomesticVideoPlatform>();
+  const latestStatusByPlatform = new Map<DomesticVideoPlatform, SocialPublishDispatchTargetStatus>();
   const subscribers = new Set<DispatchViewSubscriber>();
   const initialSubscriber: DispatchViewSubscriber = {
     onProgress,
@@ -571,12 +617,28 @@ export function dispatchViaFrameExtension(
 
   return new Promise<FrameExtensionDispatchHandle>((resolve, reject) => {
     let ackSettled = false;
+    let pendingReceiptWrites = 0;
+    let ackTimer: number | undefined;
+    let ttlTimer: number | undefined;
+
+    const canDisposeAfterDrain = () =>
+      !disposed
+      && ackSettled
+      && pendingReceiptWrites === 0
+      && expectedPlatforms.size > 0
+      && [...expectedPlatforms].every(p => terminalPlatforms.has(p));
 
     const dispose = () => {
       if (disposed) return;
       disposed = true;
-      window.clearTimeout(ackTimer);
-      window.clearTimeout(ttlTimer);
+      if (ackTimer !== undefined) {
+        window.clearTimeout(ackTimer);
+        ackTimer = undefined;
+      }
+      if (ttlTimer !== undefined) {
+        window.clearTimeout(ttlTimer);
+        ttlTimer = undefined;
+      }
       window.removeEventListener("message", onMessage);
       options.signal?.removeEventListener("abort", onAckAbort);
       subscribers.clear();
@@ -594,7 +656,7 @@ export function dispatchViaFrameExtension(
     };
     activeDispatchGuardians.set(dispatch.dispatchId, guardian);
 
-    const ttlTimer = window.setTimeout(() => {
+    ttlTimer = window.setTimeout(() => {
       dispose();
     }, ttlMs);
 
@@ -631,6 +693,8 @@ export function dispatchViaFrameExtension(
       seq: number,
     ) => {
       const commandId = agentApi.newCommandId();
+      // F09：入队时同步递增计数，确保连续到达的回执全部完成前不会提前回收监听
+      pendingReceiptWrites += 1;
       guardian.receiptChain = guardian.receiptChain.then(async () => {
         try {
           const synced = await recordReceiptWithRetry(
@@ -657,12 +721,10 @@ export function dispatchViaFrameExtension(
             notifyReceiptError(platform, error);
           }
         } finally {
-          if (!disposed && terminalPlatforms.size >= expectedPlatforms.size) {
-            // 所有目标平台均已到达终态且最终回执请求已收尾，自动回收会话级监听器
-            const allLatestTerminal = [...expectedPlatforms].every(p => terminalPlatforms.has(p));
-            if (allLatestTerminal) {
-              dispose();
-            }
+          pendingReceiptWrites = Math.max(0, pendingReceiptWrites - 1);
+          if (canDisposeAfterDrain()) {
+            // 仅在 ACK 已完成、所有目标平台均已终态且无待处理回执写入时回收会话级监听器
+            dispose();
           }
         }
       });
@@ -670,15 +732,23 @@ export function dispatchViaFrameExtension(
 
     const onMessage = (event: MessageEvent) => {
       if (disposed || !isFrameExtensionMessageEvent(event)) return;
-      const msg = event.data as FramePublisherExtensionToPageMessage & { bridgeToken?: unknown };
+      const msg = event.data as FramePublisherExtensionToPageMessage & {
+        bridgeToken?: unknown;
+        downgraded?: unknown;
+        mode?: unknown;
+      };
 
       if (msg.type === "DISPATCH_ACK") {
         if (msg.requestId !== requestId || msg.dispatchId !== dispatch.dispatchId || ackSettled) return;
-        if (msg.bridgeToken !== undefined && msg.bridgeToken !== bridgeToken) return;
+        // F07/F21：严格校验 bridgeToken 存在且与当前会话一致，缺失或不匹配的 ACK 一律忽略
+        if (typeof msg.bridgeToken !== "string" || msg.bridgeToken !== bridgeToken) return;
         ackSettled = true;
-        window.clearTimeout(ackTimer);
+        if (ackTimer !== undefined) {
+          window.clearTimeout(ackTimer);
+          ackTimer = undefined;
+        }
         options.signal?.removeEventListener("abort", onAckAbort);
-        if (!msg.ok) {
+        if (msg.ok !== true) {
           dispose();
           reject(
             new Error(
@@ -688,6 +758,9 @@ export function dispatchViaFrameExtension(
             ),
           );
           return;
+        }
+        if (canDisposeAfterDrain()) {
+          dispose();
         }
         resolve({
           detachView: () => {
@@ -708,15 +781,32 @@ export function dispatchViaFrameExtension(
         if (!isValidPlatform(msg.platform) || !isValidTargetStatus(msg.status)) return;
         if (!expectedPlatforms.has(msg.platform)) return;
 
+        // 扩展端降级为 prefill_review 时同步降级当前守护模式，使 prefilled 立即按终态释放
+        if (msg.downgraded === true || msg.mode === "prefill_review") {
+          guardian.mode = "prefill_review";
+          for (const [trackedPlatform, trackedStatus] of latestStatusByPlatform.entries()) {
+            if (isTargetTerminalForMode(trackedStatus, guardian.mode)) {
+              terminalPlatforms.add(trackedPlatform);
+            }
+          }
+        }
+
         const clampedNote = clampReceiptNote(typeof msg.note === "string" ? msg.note : null);
         const signature = `${msg.status}\u0000${clampedNote ?? ""}`;
-        if (lastSignatureByPlatform.get(msg.platform) === signature) return;
+        if (lastSignatureByPlatform.get(msg.platform) === signature) {
+          // 即使状态重复，若降级导致全量终态且无待处理回执，也及时回收监听
+          if (canDisposeAfterDrain()) {
+            dispose();
+          }
+          return;
+        }
         lastSignatureByPlatform.set(msg.platform, signature);
+        latestStatusByPlatform.set(msg.platform, msg.status);
 
         const nextSeq = (latestSeqByPlatform.get(msg.platform) ?? 0) + 1;
         latestSeqByPlatform.set(msg.platform, nextSeq);
 
-        if (isTargetTerminalForMode(msg.status, dispatch.mode)) {
+        if (isTargetTerminalForMode(msg.status, guardian.mode)) {
           terminalPlatforms.add(msg.platform);
         } else {
           terminalPlatforms.delete(msg.platform);
@@ -732,11 +822,12 @@ export function dispatchViaFrameExtension(
       }
     };
 
-    const ackTimer = window.setTimeout(() => {
+    ackTimer = window.setTimeout(() => {
       if (ackSettled) return;
       ackSettled = true;
       dispose();
-      reject(new Error("等待 Frame 国内分发扩展响应超时，请确认扩展处于启用状态后重试。"));
+      // F08：握手超时按未知结果抛出专用错误，绝不伪造 failed 回执
+      reject(new FrameExtensionTimeoutError());
     }, Math.max(50, ackTimeoutMs));
 
     window.addEventListener("message", onMessage);
@@ -757,14 +848,14 @@ function sendSingleMultiPostPublish(
   requestData: Record<string, unknown>,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<{ ok: boolean; error: string | null; aborted?: boolean }> {
+): Promise<{ ok: boolean; error: string | null; aborted?: boolean; timedOut?: boolean }> {
   if (typeof window === "undefined") {
     return Promise.resolve({ ok: false, error: "当前环境不支持浏览器扩展通信。" });
   }
   return new Promise(resolve => {
     const traceId = newBridgeRequestId("mp-pub");
     let settled = false;
-    const finish = (result: { ok: boolean; error: string | null; aborted?: boolean }) => {
+    const finish = (result: { ok: boolean; error: string | null; aborted?: boolean; timedOut?: boolean }) => {
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
@@ -788,7 +879,12 @@ function sendSingleMultiPostPublish(
       });
     };
     const timer = window.setTimeout(
-      () => finish({ ok: false, error: "等待 MultiPost 扩展响应超时，请检查当前域名是否已授权信任。" }),
+      () =>
+        finish({
+          ok: false,
+          timedOut: true,
+          error: BRIDGE_TIMEOUT_UNKNOWN_MESSAGE,
+        }),
       Math.max(50, timeoutMs),
     );
     window.addEventListener("message", onMessage);
@@ -805,26 +901,16 @@ function sendSingleMultiPostPublish(
 }
 
 function formatScheduledHintForNote(iso: string): string {
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return iso;
-  try {
-    return new Date(ms).toLocaleString("zh-CN", {
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-  } catch {
-    return iso;
-  }
+  // F28：统一使用北京时间（Asia/Shanghai / UTC+8）并显式标注，避免 UTC 浏览器错显示小时数
+  const formatted = formatBeijingDateTime(iso);
+  return formatted ? `北京时间 ${formatted}` : iso;
 }
 
 /**
  * 通过开源 `MultiPost-Extension` 兼容投递：
  * 按已启用目标平台逐个拆分为独立的 `MULTIPOST_EXTENSION_PUBLISH` 请求，
  * `data.content` 仅传纯描述文本（避免与 `tags` 叠加造成双倍 `#标签`），
- * 并在 `prefill_review` 模式下省去 `scheduledPublishTime` 以避开原版强制直发陷阱。
+ * F02：MultiPost 不具备独立扩展确认弹窗能力，始终强制限制为 prefill_review（isAutoPublish: false 且不传定时参数）。
  */
 export async function dispatchViaMultiPost(
   dispatch: SocialPublishDispatch,
@@ -835,16 +921,12 @@ export async function dispatchViaMultiPost(
     signal?: AbortSignal;
     onReceiptError?: (platform: DomesticVideoPlatform, error: unknown) => void;
   } = {},
-): Promise<void> {
+): Promise<MultiPostDispatchResult> {
   const perTargetTimeoutMs = options.perTargetTimeoutMs ?? 8_000;
   const receiptRetryDelayMs = options.receiptRetryDelayMs ?? RECEIPT_RETRY_DELAY_MS;
   const videoUrl = toAbsoluteBridgeUrl(dispatch.videoUrl);
-  const isAutoPublish = dispatch.mode === "auto_submit" && !dispatch.scheduledPublishAt;
-  const parsedScheduleMs = dispatch.scheduledPublishAt ? Date.parse(dispatch.scheduledPublishAt) : Number.NaN;
-  const includeScheduleTime =
-    dispatch.mode === "auto_submit"
-    && dispatch.scheduledPublishAt !== null
-    && Number.isFinite(parsedScheduleMs);
+  const timedOutPlatforms: DomesticVideoPlatform[] = [];
+  const failedPlatforms: DomesticVideoPlatform[] = [];
 
   for (const target of dispatch.targets) {
     if (options.signal?.aborted) break;
@@ -858,8 +940,7 @@ export async function dispatchViaMultiPost(
           extraConfig: {},
         },
       ],
-      isAutoPublish,
-      ...(includeScheduleTime ? { scheduledPublishTime: parsedScheduleMs } : {}),
+      isAutoPublish: false,
       data: {
         title: target.title,
         content: target.description.trim(),
@@ -884,16 +965,29 @@ export async function dispatchViaMultiPost(
     if (result.aborted || options.signal?.aborted) {
       break;
     }
+    // F08：MultiPost 交接超时代表结果未知，绝不伪造 failed 回执
+    if (result.timedOut) {
+      timedOutPlatforms.push(target.platform);
+      onProgress?.({
+        dispatchId: dispatch.dispatchId,
+        platform: target.platform,
+        status: "pending",
+        note: clampReceiptNote(BRIDGE_TIMEOUT_UNKNOWN_MESSAGE),
+      });
+      continue;
+    }
+
     const status: SocialPublishDispatchTargetStatus = result.ok ? "opened" : "failed";
+    if (!result.ok) {
+      failedPlatforms.push(target.platform);
+    }
     let rawNote: string;
     if (!result.ok) {
       rawNote = `MultiPost 投递失败：${result.error ?? "未知错误"}`;
-    } else if (dispatch.mode === "prefill_review" && dispatch.scheduledPublishAt) {
-      rawNote = `已通过 MultiPost 打开${spec.label}后台预填（为避免原版 MultiPost 强制自动点击发布，未自动传入定时时间 ${formatScheduledHintForNote(dispatch.scheduledPublishAt)}，请在后台核对时手动设置定时发布）。`;
-    } else if (dispatch.mode === "prefill_review") {
-      rawNote = `已通过 MultiPost 打开${spec.label}后台注入视频与文案，请前往标签页核对后点击发布。`;
+    } else if (dispatch.scheduledPublishAt) {
+      rawNote = `已通过 MultiPost 打开${spec.label}后台预填（MultiPost 桥接仅支持预填核对，未自动传入定时时间 ${formatScheduledHintForNote(dispatch.scheduledPublishAt)}，请在后台核对时手动设置定时发布）。`;
     } else {
-      rawNote = `已通过 MultiPost 打开${spec.label}后台执行自动上传与发布，请在浏览器标签页确认最终发布结果。`;
+      rawNote = `已通过 MultiPost 打开${spec.label}后台注入视频与文案，请前往标签页核对后点击发布。`;
     }
     const note = clampReceiptNote(rawNote);
 
@@ -930,4 +1024,12 @@ export async function dispatchViaMultiPost(
       }
     }
   }
+
+  const outcome: BridgeDispatchOutcome =
+    timedOutPlatforms.length > 0
+      ? "timeout_unknown"
+      : failedPlatforms.length > 0
+        ? "failed"
+        : "ok";
+  return { outcome, timedOutPlatforms, failedPlatforms };
 }

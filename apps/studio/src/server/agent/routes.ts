@@ -11,7 +11,7 @@ import { createReadStream, statSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { extractVideoFrames, InvalidVideoFile } from "./media-probe.js";
 import { resolveOwnerBlobDownloadDisposition } from "./library-assets.js";
-import { isAllowedSocialPublishTicketOrigin } from "./social-publish.js";
+import { isAllowedSocialPublishTicketOrigin, resolveVideoDurationMs } from "./social-publish.js";
 import { DRAFT_SEND_HEADER, DRAFT_SEND_VERSION } from "../../shared/agent/draft-send-protocol.js";
 
 // /api/agent/v1 的路由与传输层：自鉴权（不依赖旧 app.ts 的 {error} 钩子）、
@@ -611,11 +611,60 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   });
 
   app.get("/blobs/:blobId/poster", async (request, reply) => {
-    const blob = service.readBlob(requireOwner(request), (request.params as { blobId: string }).blobId);
+    const ownerId = requireOwner(request);
+    const blob = service.readBlob(ownerId, (request.params as { blobId: string }).blobId);
     if (!blob.mime_type.startsWith("video/")) throw new AgentError("NOT_FOUND", "这份媒体没有视频封面。");
-    const point = (request.query as { atMs?: string }).atMs;
-    if (point !== undefined && (typeof point !== "string" || !/^\d{1,8}$/.test(point) || blob.duration_ms === null || Number(point) >= blob.duration_ms))
-      throw new AgentError("INVALID_INPUT", "关键帧时刻超出视频范围。");
+    const query = request.query as { atMs?: string; artifactId?: string; revisionId?: string };
+    const point = query.atMs;
+    const db = service.database();
+    let revisionDurationMs: unknown = null;
+    if (query.artifactId !== undefined || query.revisionId !== undefined) {
+      if (!query.artifactId || !query.revisionId) {
+        throw new AgentError("INVALID_INPUT", "查询修订封面时必须同时提供 artifactId 与 revisionId。");
+      }
+      const revRow = db.prepare(
+        `SELECT r.content_json
+         FROM artifact_revisions r
+         JOIN artifacts a ON a.id = r.artifact_id
+         WHERE a.owner_id = ? AND a.id = ? AND r.id = ? AND json_extract(r.content_json, '$.blobId') = ?`,
+      ).get(ownerId, query.artifactId, query.revisionId, blob.id) as { content_json: string } | undefined;
+      if (!revRow) throw new AgentError("NOT_FOUND", "没有找到匹配的视频修订。");
+      try {
+        const parsed = JSON.parse(revRow.content_json) as { format?: string; durationMs?: unknown };
+        if (parsed.format === "media") revisionDurationMs = parsed.durationMs ?? null;
+      } catch {
+        // 忽略异常修订 JSON，回退使用 blob.duration_ms。
+      }
+    } else if (blob.duration_ms === null) {
+      // 未传修订身份且 blob 缺时长时，沿用同所有者最新匹配修订的 durationMs，保持与投递单一致。
+      const revRow = db.prepare(
+        `SELECT r.content_json
+         FROM artifact_revisions r
+         JOIN artifacts a ON a.id = r.artifact_id
+         WHERE a.owner_id = ? AND json_extract(r.content_json, '$.format') = 'media' AND json_extract(r.content_json, '$.blobId') = ?
+         ORDER BY r.created_at DESC, r.revision_number DESC
+         LIMIT 1`,
+      ).get(ownerId, blob.id) as { content_json: string } | undefined;
+      if (revRow) {
+        try {
+          const parsed = JSON.parse(revRow.content_json) as { durationMs?: unknown };
+          revisionDurationMs = parsed.durationMs ?? null;
+        } catch {
+          // 忽略异常修订 JSON，回退使用 blob.duration_ms。
+        }
+      }
+    }
+    const durationMs = resolveVideoDurationMs(revisionDurationMs, blob.duration_ms);
+    if (point !== undefined) {
+      if (typeof point !== "string" || !/^\d{1,8}$/.test(point)) {
+        throw new AgentError("INVALID_INPUT", "关键帧时刻超出视频范围。");
+      }
+      const pointMs = Number(point);
+      const allowZeroFirstFrame = pointMs === 0 && (durationMs === null || durationMs === 0);
+      if (!allowZeroFirstFrame && (durationMs === null || durationMs <= 0 || pointMs >= durationMs)) {
+        throw new AgentError("INVALID_INPUT", "关键帧时刻超出视频范围。");
+      }
+    }
     const key = point === undefined ? blob.digest : `${blob.digest}-${Number(point)}`;
     const etag = `"poster-1-${key}"`;
     reply.header("cache-control", "private, max-age=86400, immutable").header("etag", etag);
@@ -630,7 +679,7 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
       let pending = pendingPosters.get(key);
       if (!pending) {
         pending = posterQueue.then(async () => {
-          const time = point === undefined ? Math.min(1000, Math.floor((blob.duration_ms ?? 0) / 4)) : Number(point);
+          const time = point === undefined ? Math.min(1000, Math.floor((durationMs ?? 0) / 4)) : Number(point);
           let frames: Buffer[];
           try { frames = await extractVideoFrames(blob.path, [time], undefined, "poster"); }
           catch (error) {

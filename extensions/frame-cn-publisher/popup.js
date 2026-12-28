@@ -271,21 +271,62 @@
     revokeBtn.type = "button";
     revokeBtn.className = "ghost-btn";
     revokeBtn.textContent = "撤销该域名授权";
+
+    const revokeErr = doc.createElement("p");
+    revokeErr.id = "origin-revoke-error";
+    revokeErr.className = "origin-hint";
+    revokeErr.hidden = true;
+
     revokeBtn.addEventListener("click", () => {
       revokeBtn.disabled = true;
+      revokeErr.hidden = true;
+      revokeErr.textContent = "";
       chromeApi.runtime.sendMessage(
         {
           type: "REVOKE_CUSTOM_WORKBENCH_ORIGIN",
           origin: info.origin,
         },
-        () => {
-          void (chromeApi.runtime && chromeApi.runtime.lastError);
+        (res) => {
+          const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+          if (lastErr || !res || res.ok !== true) {
+            revokeBtn.disabled = false;
+            revokeErr.textContent =
+              (res && typeof res.error === "string" && res.error)
+              || (lastErr && lastErr.message)
+              || "撤销扩展白名单失败，该来源仍处于授权状态。";
+            revokeErr.hidden = false;
+            return;
+          }
           if (chromeApi.permissions && typeof chromeApi.permissions.remove === "function") {
-            void invokeChromeCallbackOrPromise(
-              chromeApi,
-              chromeApi.permissions.remove.bind(chromeApi.permissions),
-              { origins: [info.matchPattern] },
-            ).then(() => renderOriginConnectionSection(doc, chromeApi));
+            let permSettled = false;
+            const handlePermRemove = (removed, errMsg) => {
+              if (permSettled) return;
+              permSettled = true;
+              if (!removed) {
+                revokeBtn.disabled = false;
+                revokeErr.textContent = errMsg || "已移除扩展白名单，但浏览器站点权限撤销失败，请在扩展管理页手动收回。";
+                revokeErr.hidden = false;
+                return;
+              }
+              void renderOriginConnectionSection(doc, chromeApi);
+            };
+            try {
+              const maybePromise = chromeApi.permissions.remove(
+                { origins: [info.matchPattern] },
+                (removed) => {
+                  const permErr = chromeApi.runtime && chromeApi.runtime.lastError;
+                  handlePermRemove(Boolean(removed) && !permErr, permErr ? permErr.message : "");
+                },
+              );
+              if (maybePromise && typeof maybePromise.then === "function") {
+                maybePromise.then(
+                  (removed) => handlePermRemove(Boolean(removed), ""),
+                  (err) => handlePermRemove(false, err instanceof Error ? err.message : ""),
+                );
+              }
+            } catch (err) {
+              handlePermRemove(false, err instanceof Error ? err.message : "");
+            }
           } else {
             void renderOriginConnectionSection(doc, chromeApi);
           }
@@ -302,6 +343,7 @@
 
     panel.appendChild(row);
     panel.appendChild(hostLine);
+    panel.appendChild(revokeErr);
   }
 
   function renderDispatches(doc, chromeApi, state) {

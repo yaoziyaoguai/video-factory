@@ -2,9 +2,9 @@
  * Frame 国内多平台分发助手 — 页面桥接脚本（Isolated World）
  *
  * 安全边界：
- * 1. 仅接受当前窗口同源（event.source === window && event.origin === window.location.origin）消息；
+ * 1. 仅在顶层窗口执行（跳过 iframe），仅接受当前窗口同源（event.source === window && event.origin === window.location.origin）消息；
  * 2. 透传顶层 bridgeToken 并由后台严格校验来源白名单、票据路径与服务端权威投递单；
- * 3. 在每条回推页面的 TARGET_PROGRESS / FRAME_SOCIAL_PUBLISH_TARGET_PROGRESS 中原样回显顶层 bridgeToken；
+ * 3. 在每条回推页面的 DISPATCH_ACK / TARGET_PROGRESS 中原样回显后台返回的顶层 bridgeToken（绝不伪造缺失 token）；
  * 4. 运行于浏览器扩展 Isolated World，绝不向网页暴露 chrome.* 或任何特权对象；
  * 5. 内置 __FRAME_CN_PUBLISHER_ATTACHED__ 幂等守卫，支持动态授权后 executeScript 立即挂载且绝不重复绑定。
  */
@@ -12,7 +12,6 @@
   "use strict";
 
   const CHANNEL = "frame-cn-publisher";
-  const STUDIO_SOURCE = "frame-studio";
   const VERSION = "1.0.0";
   const ATTACHED_FLAG = "__FRAME_CN_PUBLISHER_ATTACHED__";
   const ATTACHED_HANDLE_KEY = "__FRAME_CN_PUBLISHER_HANDLE__";
@@ -32,14 +31,15 @@
     if (!win || !chromeApi || !chromeApi.runtime) {
       return { detach() {} };
     }
+    // 仅在顶层工作台窗口挂载桥接脚本，拒绝嵌套 iframe
+    if (win.top && win !== win.top) {
+      return { detach() {} };
+    }
 
     // 幂等守卫：同一窗口隔离上下文重复注入 content-frame.js 时复用既有桥接句柄，绝不重复绑定监听器
     if (win[ATTACHED_FLAG] === true && win[ATTACHED_HANDLE_KEY]) {
       return win[ATTACHED_HANDLE_KEY];
     }
-
-    // 记录每个 dispatchId 使用的消息包络格式，确保回推进度与调用方协议完全对齐
-    const dispatchEnvelopeById = new Map();
 
     function postToPage(payload) {
       const targetOrigin = win.location && win.location.origin && win.location.origin !== "null"
@@ -49,30 +49,14 @@
       win.postMessage(payload, targetOrigin);
     }
 
-    function sendDispatchAck(envelopeStyle, requestId, dispatchId, bridgeToken, ok, error, extra) {
-      if (envelopeStyle === "source") {
-        const msg = {
-          source: CHANNEL,
-          type: "FRAME_SOCIAL_PUBLISH_DISPATCH_ACK",
-          dispatchId,
-          bridgeToken: typeof bridgeToken === "string" ? bridgeToken : "",
-          ok: Boolean(ok),
-        };
-        if (typeof requestId === "string" && requestId) msg.requestId = requestId;
-        if (!msg.ok && typeof error === "string" && error.length > 0) msg.error = error;
-        if (extra && extra.alreadyRegistered) msg.alreadyRegistered = true;
-        if (extra && extra.awaitingConfirmation) msg.awaitingConfirmation = true;
-        postToPage(msg);
-        return;
-      }
-
+    function sendDispatchAck(requestId, dispatchId, bridgeToken, ok, error, extra) {
       const ack = {
         channel: CHANNEL,
         direction: "from-extension",
         type: "DISPATCH_ACK",
         requestId,
         dispatchId,
-        ok: Boolean(ok),
+        ok: ok === true,
       };
       if (typeof bridgeToken === "string" && bridgeToken.length > 0) {
         ack.bridgeToken = bridgeToken;
@@ -85,14 +69,13 @@
       postToPage(ack);
     }
 
-    function forwardDispatchToBackground(envelopeStyle, requestId, bridgeToken, payload) {
+    function forwardDispatchToBackground(requestId, bridgeToken, payload) {
       const dispatchId = isPlainObject(payload) && typeof payload.dispatchId === "string"
         ? payload.dispatchId.trim()
         : "";
 
       if (!isValidBridgeToken(bridgeToken)) {
         sendDispatchAck(
-          envelopeStyle,
           requestId,
           dispatchId,
           "",
@@ -100,10 +83,6 @@
           "缺少有效的 bridgeToken（需为 16–128 位字母、数字、下划线或连字符）。",
         );
         return;
-      }
-
-      if (dispatchId) {
-        dispatchEnvelopeById.set(dispatchId, envelopeStyle);
       }
 
       try {
@@ -119,7 +98,6 @@
             const lastErr = chromeApi.runtime.lastError;
             if (lastErr) {
               sendDispatchAck(
-                envelopeStyle,
                 requestId,
                 dispatchId,
                 bridgeToken,
@@ -130,7 +108,6 @@
             }
             if (!isPlainObject(response)) {
               sendDispatchAck(
-                envelopeStyle,
                 requestId,
                 dispatchId,
                 bridgeToken,
@@ -141,17 +118,14 @@
             }
             const resolvedDispatchId =
               typeof response.dispatchId === "string" ? response.dispatchId : dispatchId;
+            // F21：绝不为缺失 bridgeToken 的后台响应伪造/补齐 token
             const resolvedToken =
-              typeof response.bridgeToken === "string" ? response.bridgeToken : bridgeToken;
-            if (resolvedDispatchId) {
-              dispatchEnvelopeById.set(resolvedDispatchId, envelopeStyle);
-            }
+              typeof response.bridgeToken === "string" ? response.bridgeToken : "";
             sendDispatchAck(
-              envelopeStyle,
               requestId,
               resolvedDispatchId,
               resolvedToken,
-              Boolean(response.ok),
+              response.ok === true,
               typeof response.error === "string" ? response.error : "",
               {
                 alreadyRegistered: Boolean(response.alreadyRegistered),
@@ -162,7 +136,6 @@
         );
       } catch (err) {
         sendDispatchAck(
-          envelopeStyle,
           requestId,
           dispatchId,
           bridgeToken,
@@ -178,15 +151,6 @@
 
       const data = event.data;
       if (!isPlainObject(data)) return;
-
-      // 兼容 pinned source 包络：{ source: "frame-studio", type: "FRAME_SOCIAL_PUBLISH_DISPATCH", bridgeToken, payload }
-      if (data.source === STUDIO_SOURCE && data.type === "FRAME_SOCIAL_PUBLISH_DISPATCH") {
-        const reqId = typeof data.requestId === "string" && data.requestId.trim()
-          ? data.requestId.trim()
-          : `src-${Date.now().toString(36)}`;
-        forwardDispatchToBackground("source", reqId, data.bridgeToken, data.payload);
-        return;
-      }
 
       if (data.channel !== CHANNEL || data.direction !== "to-extension") return;
       if (typeof data.requestId !== "string" || data.requestId.trim().length === 0) return;
@@ -221,7 +185,7 @@
       }
 
       if (data.type === "DISPATCH") {
-        forwardDispatchToBackground("channel", data.requestId, data.bridgeToken, data.payload);
+        forwardDispatchToBackground(data.requestId, data.bridgeToken, data.payload);
       }
     }
 
@@ -233,24 +197,8 @@
       const dispatchId = typeof message.dispatchId === "string" ? message.dispatchId : "";
       const bridgeToken = typeof message.bridgeToken === "string" ? message.bridgeToken : "";
       const note = typeof message.note === "string" ? message.note : null;
-      const envelopeStyle = dispatchEnvelopeById.get(dispatchId) || "channel";
 
-      if (envelopeStyle === "source") {
-        postToPage({
-          source: CHANNEL,
-          type: "FRAME_SOCIAL_PUBLISH_TARGET_PROGRESS",
-          dispatchId,
-          bridgeToken,
-          target: {
-            platform: message.platform,
-            status: message.status,
-            note,
-          },
-        });
-        return;
-      }
-
-      postToPage({
+      const out = {
         channel: CHANNEL,
         direction: "from-extension",
         type: "TARGET_PROGRESS",
@@ -259,7 +207,14 @@
         platform: message.platform,
         status: message.status,
         note,
-      });
+      };
+      if (message.downgraded === true) {
+        out.downgraded = true;
+      }
+      if (typeof message.mode === "string") {
+        out.mode = message.mode;
+      }
+      postToPage(out);
     }
 
     win.addEventListener("message", onWindowMessage);
@@ -273,7 +228,6 @@
         if (chromeApi.runtime.onMessage && typeof chromeApi.runtime.onMessage.removeListener === "function") {
           chromeApi.runtime.onMessage.removeListener(onRuntimeMessage);
         }
-        dispatchEnvelopeById.clear();
         win[ATTACHED_FLAG] = false;
         delete win[ATTACHED_HANDLE_KEY];
       },
@@ -286,7 +240,6 @@
 
   root.FrameCnPublisherContentFrame = {
     CHANNEL,
-    STUDIO_SOURCE,
     VERSION,
     ATTACHED_FLAG,
     BRIDGE_TOKEN_RE,

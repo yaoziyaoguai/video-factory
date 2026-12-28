@@ -35,6 +35,14 @@
     }
   }
 
+  function setDecisionButtonsDisabled(doc, disabled) {
+    const ids = ["btn-approve-auto-submit", "btn-downgrade-prefill"];
+    for (let i = 0; i < ids.length; i++) {
+      const btn = doc.getElementById(ids[i]);
+      if (btn) btn.disabled = Boolean(disabled);
+    }
+  }
+
   function renderConfirmSummary(doc, summary) {
     const originEl = doc.getElementById("confirm-origin");
     const fileEl = doc.getElementById("confirm-file");
@@ -88,9 +96,13 @@
     }
 
     let decided = false;
+    let summaryLoaded = false;
+    // F20：摘要加载完成且 dispatchId 严格匹配前禁用批准与降级按钮
+    setDecisionButtonsDisabled(doc, true);
 
     const sendDecision = (decision) => {
       if (decided) return;
+      if (decision !== "cancel" && !summaryLoaded) return;
       decided = true;
       setButtonsDisabled(doc, true);
       chromeApi.runtime.sendMessage(
@@ -137,7 +149,7 @@
         },
         (res) => {
           const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
-          if (lastErr || !res || !res.ok || !res.confirm) {
+          if (lastErr || !res || !res.ok || !res.confirm || res.confirm.dispatchId !== dispatchId) {
             setButtonsDisabled(doc, true);
             const msg =
               (res && typeof res.error === "string" && res.error)
@@ -148,6 +160,10 @@
             return;
           }
           renderConfirmSummary(doc, res.confirm);
+          summaryLoaded = true;
+          if (!decided) {
+            setDecisionButtonsDisabled(doc, false);
+          }
           resolve({ ok: true, confirm: res.confirm });
         },
       );
