@@ -1482,6 +1482,16 @@ test("7. P1-10 B站叶子分区映射与白名单校验、P1-11 凭据脱敏正�
     );
   }
 
+  // 运行时拼接合成假样本，避免源码出现完整密钥字面量触发 Secret Scanning 误报
+  const fakeSkProj = ["sk", "proj", "1234567890abcdef1234"].join("-");
+  const fakePkLive = ["pk", "live", "1234567890abcdef1234"].join("_");
+  const fakeRkLive = ["rk", "live", "1234567890abcdef1234"].join("_");
+  const fakeGhp = ["ghp", "1234567890abcdefghij123456"].join("_");
+  const fakeGithubPat = ["github", "pat", "1234567890abcdefghij1234"].join("_");
+  const fakeXoxb = ["xoxb", "1234567890", "abcdefghij"].join("-");
+  const fakeGoogleApiKey = ["AIza", "Sy", "DaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"].join("");
+  const fakeAwsKey = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+
   // 提交非叶子/非白名单 B站分区（如 181、212、9999）必须被 400 INVALID_INPUT 拒绝
   const seed = seedVideoWithSubtitlesAndScript({
     db: h.db,
@@ -1496,7 +1506,7 @@ test("7. P1-10 B站叶子分区映射与白名单校验、P1-11 凭据脱敏正�
     ],
     scriptMarkdown:
       "正文含正常词 desk-organizer、risk-management、Task-Scheduler教程、api-design、monkey-patch、author-notes；"
-      + "敏感值 sk-proj-1234567890abcdef1234 与 AKIAIOSFODNN7EXAMPLE 以及 密码：MySecretPass99，应脱敏。",
+      + `敏感值 ${fakeSkProj} 与 ${fakeAwsKey} 以及 密码：MySecretPass99，应脱敏。`,
     nowIso,
   });
   const baseView = h.runtime.service.getSocialPublishView(owner, seed.artifactId, seed.revisionId);
@@ -1536,14 +1546,14 @@ test("7. P1-10 B站叶子分区映射与白名单校验、P1-11 凭据脱敏正�
   }
 
   const secretSamples = [
-    "sk-proj-1234567890abcdef1234",
-    "pk_live_1234567890abcdef1234",
-    "rk_live_1234567890abcdef1234",
-    "ghp_1234567890abcdefghij123456",
-    "github_pat_1234567890abcdefghij1234",
-    "xoxb-1234567890-abcdefghij",
-    "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
-    "AKIAIOSFODNN7EXAMPLE",
+    fakeSkProj,
+    fakePkLive,
+    fakeRkLive,
+    fakeGhp,
+    fakeGithubPat,
+    fakeXoxb,
+    fakeGoogleApiKey,
+    fakeAwsKey,
     "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
     "Bearer: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
     "api_key: supersecretvalue123",
@@ -1582,8 +1592,8 @@ test("7. P1-10 B站叶子分区映射与白名单校验、P1-11 凭据脱敏正�
   assert.ok(biliDraft.description.includes("api-design"));
   assert.ok(biliDraft.description.includes("monkey-patch"));
   assert.ok(biliDraft.description.includes("author-notes"));
-  assert.ok(!biliDraft.description.includes("sk-proj-1234567890abcdef1234"));
-  assert.ok(!biliDraft.description.includes("AKIAIOSFODNN7EXAMPLE"));
+  assert.ok(!biliDraft.description.includes(fakeSkProj));
+  assert.ok(!biliDraft.description.includes(fakeAwsKey));
   assert.ok(!biliDraft.description.includes("MySecretPass99"));
 
   // —— 标签长度口径统一：<= 20 Unicode 码点 AND <= 24 UTF-16 码元 ——
