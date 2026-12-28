@@ -403,10 +403,9 @@ test("1. 真实 Pi 本地伪 HTTP：A(429)→B(402 跳过整家)→C(200) 一次
     [modelA, modelB1, modelC, modelC, modelC],
     "per-call model 必须逐次记录真实线路",
   );
-  // Pi SDK 1.4.0 中 OpenAI 适配器（@earendil-works/pi-ai dist/api/openai-responses.js:149-154 与
-  // openai-completions.js:197-202）在非 2xx HTTP 响应时会先于 options.onResponse 抛出 APIError，
-  // 因此 pi-coding-agent sdk.js:232-274 / pi-runtime.ts:386-388 的 after_provider_response 仅对 2xx 触发；
-  // 严禁伪造 responseStatus，此处完整断言 SDK 实际可提供的逐次模型、stopReason、分类、耗时、token 与回调状态。
+  // Pi SDK 1.12.0 中 OpenAI 适配器（openai-responses 与 openai-completions）在非 2xx HTTP 响应时
+  // 同样会向 after_provider_response 回调真实状态码（429 / 402）；此处完整断言逐次模型、stopReason、
+  // 分类、耗时、token 与真实 HTTP 回调状态。
   assert.deepEqual(
     diag1.upstreamCalls.slice(0, 3).map(c => ({
       modelId: c.model?.modelId,
@@ -415,8 +414,8 @@ test("1. 真实 Pi 本地伪 HTTP：A(429)→B(402 跳过整家)→C(200) 一次
       responseStatus: c.responseStatus,
     })),
     [
-      { modelId: modelA, stopReason: "error", failureCategory: "rate_limited", responseStatus: null },
-      { modelId: modelB1, stopReason: "error", failureCategory: "quota_exceeded", responseStatus: null },
+      { modelId: modelA, stopReason: "error", failureCategory: "rate_limited", responseStatus: 429 },
+      { modelId: modelB1, stopReason: "error", failureCategory: "quota_exceeded", responseStatus: 402 },
       { modelId: modelC, stopReason: "toolUse", failureCategory: null, responseStatus: 200 },
     ],
   );
@@ -426,8 +425,8 @@ test("1. 真实 Pi 本地伪 HTTP：A(429)→B(402 跳过整家)→C(200) 一次
   assert.deepEqual(
     diag1.routeSwitches?.map(sw => [sw.kind, sw.reason, sw.fromModel?.modelId, sw.toModel.modelId, sw.responseStatus]),
     [
-      ["provider_failover", "rate_limited", modelA, modelB1, null],
-      ["provider_failover", "balance_exhausted", modelB1, modelC, null],
+      ["provider_failover", "rate_limited", modelA, modelB1, 429],
+      ["provider_failover", "balance_exhausted", modelB1, modelC, 402],
     ],
   );
   assert.ok(diag1.routeSwitches!.every(sw => sw.switchDurationMs >= 0 && sw.offsetMs >= 0));
@@ -919,8 +918,9 @@ test("5. Pi 有效分支与将投影消息风险检查：放行 deliver_text_dra
 
 test("6. 回调状态码逐次进入 routeSwitches 不延用旧状态，且损坏 JSON 均 fail-closed 不触发误切", { timeout: 30_000 }, async t => {
   // 6A) 真实 Pi 本地伪 HTTP：A 返回 HTTP 200 SSE 欠费帧（触发 onProviderResponse(200)）->
-  //     B 返回非 2xx HTTP 429（OpenAI SDK 不触发 onProviderResponse）-> C 返回 HTTP 200 成功。
-  //     验证 routeSwitches[0].responseStatus === 200，且 routeSwitches[1].responseStatus === null（绝不延用 200）。
+  //     B 返回非 2xx HTTP 429（Pi SDK 1.12.0 触发 onProviderResponse(429)）-> C 返回 HTTP 200 成功。
+  //     验证 routeSwitches[0].responseStatus === 200，且 routeSwitches[1].responseStatus === 429（绝不延用 A 的 200）；
+  //     未触发 onProviderResponse 时的 null 清零语义由下方 6B 直接单元测试保证。
   const modelA = "gpt-5.2";
   const modelB = "deepseek-chat";
   const modelC = "qwen-max-backup";
@@ -967,16 +967,16 @@ test("6. 回调状态码逐次进入 routeSwitches 不延用旧状态，且损�
     diag.upstreamCalls.map(c => [c.model?.modelId, c.responseStatus, c.failureCategory]),
     [
       [modelA, 200, "quota_exceeded"],
-      [modelB, null, "rate_limited"],
+      [modelB, 429, "rate_limited"],
       [modelC, 200, null],
     ],
-    "A 的 HTTP 200 回调状态绝不得延用到未触发 onResponse 的 B",
+    "A 的 HTTP 200 回调状态绝不得延用到 B，B 必须记录自身的 429",
   );
   assert.deepEqual(
     diag.routeSwitches?.map(sw => [sw.reason, sw.fromModel?.modelId, sw.toModel.modelId, sw.responseStatus]),
     [
       ["balance_exhausted", modelA, modelB, 200],
-      ["rate_limited", modelB, modelC, null],
+      ["rate_limited", modelB, modelC, 429],
     ],
   );
   assert.deepEqual([...upA.errors, ...upB.errors, ...upC.errors], []);

@@ -12,9 +12,9 @@ import {
   fauxAssistantMessage,
   fauxToolCall,
   isRetryableAssistantError,
-  Type,
   type AssistantMessage,
 } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { AgentService } from "../src/server/agent/agent-service.js";
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { Type, validateToolArguments } from "@earendil-works/pi-ai";
+import { validateToolArguments } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { openAgentDatabase } from "../src/server/agent/db.js";
 import {
@@ -69,7 +70,7 @@ test("Google Gemini 官方端点解析与原生能力映射：支持 /v1beta/ope
   assert.equal(neon.reasoning, true);
   assert.equal(neon.maxTokens, 65_536);
   const cap = thinkingCapabilityOf(neon);
-  assert.deepEqual(cap, { levels: ["low", "medium", "high"], defaultLevel: "medium" });
+  assert.deepEqual(cap, { levels: ["low", "medium", "high", "xhigh"], defaultLevel: "medium" });
   assert.equal(resolveThinkingLevel(neon, "default"), "medium");
 
   // Pi 目录中已收录的精确 Gemini 型号保留原目录事实并归一化 baseUrl
@@ -77,7 +78,7 @@ test("Google Gemini 官方端点解析与原生能力映射：支持 /v1beta/ope
   assert.ok(argon);
   assert.equal(argon.api, "google-generative-ai");
   assert.equal(argon.baseUrl, "https://generativelanguage.googleapis.com/v1beta");
-  assert.equal(argon.maxTokens, 32_768);
+  assert.equal(argon.maxTokens, 65_536);
 
   // 非文本对话后缀（TTS / Image / Embedding / Native Audio / Live）不误判为文本对话型号
   assert.equal(findGoogleGeminiModel("gemini-2.5-flash-preview-tts", "https://generativelanguage.googleapis.com/v1beta/openai"), null);
@@ -147,7 +148,7 @@ test("Gemini 兼容连接保存与重启投影：保留默认文本模型并解�
       const view = readProviderConnections(db);
       const neonStatus = view.modelStatuses.find(item => item.modelEntryId === "model-neon");
       assert.equal(neonStatus?.unavailableReason, null);
-      assert.deepEqual(neonStatus?.thinking, { levels: ["low", "medium", "high"], defaultLevel: "medium" });
+      assert.deepEqual(neonStatus?.thinking, { levels: ["low", "medium", "high", "xhigh"], defaultLevel: "medium" });
 
       const defaultBinding = defaultTextBindingOf(db);
       assert.equal(defaultBinding?.modelId, "gemini-4-neon");

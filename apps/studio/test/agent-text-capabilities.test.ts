@@ -6,7 +6,8 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { calculateCost, InMemoryCredentialStore, Type, type ImageContent, type Model, type Usage } from "@earendil-works/pi-ai";
+import { calculateCost, InMemoryCredentialStore, type ImageContent, type Model, type Usage } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { convertResponsesMessages } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { convertToLlm, createAgentSession, createReadTool, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -246,17 +247,26 @@ test("M1 精确目录查询沿用 URL 规范化；网关地址、错误路径与
   ] as const) assert.equal(findOpenAIChatModel(modelId, baseUrl), null, `${modelId}@${baseUrl}`);
   // Realtime 是语音会话出口、Codex 是订阅专用路由，都不进入文本目录。
   assert.equal(openaiChatCatalog().has("gpt-6.1-sol"), true);
+  assert.equal(openaiChatCatalog().has("gpt-6.2-sol"), true);
+  assert.equal(openaiChatCatalog().has("gpt-6.2-astra"), true);
+  assert.equal(openaiChatCatalog().has("gpt-6.3-astra"), true);
+  assert.equal(findOpenAIChatModel("gpt-6.3-astra", OPENAI)?.id, "gpt-6.3-astra");
   assert.equal(openaiChatCatalog().has("gpt-realtime-2.1"), false);
   assert.equal(openaiChatCatalog().has("gpt-5.3-codex"), false);
 });
 
 test("R02 推理能力三分支与精确身份：已知推理/已知非推理/未核实", () => {
   const capabilityOf = (modelId: string, baseUrl = OPENAI) => thinkingCapabilityOf(findOpenAIChatModel(modelId, baseUrl));
-  // Sol 无 off/minimal；Luna 有 off；medium 都是原生默认。
+  // Sol/Astra 无 off/minimal；Luna 有 off；medium 都是原生默认。
   assert.deepEqual(capabilityOf("gpt-6.1-sol"), { levels: ["low", "medium", "high", "xhigh", "max"], defaultLevel: "medium" });
+  assert.deepEqual(capabilityOf("gpt-6.3-astra"), { levels: ["low", "medium", "high", "xhigh", "max"], defaultLevel: "medium" });
   assert.deepEqual(capabilityOf("gpt-6-luna"), { levels: ["off", "low", "medium", "high", "xhigh", "max"], defaultLevel: "medium" });
   // 默认 medium 不受支持时向上夹取到第一个可用档，不静默降档。
-  assert.deepEqual(capabilityOf("gpt-5-pro"), { levels: ["high"], defaultLevel: "high" });
+  const highOnlyModel: Model<"openai-responses"> = {
+    ...findOpenAIChatModel("gpt-6.3-astra", OPENAI)!,
+    thinkingLevelMap: { off: null, minimal: null, low: null, medium: null, high: "high", xhigh: null, max: null },
+  };
+  assert.deepEqual(thinkingCapabilityOf(highOnlyModel), { levels: ["high"], defaultLevel: "high" });
   // 已知非推理是原生 [off]，不是“未核实”。
   assert.deepEqual(capabilityOf("gpt-4o"), { levels: ["off"], defaultLevel: "off" });
   assert.equal(capabilityOf("gpt-6.1-sol", "https://gateway.example.test/v1"), null, "网关地址未核实");
@@ -270,8 +280,9 @@ test("R07 原生新会话默认与薄映射一致，medium 不受支持时按实
   await runtime.setRuntimeApiKey("openai", "sk-synthetic-r07");
   for (const [id, expected] of [
     ["gpt-6.1-sol", "medium"],
+    ["gpt-6.3-astra", "medium"],
     ["gpt-6-luna", "medium"],
-    ["gpt-5-pro", "high"],
+    ["gpt-5.4-pro", "medium"],
     ["gpt-4o", "off"],
   ] as const) {
     const model = runtime.getModel("openai", id)!;
@@ -440,7 +451,7 @@ test("R10 真实 Pi 序列化：Responses 端点、冻结身份与输出上限�
     registrationOf({ providerId: "cfg-r10-sol-medium" }),
     registrationOf({ providerId: "cfg-r10-sol-low", thinkingLevel: "low", apiKey: "sk-synthetic-r10-b" }),
     registrationOf({ providerId: "cfg-r10-luna-off", modelId: "gpt-6-luna", thinkingLevel: "off", apiKey: "sk-synthetic-r10-c" }),
-    registrationOf({ providerId: "cfg-r10-o3-low", modelId: "o3", thinkingLevel: "low", contextWindowTokens: 200_000, maxOutputTokens: 8_192, apiKey: "sk-synthetic-r10-d" }),
+    registrationOf({ providerId: "cfg-r10-54-low", modelId: "gpt-5.4", thinkingLevel: "low", contextWindowTokens: 272_000, maxOutputTokens: 8_192, apiKey: "sk-synthetic-r10-d" }),
     registrationOf({ providerId: "cfg-r10-4o", modelId: "gpt-4o", thinkingLevel: "off", contextWindowTokens: 128_000, maxOutputTokens: 4_096, apiKey: "sk-synthetic-r10-e" }),
     registrationOf({ providerId: "cfg-r10-unknown", baseUrl: "https://gateway.example.test/v1", modelId: "local-model", contextWindowTokens: 32_000, maxOutputTokens: 2_000, apiKey: "sk-synthetic-r10-f" }),
   ];
@@ -467,8 +478,8 @@ test("R10 真实 Pi 序列化：Responses 端点、冻结身份与输出上限�
       // off 走目录映射 none：无 summary，也无 configuration_update。
       assert.deepEqual(call.body.reasoning, { effort: "none" });
       assert.equal(configurationUpdatesOf(call).length, 0);
-    } else if (registration.providerId === "cfg-r10-o3-low") {
-      // 旧一代推理型号把档位直接写进 reasoning.effort。
+    } else if (registration.providerId === "cfg-r10-54-low") {
+      // 不支持 mid-convo effort 的推理型号把档位直接写进 reasoning.effort。
       assert.deepEqual(call.body.reasoning, { effort: "low", summary: "auto" });
       assert.equal(configurationUpdatesOf(call).length, 0);
     } else {

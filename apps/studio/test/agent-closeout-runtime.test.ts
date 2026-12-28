@@ -165,14 +165,15 @@ test("大窗口按模型真实容量与输出余量触发整理：272k/1M 中等
     expectedReserveTokens: 32_768,
   });
 
-  // 2) 272k 窗口真正临界（245000 > 239232）：整理一次，续轮保留 ~68k 上下文不立刻重复整理。
+  // 2) 272k 窗口真正临界（245000 > 239232）：整理一次，续轮保留 currentFacts(~17.5k) + keepRecentTokens(12k) 不立刻重复整理。
+  // 注：pi-ai 1.12.0 Faux 按 context.messages 的 UTF-16 字符数/4 估算 token（约 34k），不再把工具 schema 与 UTF-8 字节翻倍计入。
   const near272 = await runCase({
     contextWindow: 272_000,
     seededUsages: [245_000, 245_000, 245_000, 245_000, 245_000, 245_000],
     expectedCompactions: 1,
     expectedReserveTokens: 32_768,
   });
-  assert.ok(near272.usages[0]! > 64_000 && near272.usages[0]! < near272.threshold, "272k 整理后约 68k 续轮不触发二次整理");
+  assert.ok(near272.usages[0]! > 28_000 && near272.usages[0]! < near272.threshold, "272k 整理后保留有效上下文且续轮不触发二次整理");
 
   // 3) 1M 窗口（1048576，真实线上估算 99744 / 114191 / 120464 / 101760）：必须零整理。
   await runCase({
@@ -189,7 +190,7 @@ test("大窗口按模型真实容量与输出余量触发整理：272k/1M 中等
     expectedCompactions: 1,
     expectedReserveTokens: 32_768,
   });
-  assert.ok(near1M.usages[0]! > 64_000 && near1M.usages[0]! < near1M.threshold, "1M 整理后续轮保持在临界下且不重复整理");
+  assert.ok(near1M.usages[0]! > 28_000 && near1M.usages[0]! < near1M.threshold, "1M 整理后续轮保持在临界下且不重复整理");
 });
 
 test("PC 真实步骤进展可重连，新的答复替换前文并与最终持久文字一致", async t => {

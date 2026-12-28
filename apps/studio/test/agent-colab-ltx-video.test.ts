@@ -1730,7 +1730,11 @@ print(json.dumps([build({"status": "downloaded", "request": {"preset": "720p"}, 
 
     // 2) Single controlled server compilation matching `npm run build` / `npm start` (`tsconfig.server.build.json`)
     symlinkSync(path.join(REPO_ROOT, "node_modules"), path.join(dir, "node_modules"), "dir");
-    const prodOutDir = path.join(dir, "dist/server");
+    mkdirSync(path.join(dir, "apps/studio"), { recursive: true });
+    if (existsSync(path.join(REPO_ROOT, "apps/studio/node_modules"))) {
+      symlinkSync(path.join(REPO_ROOT, "apps/studio/node_modules"), path.join(dir, "apps/studio/node_modules"), "dir");
+    }
+    const prodOutDir = path.join(dir, "apps/studio/dist/server");
     await execFileAsync(process.execPath, [
       path.join(REPO_ROOT, "node_modules/typescript/bin/tsc"),
       "-p",

@@ -265,7 +265,7 @@ test("S26 本地规格与目录按同一身份解析，账户声明逐字段合�
 test("S26 新配置校验可靠上限、有效地址、整数及推理，保留同连接中原样的旧值", () => {
   const luna = text("luna", { modelId: "gpt-6-luna", isDefault: true, contextWindowTokens: 96_000, maxOutputTokens: 30_000, thinkingLevel: "off" });
   const oldWindow = text("legacy-window", { contextWindowTokens: 500_000, baseUrl: null });
-  const oldThinking = text("legacy-level", { modelId: "gpt-5", enabled: false, thinkingLevel: "max", baseUrl: null });
+  const oldThinking = text("legacy-level", { modelId: "gpt-5.2", enabled: false, thinkingLevel: "max", baseUrl: null });
   save(openai([luna]));
   const frozen = defaultTextBindingOf(db)!;
   const mixed = openai([luna, oldWindow, oldThinking]);

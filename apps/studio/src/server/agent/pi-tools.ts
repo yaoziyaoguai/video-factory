@@ -74,7 +74,7 @@ import { projectMimeForExtension } from "../../shared/agent/project-files.js";
 import { VIDEO_TOPIC_CHARTS } from "../../shared/agent/video-topics.js";
 import { formatDimensionNote, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { readModelImage, resizeImageForModel } from "./image-projection.js";
-import { Type, type TSchema } from "@earendil-works/pi-ai";
+import { Type, type TSchema } from "typebox";
 import { execFile } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import { readFileSync, realpathSync, statSync } from "node:fs";
