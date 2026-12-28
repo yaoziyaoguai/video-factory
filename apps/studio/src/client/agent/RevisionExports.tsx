@@ -1,4 +1,4 @@
-import "./social-publish.css";
+import "./social-publish-trigger.css";
 import { lazy, Suspense, useRef, useState } from "react";
 import { revisionFileName } from "../../shared/agent/download-name.js";
 import { Download, Share2 } from "lucide-react";

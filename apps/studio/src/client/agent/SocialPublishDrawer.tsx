@@ -38,7 +38,7 @@ import {
   DOMESTIC_PLATFORM_SPECS,
   formatBeijingDateTime,
   normalizeWeixinChannelsShortTitle,
-  sanitizeTopicTag,
+  sliceChars,
   trimSocialPublishPlatformCopy,
   validateScheduledPublishAt,
   validateSocialPublishPlatforms,
@@ -108,30 +108,68 @@ function toPlatformTuple(
   return [ordered[0]!, ordered[1]!, ordered[2]!, ordered[3]!, ordered[4]!];
 }
 
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
+const BEIJING_DATETIME_LOCAL_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
+const TAG_MAX_UTF16_UNITS = 24;
+
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
-function isoToDatetimeLocal(iso: string | null): string {
+/** 将 UTC ISO 时间显式按北京时间（UTC+8，Asia/Shanghai）格式化为 datetime-local 值 YYYY-MM-DDTHH:mm。 */
+export function isoToBeijingDatetimeLocal(iso: string | null): string {
   if (!iso) return "";
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const bj = new Date(ms + BEIJING_OFFSET_MS);
+  return `${bj.getUTCFullYear()}-${pad2(bj.getUTCMonth() + 1)}-${pad2(bj.getUTCDate())}T${pad2(bj.getUTCHours())}:${pad2(bj.getUTCMinutes())}`;
 }
 
-function datetimeLocalToIso(localValue: string): string | null {
+/** 显式按北京时间（UTC+8）解析 datetime-local 值（YYYY-MM-DDTHH:mm）为 UTC ISO 字符串，绝不依赖浏览器本地时区。 */
+export function beijingDatetimeLocalToIso(localValue: string): string {
   const trimmed = localValue.trim();
-  if (!trimmed) return "invalid";
-  const ms = new Date(trimmed).getTime();
+  const match = BEIJING_DATETIME_LOCAL_RE.exec(trimmed);
+  if (!match) return "invalid";
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] ? Number(match[6]) : 0;
+  const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    check.getUTCFullYear() !== year
+    || check.getUTCMonth() + 1 !== month
+    || check.getUTCDate() !== day
+    || check.getUTCHours() !== hour
+    || check.getUTCMinutes() !== minute
+    || check.getUTCSeconds() !== second
+  ) {
+    return "invalid";
+  }
+  const isoWithOffset = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${pad2(second)}+08:00`;
+  const ms = new Date(isoWithOffset).getTime();
   if (!Number.isFinite(ms)) return "invalid";
   return new Date(ms).toISOString();
 }
 
-function defaultPlusThreeHoursLocal(nowMs = Date.now()): string {
-  const target = new Date(nowMs + 3 * 60 * 60 * 1000);
-  target.setSeconds(0, 0);
-  return isoToDatetimeLocal(target.toISOString());
+function defaultPlusThreeHoursBeijing(nowMs = Date.now()): string {
+  const targetMs = Math.floor((nowMs + 3 * 60 * 60 * 1000) / 60_000) * 60_000;
+  return isoToBeijingDatetimeLocal(new Date(targetMs).toISOString());
+}
+
+function buildEditableSnapshot(
+  modeValue: SocialPublishMode,
+  schedEnabled: boolean,
+  schedLocal: string,
+  platformList: readonly SocialPublishPlatformCopy[],
+): string {
+  return JSON.stringify({
+    mode: modeValue,
+    scheduleEnabled: schedEnabled,
+    scheduleLocal: schedEnabled ? schedLocal : "",
+    platforms: platformList,
+  });
 }
 
 function formatVideoFacts(draft: SocialPublishDraft): string {
@@ -159,10 +197,19 @@ export function SocialPublishDrawer({
 }: SocialPublishDrawerProps) {
   const headingId = useId();
   const tabsBaseId = useId();
+  const scheduleInputId = useId();
+  const scheduleHintId = useId();
+  const scheduleErrorId = useId();
   const titleInputId = useId();
+  const titleErrorId = useId();
   const descInputId = useId();
+  const descErrorId = useId();
   const tagInputId = useId();
+  const tagErrorId = useId();
+  const tagFeedbackId = useId();
   const biliSelectId = useId();
+  const biliErrorId = useId();
+  const posterErrorId = useId();
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -171,9 +218,11 @@ export function SocialPublishDrawer({
   const [mode, setMode] = useState<SocialPublishMode>("prefill_review");
   const [scheduleEnabled, setScheduleEnabled] = useState(false);
   const [scheduleLocal, setScheduleLocal] = useState("");
+  const [baselineSnapshot, setBaselineSnapshot] = useState<string | null>(null);
   const [validationNowMs, setValidationNowMs] = useState(() => Date.now());
   const [activeTab, setActiveTab] = useState<DomesticVideoPlatform>("douyin");
   const [tagDraft, setTagDraft] = useState("");
+  const [tagFeedback, setTagFeedback] = useState<string | null>(null);
   const [dispatches, setDispatches] = useState<SocialPublishDispatch[]>([]);
 
   const [bridge, setBridge] = useState<PublishBridgeDetection>({
@@ -187,10 +236,13 @@ export function SocialPublishDrawer({
   const [trustMessage, setTrustMessage] = useState<string | null>(null);
 
   const [confirmExternalPublish, setConfirmExternalPublish] = useState(false);
+  const [autoSubmitConfirmOpen, setAutoSubmitConfirmOpen] = useState(false);
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [receiptWarning, setReceiptWarning] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const drawerRef = useRef<HTMLDivElement | null>(null);
@@ -201,17 +253,54 @@ export function SocialPublishDrawer({
   const extensionHandleRef = useRef<FrameExtensionDispatchHandle | null>(null);
   const reattachedUnsubRef = useRef<(() => void) | null>(null);
   const copyTimerRef = useRef<number | undefined>(undefined);
+  const tagComposingRef = useRef(false);
+  // 同步防连击锁：避免在同一事件循环内双击触发两条并发 createSocialPublishDispatch
+  const dispatchInFlightRef = useRef(false);
+  // 同一载荷重试复用 commandId，利用服务端幂等防止响应丢失后的重复投递单
+  const pendingDispatchCommandRef = useRef<{ payloadKey: string; commandId: string } | null>(null);
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const submittingRef = useRef(submitting);
   submittingRef.current = submitting;
+  const autoSubmitConfirmOpenRef = useRef(autoSubmitConfirmOpen);
+  autoSubmitConfirmOpenRef.current = autoSubmitConfirmOpen;
+  const closeConfirmOpenRef = useRef(closeConfirmOpen);
+  closeConfirmOpenRef.current = closeConfirmOpen;
+
+  const isDirty = useMemo(() => {
+    if (!platforms || baselineSnapshot === null) return false;
+    return buildEditableSnapshot(mode, scheduleEnabled, scheduleLocal, platforms) !== baselineSnapshot;
+  }, [baselineSnapshot, mode, platforms, scheduleEnabled, scheduleLocal]);
+
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+
+  const resetDispatchConfirmation = useCallback(() => {
+    setConfirmExternalPublish(false);
+    setAutoSubmitConfirmOpen(false);
+  }, []);
+
+  const requestClose = useCallback(() => {
+    if (submittingRef.current || dispatchInFlightRef.current) return;
+    if (autoSubmitConfirmOpenRef.current) {
+      setAutoSubmitConfirmOpen(false);
+      return;
+    }
+    if (isDirtyRef.current) {
+      setCloseConfirmOpen(true);
+      return;
+    }
+    onCloseRef.current();
+  }, []);
 
   const handleReceiptError = useCallback((platform: DomesticVideoPlatform, error: unknown) => {
     if (mountAbortRef.current?.signal.aborted) return;
     const spec = DOMESTIC_PLATFORM_SPECS[platform];
     const reason = error instanceof Error ? error.message : "网络或服务暂时异常";
-    setActionError(`${spec.label}状态回执保存失败：${reason}`);
+    setReceiptWarning(
+      `${spec.label}状态回执持久化失败（已自动重试一次）：${reason}。扩展端推送不受影响，稍后重新打开可核对最新状态。`,
+    );
   }, []);
 
   const handleTargetProgress = useCallback((progress: SocialPublishTargetProgress) => {
@@ -271,9 +360,21 @@ export function SocialPublishDrawer({
   useEffect(() => {
     const handleWindowKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        if (submittingRef.current) return;
+        if (submittingRef.current || dispatchInFlightRef.current) return;
         event.preventDefault();
         event.stopPropagation();
+        if (closeConfirmOpenRef.current) {
+          setCloseConfirmOpen(false);
+          return;
+        }
+        if (autoSubmitConfirmOpenRef.current) {
+          setAutoSubmitConfirmOpen(false);
+          return;
+        }
+        if (isDirtyRef.current) {
+          setCloseConfirmOpen(true);
+          return;
+        }
         onCloseRef.current();
         return;
       }
@@ -304,24 +405,33 @@ export function SocialPublishDrawer({
   }, []);
 
   const applyView = useCallback(
-    (view: { draft: SocialPublishDraft; recentDispatches: SocialPublishDispatch[] }) => {
+    (
+      view: { draft: SocialPublishDraft; recentDispatches: SocialPublishDispatch[] },
+      options: { nextMode?: SocialPublishMode } = {},
+    ) => {
       const hasDuration = typeof view.draft.durationMs === "number" && view.draft.durationMs > 0;
       const sanitizedPlatforms = view.draft.platforms.map(item =>
         !hasDuration && item.posterAtMs !== null ? { ...item, posterAtMs: null } : item,
       );
       const tuple = toPlatformTuple(sanitizedPlatforms);
+      // 从草稿加载/恢复时绝不自动恢复 auto_submit，始终默认 prefill_review，需当次会话显式选择
+      const hydratedMode: SocialPublishMode = options.nextMode ?? "prefill_review";
+      const nextScheduleEnabled = Boolean(view.draft.scheduledPublishAt);
+      const nextScheduleLocal = view.draft.scheduledPublishAt
+        ? isoToBeijingDatetimeLocal(view.draft.scheduledPublishAt)
+        : "";
       setDraft(view.draft);
       setPlatforms(tuple);
-      setMode(view.draft.mode);
-      if (view.draft.scheduledPublishAt) {
-        setScheduleEnabled(true);
-        setScheduleLocal(isoToDatetimeLocal(view.draft.scheduledPublishAt));
-      } else {
-        setScheduleEnabled(false);
-        setScheduleLocal("");
-      }
+      setMode(hydratedMode);
+      setScheduleEnabled(nextScheduleEnabled);
+      setScheduleLocal(nextScheduleLocal);
+      setBaselineSnapshot(buildEditableSnapshot(hydratedMode, nextScheduleEnabled, nextScheduleLocal, tuple));
       setValidationNowMs(Date.now());
       setDispatches(view.recentDispatches);
+      setConfirmExternalPublish(false);
+      setAutoSubmitConfirmOpen(false);
+      setCloseConfirmOpen(false);
+      setTagFeedback(null);
       const firstEnabled = tuple.find(item => item.enabled)?.platform ?? "douyin";
       setActiveTab(prev => (DOMESTIC_PLATFORM_ORDER.includes(prev) ? prev : firstEnabled));
 
@@ -389,7 +499,7 @@ export function SocialPublishDrawer({
 
   const scheduledPublishAt = useMemo<string | null>(() => {
     if (!scheduleEnabled) return null;
-    return datetimeLocalToIso(scheduleLocal);
+    return beijingDatetimeLocalToIso(scheduleLocal);
   }, [scheduleEnabled, scheduleLocal]);
 
   const scheduleBeijingPreview = useMemo<string | null>(() => {
@@ -446,18 +556,20 @@ export function SocialPublishDrawer({
     (platform: DomesticVideoPlatform, updater: (prev: SocialPublishPlatformCopy) => SocialPublishPlatformCopy) => {
       setActionFeedback(null);
       setActionError(null);
+      resetDispatchConfirmation();
       setPlatforms(prev => {
         if (!prev) return prev;
         return toPlatformTuple(prev.map(item => (item.platform === platform ? updater(item) : item)));
       });
     },
-    [],
+    [resetDispatchConfirmation],
   );
 
   const handleToggleAllPlatforms = () => {
     if (!platforms) return;
     setActionFeedback(null);
     setActionError(null);
+    resetDispatchConfirmation();
     const allSelected = enabledCount === DOMESTIC_PLATFORM_ORDER.length;
     setPlatforms(
       toPlatformTuple(
@@ -473,6 +585,7 @@ export function SocialPublishDrawer({
     if (!platforms) return;
     setActionFeedback(null);
     setActionError(null);
+    resetDispatchConfirmation();
     setPlatforms(
       toPlatformTuple(
         platforms.map(item => ({
@@ -501,26 +614,68 @@ export function SocialPublishDrawer({
       const nextPlatform = DOMESTIC_PLATFORM_ORDER[nextIndex]!;
       setActiveTab(nextPlatform);
       setTagDraft("");
+      setTagFeedback(null);
       tabButtonRefs.current[nextPlatform]?.focus();
     }
   };
 
   const commitTagsFromRaw = (raw: string) => {
     if (!currentCopy) return;
-    const pieces = raw.split(/[,，\r\n]+/);
+    const pieces = raw.split(/[,，#\s]+/);
     const nextTags = [...currentCopy.tags];
     let changed = false;
+    const overlongTags: string[] = [];
+    const overflowTags: string[] = [];
+    const duplicateTags: string[] = [];
+
     for (const piece of pieces) {
-      if (nextTags.length >= currentSpec.maxTags) break;
-      const cleaned = sanitizeTopicTag(piece, currentSpec.tagMaxChars);
-      if (!cleaned || nextTags.includes(cleaned)) continue;
+      const cleaned = piece.replace(/[#\r\n\t]/g, "").trim();
+      if (!cleaned) continue;
+      // 与服务端保持完全一致的标签长度口径：Unicode 码点 <= 20 且 UTF-16 编码单元 <= 24
+      if (Array.from(cleaned).length > currentSpec.tagMaxChars || cleaned.length > TAG_MAX_UTF16_UNITS) {
+        overlongTags.push(cleaned);
+        continue;
+      }
+      if (nextTags.includes(cleaned)) {
+        duplicateTags.push(cleaned);
+        continue;
+      }
+      if (nextTags.length >= currentSpec.maxTags) {
+        overflowTags.push(cleaned);
+        continue;
+      }
       nextTags.push(cleaned);
       changed = true;
     }
+
     if (changed) {
       updatePlatformCopy(activeTab, prev => ({ ...prev, tags: nextTags }));
     }
-    setTagDraft("");
+
+    const feedbackParts: string[] = [];
+    if (overlongTags.length > 0) {
+      feedbackParts.push(
+        `单个话题标签最多 ${currentSpec.tagMaxChars} 字（且不超过 ${TAG_MAX_UTF16_UNITS} 个字符编码单元），未添加超长标签：${overlongTags
+          .map(tag => `#${sliceChars(tag, 12)}…`)
+          .join("、")}`,
+      );
+    }
+    if (overflowTags.length > 0) {
+      feedbackParts.push(
+        `${currentSpec.label}最多支持 ${currentSpec.maxTags} 个话题标签，已达上限，未添加：${overflowTags
+          .map(tag => `#${tag}`)
+          .join("、")}`,
+      );
+    } else if (!changed && duplicateTags.length > 0 && overlongTags.length === 0) {
+      feedbackParts.push(`标签已存在：${duplicateTags.map(tag => `#${tag}`).join("、")}`);
+    }
+
+    setTagFeedback(feedbackParts.length > 0 ? feedbackParts.join("；") : null);
+    if (overlongTags.length > 0 && nextTags.length < currentSpec.maxTags) {
+      setTagDraft(overlongTags.join(" "));
+    } else {
+      setTagDraft("");
+    }
   };
 
   const markCopied = (key: string) => {
@@ -575,7 +730,7 @@ export function SocialPublishDrawer({
         ...(resetToGenerated ? { resetToGenerated: true } : {}),
       });
       if (mountAbortRef.current?.signal.aborted) return;
-      applyView(view);
+      applyView(view, { nextMode: resetToGenerated ? "prefill_review" : mode });
       setTagDraft("");
       setActionFeedback(resetToGenerated ? "已恢复服务端智能初稿。" : "五平台分发草稿已保存。");
     } catch (error) {
@@ -609,8 +764,8 @@ export function SocialPublishDrawer({
     }
   };
 
-  const handleDispatch = async () => {
-    if (!platforms || !confirmExternalPublish) return;
+  const validateForDispatch = (): SaveSocialPublishDraftInput["platforms"] | null => {
+    if (!platforms) return null;
     const normalizedPlatforms = toPlatformTuple(platforms.map(trimSocialPublishPlatformCopy));
     setPlatforms(normalizedPlatforms);
 
@@ -626,31 +781,62 @@ export function SocialPublishDrawer({
       const first = blockingIssues[0]!;
       if (first.platform !== "global") setActiveTab(first.platform);
       setActionError(first.message);
-      return;
+      return null;
     }
+    return normalizedPlatforms;
+  };
 
-    if (bridge.kind === "multipost" && !bridge.multipostTrusted) {
-      const granted = await handleRequestMultiPostTrust();
-      if (!granted) {
-        setActionError("当前工作台域名尚未获得 MultiPost 扩展信任，请先授权信任域名后再推送。");
-        return;
-      }
-    }
-
-    setSubmitting(true);
-    setActionError(null);
-    setActionFeedback(null);
+  const executeDispatch = async (preNormalized?: SaveSocialPublishDraftInput["platforms"]) => {
+    // 同步单飞锁：彻底阻止同一事件循环内的快速连击发起并发 createSocialPublishDispatch
+    if (dispatchInFlightRef.current) return;
+    if (!platforms || !confirmExternalPublish || probingBridge || savingDraft) return;
+    dispatchInFlightRef.current = true;
 
     try {
+      const normalizedPlatforms = preNormalized ?? validateForDispatch();
+      if (!normalizedPlatforms) return;
+
+      if (bridge.kind === "multipost" && !bridge.multipostTrusted) {
+        const granted = await handleRequestMultiPostTrust();
+        if (!granted) {
+          setActionError("当前工作台域名尚未获得 MultiPost 扩展信任，请先授权信任域名后再推送。");
+          return;
+        }
+      }
+
+      const payloadKey = JSON.stringify({
+        artifactId,
+        revisionId,
+        mode,
+        scheduledPublishAt,
+        platforms: normalizedPlatforms,
+      });
+      const commandId =
+        pendingDispatchCommandRef.current?.payloadKey === payloadKey
+          ? pendingDispatchCommandRef.current.commandId
+          : agentApi.newCommandId();
+      pendingDispatchCommandRef.current = { payloadKey, commandId };
+
+      setSubmitting(true);
+      setActionError(null);
+      setActionFeedback(null);
+      setReceiptWarning(null);
+
       const created = await agentApi.createSocialPublishDispatch(artifactId, revisionId, {
-        commandId: agentApi.newCommandId(),
+        commandId,
         confirmExternalPublish: true,
         mode,
         scheduledPublishAt,
         platforms: normalizedPlatforms,
       });
+
+      // 投递单创建成功后立即清掉重试令牌，确保后续新投递生成全新的 commandId
+      pendingDispatchCommandRef.current = null;
       if (mountAbortRef.current?.signal.aborted) return;
 
+      // 投递成功后强制复位确认勾选与二次确认弹窗，杜绝误点二次外发
+      setConfirmExternalPublish(false);
+      setAutoSubmitConfirmOpen(false);
       setDispatches(prev => [created, ...prev.filter(item => item.dispatchId !== created.dispatchId)]);
 
       if (bridge.kind === "frame-extension") {
@@ -676,10 +862,22 @@ export function SocialPublishDrawer({
       if (mountAbortRef.current?.signal.aborted) return;
       setActionError(error instanceof Error ? error.message : "发起平台分发投递失败。");
     } finally {
+      dispatchInFlightRef.current = false;
       if (!mountAbortRef.current?.signal.aborted) {
         setSubmitting(false);
       }
     }
+  };
+
+  const handleDispatch = () => {
+    if (dispatchInFlightRef.current || submitting || savingDraft || probingBridge || !confirmExternalPublish) return;
+    const normalizedPlatforms = validateForDispatch();
+    if (!normalizedPlatforms) return;
+    if (mode === "auto_submit") {
+      setAutoSubmitConfirmOpen(true);
+      return;
+    }
+    void executeDispatch(normalizedPlatforms);
   };
 
   const displayTitle = draft?.videoTitle || fallbackTitle || "成片分发";
@@ -696,6 +894,37 @@ export function SocialPublishDrawer({
   const hasBiliIssue = currentPlatformIssues.some(issue => issue.field === "bilibiliTid");
   const hasPosterIssue = currentPlatformIssues.some(issue => issue.field === "posterAtMs");
 
+  const selectedPlatformLabels = useMemo(
+    () =>
+      platforms
+        ? platforms.filter(item => item.enabled).map(item => DOMESTIC_PLATFORM_SPECS[item.platform].label)
+        : [],
+    [platforms],
+  );
+
+  const scheduleDescribedBy = useMemo(() => {
+    const ids: string[] = [];
+    if (scheduleEnabled && scheduleBeijingPreview) ids.push(scheduleHintId);
+    if (scheduleIssue) ids.push(scheduleErrorId);
+    return ids.length > 0 ? ids.join(" ") : undefined;
+  }, [scheduleBeijingPreview, scheduleEnabled, scheduleErrorId, scheduleHintId, scheduleIssue]);
+
+  const tagDescribedBy = useMemo(() => {
+    const ids: string[] = [];
+    if (hasTagsIssue) ids.push(tagErrorId);
+    if (tagFeedback) ids.push(tagFeedbackId);
+    return ids.length > 0 ? ids.join(" ") : undefined;
+  }, [hasTagsIssue, tagErrorId, tagFeedback, tagFeedbackId]);
+
+  const primaryButtonDisabled =
+    !confirmExternalPublish
+    || enabledCount === 0
+    || allDispatchIssues.length > 0
+    || isUntrustedMultiPost
+    || probingBridge
+    || savingDraft
+    || submitting;
+
   const primaryButtonLabel = submitting
     ? "正在推送…"
     : bridge.kind === "none"
@@ -709,7 +938,7 @@ export function SocialPublishDrawer({
       className="frame-social-backdrop"
       onMouseDown={event => {
         if (event.target === event.currentTarget && !submitting) {
-          onClose();
+          requestClose();
         }
       }}
     >
@@ -735,7 +964,7 @@ export function SocialPublishDrawer({
               type="button"
               className="frame-social-close-btn"
               aria-label="关闭国内分发面板"
-              onClick={onClose}
+              onClick={requestClose}
               disabled={submitting}
             >
               <X aria-hidden="true" />
@@ -880,7 +1109,10 @@ export function SocialPublishDrawer({
                       name="social-publish-mode"
                       value="prefill_review"
                       checked={mode === "prefill_review"}
-                      onChange={() => setMode("prefill_review")}
+                      onChange={() => {
+                        setMode("prefill_review");
+                        resetDispatchConfirmation();
+                      }}
                     />
                     <span>
                       <strong>预填后由我核对点击发布（推荐）</strong>
@@ -896,11 +1128,14 @@ export function SocialPublishDrawer({
                       name="social-publish-mode"
                       value="auto_submit"
                       checked={mode === "auto_submit"}
-                      onChange={() => setMode("auto_submit")}
+                      onChange={() => {
+                        setMode("auto_submit");
+                        resetDispatchConfirmation();
+                      }}
                     />
                     <span>
                       <strong>上传填妥后自动点击发布</strong>
-                      <small>视频上传与表单校验通过后直接触发创作者后台发布按钮</small>
+                      <small>视频上传与表单校验通过后，经扩展弹窗确认再尝试触发发布按钮</small>
                     </span>
                   </label>
                 </div>
@@ -915,37 +1150,45 @@ export function SocialPublishDrawer({
                         setActionError(null);
                         setValidationNowMs(Date.now());
                         setScheduleEnabled(checked);
+                        resetDispatchConfirmation();
                         if (checked && !scheduleLocal) {
-                          setScheduleLocal(defaultPlusThreeHoursLocal());
+                          setScheduleLocal(defaultPlusThreeHoursBeijing());
                         }
                       }}
                     />
                     <span>官方定时发布（2 小时 ~ 14 天）</span>
                   </label>
                   {scheduleEnabled ? (
-                    <input
-                      type="datetime-local"
-                      className="frame-social-datetime-input"
-                      aria-label="定时发布时间"
-                      aria-invalid={scheduleIssue ? "true" : "false"}
-                      value={scheduleLocal}
-                      onChange={event => {
-                        setActionError(null);
-                        setValidationNowMs(Date.now());
-                        setScheduleLocal(event.target.value);
-                      }}
-                    />
+                    <div className="frame-social-schedule-input-wrap">
+                      <label htmlFor={scheduleInputId} className="frame-social-schedule-label">
+                        定时发布时间（北京时间 UTC+8）
+                      </label>
+                      <input
+                        id={scheduleInputId}
+                        type="datetime-local"
+                        className="frame-social-datetime-input"
+                        aria-invalid={scheduleIssue ? "true" : "false"}
+                        aria-describedby={scheduleDescribedBy}
+                        value={scheduleLocal}
+                        onChange={event => {
+                          setActionError(null);
+                          setValidationNowMs(Date.now());
+                          setScheduleLocal(event.target.value);
+                          resetDispatchConfirmation();
+                        }}
+                      />
+                    </div>
                   ) : null}
                 </div>
 
                 {scheduleEnabled && scheduleBeijingPreview ? (
-                  <p className="frame-social-beijing-hint">
+                  <p id={scheduleHintId} className="frame-social-beijing-hint">
                     北京时间（UTC+8）：{scheduleBeijingPreview}
                   </p>
                 ) : null}
 
                 {scheduleIssue ? (
-                  <p className="frame-social-error-text" role="alert">
+                  <p id={scheduleErrorId} className="frame-social-error-text" role="alert">
                     {scheduleIssue.message}
                   </p>
                 ) : null}
@@ -988,6 +1231,7 @@ export function SocialPublishDrawer({
                       onClick={() => {
                         setActiveTab(item.platform);
                         setTagDraft("");
+                        setTagFeedback(null);
                       }}
                     >
                       <span>{spec.label}</span>
@@ -1072,6 +1316,7 @@ export function SocialPublishDrawer({
                     type="text"
                     className="frame-social-input"
                     aria-invalid={hasTitleIssue ? "true" : "false"}
+                    aria-describedby={hasTitleIssue ? titleErrorId : undefined}
                     value={currentCopy.title}
                     placeholder={
                       activeTab === "weixin_channels"
@@ -1082,13 +1327,17 @@ export function SocialPublishDrawer({
                       updatePlatformCopy(activeTab, prev => ({ ...prev, title: event.target.value }))
                     }
                   />
-                  {currentPlatformIssues
-                    .filter(issue => issue.field === "title")
-                    .map(issue => (
-                      <p key={issue.message} className="frame-social-error-text">
-                        {issue.message}
-                      </p>
-                    ))}
+                  {hasTitleIssue ? (
+                    <div id={titleErrorId}>
+                      {currentPlatformIssues
+                        .filter(issue => issue.field === "title")
+                        .map(issue => (
+                          <p key={issue.message} className="frame-social-error-text">
+                            {issue.message}
+                          </p>
+                        ))}
+                    </div>
+                  ) : null}
                 </div>
 
                 {/* 正文描述 */}
@@ -1108,6 +1357,7 @@ export function SocialPublishDrawer({
                     id={descInputId}
                     className="frame-social-textarea"
                     aria-invalid={hasDescIssue ? "true" : "false"}
+                    aria-describedby={hasDescIssue ? descErrorId : undefined}
                     value={currentCopy.description}
                     placeholder={
                       activeTab === "bilibili"
@@ -1118,13 +1368,17 @@ export function SocialPublishDrawer({
                       updatePlatformCopy(activeTab, prev => ({ ...prev, description: event.target.value }))
                     }
                   />
-                  {currentPlatformIssues
-                    .filter(issue => issue.field === "description")
-                    .map(issue => (
-                      <p key={issue.message} className="frame-social-error-text">
-                        {issue.message}
-                      </p>
-                    ))}
+                  {hasDescIssue ? (
+                    <div id={descErrorId}>
+                      {currentPlatformIssues
+                        .filter(issue => issue.field === "description")
+                        .map(issue => (
+                          <p key={issue.message} className="frame-social-error-text">
+                            {issue.message}
+                          </p>
+                        ))}
+                    </div>
+                  ) : null}
                 </div>
 
                 {/* 话题标签芯片编辑 */}
@@ -1143,12 +1397,13 @@ export function SocialPublishDrawer({
                           <button
                             type="button"
                             aria-label={`移除标签 ${tag}`}
-                            onClick={() =>
+                            onClick={() => {
+                              setTagFeedback(null);
                               updatePlatformCopy(activeTab, prev => ({
                                 ...prev,
                                 tags: prev.tags.filter(t => t !== tag),
-                              }))
-                            }
+                              }));
+                            }}
                           >
                             ×
                           </button>
@@ -1162,16 +1417,34 @@ export function SocialPublishDrawer({
                       type="text"
                       className="frame-social-input"
                       aria-label="添加话题标签"
-                      disabled={currentCopy.tags.length >= currentSpec.maxTags}
+                      aria-invalid={hasTagsIssue || Boolean(tagFeedback) ? "true" : "false"}
+                      aria-describedby={tagDescribedBy}
                       value={tagDraft}
                       placeholder={
                         currentCopy.tags.length >= currentSpec.maxTags
-                          ? `已达 ${currentSpec.maxTags} 个话题上限`
-                          : "输入话题按回车或逗号添加（自动去除 #）"
+                          ? `已达 ${currentSpec.maxTags} 个话题上限（移除后可继续添加）`
+                          : "输入话题按回车或逗号添加（支持 # 与空格分隔）"
                       }
+                      onCompositionStart={() => {
+                        tagComposingRef.current = true;
+                      }}
+                      onCompositionEnd={() => {
+                        tagComposingRef.current = false;
+                      }}
+                      onPaste={event => {
+                        const pasted = event.clipboardData?.getData("text") ?? "";
+                        if (/[,，#\s]/.test(pasted)) {
+                          event.preventDefault();
+                          commitTagsFromRaw(`${tagDraft} ${pasted}`);
+                        }
+                      }}
                       onChange={event => {
                         const val = event.target.value;
-                        if (val.includes(",") || val.includes("，")) {
+                        setTagFeedback(null);
+                        const nativeIsComposing = Boolean(
+                          (event.nativeEvent as InputEvent | undefined)?.isComposing,
+                        );
+                        if (!nativeIsComposing && !tagComposingRef.current && /[,，\r\n]/.test(val)) {
                           commitTagsFromRaw(val);
                         } else {
                           setTagDraft(val);
@@ -1179,6 +1452,9 @@ export function SocialPublishDrawer({
                       }}
                       onKeyDown={event => {
                         if (event.key === "Enter") {
+                          if (event.nativeEvent.isComposing || event.keyCode === 229 || tagComposingRef.current) {
+                            return;
+                          }
                           event.preventDefault();
                           commitTagsFromRaw(tagDraft);
                         }
@@ -1187,19 +1463,28 @@ export function SocialPublishDrawer({
                     <button
                       type="button"
                       className="frame-social-ghost-btn"
-                      disabled={!tagDraft.trim() || currentCopy.tags.length >= currentSpec.maxTags}
+                      disabled={!tagDraft.trim()}
                       onClick={() => commitTagsFromRaw(tagDraft)}
                     >
                       添加
                     </button>
                   </div>
-                  {currentPlatformIssues
-                    .filter(issue => issue.field === "tags")
-                    .map(issue => (
-                      <p key={issue.message} className="frame-social-error-text">
-                        {issue.message}
-                      </p>
-                    ))}
+                  {tagFeedback ? (
+                    <p id={tagFeedbackId} className="frame-social-error-text" role="status">
+                      {tagFeedback}
+                    </p>
+                  ) : null}
+                  {hasTagsIssue ? (
+                    <div id={tagErrorId}>
+                      {currentPlatformIssues
+                        .filter(issue => issue.field === "tags")
+                        .map(issue => (
+                          <p key={issue.message} className="frame-social-error-text">
+                            {issue.message}
+                          </p>
+                        ))}
+                    </div>
+                  ) : null}
                 </div>
 
                 {/* B站专属分区 */}
@@ -1212,6 +1497,7 @@ export function SocialPublishDrawer({
                       id={biliSelectId}
                       className="frame-social-select"
                       aria-invalid={hasBiliIssue ? "true" : "false"}
+                      aria-describedby={hasBiliIssue ? biliErrorId : undefined}
                       value={currentCopy.bilibiliTid ?? ""}
                       onChange={event => {
                         const val = event.target.value;
@@ -1228,13 +1514,17 @@ export function SocialPublishDrawer({
                         </option>
                       ))}
                     </select>
-                    {currentPlatformIssues
-                      .filter(issue => issue.field === "bilibiliTid")
-                      .map(issue => (
-                        <p key={issue.message} className="frame-social-error-text">
-                          {issue.message}
-                        </p>
-                      ))}
+                    {hasBiliIssue ? (
+                      <div id={biliErrorId}>
+                        {currentPlatformIssues
+                          .filter(issue => issue.field === "bilibiliTid")
+                          .map(issue => (
+                            <p key={issue.message} className="frame-social-error-text">
+                              {issue.message}
+                            </p>
+                          ))}
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
 
@@ -1293,6 +1583,7 @@ export function SocialPublishDrawer({
                           className="frame-social-seconds-input"
                           aria-label="封面关键帧秒数"
                           aria-invalid={hasPosterIssue ? "true" : "false"}
+                          aria-describedby={hasPosterIssue ? posterErrorId : undefined}
                           value={Number((currentCopy.posterAtMs / 1000).toFixed(2))}
                           onChange={event => {
                             const raw = event.target.value;
@@ -1306,13 +1597,17 @@ export function SocialPublishDrawer({
                     {!hasValidDuration ? (
                       <p className="frame-social-meta-line">当前成片无可用时长信息，使用默认首帧封面</p>
                     ) : null}
-                    {currentPlatformIssues
-                      .filter(issue => issue.field === "posterAtMs")
-                      .map(issue => (
-                        <p key={issue.message} className="frame-social-error-text">
-                          {issue.message}
-                        </p>
-                      ))}
+                    {hasPosterIssue ? (
+                      <div id={posterErrorId}>
+                        {currentPlatformIssues
+                          .filter(issue => issue.field === "posterAtMs")
+                          .map(issue => (
+                            <p key={issue.message} className="frame-social-error-text">
+                              {issue.message}
+                            </p>
+                          ))}
+                      </div>
+                    ) : null}
                   </div>
 
                   <div className="frame-social-poster-preview" data-ratio={currentSpec.preferredCoverRatio}>
@@ -1434,14 +1729,110 @@ export function SocialPublishDrawer({
               </div>
             ) : null}
 
-            <label className="frame-social-checkbox-label">
-              <input
-                type="checkbox"
-                checked={confirmExternalPublish}
-                onChange={event => setConfirmExternalPublish(event.target.checked)}
-              />
-              <span>我已核对文案与目标账号，确认将本版成片外发至所选创作者后台</span>
-            </label>
+            {receiptWarning ? (
+              <div className="frame-social-warning-banner" role="status">
+                <p>{receiptWarning}</p>
+                <button
+                  type="button"
+                  className="frame-social-ghost-btn"
+                  onClick={() => setReceiptWarning(null)}
+                >
+                  知道了
+                </button>
+              </div>
+            ) : null}
+
+            {closeConfirmOpen ? (
+              <div className="frame-social-confirm-panel" role="alertdialog" aria-label="未保存更改确认">
+                <p className="frame-social-confirm-title">当前有尚未保存的分发文案或设置更改，确定关闭吗？</p>
+                <div className="frame-social-inline-actions">
+                  <button
+                    type="button"
+                    className="frame-social-ghost-btn"
+                    onClick={() => setCloseConfirmOpen(false)}
+                  >
+                    继续编辑
+                  </button>
+                  <button
+                    type="button"
+                    className="frame-social-danger-btn"
+                    onClick={() => {
+                      setCloseConfirmOpen(false);
+                      onCloseRef.current();
+                    }}
+                  >
+                    放弃更改并关闭
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {autoSubmitConfirmOpen ? (
+              <div
+                className="frame-social-confirm-panel"
+                data-tone="danger"
+                role="alertdialog"
+                aria-label="自动发布二次确认"
+              >
+                <p className="frame-social-confirm-title">高风险二次确认：即将进入扩展自动发布流程</p>
+                <p className="frame-social-confirm-meta">
+                  目标平台（{selectedPlatformLabels.length} 个）：{selectedPlatformLabels.join("、")}
+                </p>
+                <p className="frame-social-confirm-meta">
+                  发布时机：
+                  {scheduleEnabled && scheduleBeijingPreview
+                    ? `定时发布（北京时间 UTC+8 ${scheduleBeijingPreview}）`
+                    : "立即公开发布"}
+                </p>
+                <p className="frame-social-meta-line">
+                  扩展将打开各创作者后台页面，并在扩展弹窗二次确认后尝试点击发布；视频一旦发布无法撤回。
+                </p>
+                <div className="frame-social-inline-actions">
+                  <button
+                    type="button"
+                    className="frame-social-ghost-btn"
+                    disabled={submitting}
+                    onClick={() => setAutoSubmitConfirmOpen(false)}
+                  >
+                    返回修改
+                  </button>
+                  <button
+                    type="button"
+                    className="frame-social-danger-btn"
+                    disabled={primaryButtonDisabled}
+                    onClick={() => void executeDispatch()}
+                  >
+                    确认进入扩展自动发布
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {mode === "auto_submit" ? (
+              <label className="frame-social-confirm-danger">
+                <input
+                  type="checkbox"
+                  checked={confirmExternalPublish}
+                  onChange={event => {
+                    const checked = event.target.checked;
+                    setConfirmExternalPublish(checked);
+                    if (!checked) setAutoSubmitConfirmOpen(false);
+                  }}
+                />
+                <span>
+                  高风险自动发布确认：将打开所选创作者页面，并在浏览器扩展弹窗确认后尝试自动点击发布；一旦公开发布将无法撤回，我已核对全部文案、定时设置与目标账号
+                </span>
+              </label>
+            ) : (
+              <label className="frame-social-checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={confirmExternalPublish}
+                  onChange={event => setConfirmExternalPublish(event.target.checked)}
+                />
+                <span>我已核对文案与目标账号，确认将本版成片外发至所选创作者后台</span>
+              </label>
+            )}
 
             {(() => {
               const isDuplicateVisibleFieldError = Boolean(
@@ -1489,20 +1880,14 @@ export function SocialPublishDrawer({
             ) : null}
 
             <div className="frame-social-footer-actions">
-              <button type="button" className="frame-social-ghost-btn" onClick={onClose} disabled={submitting}>
+              <button type="button" className="frame-social-ghost-btn" onClick={requestClose} disabled={submitting}>
                 取消
               </button>
               <button
                 type="button"
                 className="frame-social-primary-btn"
-                disabled={
-                  !confirmExternalPublish
-                  || enabledCount === 0
-                  || allDispatchIssues.length > 0
-                  || isUntrustedMultiPost
-                  || submitting
-                }
-                onClick={() => void handleDispatch()}
+                disabled={primaryButtonDisabled || autoSubmitConfirmOpen}
+                onClick={handleDispatch}
               >
                 <Send aria-hidden="true" />
                 {primaryButtonLabel}

@@ -24,7 +24,9 @@ export const MULTIPOST_ACTION_TRUST_DOMAIN = "MULTIPOST_EXTENSION_REQUEST_TRUST_
 export const MULTIPOST_ACTION_PUBLISH = "MULTIPOST_EXTENSION_PUBLISH" as const;
 
 export const RECEIPT_NOTE_MAX_CHARS = 500;
+export const BRIDGE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 const DISPATCH_GUARD_MAX_TTL_MS = 15 * 60 * 1000;
+const RECEIPT_RETRY_DELAY_MS = 500;
 
 export type PublishBridgeKind = "frame-extension" | "multipost" | "none";
 
@@ -84,6 +86,49 @@ function isValidTargetStatus(value: unknown): value is SocialPublishDispatchTarg
 function newBridgeRequestId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 10);
   return `${prefix}-${Date.now().toString(36)}-${rand}`;
+}
+
+/** 生成单次扩展投递会话专用的高熵随机 bridgeToken（24 字节 base64url，32 字符，匹配 ^[A-Za-z0-9_-]{16,128}$）。 */
+export function generateBridgeToken(): string {
+  if (typeof globalThis.crypto === "undefined" || typeof globalThis.crypto.getRandomValues !== "function") {
+    throw new Error("当前浏览器环境缺少安全的随机数生成器，无法建立扩展桥接令牌。");
+  }
+  const bytes = new Uint8Array(24);
+  globalThis.crypto.getRandomValues(bytes);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  const token = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  if (!BRIDGE_TOKEN_PATTERN.test(token)) {
+    throw new Error("生成的扩展桥接令牌格式无效。");
+  }
+  return token;
+}
+
+/** 回执持久化瞬态失败时按同一 commandId 退避重试一次，利用服务端幂等避免重复记录。 */
+async function recordReceiptWithRetry(
+  dispatchId: string,
+  input: {
+    commandId: string;
+    platform: DomesticVideoPlatform;
+    status: SocialPublishDispatchTargetStatus;
+    note: string | null;
+  },
+  retryDelayMs = RECEIPT_RETRY_DELAY_MS,
+): Promise<SocialPublishDispatch> {
+  try {
+    return await agentApi.recordSocialPublishReceipt(dispatchId, input);
+  } catch {
+    await new Promise<void>(resolve => {
+      if (typeof window !== "undefined") {
+        window.setTimeout(resolve, Math.max(0, retryDelayMs));
+      } else {
+        setTimeout(resolve, Math.max(0, retryDelayMs));
+      }
+    });
+    return await agentApi.recordSocialPublishReceipt(dispatchId, input);
+  }
 }
 
 /**
@@ -467,6 +512,7 @@ export function dispatchViaFrameExtension(
   onProgress?: (progress: SocialPublishTargetProgress) => void,
   options: {
     ackTimeoutMs?: number;
+    receiptRetryDelayMs?: number;
     /** 仅用于等待 DISPATCH_ACK 握手阶段的取消信号；ACK 成功后后台回执守护独立运行。 */
     signal?: AbortSignal;
     onReceiptError?: (platform: DomesticVideoPlatform, error: unknown) => void;
@@ -480,7 +526,9 @@ export function dispatchViaFrameExtension(
   activeDispatchGuardians.get(dispatch.dispatchId)?.dispose();
 
   const ackTimeoutMs = options.ackTimeoutMs ?? 5_000;
+  const receiptRetryDelayMs = options.receiptRetryDelayMs ?? RECEIPT_RETRY_DELAY_MS;
   const requestId = newBridgeRequestId("frame-dispatch");
+  const bridgeToken = generateBridgeToken();
   const payload: FramePublisherBridgeDispatchPayload = {
     dispatchId: dispatch.dispatchId,
     mode: dispatch.mode,
@@ -582,14 +630,19 @@ export function dispatchViaFrameExtension(
       clampedNote: string | null,
       seq: number,
     ) => {
+      const commandId = agentApi.newCommandId();
       guardian.receiptChain = guardian.receiptChain.then(async () => {
         try {
-          const synced = await agentApi.recordSocialPublishReceipt(dispatch.dispatchId, {
-            commandId: agentApi.newCommandId(),
-            platform,
-            status,
-            note: clampedNote,
-          });
+          const synced = await recordReceiptWithRetry(
+            dispatch.dispatchId,
+            {
+              commandId,
+              platform,
+              status,
+              note: clampedNote,
+            },
+            receiptRetryDelayMs,
+          );
           if (!disposed && latestSeqByPlatform.get(platform) === seq) {
             notifyProgress({
               dispatchId: dispatch.dispatchId,
@@ -617,10 +670,11 @@ export function dispatchViaFrameExtension(
 
     const onMessage = (event: MessageEvent) => {
       if (disposed || !isFrameExtensionMessageEvent(event)) return;
-      const msg = event.data;
+      const msg = event.data as FramePublisherExtensionToPageMessage & { bridgeToken?: unknown };
 
       if (msg.type === "DISPATCH_ACK") {
         if (msg.requestId !== requestId || msg.dispatchId !== dispatch.dispatchId || ackSettled) return;
+        if (msg.bridgeToken !== undefined && msg.bridgeToken !== bridgeToken) return;
         ackSettled = true;
         window.clearTimeout(ackTimer);
         options.signal?.removeEventListener("abort", onAckAbort);
@@ -649,6 +703,8 @@ export function dispatchViaFrameExtension(
 
       if (msg.type === "TARGET_PROGRESS") {
         if (msg.dispatchId !== dispatch.dispatchId) return;
+        // 强制校验本会话签发的随机 bridgeToken，拦截同源页面伪造或过期会话的进度事件
+        if (typeof msg.bridgeToken !== "string" || msg.bridgeToken !== bridgeToken) return;
         if (!isValidPlatform(msg.platform) || !isValidTargetStatus(msg.status)) return;
         if (!expectedPlatforms.has(msg.platform)) return;
 
@@ -685,11 +741,12 @@ export function dispatchViaFrameExtension(
 
     window.addEventListener("message", onMessage);
 
-    const dispatchMessage: FramePublisherPageToExtensionMessage = {
+    const dispatchMessage: FramePublisherPageToExtensionMessage & { bridgeToken: string } = {
       channel: FRAME_CN_PUBLISHER_CHANNEL,
       direction: "to-extension",
       type: "DISPATCH",
       requestId,
+      bridgeToken,
       payload,
     };
     window.postMessage(dispatchMessage, window.location.origin);
@@ -700,14 +757,14 @@ function sendSingleMultiPostPublish(
   requestData: Record<string, unknown>,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<{ ok: boolean; error: string | null }> {
+): Promise<{ ok: boolean; error: string | null; aborted?: boolean }> {
   if (typeof window === "undefined") {
     return Promise.resolve({ ok: false, error: "当前环境不支持浏览器扩展通信。" });
   }
   return new Promise(resolve => {
     const traceId = newBridgeRequestId("mp-pub");
     let settled = false;
-    const finish = (result: { ok: boolean; error: string | null }) => {
+    const finish = (result: { ok: boolean; error: string | null; aborted?: boolean }) => {
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
@@ -715,9 +772,9 @@ function sendSingleMultiPostPublish(
       signal?.removeEventListener("abort", onAbort);
       resolve(result);
     };
-    const onAbort = () => finish({ ok: false, error: "投递请求已取消。" });
+    const onAbort = () => finish({ ok: false, error: null, aborted: true });
     if (signal?.aborted) {
-      finish({ ok: false, error: "投递请求已取消。" });
+      finish({ ok: false, error: null, aborted: true });
       return;
     }
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -774,11 +831,13 @@ export async function dispatchViaMultiPost(
   onProgress?: (progress: SocialPublishTargetProgress) => void,
   options: {
     perTargetTimeoutMs?: number;
+    receiptRetryDelayMs?: number;
     signal?: AbortSignal;
     onReceiptError?: (platform: DomesticVideoPlatform, error: unknown) => void;
   } = {},
 ): Promise<void> {
   const perTargetTimeoutMs = options.perTargetTimeoutMs ?? 8_000;
+  const receiptRetryDelayMs = options.receiptRetryDelayMs ?? RECEIPT_RETRY_DELAY_MS;
   const videoUrl = toAbsoluteBridgeUrl(dispatch.videoUrl);
   const isAutoPublish = dispatch.mode === "auto_submit" && !dispatch.scheduledPublishAt;
   const parsedScheduleMs = dispatch.scheduledPublishAt ? Date.parse(dispatch.scheduledPublishAt) : Number.NaN;
@@ -821,6 +880,10 @@ export async function dispatchViaMultiPost(
     };
 
     const result = await sendSingleMultiPostPublish(requestData, perTargetTimeoutMs, options.signal);
+    // 抽屉卸载或取消信号触发时仅停止监听，严禁把已在途或已发出的平台误写为 failed 回执
+    if (result.aborted || options.signal?.aborted) {
+      break;
+    }
     const status: SocialPublishDispatchTargetStatus = result.ok ? "opened" : "failed";
     let rawNote: string;
     if (!result.ok) {
@@ -842,12 +905,16 @@ export async function dispatchViaMultiPost(
     });
 
     try {
-      const synced = await agentApi.recordSocialPublishReceipt(dispatch.dispatchId, {
-        commandId: agentApi.newCommandId(),
-        platform: target.platform,
-        status,
-        note,
-      });
+      const synced = await recordReceiptWithRetry(
+        dispatch.dispatchId,
+        {
+          commandId: agentApi.newCommandId(),
+          platform: target.platform,
+          status,
+          note,
+        },
+        receiptRetryDelayMs,
+      );
       if (!options.signal?.aborted) {
         onProgress?.({
           dispatchId: dispatch.dispatchId,
@@ -858,7 +925,9 @@ export async function dispatchViaMultiPost(
         });
       }
     } catch (error) {
-      options.onReceiptError?.(target.platform, error);
+      if (!options.signal?.aborted) {
+        options.onReceiptError?.(target.platform, error);
+      }
     }
   }
 }
