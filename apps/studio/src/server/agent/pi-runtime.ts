@@ -832,7 +832,7 @@ export class PiRuntimeHost {
     const resolve = this.options.textVersions;
     if (!resolve) throw new Error(`模型绑定无法解析: ${binding.providerId}`);
     const registration = resolve(binding);
-    if (!registration) throw new AgentError("INVALID_INPUT", "请求绑定的文本模型版本已不存在或缺少密钥，不能执行；请重新发送消息。");
+    if (!registration) throw new AgentError("INVALID_INPUT", "本回合执行失败（请求绑定的文本模型版本已不存在或缺少密钥，不能执行）；请重新发送消息。");
     const effectiveThinkingLevel = await this.ensureTextProvider(registration);
     const model = this.runtime.getModel(registration.providerId, binding.modelId);
     if (!model) throw new Error(`模型不存在: ${binding.modelId}`);

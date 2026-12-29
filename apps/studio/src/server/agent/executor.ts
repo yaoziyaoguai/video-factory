@@ -2370,7 +2370,7 @@ export class ConversationRunner {
 
       // 领取后按请求冻结绑定解析模型与推理档位；绑定缺失或版本不存在都如实失败，不猜默认、不暗换当前配置。
       const binding = request.model_binding_json ? JSON.parse(request.model_binding_json) as ModelBinding : null;
-      if (!binding) throw new AgentError("INVALID_INPUT", "请求缺少冻结的模型绑定，不能执行；请重新发送消息。");
+      if (!binding) throw new AgentError("INVALID_INPUT", "本回合执行失败（请求缺少冻结的模型绑定，不能执行）；请重新发送消息。");
       const requestFailoverPlan = readRequestFailoverPlan(this.options.db, request.id);
       let activeBinding: ModelBinding = binding;
       let selection = await this.options.host.modelForBinding(activeBinding);
@@ -2388,7 +2388,7 @@ export class ConversationRunner {
       timing.setModel(activeModelDiag);
       let recovery: string | undefined;
       if (conversation.pi_needs_recovery) {
-        if (!conversation.pi_checkpoint_json) throw new AgentError("STALE_REVISION", "中断会话缺少安全续接位置，请新建会话；已有产物仍可读取。");
+        if (!conversation.pi_checkpoint_json) throw new AgentError("STALE_REVISION", "本回合执行失败（中断会话缺少安全续接位置）；请新建会话，已有产物仍可读取。");
         // 归属核对：保存检查点的回合必须已终结（崩溃回合已被恢复流程标记 failed），
         // 且属于本会话；不匹配就不续接，原始记录保留。
         const saved = JSON.parse(conversation.pi_checkpoint_json) as { requestId?: unknown; conversationId?: unknown; sessionSeq?: unknown; executionEpoch?: unknown; queueSeq?: unknown };
@@ -2398,7 +2398,7 @@ export class ConversationRunner {
         if (saved.conversationId !== this.conversationId || typeof saved.requestId !== "string"
           || !owner || owner.conversation_id !== this.conversationId || owner.state === "queued" || owner.state === "running"
           || saved.sessionSeq !== conversation.pi_session_id || saved.queueSeq !== owner.queue_seq || saved.executionEpoch !== owner.execution_epoch) {
-          throw new AgentError("STALE_REVISION", "Pi 安全续接位置与中断回合不匹配；原始记录保留，请新建会话继续。");
+          throw new AgentError("STALE_REVISION", "本回合执行失败（Pi 安全续接位置与中断回合不匹配）；原始记录保留，请新建会话继续。");
         }
         recovery = conversation.pi_checkpoint_json;
       }
@@ -2421,7 +2421,7 @@ export class ConversationRunner {
         let preOutputRetryError: string | undefined;
         try {
           const skill = before.skill_id ? (await this.options.host.listSkills()).find(item => item.id === before.skill_id) : null;
-          if (before.skill_id && !skill) throw new AgentError("INVALID_INPUT", "指定 Skill 已不可用，请取消选择该 Skill 后重试。");
+          if (before.skill_id && !skill) throw new AgentError("INVALID_INPUT", "本回合执行失败（指定 Skill 已不可用）；请取消选择该 Skill 后重试。");
           const ready = this.freshRequest(request.id);
           if (!ready || ready.state !== "running" || ready.execution_epoch !== epoch || ready.stop_requested) {
             outcome = "stopped";
