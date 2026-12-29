@@ -480,3 +480,22 @@ test("G_ORDER 原生写工具（bash/write/edit）同消息写后读严格按声
     assert.equal(defs.find(d => d.name === name)?.executionMode, "sequential", `原生 ${name} 须声明 sequential`);
   }
 });
+
+test("prepareInputs 放行 .mov 输入槽位，仍拒绝未知扩展名", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "creative-mov-slot-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const srcMov = path.join(dir, "source.mov");
+  const transferRoot = path.join(dir, "transfers");
+  await writeFile(srcMov, Buffer.from("synthetic-mov"));
+
+  const runner = new CreativeRunner({ socketPath: path.join(dir, "unused.sock") });
+  const workspace = { conversationId: "conv-mov", workId: "work-mov", executionId: "run-mov" };
+  await runner.prepareInputs(workspace, [{ alias: "0.mov", file: srcMov }], transferRoot);
+  const linked = await readFile(path.join(transferRoot, `${creativeWorkspaceId(workspace)}-inputs`, "0.mov"), "utf8");
+  assert.equal(linked, "synthetic-mov");
+
+  await assert.rejects(
+    () => runner.prepareInputs(workspace, [{ alias: "0.mkv", file: srcMov }], transferRoot),
+    /工程输入槽位无效/,
+  );
+});

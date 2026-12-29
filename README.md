@@ -35,7 +35,7 @@
 
 ![口播选段卡演示截图，显示两句原声时间码、必留锁、试听接点、恢复停顿与确认剪辑按钮。](docs/images/readme/edit-suggestions.png)
 
-支持 MP4、WebM、MOV（单文件上限 512 MiB），输出最长 120 秒，合并连续区间后最多 24 段，可导出 MP4、`SRT / VTT`、FCPXML、OTIO、剪映草稿与工程 ZIP。
+支持 MP4、WebM、MOV（单文件上限 1024 MiB），输出最长 120 秒，合并连续区间后最多 24 段，可导出 MP4、`SRT / VTT`、FCPXML、OTIO、剪映草稿与工程 ZIP。
 
 本地初筛只在服务端读片，不外发原音视频。对话本身仍发往所选文本模型，模型精选前会列出待发字幕或缩略图范围，由你单独勾选。[剪辑与授权](docs/guides/workbench.md#用自己的素材剪片) · [导出实现](apps/studio/src/server/agent/export-bundle.ts)
 

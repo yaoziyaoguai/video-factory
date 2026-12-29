@@ -39,8 +39,9 @@ test("画面晚于音轨 44ms 时，首词和后续词都换算到画面时轴",
 
 test("原片位置与片长、槽位与段数相互独立", () => {
   const check = validatorFor("MixedConcatSegments");
-  assert.ok(check([{ ...cuts(12000)[0], startMs: 190000 }]).ok);
-  assert.ok(!check(cuts(120001, 1)).ok);
+  assert.ok(check([{ ...cuts(12000)[0], startMs: 1900000 }]).ok);
+  assert.ok(check(cuts(441000, 1)).ok);
+  assert.ok(!check(cuts(1800001, 1)).ok);
   assert.ok(!check(cuts(1100, 25)).ok);
   assert.ok(!check([{ ...cuts(1100)[0], inputSlot: 24 }]).ok);
 });

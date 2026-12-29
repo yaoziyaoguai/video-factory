@@ -115,7 +115,7 @@ WORKDIR /opt/frame-flow
 USER 1002:1002
 
 HEALTHCHECK --interval=20s --timeout=10s --start-period=10s --retries=3 \
-    CMD python3 /opt/frame-flow/scripts/flow_browser_p0.py healthcheck
+    CMD timeout -k 2 8 python3 /opt/frame-flow/scripts/flow_browser_p0.py healthcheck
 
 ENTRYPOINT ["/opt/frame-flow/entrypoint.sh"]
 CMD ["daemon"]

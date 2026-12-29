@@ -1643,11 +1643,10 @@ export interface EventSubscription {
 }
 
 const FAST_RECOVERY_ATTEMPTS = 6;
-const MAX_RECOVERY_ATTEMPTS = FAST_RECOVERY_ATTEMPTS + 6;
 const SLOW_RECOVERY_INTERVAL_MS = 30_000;
 
-// 快照成功后才重建 SSE；先 6 次指数退避，耗尽后仅在页面可见且在线时每 30 秒慢试最多 6 次，
-// 切后台或离线暂停慢试，网络恢复或回到前台时立即再试。
+// 快照成功后才重建 SSE；先 6 次指数退避，耗尽后仅在页面可见且在线时每 30 秒持续慢试，
+// 切后台或离线自动暂停慢试，网络恢复或回到前台时立即再试（不再因固定总次数彻底放弃）。
 export function recoverSnapshot(read: () => Promise<boolean>, onExhausted: () => void): () => void {
   let stopped = false, reading = false, attempts = 0;
   let timer: number | undefined;
@@ -1688,7 +1687,7 @@ export function recoverSnapshot(read: () => Promise<boolean>, onExhausted: () =>
     attempts++;
     if (attempts >= FAST_RECOVERY_ATTEMPTS) {
       onExhausted();
-      if (attempts < MAX_RECOVERY_ATTEMPTS) schedule(SLOW_RECOVERY_INTERVAL_MS, true);
+      schedule(SLOW_RECOVERY_INTERVAL_MS, true);
       return;
     }
     schedule(Math.min(1000 * 2 ** (attempts - 1), 15000), false);

@@ -317,6 +317,35 @@ export function validateVisualPatches(
       if (patch.feather !== undefined && (!Number.isFinite(patch.feather) || patch.feather < 0 || patch.feather > 0.45)) {
         throw new AgentError("INVALID_INPUT", `${label}羽化比例必须在 0 到 0.45 之间。`);
       }
+    } else if (patch.kind === "delogo_mask") {
+      if (
+        patch.blurStrength !== undefined
+        || patch.feather !== undefined
+        || patch.opacity !== undefined
+        || patch.text !== undefined
+        || patch.textColor !== undefined
+        || patch.backgroundColor !== undefined
+        || patch.backgroundOpacity !== undefined
+        || patch.backdropBlur !== undefined
+        || patch.fontWeight !== undefined
+        || patch.fontSize !== undefined
+        || patch.outlineColor !== undefined
+        || patch.outlineWidth !== undefined
+        || patch.shadow !== undefined
+        || patch.align !== undefined
+        || patch.inputSlot !== undefined
+        || patch.fitMode !== undefined
+        || patch.sourceCrop !== undefined
+        || patch.trackRegion !== undefined
+      ) {
+        throw new AgentError("INVALID_INPUT", `${label}为无痕去水印遮罩（delogo_mask），不接受模糊、羽化、透明度、文字或图片贴片专属字段。`);
+      }
+      if (patch.keyframes.some((kf: NormalizedTrackKeyframe) => kf.rotationDeg !== undefined && Math.abs(kf.rotationDeg) > 1e-4)) {
+        throw new AgentError("INVALID_INPUT", `${label}为无痕去水印遮罩（delogo_mask），不支持旋转角 rotationDeg。`);
+      }
+      if (canvasWidth < 8 || canvasHeight < 8) {
+        throw new AgentError("INVALID_INPUT", `${label}所在画布尺寸过小（至少 8×8px），无法执行 delogo_mask 边缘插值。`);
+      }
     } else if (patch.kind === "text_patch") {
       if (
         patch.blurStrength !== undefined
@@ -715,6 +744,26 @@ export interface VisualPatchRenderContext {
  * 性能约束：局部 ROI 模糊、单帧静态贴片预转 yuva420p + eof_action=repeat（避免全长 loop 与重复 swscale），
  * 动态贴片仅在生效帧区间生成局部遮罩/缩放，保持与旧渲染画质帧级一致。
  */
+/**
+ * 将 delogo 框像素坐标严格内缩至 [2, canvasW - 2] × [2, canvasH - 2]：
+ * FFmpeg vf_delogo 在 yuv420p 的亮度及 2×2 色度平面均需外圈 1 样本采样环，
+ * 贴边坐标（如 x+w=1.0 的右下角水印）内缩 2px 可杜绝 "Logo area is outside of the frame" 致命退出。
+ */
+export function clampDelogoBoxPx(
+  rawX: number,
+  rawY: number,
+  rawW: number,
+  rawH: number,
+  canvasW: number,
+  canvasH: number,
+): { dx: number; dy: number; dw: number; dh: number } {
+  const x0 = Math.max(2, Math.min(canvasW - 6, Math.round(rawX)));
+  const y0 = Math.max(2, Math.min(canvasH - 6, Math.round(rawY)));
+  const x1 = Math.max(x0 + 4, Math.min(canvasW - 2, Math.round(rawX + rawW)));
+  const y1 = Math.max(y0 + 4, Math.min(canvasH - 2, Math.round(rawY + rawH)));
+  return { dx: x0, dy: y0, dw: x1 - x0, dh: y1 - y0 };
+}
+
 export async function buildVisualPatchOverlayFilters(
   baseLabel: string,
   patches: readonly MixedConcatVisualPatch[],
@@ -781,6 +830,59 @@ export async function buildVisualPatchOverlayFilters(
     const maxH = evenCeil(Math.max(...hPoints.map(p => p.value)), MIN_PATCH_BOX_PX);
     const constW = evenCeil(wPoints[0]!.value, MIN_PATCH_BOX_PX);
     const constH = evenCeil(hPoints[0]!.value, MIN_PATCH_BOX_PX);
+
+    if (patch.kind === "delogo_mask") {
+      if (!hasMotion && !hasVariableSize) {
+        const kf = patch.keyframes[0]!;
+        const { dx, dy, dw, dh } = clampDelogoBoxPx(
+          kf.x * ctx.width,
+          kf.y * ctx.height,
+          kf.width * ctx.width,
+          kf.height * ctx.height,
+          ctx.width,
+          ctx.height,
+        );
+        const afterDelogo = `vp_${index}_delogo`;
+        filters.push(`[${current}]delogo=x=${dx}:y=${dy}:w=${dw}:h=${dh}:enable='${enableExpr}'[${afterDelogo}]`);
+        current = afterDelogo;
+      } else {
+        // 标准 FFmpeg vf_delogo 坐标参数为初始化常量，按时间区间最多切分 32 段非重叠阶梯框以全版本兼容。
+        const stepCount = Math.max(1, Math.min(32, activeFrames));
+        const segments: Array<{ f0: number; f1: number; dx: number; dy: number; dw: number; dh: number }> = [];
+        for (let stepIdx = 0; stepIdx < stepCount; stepIdx++) {
+          const f0 = startFrame + Math.floor((stepIdx * activeFrames) / stepCount);
+          const f1 = stepIdx === stepCount - 1
+            ? endFrame
+            : startFrame + Math.floor(((stepIdx + 1) * activeFrames) / stepCount);
+          if (f1 <= f0) continue;
+          const midFrame = (f0 + f1 - 1) / 2;
+          const midMs = Math.round((midFrame * 1000) / ctx.fps);
+          const kf = interpolateKeyframe(patch.keyframes, midMs);
+          const box = clampDelogoBoxPx(
+            kf.x * ctx.width,
+            kf.y * ctx.height,
+            kf.width * ctx.width,
+            kf.height * ctx.height,
+            ctx.width,
+            ctx.height,
+          );
+          const prev = segments.at(-1);
+          if (prev && prev.dx === box.dx && prev.dy === box.dy && prev.dw === box.dw && prev.dh === box.dh && prev.f1 === f0) {
+            prev.f1 = f1;
+          } else {
+            segments.push({ f0, f1, ...box });
+          }
+        }
+        for (const [segIdx, seg] of segments.entries()) {
+          const afterDelogo = `vp_${index}_delogo_${segIdx}`;
+          filters.push(
+            `[${current}]delogo=x=${seg.dx}:y=${seg.dy}:w=${seg.dw}:h=${seg.dh}:enable='between(n,${seg.f0},${seg.f1 - 1})'[${afterDelogo}]`,
+          );
+          current = afterDelogo;
+        }
+      }
+      continue;
+    }
 
     const patchOpacity = patch.opacity ?? 1;
     const blurSigma = patch.kind === "blur_mask"

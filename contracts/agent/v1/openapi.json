@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Frame Agent first increment",
-    "version": "0.1.71",
+    "version": "0.1.72",
     "description": "Frame Agent HTTP contract; payloads derive from one local JSON Schema authority."
   },
   "servers": [
@@ -3501,7 +3501,7 @@
     "/conversations/{conversationId}/uploads": {
       "post": {
         "operationId": "uploadConversationMedia",
-        "description": "流式登记有权使用的图片、视频、音频。视频支持 MP4、WebM、MOV（≤512 MiB）；不支持 HDR。原件不变，必要时返回独立 previewBlobId。",
+        "description": "流式登记有权使用的图片、视频、音频。视频支持 MP4、WebM、MOV（≤1024 MiB）；不支持 HDR。原件不变，必要时返回独立 previewBlobId。",
         "responses": {
           "201": {
             "description": "Accepted or replayed result",
@@ -5818,6 +5818,83 @@
           },
           "404": {
             "$ref": "#/components/responses/Error404"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/social-publish/tickets/{ticket}/receipts": {
+      "post": {
+        "operationId": "recordSocialPublishTicketReceipt",
+        "x-internal": true,
+        "security": [],
+        "summary": "扩展基于有效分发视频票据直接回写单平台回执（工作台标签页已关闭时的可靠兜底）",
+        "description": "凭未过期的短效视频分发票据直接幂等回写单平台终态或进度回执；要求受控 Origin（工作台或浏览器扩展）与 x-video-factory-request: studio。",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/SocialPublishTicket"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Must match configured UI origin or an allowlisted browser extension origin."
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/UpdateSocialPublishReceiptInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新后的分发投递记录",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/SocialPublishDispatch"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
           },
           "410": {
             "$ref": "#/components/responses/Error410"

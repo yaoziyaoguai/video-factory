@@ -343,3 +343,69 @@ test("Pi 并行帧仅在完整响应后确认，纯文本、流中断和仅本�
     assert.deepEqual(receivedVisualRevisionIds(session.sessionManager, mode), mode === "vision" ? ["rev"] : []);
   }
 });
+
+test("长会话历史用户原图窗口折叠：保留当前轮与最近 2 条含图历史用户消息，更早用户原图仅在投影中折叠且不改写 JSONL", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "frame-user-img-fold-"));
+  const host = new PiRuntimeHost({ dataDir, skillsRoot: dataDir, faux: { provider: "fixture", modelIds: ["model"] } });
+  await host.init();
+  t.after(async () => { host.dispose(); await rm(dataDir, { recursive: true, force: true }); });
+  const selection = await host.modelForBinding({
+    providerId: "fixture", modelId: "model", connectionId: "local", configurationRevisionId: "test",
+  });
+  const { session, sessionDir } = await host.openConversationSession(
+    "conv-user-img-fold",
+    "s1",
+    [],
+    [],
+    { ...selection, model: { ...selection.model, input: ["text", "image"] } },
+  );
+  t.after(() => session.dispose());
+
+  const sm = session.sessionManager;
+  for (let turn = 1; turn <= 4; turn++) {
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: `第 ${turn} 轮参考图` }, image],
+      timestamp: turn * 10,
+    });
+    sm.appendMessage(fauxAssistantMessage(`收到第 ${turn} 轮`));
+  }
+  session.agent.state.messages = sm.buildSessionProjection().messages;
+
+  let projectedUsers: Array<{ text: string; imageCount: number }> = [];
+  host.faux!.setResponses([
+    ctx => {
+      projectedUsers = ctx.messages
+        .filter(msg => msg.role === "user")
+        .map(msg => {
+          const blocks = Array.isArray(msg.content) ? msg.content : [{ type: "text", text: String(msg.content) }];
+          return {
+            text: blocks.filter(b => b.type === "text").map(b => (b as { text: string }).text).join(" "),
+            imageCount: blocks.filter(b => b.type === "image").length,
+          };
+        });
+      return fauxAssistantMessage("已按近期参考图继续。");
+    },
+  ]);
+
+  await session.prompt("第 5 轮最新问题", { images: [image] });
+
+  assert.equal(projectedUsers.length, 5);
+  // 第 1、2 轮用户原图已折叠（文字完整保留），第 3、4 轮与当前第 5 轮原图完整保留。
+  assert.equal(projectedUsers[0]!.imageCount, 0);
+  assert.match(projectedUsers[0]!.text, /第 1 轮参考图/);
+  assert.match(projectedUsers[0]!.text, /已在请求上下文中折叠/);
+  assert.equal(projectedUsers[1]!.imageCount, 0);
+  assert.match(projectedUsers[1]!.text, /第 2 轮参考图/);
+  assert.equal(projectedUsers[2]!.imageCount, 1);
+  assert.equal(projectedUsers[3]!.imageCount, 1);
+  assert.equal(projectedUsers[4]!.imageCount, 1);
+
+  // 持久会话 JSONL 中第 1、2 轮原始图像记录未被改写。
+  const entries = sm.getBranch().filter(e => e.type === "message" && e.message.role === "user");
+  assert.equal(entries.length, 5);
+  const firstStored = entries[0]!;
+  assert.ok(firstStored.type === "message" && firstStored.message.role === "user" && Array.isArray(firstStored.message.content));
+  assert.equal(firstStored.message.content.filter(b => b.type === "image").length, 1);
+  assert.ok(sessionDir.length > 0);
+});

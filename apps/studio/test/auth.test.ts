@@ -379,4 +379,42 @@ describe("studio authentication", () => {
     assert.equal(await auth.authenticate("admin", "wrong-3", "10.0.0.9"), "rejected");
     assert.equal(await auth.authenticate("admin", "admin-secret", "10.0.0.9"), "limited");
   });
+
+  it("issues SameSite=Lax cookies and refreshes sliding TTL with the same nonce once half elapsed", () => {
+    let now = 10_000;
+    const auth = new StudioAuthenticator({
+      username: "owner",
+      passwordHash: createPasswordHash("correct password", Buffer.from("test-salt")),
+      sessionSecret: "a-session-secret-with-at-least-32-characters",
+      secureCookie: true,
+      sessionTtlSeconds: 1_000,
+      now: () => now,
+    });
+
+    const initialCookie = auth.createSessionCookie();
+    assert.match(initialCookie, /SameSite=Lax/);
+    assert.doesNotMatch(initialCookie, /SameSite=Strict/);
+    assert.equal(auth.maybeRefreshSessionCookie(initialCookie), null, "刚签发剩余超过一半有效期时不重复续签");
+
+    // 过半（已消耗 501s，剩余 499s <= 500s）：触发滑动续签，过期时间顺延且复用同一 nonce。
+    now += 501_000;
+    const refreshedCookie = auth.maybeRefreshSessionCookie(initialCookie);
+    assert.ok(refreshedCookie, "剩余 <=50% TTL 时应触发滑动续签");
+    assert.match(refreshedCookie, /SameSite=Lax/);
+    assert.equal(auth.sessionExpiryMs(refreshedCookie), now + 1_000_000);
+    assert.equal(auth.authenticatedAccount(refreshedCookie)?.username, "owner");
+
+    // 原 Cookie 过了旧有效期后失效，续签后的 Cookie 仍有效。
+    now += 500_000;
+    assert.equal(auth.authenticatedAccount(initialCookie), undefined);
+    assert.equal(auth.authenticatedAccount(refreshedCookie)?.username, "owner");
+
+    // 复用同一 nonce：对续签后的 Cookie 吊销也会使同会话所有未过期副本立即失效。
+    now = 511_000;
+    const secondRefresh = auth.maybeRefreshSessionCookie(initialCookie)!;
+    assert.ok(secondRefresh);
+    auth.revokeSession(secondRefresh);
+    assert.equal(auth.authenticatedAccount(secondRefresh), undefined);
+    assert.equal(auth.authenticatedAccount(initialCookie), undefined);
+  });
 });

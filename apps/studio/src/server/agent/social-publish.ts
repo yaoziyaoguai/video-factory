@@ -85,7 +85,9 @@ export interface ResolvedTicketVideo {
   mimeType: string;
 }
 
-const TICKET_TTL_MS = 15 * 60 * 1000;
+export const SOCIAL_PUBLISH_TICKET_TTL_MS = 15 * 60 * 1000;
+export const SOCIAL_PUBLISH_LARGE_TICKET_TTL_MS = 60 * 60 * 1000;
+export const SOCIAL_PUBLISH_LARGE_VIDEO_THRESHOLD_BYTES = 128 * 1024 * 1024;
 const COMMAND_RECEIPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const DISPATCH_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const DISPATCH_RATE_LIMIT_MAX = 10;
@@ -95,7 +97,14 @@ const VIDEO_MIME_PATTERN = /^video\/[a-z0-9.+-]+$/;
 const MEDIA_EXT_STRIP_RE = /\.(mp4|mov|webm|mkv|avi|m4v)$/iu;
 const SEALED_VALUE_PREFIX = "enc:v1:";
 const EXPIRED_TICKET_PLACEHOLDER = "expired";
-const TICKET_URL_SCRUB_RE = /(\/api\/agent\/v1\/social-publish\/tickets\/)[^/]+(\/(?:video|poster|dispatch))/g;
+const TICKET_URL_SCRUB_RE = /(\/api\/agent\/v1\/social-publish\/tickets\/)[^/]+(\/(?:video|poster|dispatch|receipts))/g;
+
+/** 128 MiB 以上的大视频按 60 分钟签发短效票据，避免多平台串行上传中途过期；常规视频保持 15 分钟。 */
+export function resolveSocialPublishTicketTtlMs(sizeBytes: number): number {
+  return sizeBytes > SOCIAL_PUBLISH_LARGE_VIDEO_THRESHOLD_BYTES
+    ? SOCIAL_PUBLISH_LARGE_TICKET_TTL_MS
+    : SOCIAL_PUBLISH_TICKET_TTL_MS;
+}
 
 // 显式 Bearer 形式凭据（兼容 "Bearer: eyJ..." / "Bearer=..." / "Bearer ..."）。
 const SENSITIVE_BEARER_RE =
@@ -1500,7 +1509,7 @@ export function createSocialPublishDispatch(
   const normalizedPlatforms = normalizePlatformCopies(input.platforms);
   const enabledPlatforms = normalizedPlatforms.filter(item => item.enabled);
   const dispatchId = newAgentId("spd");
-  const ticketExpiresAt = new Date(nowMs + TICKET_TTL_MS).toISOString();
+  const ticketExpiresAt = new Date(nowMs + resolveSocialPublishTicketTtlMs(resolved.sizeBytes)).toISOString();
   const rateWindowStartIso = new Date(nowMs - DISPATCH_RATE_LIMIT_WINDOW_MS).toISOString();
   const videoTicket = generateMediaTicket();
   const videoFileName = revisionFileName(
@@ -1535,6 +1544,7 @@ export function createSocialPublishDispatch(
       declareOriginal: item.declareOriginal,
       bilibiliTid: item.platform === "bilibili" ? item.bilibiliTid : null,
       posterUrl: `/api/agent/v1/social-publish/tickets/${posterTicket}/poster`,
+      customPoster: item.posterAtMs !== null,
       status: "pending",
       note: null,
       updatedAt: nowIso,
@@ -1793,6 +1803,15 @@ function requireValidActiveTicket(
   return row;
 }
 
+export function recordSocialPublishTicketReceipt(
+  ctx: SocialPublishContext,
+  ticket: string,
+  rawBody: unknown,
+): SocialPublishDispatch {
+  const row = requireValidActiveTicket(ctx, ticket, "video", "分发投递票据不存在或已过期。");
+  return recordSocialPublishReceipt(ctx, row.owner_id, row.dispatch_id, rawBody);
+}
+
 export function readSocialPublishTicketDispatch(
   ctx: SocialPublishContext,
   ticket: string,
@@ -1877,8 +1896,8 @@ export async function readSocialPublishTicketPoster(
     }
   }
 
-  const key = point === null ? blobRow.digest : `${blobRow.digest}-${point}`;
-  const etag = `"poster-1-${key}"`;
+  const key = point === null ? `hd:${blobRow.digest}` : `hd:${blobRow.digest}-${point}`;
+  const etag = `"poster-2-${key}"`;
   const cache = ctx.posterCache ?? new Map<string, Buffer>();
 
   const cached = cache.get(key);
@@ -1902,11 +1921,11 @@ export async function readSocialPublishTicketPoster(
           : point;
       let frames: Buffer[];
       try {
-        frames = await extractVideoFrames(filePath, [time], undefined, "poster");
+        frames = await extractVideoFrames(filePath, [time], undefined, "social_poster");
       } catch (error) {
         if (!(error instanceof InvalidVideoFile)) throw error;
         if (point !== null || !time) throw new AgentError("INVALID_INPUT", error.message);
-        frames = await extractVideoFrames(filePath, [0], undefined, "poster");
+        frames = await extractVideoFrames(filePath, [0], undefined, "social_poster");
       }
       const image = frames[0]!;
       if (cache.size >= MAX_POSTER_CACHE_ENTRIES) {

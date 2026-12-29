@@ -71,8 +71,8 @@ it("MOV 空 MIME 分片在中断后恢复，保留原字节、可预览、拒绝
   const bytes = await readFile(file);
   assert.ok(bytes.length > chunkSize);
   const data = { fileName: "phone.MOV", mimeType: "", sizeBytes: bytes.length, digest: sha(bytes) };
-  assert.equal((await init("limit", { ...data, sizeBytes: 512 * 1024 * 1024 })).statusCode, 201);
-  assert.equal((await init("oversize", { ...data, sizeBytes: 512 * 1024 * 1024 + 1 })).statusCode, 400);
+  assert.equal((await init("limit", { ...data, sizeBytes: 1024 * 1024 * 1024 })).statusCode, 201);
+  assert.equal((await init("oversize", { ...data, sizeBytes: 1024 * 1024 * 1024 + 1 })).statusCode, 400);
   const session = (await init("phone", data)).json<UploadSessionState>();
   await put(session.uploadId, 0, bytes);
   const resumed = (await init("phone", data)).json<UploadSessionState>();

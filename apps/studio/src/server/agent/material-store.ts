@@ -19,7 +19,7 @@ import { canonicalJson, newAgentId, type AgentClock } from "./util.js";
 // 每次搜索保存一个批次（含空结果与原顺序）。import 把选中 variant 下载为私有 blob 并同事务登记来源。
 
 export const MAX_IMAGE_BYTES = 30 * 1024 * 1024;
-export const MAX_VIDEO_BYTES = 512 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 1024 * 1024 * 1024;
 export const MAX_AUDIO_BYTES = 100 * 1024 * 1024;
 
 export interface MaterialScope {

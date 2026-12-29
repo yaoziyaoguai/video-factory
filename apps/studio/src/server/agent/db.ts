@@ -1153,6 +1153,15 @@ export const MIGRATIONS: readonly {
          ON social_publish_command_receipts(created_at)`,
     ],
   },
+  {
+    version: 48,
+    statements: [
+      `CREATE INDEX IF NOT EXISTS idx_social_publish_tickets_owner_expires
+         ON social_publish_tickets(owner_id, expires_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_social_publish_dispatches_owner_created
+         ON social_publish_dispatches(owner_id, created_at DESC)`,
+    ],
+  },
 ];
 
 const INSTRUCTION_FACTS_BACKFILL_BATCH_SIZE = 200;

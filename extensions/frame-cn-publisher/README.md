@@ -38,7 +38,7 @@
    - 同一 `dispatchId` 重复投递具备幂等保护，不会重开标签页。点击发布前先将 `submitAttemptedAt` 持久化至 `chrome.storage.local`，并在任务超过 20 分钟 / 票据过期后自动失效，防止页面刷新或 Service Worker 重启导致重复发布。
 4. **高置信度选择器与人工终态确认**：
    - `auto_submit` 模式仅使用高置信度平台选择器，禁止回落到泛化选择器；视频号预填模式绝不自动勾选原创法律声明，弹窗确认严格限定在包含「原创」字样的活动弹窗容器内。
-   - 媒体拉流全程 `credentials: "omit"`、`redirect: "error"`，校验 `Content-Type`（`video/*` / `image/*`）与 512 MiB 上限；批次所有目标到达终态后自动清理持久化存储中的 `videoUrl`、`posterUrl` 与 `bridgeToken`。
+   - 媒体拉流全程 `credentials: "omit"`、`redirect: "error"`，校验 `Content-Type`（`video/*` / `image/*`）与 2 GiB 上限（超过 512 MiB 自动切换单标签页串行传输防内存溢出）；批次所有目标到达终态后自动清理持久化存储中的 `videoUrl`、`posterUrl` 与 `bridgeToken`。
    - 扩展绝不触碰登录框、扫码或验证码；即使在 `auto_submit` 模式点击了发布按钮，回执也会诚实提示你在创作者页自行确认平台终态（如验证码或审核提示）。
 
 ## 安装方式（Chrome / Edge）

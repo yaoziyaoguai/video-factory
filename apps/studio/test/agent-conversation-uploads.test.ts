@@ -542,7 +542,7 @@ describe("CAP-04 会话素材上传、Pi 与本地合成", () => {
       "x-video-factory-request": "studio",
     };
 
-    // 1. 超过 512 MiB 上限在 init 阶段即 0 字节拦截。
+    // 1. 超过 1024 MiB 上限在 init 阶段即 0 字节拦截。
     const tooLarge = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
       method: "POST",
       headers: jsonHeaders,
@@ -552,7 +552,7 @@ describe("CAP-04 会话素材上传、Pi 与本地合成", () => {
         rights: "owned_or_licensed",
         fileName,
         mimeType: "video/mp4",
-        sizeBytes: 512 * 1024 * 1024 + 1,
+        sizeBytes: 1024 * 1024 * 1024 + 1,
         chunkSize,
       }),
     });
@@ -1178,6 +1178,66 @@ describe("CAP-04 会话素材上传、Pi 与本地合成", () => {
     assert.ok(!tamperError.message.includes("分片"));
     assert.deepEqual(await readdir(runtime.production!.blobs.stagingRoot), []);
     assert.equal(runtime.service.snapshot(owner, conversationId).conversation.revision, revision);
+
+    // —— T3-4: /complete 途中客户端/代理提前断连时后端继续完成入库，随后 GET /uploads/:commandId?digest=... 取回 200 回执 ——
+    const wavC = buildStereo48kWav(wavTotalBytes, 91);
+    const digestC = createHash("sha256").update(wavC).digest("hex");
+    const t34Cmd = "t3-4-complete-disconnect-survives";
+    const initCRes = await fetch(`${base}/api/agent/v1/conversations/${conversationId}/upload-sessions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        commandId: t34Cmd,
+        expectedRevision: revision,
+        rights: "owned_or_licensed",
+        fileName: "voice-c.wav",
+        mimeType: "audio/wav",
+        sizeBytes: wavTotalBytes,
+        chunkSize,
+        digest: digestC,
+      }),
+    });
+    assert.equal(initCRes.status, 201);
+    const sessionC = (await initCRes.json()) as { uploadId: string; totalChunks: number };
+    for (let idx = 0; idx < sessionC.totalChunks; idx++) {
+      const slice = wavC.subarray(idx * chunkSize, Math.min(wavTotalBytes, (idx + 1) * chunkSize));
+      const res = await fetch(
+        `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${sessionC.uploadId}/chunks/${idx}`,
+        {
+          method: "PUT",
+          headers: { "content-type": "application/octet-stream", origin, "x-video-factory-request": "studio" },
+          body: slice,
+        },
+      );
+      assert.equal(res.status, 200);
+    }
+    const dropCtrl = new AbortController();
+    const dropTimer = setTimeout(() => dropCtrl.abort(), 5);
+    await fetch(
+      `${base}/api/agent/v1/conversations/${conversationId}/upload-sessions/${sessionC.uploadId}/complete`,
+      {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ expectedRevision: revision, digest: digestC }),
+        signal: dropCtrl.signal,
+      },
+    ).catch(() => undefined);
+    clearTimeout(dropTimer);
+
+    let recoveredReceipt: { attachment?: { blobId?: string }; conversation?: { revision?: number } } | null = null;
+    for (let waitAttempt = 0; waitAttempt < 40; waitAttempt++) {
+      const probeRes = await fetch(
+        `${base}/api/agent/v1/conversations/${conversationId}/uploads/${encodeURIComponent(t34Cmd)}?digest=${digestC}`,
+        { headers: { origin, "x-video-factory-request": "studio" } },
+      );
+      if (probeRes.status === 200) {
+        recoveredReceipt = (await probeRes.json()) as { attachment?: { blobId?: string }; conversation?: { revision?: number } };
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(recoveredReceipt?.attachment?.blobId, "客户端断连后后端 /complete 应完成入库并通过回执查询找回");
+    assert.equal(recoveredReceipt.conversation?.revision, revision + 1);
   });
 });
 

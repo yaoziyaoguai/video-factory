@@ -507,4 +507,4 @@ jobs:
               echo "Unsupported transport mode: ${TRANSPORT:-<empty>}" >&2
               exit 1
             fi
-            FRAME_KEEP_BEFORE_CONTAINERS=2 FRAME_KEEP_BACKUPS=5 FRAME_KEEP_RELEASE_IMAGES=3 bash "$release_path/scripts/deploy-frame.sh"
+            FRAME_KEEP_BEFORE_CONTAINERS=1 FRAME_KEEP_BACKUPS=2 FRAME_KEEP_RELEASE_IMAGES=2 bash "$release_path/scripts/deploy-frame.sh"

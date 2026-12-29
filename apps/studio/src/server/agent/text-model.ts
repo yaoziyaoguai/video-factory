@@ -173,6 +173,28 @@ export function findNativeTextModel(api: NativeTextApi | null, modelId: string, 
   return resolveTextSpecification(api, modelId, baseUrl).model;
 }
 
+/**
+ * 仅用于自定义/聚合 OpenAI Chat Completions 网关上的未知型号（known === null）：
+ * 1) 对明确属于多模态/视觉系列的型号推断支持图片输入，避免被一刀切降级成纯文本；
+ * 2) 对经由兼容网关转发的 OpenAI o1/o3/o4 与 gpt-5/6 系列使用 max_completion_tokens，避免 400 参数拒绝。
+ * 官方 openai-responses 路径与精确已收录型号均不走此推断。
+ */
+export function inferUnknownOpenAICompletionsCompat(modelId: string): {
+  input: ["text"] | ["text", "image"];
+  maxTokensField: "max_tokens" | "max_completion_tokens";
+} {
+  const id = modelId.trim();
+  const isNonChat = /(?:^|[-_/.:])(?:embedding|rerank|tts|whisper|asr|speech|moderation)(?:$|[-_/.:])/i.test(id);
+  const isVision = !isNonChat && (
+    /(?:^|[-_/.:])(?:vl|vision|omni|pixtral)(?:$|[-_/.:\d])|gemini-(?:1\.5|[2-9])|gemma-?[34]|gpt-4o|gpt-4\.1|gpt-[56]|claude-(?:3|sonnet-4|opus-4|haiku-4)|qwen(?:2(?:\.5)?|3(?:\.\d+)?)-(?:vl|omni)|doubao-.*(?:vision|seed-[12])|glm-4(?:\.\d+)?v|kimi-(?:vl|k2\.5)|step-1v/i.test(id)
+  );
+  const usesMaxCompletionTokens = /(?:^|\/)(?:o[134](?:$|[-_])|gpt-[56](?:$|[._-]))/i.test(id);
+  return {
+    input: isVision ? ["text", "image"] : ["text"],
+    maxTokensField: usesMaxCompletionTokens ? "max_completion_tokens" : "max_tokens",
+  };
+}
+
 function resolveTextSpecification(api: NativeTextApi | null, modelId: string, baseUrl: string): {
   model: Model<ResolvedTextApi> | null;
   source: TextModelCapacity["source"];

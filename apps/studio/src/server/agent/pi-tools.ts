@@ -4189,7 +4189,7 @@ export function buildAgentTools(
 
   const editVideo: ToolDefinition = {
     name: "edit_video", label: "剪辑现有素材",
-    description: "剪辑素材勿改锁点，Flow 须另获许可。局改 patch(runId+baseRevisionId) 照抄 read_run.patchTarget，独立视频用 workId+sourceVideo 按区间换画。select_revision 填 reason/unresolved/comparedRevisionId，recommend 选优、reject 拒全版，保历史与认可版。区间左闭右开（endMs 取 nextShotFirstFrameMs 勿取 targetLastFrameMs）；timeAnchors 用段内相对毫秒，有字勿 flipHorizontal；audioProtection 护音频直拷贝，视频全画面转码。",
+    description: "剪辑素材勿改锁点，Flow 须另获许可。本地 direct/patch/recut 支持最长 30 分钟（1800 秒）成片。局改 patch(runId+baseRevisionId) 照抄 read_run.patchTarget，独立视频用 workId+sourceVideo 按区间换画或加 visualPatches（去角落/固定或移动水印优先用 delogo_mask 无痕边缘插值，避免 blur_mask 大块模糊）。select_revision 填 reason/unresolved/comparedRevisionId，recommend 选优、reject 拒全版，保历史与认可版。区间左闭右开（endMs 取 nextShotFirstFrameMs 勿取 targetLastFrameMs）；timeAnchors 用段内相对毫秒，有字勿 flipHorizontal；audioProtection 护音频直拷贝，视频全画面转码。",
     parameters: schemaOf("ToolEditVideo"),
     prepareArguments(raw) {
       const args = prepareEditVideoArguments(raw);
@@ -4215,7 +4215,7 @@ export function buildAgentTools(
   const renderProject: ToolDefinition = {
     name: "render_project",
     label: "受理本地渲染",
-    description: "免费本地渲染，draft 勿覆原片。purpose 仅限 draft|preview|production（无 final）：无已确认 reviewInputs 一律 draft（可省），有认可 reviewInputs 才用 production。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。单操作 mixed_concat 写 operations[0].target，可省 inputSources。换配音设 originalGain:0（不做本地改口型；口播换词需先定台词再云端重生成），保留/混音设正值；可加 dataCards；直出字幕绑同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕。",
+    description: "免费本地渲染，draft 勿覆原片；mixed_concat 支持最长 30 分钟（1800 秒）成片，去水印/角标可在 visualPatches 中选用 delogo_mask（边缘插值无痕去除）。purpose 仅限 draft|preview|production（无 final）：无已确认 reviewInputs 一律 draft（可省），有认可 reviewInputs 才用 production。普通授权混剪可见真实画面后可直接调用本工具。outputSlot 为字符串槽 ID（如 \"video\"，非数字）。单操作 mixed_concat 写 operations[0].target，可省 inputSources。换配音设 originalGain:0（不做本地改口型；口播换词需先定台词再云端重生成），保留/混音设正值；可加 dataCards；直出字幕绑同源待审头版字幕草稿，禁止覆盖已有已认可/手改字幕。",
     parameters: schemaOf("ToolRenderProject"),
     prepareArguments: prepareRenderProjectArguments,
     async execute(toolCallId, args, signal, _onUpdate, extCtx) {
@@ -4954,7 +4954,7 @@ export function buildAgentTools(
               kind: stringEnum(["video"]),
               inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
               startMs: Type.Integer({ minimum: 0, maximum: 86_400_000 }),
-              durationMs: Type.Integer({ minimum: 1, maximum: 120_000 }),
+              durationMs: Type.Integer({ minimum: 1, maximum: 1_800_000 }),
               originalGain: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
               fitMode: Type.Optional(stringEnum(["cover_crop", "contain_pad", "blur_backdrop"])),
               pictureSource: Type.Optional(Type.Object({
@@ -4963,8 +4963,8 @@ export function buildAgentTools(
               }, { additionalProperties: false })),
               framing: Type.Optional(stringEnum(["tight_upper", "tight_center", "tight_left", "tight_right"])),
               timeAnchors: Type.Optional(Type.Array(Type.Object({
-                sourceMs: Type.Integer({ minimum: 0, maximum: 120_000 }),
-                targetMs: Type.Integer({ minimum: 0, maximum: 120_000 }),
+                sourceMs: Type.Integer({ minimum: 0, maximum: 1_800_000 }),
+                targetMs: Type.Integer({ minimum: 0, maximum: 1_800_000 }),
               }, { additionalProperties: false }), { minItems: 2, maxItems: 16 })),
               flipHorizontal: Type.Optional(Type.Boolean()),
               lockCut: Type.Optional(Type.Boolean()),
@@ -4972,7 +4972,7 @@ export function buildAgentTools(
             Type.Object({
               kind: stringEnum(["image"]),
               inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
-              durationMs: Type.Integer({ minimum: 1, maximum: 120_000 }),
+              durationMs: Type.Integer({ minimum: 1, maximum: 1_800_000 }),
               fitMode: Type.Optional(stringEnum(["cover_crop", "contain_pad", "blur_backdrop"])),
               kenBurns: Type.Optional(stringEnum(["none", "zoom_in", "zoom_out", "pan"])),
               flipHorizontal: Type.Optional(Type.Boolean()),
@@ -4986,7 +4986,7 @@ export function buildAgentTools(
         audioMix: Type.Optional(schemaOf("MixedConcatAudioMix")),
         narration: Type.Optional(Type.Object({
           inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
-          timelineStartMs: Type.Integer({ minimum: 0, maximum: 120_000 }),
+          timelineStartMs: Type.Integer({ minimum: 0, maximum: 1_800_000 }),
           gain: Type.Number({ minimum: 0, maximum: 1 }),
         }, { additionalProperties: false })),
         subtitles: Type.Optional(Type.Object({
@@ -5071,7 +5071,7 @@ export function buildAgentTools(
           revisionId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
           blobId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
           startMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 86_400_000 })),
-          durationMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 120_000 })),
+          durationMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 1_800_000 })),
           expectedDialogue: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })),
           expectedCharacter: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
           lockCut: Type.Optional(Type.Boolean()),

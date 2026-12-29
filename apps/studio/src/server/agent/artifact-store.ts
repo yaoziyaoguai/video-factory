@@ -109,6 +109,8 @@ export function maxArtifactSeq(db: AgentDatabase, conversationId: string): numbe
   return row.seq;
 }
 
+export const MAX_MIXED_CONCAT_DURATION_MS = 1_800_000;
+
 export function getArtifactRow(db: AgentDatabase, ownerId: string, artifactId: string): ArtifactRow | undefined {
   return db.prepare("SELECT * FROM artifacts WHERE id = ? AND owner_id = ?").get(artifactId, ownerId) as ArtifactRow | undefined;
 }
@@ -1943,7 +1945,15 @@ export function normalizeOperationInputs(
       if (mixedParameters?.music) musicSlots.add(mixedParameters.music.inputSlot);
       for (const [slot, kind] of slotKinds) (kind === "video" ? videoSlots : imageSlots).add(slot);
       timedTargetMs = timelineParameters.segments.reduce((sum, segment) => sum + segment.durationMs, 0);
-      if (timedTargetMs > 120_000) throw new AgentError("INVALID_INPUT", "成片总长超过本配置 120s 上限；请缩短片段。");
+      const maxTimelineMs = mixedParameters ? MAX_MIXED_CONCAT_DURATION_MS : 120_000;
+      if (timedTargetMs > maxTimelineMs) {
+        throw new AgentError(
+          "INVALID_INPUT",
+          mixedParameters
+            ? "成片总长超过本配置 30 分钟（1800s）上限；请缩短片段或分段处理。"
+            : "成片总长超过本配置 120s 上限；请缩短片段。",
+        );
+      }
     }
     for (const [slot, input] of op.inputs.entries()) {
       const audio = audioSlots.has(slot);
@@ -2263,8 +2273,14 @@ export function normalizeOperationInputs(
           ? Math.max(narratedParameters.videoInputSlots.reduce((sum, slot) => sum + durations[slot]!, 0), durations[narratedParameters.narrationInputSlot]!)
           : durations.reduce((sum, value) => sum + value, 0);
       // §10：已知超限（含重复引用逐次计时）在任何新付费 POST 前拒绝；preserve_all 不靠裁剪过关。
-      if ((narrated || timelineParameters) && bound > 120_000) {
-        throw new AgentError("INVALID_INPUT", `已知输入组合的成片时长上界约 ${(bound / 1000).toFixed(0)}s，超过本配置 120s 上限；请先缩短画面或旁白。`);
+      const maxBoundMs = mixedParameters ? MAX_MIXED_CONCAT_DURATION_MS : 120_000;
+      if ((narrated || timelineParameters) && bound > maxBoundMs) {
+        throw new AgentError(
+          "INVALID_INPUT",
+          mixedParameters
+            ? `已知输入组合的成片时长上界约 ${(bound / 1000).toFixed(0)}s，超过本配置 30 分钟（1800s）上限；请先缩短画面或分段处理。`
+            : `已知输入组合的成片时长上界约 ${(bound / 1000).toFixed(0)}s，超过本配置 120s 上限；请先缩短画面或旁白。`,
+        );
       }
       durationBounds.set(id, bound);
       // timed 的成片时长由冻结片段之和决定，与旁白实际长度无关（过长会在渲染时如实失败）。

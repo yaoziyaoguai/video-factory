@@ -9,7 +9,7 @@ import type { ProductionBlobs } from "./production-blobs.js";
 import type { AgentClock } from "./util.js";
 import type { ArtifactRevision, CleanupStorage, RevisionRef, StorageCleanupReceipt, StorageUsage } from "../../shared/agent/generated/contracts.js";
 
-type LiveBlob = { id: string; digest: string; size_bytes: number; created_at: string; shared: number };
+type LiveBlob = { id: string; digest: string; size_bytes: number; created_at: string; shared: number; conv_archived: number };
 const DAY = 86_400_000;
 
 export function mediaRetentionDays(raw: string | undefined): number {
@@ -54,7 +54,8 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string, now:
   }
   const pinFinal = pin(finals), pinDraft = pin(drafts);
   const pendingEdits = db.prepare(`SELECT j.job_json, (SELECT decision_json FROM edit_decisions WHERE job_id=j.id ORDER BY version DESC LIMIT 1) AS decision_json
-    FROM edit_jobs j WHERE j.owner_id=? AND j.state IN ('queued','running','ready','failed')`).all(ownerId) as { job_json: string; decision_json: string | null }[];
+    FROM edit_jobs j JOIN conversations c ON c.id=j.conversation_id
+    WHERE j.owner_id=? AND c.archived_at IS NULL AND j.state IN ('queued','running','ready','failed')`).all(ownerId) as { job_json: string; decision_json: string | null }[];
   for (const row of pendingEdits) {
     const job: import("../../shared/agent/generated/contracts.js").EditJob = JSON.parse(row.job_json);
     for (const source of job.sources) {
@@ -71,14 +72,22 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string, now:
       for (const caption of decision.captions) pinDraft(caption);
     }
   }
-  const confirmations = db.prepare(`SELECT action,subject_json FROM work_review_confirmations WHERE owner_id=?
-    UNION ALL SELECT action,subject_json FROM work_stage_confirmations WHERE owner_id=?`).all(ownerId, ownerId) as { action: string; subject_json: string }[];
+  const confirmations = db.prepare(`SELECT r.action, r.subject_json, (c.archived_at IS NOT NULL) AS conv_archived
+      FROM work_review_confirmations r LEFT JOIN conversations c ON c.id = r.conversation_id
+     WHERE r.owner_id=?
+    UNION ALL
+    SELECT s.action, s.subject_json, (c.archived_at IS NOT NULL) AS conv_archived
+      FROM work_stage_confirmations s LEFT JOIN conversations c ON c.id = s.conversation_id
+     WHERE s.owner_id=?`).all(ownerId, ownerId) as { action: string; subject_json: string; conv_archived: number }[];
   const finalized = new Set<string>();
   for (const row of confirmations) {
     const ref = JSON.parse(row.subject_json) as Partial<RevisionRef>;
     if (!ref.artifactId || !ref.revisionId) continue;
     const revision = { artifactId: ref.artifactId, revisionId: ref.revisionId };
-    if (row.action !== "finalize_video") { pinDraft(revision); continue; }
+    if (row.action !== "finalize_video") {
+      if (!row.conv_archived) pinDraft(revision);
+      continue;
+    }
     if (finalized.has(ref.revisionId)) continue;
     finalized.add(ref.revisionId);
     pinFinal(revision);
@@ -89,13 +98,18 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string, now:
       else pinFinal(source);
     }
   }
-  const works = db.prepare("SELECT creation_state_json FROM works WHERE owner_id=? AND creation_state_json IS NOT NULL").all(ownerId) as { creation_state_json: string }[];
+  const works = db.prepare(`SELECT w.creation_state_json
+      FROM works w JOIN conversations c ON c.id = w.conversation_id
+     WHERE w.owner_id=? AND c.archived_at IS NULL AND w.creation_state_json IS NOT NULL`).all(ownerId) as { creation_state_json: string }[];
   for (const work of works) for (const group of parseCreationState(work).groups) for (const item of group.items) {
     for (const source of [item.approved, item.draft]) if (source?.kind === "artifact_revision") pinDraft(source);
   }
-  // 刚创建的新修订也可能使用一个月前的同字节文件；按两个年龄中较新者保留。
-  const recent = db.prepare(`SELECT r.artifact_id AS artifactId,r.id AS revisionId FROM artifacts a JOIN artifact_revisions r ON r.artifact_id=a.id
-    WHERE a.owner_id=? AND (r.created_at>=? OR (a.work_id IS NULL AND a.head_revision_id=r.id)) AND a.kind NOT IN ('script','analysis','prompt')`)
+  // 刚创建的新修订也可能使用一个月前的同字节文件；按两个年龄中较新者保留（已归档/删除的会话不再按近期窗口固定）。
+  const recent = db.prepare(`SELECT r.artifact_id AS artifactId,r.id AS revisionId
+      FROM artifacts a
+      JOIN artifact_revisions r ON r.artifact_id=a.id
+      JOIN conversations c ON c.id=a.conversation_id
+    WHERE a.owner_id=? AND c.archived_at IS NULL AND (r.created_at>=? OR (a.work_id IS NULL AND a.head_revision_id=r.id)) AND a.kind NOT IN ('script','analysis','prompt')`)
     .all(ownerId, cutoff) as RevisionRef[];
   for (const revision of recent) pinDraft(revision);
   // 只有在途运行的冻结输入与产出受保护：账单对账只读写 SQLite、不读这些文件，
@@ -248,7 +262,9 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string, now:
     SELECT r.content_json, r.origin_kind, r.creation_binding_json, a.kind AS artifact_kind
       FROM artifact_revisions r
       JOIN artifacts a ON a.id = r.artifact_id
+      JOIN conversations c ON c.id = a.conversation_id
      WHERE a.owner_id = ?
+       AND c.archived_at IS NULL
        AND (
          r.origin_kind = 'user_upload'
          OR (json_extract(r.content_json, '$.format') = 'media' AND json_extract(r.content_json, '$.upload') IS NOT NULL)
@@ -297,15 +313,16 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string, now:
 
 function storagePlan(db: AgentDatabase, ownerId: string, cutoff: string, now: string) {
   const { finals, drafts } = protectedBlobs(db, ownerId, cutoff, now);
-  const rows = db.prepare(`SELECT b.id,b.digest,b.size_bytes,b.created_at, EXISTS(SELECT 1 FROM production_blobs other
-    WHERE other.digest=b.digest AND other.owner_id<>b.owner_id AND other.purged_at IS NULL) AS shared
+  const rows = db.prepare(`SELECT b.id,b.digest,b.size_bytes,b.created_at,
+    EXISTS(SELECT 1 FROM production_blobs other WHERE other.digest=b.digest AND other.owner_id<>b.owner_id AND other.purged_at IS NULL) AS shared,
+    EXISTS(SELECT 1 FROM conversations c WHERE c.id=b.conversation_id AND c.archived_at IS NOT NULL) AS conv_archived
     FROM production_blobs b WHERE b.owner_id=? AND b.purged_at IS NULL`).all(ownerId) as LiveBlob[];
   const groups = new Map<string, { bytes: number; final: boolean; keep: boolean; shared: boolean }>();
   const candidates: string[] = [];
   for (const row of rows) {
     const group = groups.get(row.digest) ?? { bytes: row.size_bytes, final: false, keep: false, shared: Boolean(row.shared) };
     group.final ||= finals.has(row.id);
-    if (finals.has(row.id) || drafts.has(row.id) || row.created_at >= cutoff) group.keep = true;
+    if (finals.has(row.id) || drafts.has(row.id) || (!row.conv_archived && row.created_at >= cutoff)) group.keep = true;
     else candidates.push(row.id);
     groups.set(row.digest, group);
   }

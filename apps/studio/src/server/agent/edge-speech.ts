@@ -240,6 +240,23 @@ export interface EdgeSpeechPortOptions {
   workRoot: string;
   runner?: DubDriverRunner;
   pythonCommand?: () => string;
+  retryDelayMs?: number;
+}
+
+function waitEdgeRetryDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(!signal?.aborted);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export class EdgeSpeechPort implements MediaExecutionPort {
@@ -297,24 +314,57 @@ export class EdgeSpeechPort implements MediaExecutionPort {
       const finalFile = path.join(attemptDir, "speech.mp3");
       await mkdir(attemptDir, { recursive: true, mode: 0o700 });
       await rm(temporary, { force: true });
-      let boundaries: SpeechBoundary[];
-      try {
-        ({ boundaries } = await this.runner(temporary, { text, voice, rate }, pythonCommand, signal));
-      } catch (error) {
-        await rm(temporary, { force: true });
-        if ((error as Error).name === "AbortError" || signal?.aborted) {
-          return withZeroCostBilling(
-            this.observations.deterministic(input.attemptId, "cancelled", null, "本地已停止等待免费配音生成。"),
-          );
-        }
-        const message = error instanceof Error ? error.message : String(error);
+      let boundaries: SpeechBoundary[] = [];
+      const retryDelayMs = this.options.retryDelayMs ?? 500;
+      const recordDeterministicFailure = (message: string) => {
+        // 同步写入 failed 收据，使后续恢复查询 query() 识别确定性失败而非长期停在 stableUnknown。
+        this.db.transaction(() =>
+          recordAttemptOutput(this.db, this.clock(), input.attemptId, {
+            exitKind: "failed",
+            detail: canonicalJson({ summary: message }),
+          }),
+        )();
         return withZeroCostBilling(this.observations.deterministic(input.attemptId, "failed", null, message));
-      }
-      if (!existsSync(temporary) || !(await stat(temporary)).size) {
+      };
+      for (let attempt = 1; attempt <= 2; attempt++) {
         await rm(temporary, { force: true });
-        return withZeroCostBilling(
-          this.observations.deterministic(input.attemptId, "failed", null, "免费配音没有返回音频数据。"),
-        );
+        try {
+          ({ boundaries } = await this.runner(temporary, { text, voice, rate }, pythonCommand, signal));
+        } catch (error) {
+          await rm(temporary, { force: true });
+          if ((error as Error).name === "AbortError" || signal?.aborted) {
+            return withZeroCostBilling(
+              this.observations.deterministic(input.attemptId, "cancelled", null, "本地已停止等待免费配音生成。"),
+            );
+          }
+          const isDeterministicInputError =
+            (error instanceof AgentError || error instanceof AgentToolError) && error.code === "INVALID_INPUT";
+          if (attempt < 2 && !isDeterministicInputError) {
+            const canRetry = await waitEdgeRetryDelay(retryDelayMs, signal);
+            if (!canRetry) {
+              return withZeroCostBilling(
+                this.observations.deterministic(input.attemptId, "cancelled", null, "本地已停止等待免费配音生成。"),
+              );
+            }
+            continue;
+          }
+          const message = error instanceof Error ? error.message : String(error);
+          return recordDeterministicFailure(message);
+        }
+        if (existsSync(temporary) && (await stat(temporary)).size > 0) {
+          break;
+        }
+        await rm(temporary, { force: true });
+        if (attempt < 2 && !signal?.aborted) {
+          const canRetry = await waitEdgeRetryDelay(retryDelayMs, signal);
+          if (!canRetry) {
+            return withZeroCostBilling(
+              this.observations.deterministic(input.attemptId, "cancelled", null, "本地已停止等待免费配音生成。"),
+            );
+          }
+          continue;
+        }
+        return recordDeterministicFailure("免费配音没有返回音频数据。");
       }
       await rename(temporary, finalFile);
       return this.settleSpeech(input.attemptId, { text, voice, rate, boundaries });

@@ -6,8 +6,8 @@
  *    以服务端 /dispatch 响应为唯一权威数据源、顶层 bridgeToken 回显与校验；
  * 2. auto_submit 必须经扩展独立确认弹窗（confirm.html）人工确认，关闭或超时一律 fail-closed 取消；
  * 3. 投递单幂等（P1-1）、MV3 重启 TTL 与 submitAttemptedAt 防重复发布锁（P1-2）；
- * 4. 全局流并发信号量（MAX_CONCURRENT_MEDIA_STREAMS = 2）+ 单连接滑动窗口 ACK 背压（<= 2 块）+
- *    credentials:"omit" / Content-Type / 512 MiB 上限 + 终态敏感字段清理。
+ * 4. 全局流并发信号量（MAX_CONCURRENT_MEDIA_STREAMS = 2，> 512 MiB 自动单路串行）+ 单连接滑动窗口 ACK 背压（<= 2 块）+
+ *    credentials:"omit" / Content-Type / 2 GiB 上限 + 终态敏感字段清理。
  */
 (function (root) {
   "use strict";
@@ -28,6 +28,7 @@
     RAW_MEDIA_CHUNK_BYTES,
     DEFAULT_MAX_IN_FLIGHT_CHUNKS,
     MAX_VIDEO_STREAM_BYTES,
+    LARGE_VIDEO_SERIAL_THRESHOLD_BYTES,
     MAX_POSTER_STREAM_BYTES,
     LOGIN_REQUIRED_NOTE,
     DUPLICATE_SUBMIT_GUARD_NOTE,
@@ -59,6 +60,9 @@
 
   const MAX_RECENT_DISPATCHES = 10;
   const MAX_DISPATCH_TTL_MS = 20 * 60 * 1000;
+  const MAX_LARGE_DISPATCH_TTL_MS = 65 * 60 * 1000;
+  const MAX_CACHED_VIDEO_BYTES = 128 * 1024 * 1024;
+  const MAX_CACHED_DISPATCH_VIDEOS = 2;
   const DEFAULT_CONFIRM_TIMEOUT_MS = 2 * 60 * 1000;
   const CONFIRM_ALARM_PREFIX = "confirm-timeout:";
   const DEFAULT_DISPATCH_FETCH_TIMEOUT_MS = 8000;
@@ -452,7 +456,8 @@
     if (!Number.isFinite(parsedServerExpiresMs)) {
       return { ok: false, error: "服务端 ticketExpiresAt 时间格式无效。" };
     }
-    const hardCapMs = nowMs + MAX_DISPATCH_TTL_MS;
+    const hardCapMs =
+      nowMs + (sizeBytes > MAX_CACHED_VIDEO_BYTES ? MAX_LARGE_DISPATCH_TTL_MS : MAX_DISPATCH_TTL_MS);
     const expiresAtMs = Math.min(parsedServerExpiresMs, hardCapMs);
     if (expiresAtMs <= nowMs) {
       return { ok: false, error: "该分发单票据已过期，请重新生成分发单。" };
@@ -506,6 +511,7 @@
         declareOriginal: item.declareOriginal,
         bilibiliTid: typeof item.bilibiliTid === "number" ? item.bilibiliTid : null,
         posterUrl: posterCheck.href,
+        ...(typeof item.customPoster === "boolean" ? { customPoster: item.customPoster } : {}),
         status: serverTargetStatus,
         note: typeof item.note === "string" ? sanitizeProgressNote(item.note) : null,
         tabId: null,
@@ -547,18 +553,32 @@
     return "png";
   }
 
-  /** 全局媒体流传输并发信号量（防止 5 平台同时读取数百 MB 视频流导致 OOM）。 */
+  /** 全局媒体流传输并发信号量（支持带权重的严格 FIFO 许可，防止大视频并行拼装撑爆浏览器内存）。 */
   function createStreamSemaphore(limit) {
     const maxConcurrency = typeof limit === "number" && limit >= 1 ? Math.floor(limit) : 2;
     let activeCount = 0;
     const queue = [];
 
+    function normalizeWeight(requestedWeight) {
+      return typeof requestedWeight === "number" && requestedWeight > 1
+        ? Math.min(maxConcurrency, Math.floor(requestedWeight))
+        : 1;
+    }
+
     function pump() {
-      while (activeCount < maxConcurrency && queue.length > 0) {
-        const next = queue.shift();
-        if (!next || next.cancelled) continue;
-        activeCount += 1;
-        next.grant();
+      while (queue.length > 0) {
+        const head = queue[0];
+        if (!head || head.cancelled) {
+          queue.shift();
+          continue;
+        }
+        // 严格按队头 FIFO 等待，避免独占全部槽位的大视频流被后续小流饿死
+        if (activeCount + head.weight > maxConcurrency) {
+          break;
+        }
+        queue.shift();
+        activeCount += head.weight;
+        head.grant();
       }
     }
 
@@ -569,25 +589,28 @@
       getQueuedCount() {
         return queue.length;
       },
-      isSaturated() {
-        return activeCount >= maxConcurrency;
+      isSaturated(requestedWeight) {
+        const weight = normalizeWeight(requestedWeight);
+        return queue.length > 0 || activeCount + weight > maxConcurrency;
       },
-      acquire() {
+      acquire(requestedWeight) {
+        const weight = normalizeWeight(requestedWeight);
         let entry = null;
         const promise = new Promise((resolve, reject) => {
           let released = false;
           const release = () => {
             if (released) return;
             released = true;
-            activeCount = Math.max(0, activeCount - 1);
+            activeCount = Math.max(0, activeCount - weight);
             pump();
           };
-          if (activeCount < maxConcurrency) {
-            activeCount += 1;
+          if (queue.length === 0 && activeCount + weight <= maxConcurrency) {
+            activeCount += weight;
             resolve(release);
             return;
           }
           entry = {
+            weight,
             cancelled: false,
             grant() {
               resolve(release);
@@ -598,6 +621,8 @@
               const idx = queue.indexOf(this);
               if (idx !== -1) queue.splice(idx, 1);
               reject(new Error(reason || "排队等待流传输槽位时连接已取消。"));
+              // 队头高权重等待者取消后，立即唤醒后方可能已满足剩余槽位的等待者
+              pump();
             },
           };
           queue.push(entry);
@@ -661,6 +686,12 @@
       options && typeof options.maxConcurrentStreams === "number" && options.maxConcurrentStreams >= 1
         ? Math.floor(options.maxConcurrentStreams)
         : DEFAULT_MAX_CONCURRENT_MEDIA_STREAMS;
+    const serialStreamThresholdBytes =
+      options && typeof options.serialStreamThresholdBytes === "number" && options.serialStreamThresholdBytes >= 1
+        ? Math.floor(options.serialStreamThresholdBytes)
+        : (typeof LARGE_VIDEO_SERIAL_THRESHOLD_BYTES === "number"
+          ? LARGE_VIDEO_SERIAL_THRESHOLD_BYTES
+          : 512 * 1024 * 1024);
     const reconnectGraceMs =
       options && typeof options.reconnectGraceMs === "number" && options.reconnectGraceMs >= 0
         ? options.reconnectGraceMs
@@ -683,6 +714,8 @@
     const dispatchOrder = [];
     const tabAssignments = new Map();
     const pendingConfirmations = new Map();
+    // 多平台同批分发（<=128 MiB）共享单次拉取缓存，避免 5 个创作者标签页重复下载同一成片。
+    const dispatchVideoCache = new Map();
     // F06：单一共享 hydrationPromise，确保所有并发冷启动事件等待同一次存储恢复
     let hydrationPromise = null;
     // F03：单调递增快照版本与串行写入链，防止旧快照覆盖新防重锁
@@ -701,6 +734,7 @@
      */
     function scrubSensitiveFieldsIfTerminal(record) {
       if (!record || !isRecordTerminal(record)) return false;
+      dispatchVideoCache.delete(record.dispatchId);
       record.videoUrl = "";
       record.videoTicket = "";
       record.bridgeToken = null;
@@ -896,6 +930,41 @@
       }
     }
 
+    function postTicketReceiptFallback(frameOrigin, videoTicket, dispatchId, platform, status, safeNote) {
+      if (
+        !frameOrigin
+        || !videoTicket
+        || typeof fetchImpl !== "function"
+        || !TERMINAL_TARGET_STATUSES.has(status)
+      ) {
+        return;
+      }
+      const receiptUrl = `${frameOrigin}/api/agent/v1/social-publish/tickets/${encodeURIComponent(videoTicket)}/receipts`;
+      const payload = {
+        commandId: `ext-ticket-rcpt-${dispatchId}-${platform}-${status}`,
+        platform,
+        status,
+        note: safeNote,
+      };
+      try {
+        const req = fetchImpl(receiptUrl, {
+          method: "POST",
+          credentials: "omit",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Video-Factory-Request": "studio",
+          },
+          body: JSON.stringify(payload),
+        });
+        if (req && typeof req.catch === "function") {
+          req.catch(() => {});
+        }
+      } catch (_err) {
+        // 兜底直写失败时静默忽略，避免干扰扩展主流程
+      }
+    }
+
     function sendTargetProgressMessage(dispatchRecord, platform, status, note, tokenOverride) {
       const safeNote = sanitizeProgressNote(note);
       const bridgeToken =
@@ -904,53 +973,75 @@
           : (typeof dispatchRecord.bridgeToken === "string" ? dispatchRecord.bridgeToken : "");
 
       if (
-        chromeApi
-        && chromeApi.tabs
-        && typeof chromeApi.tabs.sendMessage === "function"
-        && typeof dispatchRecord.frameTabId === "number"
+        !(chromeApi
+          && chromeApi.tabs
+          && typeof chromeApi.tabs.sendMessage === "function"
+          && typeof dispatchRecord.frameTabId === "number")
       ) {
-        const message = {
-          channel: FRAME_CN_PUBLISHER_CHANNEL,
-          direction: "from-extension",
-          type: "TARGET_PROGRESS",
-          dispatchId: dispatchRecord.dispatchId,
-          bridgeToken,
-          platform,
-          status,
-          note: safeNote,
+        return Promise.resolve(false);
+      }
+
+      const message = {
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        direction: "from-extension",
+        type: "TARGET_PROGRESS",
+        dispatchId: dispatchRecord.dispatchId,
+        bridgeToken,
+        platform,
+        status,
+        note: safeNote,
+      };
+      if (dispatchRecord.confirmationState === "downgraded") {
+        message.downgraded = true;
+        message.mode = "prefill_review";
+      }
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (delivered) => {
+          if (settled) return;
+          settled = true;
+          resolve(delivered);
         };
-        if (dispatchRecord.confirmationState === "downgraded") {
-          message.downgraded = true;
-          message.mode = "prefill_review";
-        }
         try {
           const maybePromise = chromeApi.tabs.sendMessage(
             dispatchRecord.frameTabId,
             message,
             { frameId: 0 },
             () => {
-              void (chromeApi.runtime && chromeApi.runtime.lastError);
+              const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+              finish(!lastErr);
             },
           );
-          if (maybePromise && typeof maybePromise.catch === "function") {
-            maybePromise.catch(() => {});
+          if (maybePromise && typeof maybePromise.then === "function") {
+            maybePromise.then(
+              () => finish(true),
+              () => finish(false),
+            );
           }
         } catch (_err) {
-          // ignore closed tab
+          finish(false);
         }
-      }
+      });
     }
 
     function notifyFrameProgress(dispatchRecord, platform, status, note) {
       const safeNote = sanitizeProgressNote(note);
       const tokenBeforeScrub = typeof dispatchRecord.bridgeToken === "string" ? dispatchRecord.bridgeToken : "";
+      const videoTicketBeforeScrub = typeof dispatchRecord.videoTicket === "string" ? dispatchRecord.videoTicket : "";
+      const frameOrigin = dispatchRecord.frameOrigin;
+      const dispatchId = dispatchRecord.dispatchId;
       const target = dispatchRecord.targets.find((item) => item.platform === platform);
       if (target) {
         target.status = status;
         target.note = safeNote;
         target.updatedAt = new Date(nowFn()).toISOString();
       }
-      sendTargetProgressMessage(dispatchRecord, platform, status, safeNote, tokenBeforeScrub);
+      void sendTargetProgressMessage(dispatchRecord, platform, status, safeNote, tokenBeforeScrub).then((delivered) => {
+        if (!delivered && TERMINAL_TARGET_STATUSES.has(status) && videoTicketBeforeScrub) {
+          postTicketReceiptFallback(frameOrigin, videoTicketBeforeScrub, dispatchId, platform, status, safeNote);
+        }
+      });
       scrubSensitiveFieldsIfTerminal(dispatchRecord);
       void persistRuntimeState();
     }
@@ -983,12 +1074,14 @@
 
         record.expired = true;
         mutated = true;
+        dispatchVideoCache.delete(record.dispatchId);
         clearPendingConfirmation(record.dispatchId, true);
         if (record.confirmationState === "pending") {
           record.confirmationState = "cancelled";
         }
 
         const tokenBeforeScrub = typeof record.bridgeToken === "string" ? record.bridgeToken : "";
+        const videoTicketBeforeScrub = typeof record.videoTicket === "string" ? record.videoTicket : "";
         for (const target of record.targets) {
           if (typeof target.tabId === "number") {
             const assignment = tabAssignments.get(target.tabId);
@@ -1007,7 +1100,11 @@
             target.status = "failed";
             target.note = "分发任务已超过有效期，请回到 Frame 工作台重新发起分发。";
             target.updatedAt = new Date(currentMs).toISOString();
-            sendTargetProgressMessage(record, target.platform, target.status, target.note, tokenBeforeScrub);
+            void sendTargetProgressMessage(record, target.platform, target.status, target.note, tokenBeforeScrub).then((delivered) => {
+              if (!delivered && videoTicketBeforeScrub) {
+                postTicketReceiptFallback(record.frameOrigin, videoTicketBeforeScrub, record.dispatchId, target.platform, target.status, target.note);
+              }
+            });
           }
         }
         scrubSensitiveFieldsIfTerminal(record);
@@ -1724,12 +1821,16 @@
         port.onDisconnect.addListener(onDisconnect);
       }
 
-      // 全局流并发控制（最多 2 路并发大视频流，其余连接保持排队等待）
-      if (streamSemaphore.isSaturated()) {
+      // 全局流并发控制（常规最多 2 路并发；超过 512 MiB 的大视频独占全部槽位以单标签页串行传输防 OOM）
+      const streamWeight =
+        typeof record.sizeBytes === "number" && record.sizeBytes > serialStreamThresholdBytes
+          ? maxConcurrentStreams
+          : 1;
+      if (streamSemaphore.isSaturated(streamWeight)) {
         assignment.queued = true;
         notifyFrameProgress(record, target.platform, "opened", "创作者页面已就绪，正在排队等待媒体流传输槽位…");
       }
-      semaphoreTicket = streamSemaphore.acquire();
+      semaphoreTicket = streamSemaphore.acquire(streamWeight);
       try {
         releaseStreamSlot = await semaphoreTicket.promise;
       } catch (_queueCancelErr) {
@@ -1748,7 +1849,7 @@
         assignment.streaming = true;
         notifyFrameProgress(record, target.platform, "uploading", "正在分块流式传输成片与封面至创作者页面…");
 
-        const posterRequested = Boolean(target.posterUrl);
+        const posterRequested = target.customPoster === false ? false : Boolean(target.posterUrl);
         // F24：将 TASK_ASSIGNED 发送纳入同一 try/finally，Port 断连抛错时也能释放并发槽位
         port.postMessage({
           type: "TASK_ASSIGNED",
@@ -1767,36 +1868,184 @@
           },
         });
 
-        const videoResponse = await fetchSameOriginMedia(
-          record.videoUrl,
-          record.frameOrigin,
-          abortController ? abortController.signal : undefined,
-        );
-        // F23：未请求 Range 时必须收到完整 HTTP 200 响应，拒绝 206 部分响应
-        if (videoResponse.status !== 200) {
-          throw new Error(`读取工作台成片流失败（期望 HTTP 200，实际 HTTP ${videoResponse.status}）。`);
-        }
+        const shouldShareVideoCache =
+          Array.isArray(record.targets)
+          && record.targets.length >= 2
+          && typeof record.sizeBytes === "number"
+          && record.sizeBytes > 0
+          && record.sizeBytes <= MAX_CACHED_VIDEO_BYTES
+          && record.sizeBytes <= serialStreamThresholdBytes
+          && record.sizeBytes <= maxVideoBytes;
 
-        const rawVideoContentType =
-          videoResponse.headers && typeof videoResponse.headers.get === "function"
-            ? (videoResponse.headers.get("content-type") || "").split(";")[0].trim()
-            : "";
-        if (!VIDEO_CONTENT_TYPE_RE.test(rawVideoContentType)) {
-          throw new Error(`拒绝非视频响应 Content-Type（${rawVideoContentType || "缺失"}）。`);
-        }
+        let totalVideoBytes = 0;
+        if (shouldShareVideoCache) {
+          let cacheEntry = dispatchVideoCache.get(record.dispatchId);
+          if (!cacheEntry) {
+            const loadPromise = (async () => {
+              const videoResponse = await fetchSameOriginMedia(
+                record.videoUrl,
+                record.frameOrigin,
+                undefined,
+              );
+              if (videoResponse.status !== 200) {
+                throw new Error(`读取工作台成片流失败（期望 HTTP 200，实际 HTTP ${videoResponse.status}）。`);
+              }
+              const rawVideoContentType =
+                videoResponse.headers && typeof videoResponse.headers.get === "function"
+                  ? (videoResponse.headers.get("content-type") || "").split(";")[0].trim()
+                  : "";
+              if (!VIDEO_CONTENT_TYPE_RE.test(rawVideoContentType)) {
+                throw new Error(`拒绝非视频响应 Content-Type（${rawVideoContentType || "缺失"}）。`);
+              }
+              const contentLenRaw =
+                videoResponse.headers && typeof videoResponse.headers.get === "function"
+                  ? videoResponse.headers.get("content-length")
+                  : null;
+              if (contentLenRaw !== null && contentLenRaw !== "") {
+                const declaredLen = Number(contentLenRaw);
+                if (Number.isFinite(declaredLen) && declaredLen > maxVideoBytes) {
+                  throw new Error(`媒体体积（${declaredLen} 字节）超出安全上限（${maxVideoBytes} 字节），已拒绝加载。`);
+                }
+              }
+              let bytes;
+              if (videoResponse.body && typeof videoResponse.body.getReader === "function") {
+                const reader = videoResponse.body.getReader();
+                const chunks = [];
+                let acc = 0;
+                try {
+                  while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    if (value && value.byteLength > 0) {
+                      const u8 = value instanceof Uint8Array
+                        ? value
+                        : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+                      acc += u8.byteLength;
+                      if (acc > maxVideoBytes) {
+                        throw new Error(`媒体体积（${acc} 字节）超出安全上限（${maxVideoBytes} 字节），已拒绝加载。`);
+                      }
+                      chunks.push(u8);
+                    }
+                  }
+                } finally {
+                  if (typeof reader.releaseLock === "function") reader.releaseLock();
+                }
+                bytes = new Uint8Array(acc);
+                let offset = 0;
+                for (let i = 0; i < chunks.length; i++) {
+                  bytes.set(chunks[i], offset);
+                  offset += chunks[i].byteLength;
+                }
+              } else if (typeof videoResponse.arrayBuffer === "function") {
+                bytes = new Uint8Array(await videoResponse.arrayBuffer());
+              } else {
+                throw new Error("成片响应体不支持读取。");
+              }
+              if (bytes.byteLength <= 0) {
+                throw new Error("读取到的成片媒体流为空（0 字节）。");
+              }
+              if (bytes.byteLength > maxVideoBytes) {
+                throw new Error(`媒体体积（${bytes.byteLength} 字节）超出安全上限（${maxVideoBytes} 字节），已拒绝加载。`);
+              }
+              if (bytes.byteLength !== record.sizeBytes) {
+                throw new Error(
+                  `成片媒体流字节数与权威声明不一致（期望 ${record.sizeBytes} 字节，实际 ${bytes.byteLength} 字节）。`,
+                );
+              }
+              return { bytes, mimeType: rawVideoContentType || record.mimeType };
+            })().catch((err) => {
+              if (dispatchVideoCache.get(record.dispatchId)?.promise === loadPromise) {
+                dispatchVideoCache.delete(record.dispatchId);
+              }
+              throw err;
+            });
+            while (dispatchVideoCache.size >= MAX_CACHED_DISPATCH_VIDEOS) {
+              const oldestKey = dispatchVideoCache.keys().next().value;
+              if (oldestKey === undefined) break;
+              dispatchVideoCache.delete(oldestKey);
+            }
+            cacheEntry = { promise: loadPromise };
+            dispatchVideoCache.set(record.dispatchId, cacheEntry);
+          }
 
-        const totalVideoBytes = await streamResponseInBase64Chunks(videoResponse, {
-          kind: "video",
-          fileName: record.videoFileName,
-          mimeType: rawVideoContentType || record.mimeType,
-          maxRawChunkBytes,
-          maxTotalBytes: maxVideoBytes,
-          flowController,
-          shouldAbort: () => disconnected,
-          onMessage: (chunkMsg) => {
-            if (!disconnected) port.postMessage(chunkMsg);
-          },
-        });
+          const cached = await cacheEntry.promise;
+          if (disconnected) {
+            throw new Error("媒体分块传输已中止。");
+          }
+          const cachedResponseLike = {
+            headers: {
+              get(name) {
+                const lower = String(name || "").toLowerCase();
+                if (lower === "content-type") return cached.mimeType;
+                if (lower === "content-length") return String(cached.bytes.byteLength);
+                return null;
+              },
+            },
+            body: {
+              getReader() {
+                let offset = 0;
+                return {
+                  async read() {
+                    if (offset >= cached.bytes.byteLength) {
+                      return { value: undefined, done: true };
+                    }
+                    const nextEnd = Math.min(offset + maxRawChunkBytes, cached.bytes.byteLength);
+                    const slice = cached.bytes.subarray(offset, nextEnd);
+                    offset = nextEnd;
+                    return { value: slice, done: false };
+                  },
+                  async cancel() {
+                    offset = cached.bytes.byteLength;
+                  },
+                  releaseLock() {},
+                };
+              },
+            },
+          };
+          totalVideoBytes = await streamResponseInBase64Chunks(cachedResponseLike, {
+            kind: "video",
+            fileName: record.videoFileName,
+            mimeType: cached.mimeType,
+            maxRawChunkBytes,
+            maxTotalBytes: maxVideoBytes,
+            flowController,
+            shouldAbort: () => disconnected,
+            onMessage: (chunkMsg) => {
+              if (!disconnected) port.postMessage(chunkMsg);
+            },
+          });
+        } else {
+          const videoResponse = await fetchSameOriginMedia(
+            record.videoUrl,
+            record.frameOrigin,
+            abortController ? abortController.signal : undefined,
+          );
+          // F23：未请求 Range 时必须收到完整 HTTP 200 响应，拒绝 206 部分响应
+          if (videoResponse.status !== 200) {
+            throw new Error(`读取工作台成片流失败（期望 HTTP 200，实际 HTTP ${videoResponse.status}）。`);
+          }
+
+          const rawVideoContentType =
+            videoResponse.headers && typeof videoResponse.headers.get === "function"
+              ? (videoResponse.headers.get("content-type") || "").split(";")[0].trim()
+              : "";
+          if (!VIDEO_CONTENT_TYPE_RE.test(rawVideoContentType)) {
+            throw new Error(`拒绝非视频响应 Content-Type（${rawVideoContentType || "缺失"}）。`);
+          }
+
+          totalVideoBytes = await streamResponseInBase64Chunks(videoResponse, {
+            kind: "video",
+            fileName: record.videoFileName,
+            mimeType: rawVideoContentType || record.mimeType,
+            maxRawChunkBytes,
+            maxTotalBytes: maxVideoBytes,
+            flowController,
+            shouldAbort: () => disconnected,
+            onMessage: (chunkMsg) => {
+              if (!disconnected) port.postMessage(chunkMsg);
+            },
+          });
+        }
         if (totalVideoBytes <= 0) {
           throw new Error("读取到的成片媒体流为空（0 字节）。");
         }

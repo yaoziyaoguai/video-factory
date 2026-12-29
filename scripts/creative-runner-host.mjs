@@ -370,7 +370,7 @@ export async function createCreativeRunnerHost({
       if ((input.scope !== undefined && !execution) || (execution && !["image", "destroy", "execute", "import_file", "export_file"].includes(input.action))
         || (input.action === "destroy" && !execution)) throw new Error("工作区生命周期与动作不符。");
       if (input.inputAliases !== undefined && (!execution || !input.argv || !Array.isArray(input.inputAliases)
-        || !input.inputAliases.every(alias => typeof alias === "string" && /^\d+\.(?:png|jpe?g|webp|mp4|webm|mp3|wav)$/.test(alias)))) throw new Error("执行输入别名无效。");
+        || !input.inputAliases.every(alias => typeof alias === "string" && /^\d+\.(?:png|jpe?g|webp|mp4|webm|mov|mp3|wav)$/.test(alias)))) throw new Error("执行输入别名无效。");
       if (["import_file", "export_file"].includes(input.action) && (typeof input.path !== "string" || !input.path.startsWith("/workspace/")
         || !relative(input.path.slice(11)) || typeof input.ticket !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(input.ticket))) throw new Error("工程传递文件或票号无效。");
       if (Object.keys(input).some(key => !allowed.has(key))) throw new Error("创作入口不接受镜像、宿主路径、挂载或额外配置。");

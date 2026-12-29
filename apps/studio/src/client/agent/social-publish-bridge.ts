@@ -34,7 +34,7 @@ export const FRAME_EXTENSION_REQUIRED_AUTO_SUBMIT_CAPABILITIES = [
 ] as const;
 export const BRIDGE_TIMEOUT_UNKNOWN_MESSAGE =
   "扩展未及时应答，请先核查扩展弹窗或创作者页，确认未发出后再重试。" as const;
-const DISPATCH_GUARD_MAX_TTL_MS = 15 * 60 * 1000;
+const DISPATCH_GUARD_MAX_TTL_MS = 65 * 60 * 1000;
 const RECEIPT_RETRY_DELAY_MS = 500;
 
 export type PublishBridgeKind = "frame-extension" | "multipost" | "none";

@@ -688,7 +688,7 @@ test("长曲分段实测首尾证据、未核尾段不冒充核验、digest/归�
   assert.throws(() => validateMusicTiming(repeatHugePlay, 300_000), /120 秒/);
   assert.throws(() => musicFilters(repeatHugePlay, 0, 120), /120 秒/);
 
-  // 非循环超 20min 来源定位被拒绝；成片时间轴超 120s 被拒绝
+  // 非循环超 20min 来源定位被拒绝；长片时间轴（<=30min）合法放行，超实际片长或超 30min 上限被拒绝
   assert.throws(() => validateMusicTiming({
     ...validLongSongWindow,
     sourceDurationMs: 1_500_000,
@@ -698,13 +698,27 @@ test("长曲分段实测首尾证据、未核尾段不冒充核验、digest/归�
       { offsetMs: 1_470_000, durationMs: 30_000, timelineStartMs: 30_000 },
     ],
   }, 60_000), /20 分钟/);
-  assert.throws(() => validateMusicTiming({
+  assert.doesNotThrow(() => validateMusicTiming({
     ...validLongSongWindow,
     windows: [
       { offsetMs: 0, durationMs: 70_000, timelineStartMs: 0 },
       { offsetMs: 540_000, durationMs: 60_000, timelineStartMs: 65_000 },
     ],
+  }, 130_000));
+  assert.throws(() => validateMusicTiming({
+    ...validLongSongWindow,
+    windows: [
+      { offsetMs: 0, durationMs: 70_000, timelineStartMs: 0 },
+      { offsetMs: 540_000, durationMs: 60_000, timelineStartMs: 75_000 },
+    ],
   }, 130_000), /超出选区或画面时长/);
+  assert.throws(() => validateMusicTiming({
+    ...validLongSongWindow,
+    timelineStartMs: 1_750_000,
+    windows: [
+      { offsetMs: 0, durationMs: 60_000, timelineStartMs: 1_750_000 },
+    ],
+  }, 1_820_000), /超出选区或画面时长/);
 
   // 2) 长曲分段实测真实首尾窗口（严禁把截断前段冒充尾段）+ 超限未核尾段如实留原并提示
   const dir = mkdtempSync(path.join(tmpdir(), "frame-music-v2-"));

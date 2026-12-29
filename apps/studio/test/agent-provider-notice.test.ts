@@ -747,3 +747,28 @@ test("6. ⑤ 429 与余额不足分流恢复：余额不足严格排同域全型
   assert.equal(getRequestRow(db, owner, afterSwitch.receipt.requestId)?.model_id, "gemini-4-carbon");
   assert.equal(defaultBinding()?.modelId, "gpt-6.1-sol", "会话明确换模不得污染全局默认模型");
 });
+
+test("7. 扩展错误分类（安全拦截/407/422/524）与 Connection error 脱敏原因提示", () => {
+  for (const [raw, status, expected] of [
+    ["Candidate stopped with IMAGE_SAFETY", 200, "content_filtered"],
+    ["Finish reason RECITATION blocked response", 200, "content_filtered"],
+    ["The model refused to complete the request", 200, "content_filtered"],
+    ["Proxy Authentication Required", 407, "auth_failed"],
+    ["Unprocessable Entity: invalid schema", 422, "bad_request"],
+    ["A Timeout Occurred", 524, "upstream_unavailable"],
+  ] as const) {
+    const classified = classifyProviderFailure(raw, status);
+    assert.equal(classified?.category, expected, `raw=${raw} status=${status}`);
+  }
+
+  // 裸 "Connection error." 保持原固定文案不变，兼容既有契约；带 ECONNREFUSED/TLS/DNS 原因时附加脱敏提示且不泄露地址/端口。
+  assert.equal(
+    noticeFor("failed", null, "Connection error.", "error", null),
+    "暂时无法连接文本模型，消息已保留；请稍后重试。",
+  );
+  const proxyNotice = noticeFor("failed", null, "Connection error.: connect ECONNREFUSED 127.0.0.1:7890", "error", null)!;
+  assert.match(proxyNotice, /上游或本地代理连接被拒绝/);
+  assert.doesNotMatch(proxyNotice, /127\.0\.0\.1|7890/);
+  const tlsNotice = noticeFor("failed", null, "Connection error.: self-signed certificate in certificate chain", "error", null)!;
+  assert.match(tlsNotice, /TLS 证书握手失败/);
+});

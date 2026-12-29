@@ -852,6 +852,27 @@ function describeSafeToolLoopCause(toolName: string, code: AgentErrorCode, norma
           recoveryHint: "请先在工作台校对并认可该版字幕，再继续合成。",
         };
       }
+      if (/超过.*(?:120s|上限)/.test(normalizedReason)) {
+        return {
+          toolLabel,
+          reasonSummary: "请求的视频时长或文件大小超出当前配置上限",
+          recoveryHint: "请缩短目标片段或缩小素材后重试。",
+        };
+      }
+      if (/工程输入槽位/.test(normalizedReason)) {
+        return {
+          toolLabel,
+          reasonSummary: "创作工程输入素材格式或槽位不受支持",
+          recoveryHint: "请改用标准剪辑流程或转换素材格式后重试。",
+        };
+      }
+      if (/未查看|缺少镜头|视觉|看图/.test(normalizedReason)) {
+        return {
+          toolLabel,
+          reasonSummary: "成片或候选镜头画面尚未完成有效审阅确认",
+          recoveryHint: "请重试本轮，或切换支持视觉看图的文本模型。",
+        };
+      }
       return {
         toolLabel,
         reasonSummary: "调用参数不符合当前工具校验要求",
@@ -2349,7 +2370,7 @@ export class ConversationRunner {
 
       // 领取后按请求冻结绑定解析模型与推理档位；绑定缺失或版本不存在都如实失败，不猜默认、不暗换当前配置。
       const binding = request.model_binding_json ? JSON.parse(request.model_binding_json) as ModelBinding : null;
-      if (!binding) throw new Error("请求缺少冻结的模型绑定，不能执行；请重新发送消息。");
+      if (!binding) throw new AgentError("INVALID_INPUT", "请求缺少冻结的模型绑定，不能执行；请重新发送消息。");
       const requestFailoverPlan = readRequestFailoverPlan(this.options.db, request.id);
       let activeBinding: ModelBinding = binding;
       let selection = await this.options.host.modelForBinding(activeBinding);
@@ -2367,7 +2388,7 @@ export class ConversationRunner {
       timing.setModel(activeModelDiag);
       let recovery: string | undefined;
       if (conversation.pi_needs_recovery) {
-        if (!conversation.pi_checkpoint_json) throw new Error("中断会话缺少安全续接位置，请新建会话；已有产物仍可读取。");
+        if (!conversation.pi_checkpoint_json) throw new AgentError("STALE_REVISION", "中断会话缺少安全续接位置，请新建会话；已有产物仍可读取。");
         // 归属核对：保存检查点的回合必须已终结（崩溃回合已被恢复流程标记 failed），
         // 且属于本会话；不匹配就不续接，原始记录保留。
         const saved = JSON.parse(conversation.pi_checkpoint_json) as { requestId?: unknown; conversationId?: unknown; sessionSeq?: unknown; executionEpoch?: unknown; queueSeq?: unknown };
@@ -2377,7 +2398,7 @@ export class ConversationRunner {
         if (saved.conversationId !== this.conversationId || typeof saved.requestId !== "string"
           || !owner || owner.conversation_id !== this.conversationId || owner.state === "queued" || owner.state === "running"
           || saved.sessionSeq !== conversation.pi_session_id || saved.queueSeq !== owner.queue_seq || saved.executionEpoch !== owner.execution_epoch) {
-          throw new Error("Pi 安全续接位置与中断回合不匹配；原始记录保留，请新建会话继续。");
+          throw new AgentError("STALE_REVISION", "Pi 安全续接位置与中断回合不匹配；原始记录保留，请新建会话继续。");
         }
         recovery = conversation.pi_checkpoint_json;
       }
@@ -2400,7 +2421,7 @@ export class ConversationRunner {
         let preOutputRetryError: string | undefined;
         try {
           const skill = before.skill_id ? (await this.options.host.listSkills()).find(item => item.id === before.skill_id) : null;
-          if (before.skill_id && !skill) throw new Error("指定 Skill 已不可用");
+          if (before.skill_id && !skill) throw new AgentError("INVALID_INPUT", "指定 Skill 已不可用，请取消选择该 Skill 后重试。");
           const ready = this.freshRequest(request.id);
           if (!ready || ready.state !== "running" || ready.execution_epoch !== epoch || ready.stop_requested) {
             outcome = "stopped";
@@ -3585,9 +3606,13 @@ const HTTP_402_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("402");
 const HTTP_429_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("429", "rate[\\s_-]?limit");
 const HTTP_401_403_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("401|403");
 const HTTP_404_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("404");
+const HTTP_407_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("407");
+const HTTP_408_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("408");
 const HTTP_413_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("413");
+const HTTP_422_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("422");
+const HTTP_451_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("451");
 const HTTP_400_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("400");
-const HTTP_5XX_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("500|502|503|504");
+const HTTP_5XX_STATUS_IN_TEXT_RE = buildHttpStatusInTextRe("500|502|503|504|522|524");
 const URL_IN_ERROR_TEXT_RE = /https?:\/\/[^\s"'<>)\]]+/gi;
 
 // 单模型免费层、按日/按周期限额或模型配额：即使出现“额度已用完”也不得当成供应商账户余额不足/欠费。
@@ -3629,7 +3654,10 @@ const CONTEXT_TOO_LONG_TEXT_RE =
   /context[_\s-]?(?:length|window)[_\s-]?(?:exceeded|error|limit|overflow)|context[_\s-]?length\b[^\n]{0,40}(?:exceed|error|limit|reduce|too\s+long)|maximum context length|too many tokens|token count exceeds|payload too large/i;
 
 const CONTENT_FILTERED_TEXT_RE =
-  /content[_\s-]?filter|PROHIBITED_CONTENT|content[_\s-]?policy|finish_reason:\s*content_filter|stopped with:\s*(?:SAFETY|PROHIBITED_CONTENT|BLOCKLIST)/i;
+  /content[_\s-]?filter|PROHIBITED_CONTENT|\b(?:IMAGE_SAFETY|IMAGE_PROHIBITED_CONTENT|RECITATION|SPII|MODEL_ARMOR|BLOCKLIST)\b|content[_\s-]?policy|finish_reason:\s*content_filter|The model refused to complete the request|stopped with:?\s*(?:SAFETY|PROHIBITED_CONTENT|BLOCKLIST|IMAGE_SAFETY|IMAGE_PROHIBITED_CONTENT|RECITATION|SPII|MODEL_ARMOR|sensitive)\b/i;
+
+const UPSTREAM_INCOMPLETE_STOP_RE =
+  /stopped with:?\s*(?:NO_IMAGE|OTHER|FINISH_REASON_UNSPECIFIED)\b/i;
 
 const MALFORMED_TOOL_CALL_TEXT_RE = /MALFORMED_FUNCTION_CALL|UNEXPECTED_TOOL_CALL|TOO_MANY_TOOL_CALLS/i;
 
@@ -3656,6 +3684,14 @@ const BAD_REQUEST_NOTICE =
   "本回合执行失败（文本模型拒绝了当前请求参数 HTTP 400），已提交的内容保持不变；请重试或切换备选文本模型。";
 const UPSTREAM_UNAVAILABLE_NOTICE =
   "本回合执行失败（文本模型上游服务暂时不可用 HTTP 5xx），已提交的内容保持不变；请稍后重试或切换备选模型。";
+const PROXY_AUTH_FAILED_NOTICE =
+  "本回合执行失败（出站代理鉴权未通过 HTTP 407），已提交的内容保持不变；请检查服务器代理配置后重试。";
+const UNPROCESSABLE_ENTITY_NOTICE =
+  "本回合执行失败（文本模型或兼容网关拒绝了请求参数或工具结构 HTTP 422），已提交的内容保持不变；请切换备选文本模型后重试。";
+const REGION_BLOCKED_NOTICE =
+  "本回合执行失败（文本模型服务在当前网络出口受限 HTTP 451），已提交的内容保持不变；请检查代理路由或切换其他模型。";
+const UPSTREAM_INCOMPLETE_NOTICE =
+  "本回合执行失败（上游文本模型未正常完成生成），已提交的内容保持不变；请重试本轮或切换备选文本模型。";
 const NETWORK_INTERRUPTED_NOTICE =
   "本回合执行失败（文本模型流式连接中途断开），已提交的内容保持不变；请稍后重试。";
 
@@ -3723,10 +3759,19 @@ export function classifyProviderFailure(
   if (responseStatus === 404) {
     return { category: "model_not_found", notice: MODEL_NOT_FOUND_NOTICE };
   }
+  if (responseStatus === 407) {
+    return { category: "auth_failed", notice: PROXY_AUTH_FAILED_NOTICE };
+  }
   if (responseStatus === 413) {
     return { category: "context_too_long", notice: CONTEXT_TOO_LONG_NOTICE };
   }
-  if (responseStatus === 500 || responseStatus === 502 || responseStatus === 503 || responseStatus === 504) {
+  if (responseStatus === 422) {
+    return { category: "bad_request", notice: UNPROCESSABLE_ENTITY_NOTICE };
+  }
+  if (responseStatus === 451) {
+    return { category: "auth_failed", notice: REGION_BLOCKED_NOTICE };
+  }
+  if (responseStatus === 408 || responseStatus === 500 || responseStatus === 502 || responseStatus === 503 || responseStatus === 504 || responseStatus === 522 || responseStatus === 524) {
     return { category: "upstream_unavailable", notice: UPSTREAM_UNAVAILABLE_NOTICE };
   }
 
@@ -3782,6 +3827,12 @@ export function classifyProviderFailure(
     }
     return { category: "rate_limited", notice: RATE_LIMITED_NOTICE };
   }
+  if (HTTP_407_STATUS_IN_TEXT_RE.test(scanText)) {
+    return { category: "auth_failed", notice: PROXY_AUTH_FAILED_NOTICE };
+  }
+  if (HTTP_451_STATUS_IN_TEXT_RE.test(scanText)) {
+    return { category: "auth_failed", notice: REGION_BLOCKED_NOTICE };
+  }
   if (HTTP_401_403_STATUS_IN_TEXT_RE.test(scanText) || /UNAUTHENTICATED|PERMISSION_DENIED|invalid[_\s-]?api[_\s-]?key|API key not valid|authentication failed|incorrect api key/i.test(scanText)) {
     return { category: "auth_failed", notice: AUTH_FAILED_NOTICE };
   }
@@ -3794,8 +3845,14 @@ export function classifyProviderFailure(
   if (CONTENT_FILTERED_TEXT_RE.test(scanText)) {
     return { category: "content_filtered", notice: CONTENT_FILTERED_NOTICE };
   }
+  if (UPSTREAM_INCOMPLETE_STOP_RE.test(scanText)) {
+    return { category: "upstream_unavailable", notice: UPSTREAM_INCOMPLETE_NOTICE };
+  }
   if (MALFORMED_TOOL_CALL_TEXT_RE.test(scanText)) {
     return { category: "malformed_tool_call", notice: MALFORMED_TOOL_CALL_NOTICE };
+  }
+  if (HTTP_422_STATUS_IN_TEXT_RE.test(scanText)) {
+    return { category: "bad_request", notice: UNPROCESSABLE_ENTITY_NOTICE };
   }
   if (HTTP_400_STATUS_IN_TEXT_RE.test(scanText) || /INVALID_ARGUMENT|invalid[_\s-]?request|bad[_\s-]?request|thought_signature|reasoning_content/i.test(scanText)) {
     if (/thought_signature/i.test(scanText)) {
@@ -3803,7 +3860,7 @@ export function classifyProviderFailure(
     }
     return { category: "bad_request", notice: BAD_REQUEST_NOTICE };
   }
-  if (HTTP_5XX_STATUS_IN_TEXT_RE.test(scanText) || /\bUNAVAILABLE\b|bad gateway/i.test(scanText)) {
+  if (HTTP_408_STATUS_IN_TEXT_RE.test(scanText) || HTTP_5XX_STATUS_IN_TEXT_RE.test(scanText) || /\bUNAVAILABLE\b|bad gateway/i.test(scanText)) {
     return { category: "upstream_unavailable", notice: UPSTREAM_UNAVAILABLE_NOTICE };
   }
   if (/\b(?:ECONNRESET|ETIMEDOUT|EPIPE)\b/i.test(scanText)) {
@@ -3862,7 +3919,21 @@ export function noticeFor(
   const normalizedError = normalizeSdkTransportError(providerError);
   if (outcome === "failed" && normalizedError === "Request timed out.") return "文本模型请求超时，消息已保留；请稍后重试，或检查网络与代理。";
   if (outcome === "failed") {
-    if (normalizedError === "Connection error.") return "暂时无法连接文本模型，消息已保留；请稍后重试。";
+    if (normalizedError === "Connection error.") {
+      const rawErr = providerError?.trim() ?? "";
+      if (rawErr && rawErr !== "Connection error.") {
+        if (/\bECONNREFUSED\b/i.test(rawErr)) {
+          return "暂时无法连接文本模型（上游或本地代理连接被拒绝），消息已保留；请检查代理或网络后重试。";
+        }
+        if (/\b(?:CERT_[A-Z_]+|UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN)\b|certificate|TLS|SSL/i.test(rawErr)) {
+          return "暂时无法连接文本模型（TLS 证书握手失败），消息已保留；请检查代理或网络证书后重试。";
+        }
+        if (/\b(?:ENOTFOUND|EAI_AGAIN)\b/i.test(rawErr)) {
+          return "暂时无法连接文本模型（域名解析失败），消息已保留；请检查网络或 DNS 配置后重试。";
+        }
+      }
+      return "暂时无法连接文本模型，消息已保留；请稍后重试。";
+    }
     const classified = classifyProviderFailure(providerError, responseStatus);
     if (classified) return classified.notice;
     return "本回合执行失败，已提交的内容保持不变；请稍后重试。";

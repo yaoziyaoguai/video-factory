@@ -1693,6 +1693,10 @@ export function SocialPublishDrawer({
                     </div>
                     {!hasValidDuration ? (
                       <p className="frame-social-meta-line">当前成片无可用时长信息，使用默认首帧封面</p>
+                    ) : currentCopy.posterAtMs === null ? (
+                      <p className="frame-social-meta-line">
+                        未指定秒数时沿用平台智能推荐封面；切换「自定义秒数」可抽取 1080p 高清帧注入
+                      </p>
                     ) : null}
                     {hasPosterIssue ? (
                       <div id={posterErrorId}>

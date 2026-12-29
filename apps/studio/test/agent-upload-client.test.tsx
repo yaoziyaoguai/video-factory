@@ -18,6 +18,7 @@ import {
   type UploadRecoveryStatus,
 } from "../src/client/agent/upload-recovery.js";
 import { UploadChips } from "../src/client/agent/UploadChips.js";
+import { validateClientUploadFile } from "../src/client/agent/AgentWorkbench.js";
 import { useComposerUploads, type PendingUpload } from "../src/client/agent/useComposerUploads.js";
 import type { Conversation, UploadReceipt } from "../src/shared/agent/generated/contracts.js";
 
@@ -2222,6 +2223,22 @@ describe("agentApi.uploadFile 分片上传与续传", () => {
     abortCtrl.abort();
     expect(await abortPromise).toBeNull();
     expect(readAbort).toHaveBeenCalledTimes(1);
+  });
+
+  it("validateClientUploadFile 在提交前拦截空文件、超限图片/音频/视频与不支持扩展名", () => {
+    const fakeFile = (name: string, size: number, type = "application/octet-stream") => {
+      const file = new File(["x"], name, { type });
+      Object.defineProperty(file, "size", { value: size });
+      return file;
+    };
+    expect(validateClientUploadFile(fakeFile("empty.mp4", 0, "video/mp4"))).toContain("0 字节");
+    expect(validateClientUploadFile(fakeFile("big.png", 30 * 1024 * 1024 + 1, "image/png"))).toContain("30 MiB");
+    expect(validateClientUploadFile(fakeFile("big.mp3", 100 * 1024 * 1024 + 1, "audio/mpeg"))).toContain("100 MiB");
+    expect(validateClientUploadFile(fakeFile("huge.mp4", 1024 * 1024 * 1024 + 1, "video/mp4"))).toContain("1024 MiB");
+    expect(validateClientUploadFile(fakeFile("clip.mkv", 1024, "video/x-matroska"))).toContain("JPG、PNG、WebP、MP4、MOV、WebM、MP3 或 WAV");
+    expect(validateClientUploadFile(fakeFile("ok.png", 30 * 1024 * 1024, "image/png"))).toBeNull();
+    expect(validateClientUploadFile(fakeFile("ok.wav", 100 * 1024 * 1024, "audio/wav"))).toBeNull();
+    expect(validateClientUploadFile(fakeFile("ok.mov", 1024 * 1024 * 1024, "video/quicktime"))).toBeNull();
   });
 });
 

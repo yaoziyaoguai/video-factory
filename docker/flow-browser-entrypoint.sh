@@ -126,6 +126,35 @@ has_saved_session() {
   return 1
 }
 
+# 若历史未关闭标签导致 Default/Sessions 膨胀超过阈值（默认 2 MiB），启动前仅清除标签快照，
+# 绝对不动 Default/Cookies 与 gnome-keyring，避免重启后恢复几十个重度 WebGL/AXTree 标签撑爆内存。
+prune_bloated_chromium_sessions() {
+  _pbcs_profile_dir="${1:-${PROFILE_DIR}}"
+  _pbcs_max_bytes="${FLOW_BROWSER_MAX_SESSION_BYTES:-2097152}"
+  case "${_pbcs_max_bytes}" in
+    ""|*[!0-9]*) _pbcs_max_bytes=2097152 ;;
+  esac
+  [ "${_pbcs_max_bytes}" -gt 0 ] || return 0
+  _pbcs_dir="${_pbcs_profile_dir}/Default/Sessions"
+  [ -d "${_pbcs_dir}" ] || return 0
+  _pbcs_total=0
+  for _pbcs_file in "${_pbcs_dir}"/Session_* "${_pbcs_dir}"/Tabs_*; do
+    if [ -f "${_pbcs_file}" ] && [ ! -L "${_pbcs_file}" ]; then
+      _pbcs_size="$(wc -c < "${_pbcs_file}" 2>/dev/null || echo 0)"
+      _pbcs_size="${_pbcs_size#"${_pbcs_size%%[! ]*}"}"
+      case "${_pbcs_size}" in
+        ""|*[!0-9]*) _pbcs_size=0 ;;
+      esac
+      _pbcs_total=$((_pbcs_total + _pbcs_size))
+    fi
+  done
+  if [ "${_pbcs_total}" -gt "${_pbcs_max_bytes}" ]; then
+    rm -f "${_pbcs_dir}"/Session_* "${_pbcs_dir}"/Tabs_* 2>/dev/null || true
+    echo "[flow-browser] pruned bloated session snapshot (${_pbcs_total}B > ${_pbcs_max_bytes}B); launching clean default tabs with cookies intact"
+  fi
+  return 0
+}
+
 # 按已存会话、FLOW_BROWSER_START_URLS 显式设置状态及 LAUNCH_COUNT 决策本次 Chromium 位置 URL，设置 LAUNCH_MODE 与 LAUNCH_URLS。
 select_chromium_launch_urls() {
   _scl_count="${LAUNCH_COUNT:-0}"
@@ -252,6 +281,30 @@ secret_service_unlocked() {
   return 1
 }
 
+# 周期性裁剪 /tmp 侧车日志（超 16 MiB 时原地保留末尾 1 MiB），避免 tmpfs 长期运行被打满；
+# 所有后台日志均以 >>（O_APPEND）打开，原地覆盖写入可保持已有 fd 继续从文件尾追加。
+trim_tmp_logs() {
+  max_bytes="${FLOW_TMP_LOG_MAX_BYTES:-16777216}"
+  keep_bytes="${FLOW_TMP_LOG_KEEP_BYTES:-1048576}"
+  for log_file in /tmp/xvnc.log /tmp/openbox.log /tmp/dbus.log /tmp/keyring.log /tmp/flow-api.log; do
+    [ -f "${log_file}" ] || continue
+    size="$(wc -c < "${log_file}" 2>/dev/null || printf '0')"
+    size="$(printf '%s' "${size}" | tr -d '[:space:]')"
+    case "${size}" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    if [ "${size}" -gt "${max_bytes}" ]; then
+      tmp_trim="${log_file}.trim.$$"
+      if tail -c "${keep_bytes}" "${log_file}" > "${tmp_trim}" 2>/dev/null; then
+        cat "${tmp_trim}" > "${log_file}" 2>/dev/null || : > "${log_file}"
+      else
+        : > "${log_file}"
+      fi
+      rm -f "${tmp_trim}"
+    fi
+  done
+}
+
 STOPPING=0
 CHROME_PID=""
 XVNC_PID=""
@@ -327,6 +380,10 @@ run_daemon() {
   display_num="${display_num%%.*}"
   rm -f "/tmp/.X${display_num}-lock" "/tmp/.X11-unix/X${display_num}" "${VNC_SOCKET}"
 
+  for _log_file in /tmp/xvnc.log /tmp/openbox.log /tmp/dbus.log /tmp/keyring.log /tmp/flow-api.log; do
+    : > "${_log_file}"
+  done
+
   # 未 attach 时口令为无人知晓的随机值；RFB 只在 Unix socket 上（-rfbport -1 关闭 TCP，X11 -nolisten tcp）。
   # -rfbunixmode 取十进制，384 即 0600。
   write_vnc_password "$(random_vnc_password)"
@@ -340,7 +397,7 @@ run_daemon() {
     -rfbauth "${VNC_PASS_FILE}" \
     -SecurityTypes VncAuth \
     -AlwaysShared=0 \
-    -desktop "frame-flow-browser" >/tmp/xvnc.log 2>&1 &
+    -desktop "frame-flow-browser" >>/tmp/xvnc.log 2>&1 &
   XVNC_PID=$!
   if ! wait_until 40 xdpyinfo -display "${DISPLAY}"; then
     echo "[flow-browser] Xvnc ${DISPLAY} failed to become ready:" >&2
@@ -349,10 +406,10 @@ run_daemon() {
     exit 1
   fi
 
-  setsid openbox >/tmp/openbox.log 2>&1 &
+  setsid openbox >>/tmp/openbox.log 2>&1 &
   WM_PID=$!
 
-  setsid dbus-daemon --session --address="unix:path=${DBUS_SOCKET}" --nofork --nopidfile >/tmp/dbus.log 2>&1 &
+  setsid dbus-daemon --session --address="unix:path=${DBUS_SOCKET}" --nofork --nopidfile >>/tmp/dbus.log 2>&1 &
   DBUS_PID=$!
   export DBUS_SESSION_BUS_ADDRESS="unix:path=${DBUS_SOCKET}"
   if ! wait_until 40 dbus-send --session --dest=org.freedesktop.DBus --print-reply / org.freedesktop.DBus.GetId; then
@@ -363,7 +420,7 @@ run_daemon() {
   fi
 
   # 口令只经 stdin 交给 gnome-keyring：解锁卷内 login 密钥环，首次运行时以该口令新建（加密落盘于 ${HOME}/.local/share/keyrings）。
-  tr -d '\r\n' < "${KEYRING_SECRET_FILE}" | setsid gnome-keyring-daemon --foreground --unlock --components=secrets >/tmp/keyring.log 2>&1 &
+  tr -d '\r\n' < "${KEYRING_SECRET_FILE}" | setsid gnome-keyring-daemon --foreground --unlock --components=secrets >>/tmp/keyring.log 2>&1 &
   KEYRING_PID=$!
   SECRET_COLLECTION=""
   if ! wait_until 60 secret_service_unlocked; then
@@ -384,7 +441,7 @@ run_daemon() {
     --socket "${FLOW_API_SOCKET}" \
     --socket-mode "${FLOW_API_SOCKET_MODE}" \
     --state-dir "${ULTRA_MEDIA_STATE_DIR}" \
-    --profile "${FLOW_PROFILE}" >/tmp/flow-api.log 2>&1 &
+    --profile "${FLOW_PROFILE}" >>/tmp/flow-api.log 2>&1 &
   API_PID=$!
   if ! wait_until 40 test -S "${FLOW_API_SOCKET}"; then
     echo "[flow-browser] UDS API server failed to bind ${FLOW_API_SOCKET}:" >&2
@@ -406,6 +463,7 @@ run_daemon() {
       fi
     done
     cleanup_stale_chrome_locks
+    prune_bloated_chromium_sessions "${PROFILE_DIR}"
     LAUNCH_MODE=""
     LAUNCH_URLS=""
     select_chromium_launch_urls
@@ -416,6 +474,7 @@ run_daemon() {
       --password-store=gnome-libsecret \
       --restore-last-session \
       --force-renderer-accessibility \
+      --renderer-process-limit=4 \
       --disk-cache-size=33554432 \
       --media-cache-size=16777216 \
       --disable-extensions \
@@ -434,6 +493,8 @@ run_daemon() {
     CHROME_PID=$!
     echo "[flow-browser] chromium started pid=${CHROME_PID} mode=${LAUNCH_MODE} launch_count=${LAUNCH_COUNT}"
     LAUNCH_COUNT=$((LAUNCH_COUNT + 1))
+    LOG_TRIM_TICK=0
+    trim_tmp_logs
     while [ "${STOPPING}" -eq 0 ] && process_alive "${CHROME_PID}"; do
       for pid in "${XVNC_PID}" "${DBUS_PID}" "${KEYRING_PID}" "${API_PID}"; do
         if ! process_alive "${pid}"; then
@@ -442,6 +503,10 @@ run_daemon() {
           exit 1
         fi
       done
+      LOG_TRIM_TICK=$(( (LOG_TRIM_TICK + 1) % 30 ))
+      if [ "${LOG_TRIM_TICK}" -eq 0 ]; then
+        trim_tmp_logs
+      fi
       sleep 2 &
       SLEEP_PID=$!
       wait "${SLEEP_PID}" 2>/dev/null || true

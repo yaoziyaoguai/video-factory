@@ -42,11 +42,11 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
         if (!prev?.authenticated || (prev.enabled && prev.ownerId !== next.ownerId)) {
           advanceAuthGeneration();
         }
-        pruneAuthDraftRecoveryForOwner(next.ownerId);
         if (window.localStorage.getItem(LAST_AUTH_OWNER) !== next.ownerId) {
           clearStudioLocalCache();
           window.localStorage.setItem(LAST_AUTH_OWNER, next.ownerId);
         }
+        pruneAuthDraftRecoveryForOwner(next.ownerId);
       }
     } else {
       clearAuthDraftRecovery();

@@ -74,6 +74,10 @@ export function buildFrameApp(options: {
         : { enabled: false, authenticated: true };
     }
     const account = auth.authenticatedAccount(request.headers.cookie);
+    if (account) {
+      const refreshed = auth.maybeRefreshSessionCookie(request.headers.cookie);
+      if (refreshed) reply.header("set-cookie", refreshed);
+    }
     return account
       ? { enabled: true, authenticated: true, username: account.username, ownerId: account.id, bootstrap: readBootstrap(account.id) }
       : { enabled: true, authenticated: false };
@@ -107,6 +111,15 @@ export function buildFrameApp(options: {
     }
     return reply.code(204).send();
   });
+  if (auth) {
+    // 活跃普通 API 请求在会话剩余有效期 <=50% 时自动滑动续签 Cookie，避免长时段创作中途突然 401；
+    // 跳过 SSE 长连接（/events），避免干扰流式响应头。
+    app.addHook("onRequest", async (request, reply) => {
+      if (!request.url.startsWith("/api/agent/v1/") || request.url.includes("/events")) return;
+      const refreshed = auth.maybeRefreshSessionCookie(request.headers.cookie);
+      if (refreshed) reply.header("set-cookie", refreshed);
+    });
+  }
   app.register(agentRoutes, { prefix: "/api/agent/v1", ...options.agent,
     resolveOwner: request => {
       if(!auth) return options.agent.resolveOwner(request);

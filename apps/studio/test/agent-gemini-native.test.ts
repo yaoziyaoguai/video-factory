@@ -26,7 +26,14 @@ import {
   readProviderConnections,
   saveProviderConnection,
 } from "../src/server/agent/provider-connections.js";
-import { PiRuntimeHost, patchGoogleProviderPayload, sanitizeGeminiToolSchema } from "../src/server/agent/pi-runtime.js";
+import {
+  PiRuntimeHost,
+  PiVisualDelivery,
+  onVisualDelivery,
+  patchGoogleProviderPayload,
+  receivedVisualRevisionIds,
+  sanitizeGeminiToolSchema,
+} from "../src/server/agent/pi-runtime.js";
 import { BusinessTools, buildAgentTools, inlineSchema } from "../src/server/agent/pi-tools.js";
 import type { ModelBinding, ProviderConnection } from "../src/shared/agent/generated/contracts.js";
 
@@ -767,4 +774,150 @@ test("工具 Schema 跨轮局部 $defs 去重：严格无环、零悬空/孤立�
     name: deliveryDef.name,
     arguments: { items: [{ mode: "create", title: "", kind: "script", content: { format: "markdown", text: "正文" } }] },
   }), "deliver_artifacts 空标题必须被 Ajv 拒绝");
+});
+
+test("原生 Gemini 首包流事件确认视觉帧回执与 200 状态，且首试 503 重试 200 不丢待确认帧", async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "frame-gemini-visual-receipt-"));
+  const skillsRoot = path.join(dir, "skills");
+  mkdirSync(skillsRoot, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  let callCount = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    callCount += 1;
+    if (callCount === 1) {
+      return sseResponse([
+        {
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [{ functionCall: { id: "fc-vis-1", name: "read_artifact", args: { time: 1500 } } }],
+              },
+              finishReason: "STOP",
+            },
+          ],
+        },
+      ]);
+    }
+    // 原生 Gemini SDK 在 HTTP 200 SSE 下不回调 onResponse/onStreamEvent，靠首个助手流事件补齐 200 确认。
+    return sseResponse([
+      {
+        candidates: [
+          {
+            content: { role: "model", parts: [{ text: "已确认视频第 1.5 秒画面。" }] },
+            finishReason: "STOP",
+          },
+        ],
+      },
+    ]);
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const binding: ModelBinding = {
+    providerId: "conn-gemini-vis",
+    connectionId: "conn-gemini-vis",
+    modelId: "gemini-4-neon",
+    configurationRevisionId: "cfg-gemini-vis-1",
+  };
+  const host = new PiRuntimeHost({
+    dataDir: dir,
+    skillsRoot,
+    textVersions: requested =>
+      requested.providerId === binding.providerId
+        ? {
+            providerId: binding.providerId,
+            protocol: "openai-completions",
+            baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+            modelId: "gemini-4-neon",
+            apiKey: "AIza-synthetic-visual-receipt",
+            contextWindowTokens: 1_048_576,
+            maxOutputTokens: 8_192,
+            thinkingLevel: "off",
+          }
+        : null,
+  });
+  await host.init();
+
+  const VALID_PNG_BASE64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  const confirmedTimes: number[] = [];
+  const providerResponses: number[] = [];
+  const readTool: ToolDefinition = {
+    name: "read_artifact",
+    label: "Read Artifact",
+    description: "返回待确认采样帧",
+    parameters: Type.Object({ time: Type.Integer() }),
+    execute: async (toolCallId, params, _signal, _update, ctx) => {
+      onVisualDelivery(ctx.sessionManager, "req-vis-gemini", toolCallId, frames => {
+        for (const frame of frames) if (frame.timeMs != null) confirmedTimes.push(frame.timeMs);
+      });
+      return {
+        content: [
+          { type: "text", text: "采样帧已就绪" },
+          { type: "image", mimeType: "image/png", data: VALID_PNG_BASE64 },
+        ],
+        details: {
+          visualRequestId: "req-vis-gemini",
+          revisionId: "rev-vis-1",
+          preparedFrameTimesMs: [(params as { time: number }).time],
+        },
+      };
+    },
+  };
+
+  const selection = await host.modelForBinding(binding);
+  const { session } = await host.openConversationSession(
+    "conv-gemini-vis",
+    "s1",
+    [readTool],
+    ["read_artifact"],
+    selection,
+    undefined,
+    undefined,
+    undefined,
+    {
+      onProviderResponse: status => providerResponses.push(status),
+    },
+  );
+  t.after(() => session.dispose());
+
+  await session.prompt("检查 1.5 秒处的画面");
+
+  assert.deepEqual(confirmedTimes, [1500], "原生 Gemini HTTP 200 SSE 须通过助手流事件确认视觉帧回执");
+  assert.deepEqual(receivedVisualRevisionIds(session.sessionManager, "req-vis-gemini"), ["rev-vis-1"]);
+  assert.deepEqual(providerResponses, [200, 200], "两次原生 Gemini 200 流应各补记一次 200 状态且无重复");
+
+  // 单元回归：afterResponse(503) 不清空 pending，重试收到 200 后 finish(true) 仍能完整确认视觉回执。
+  const visuals = new PiVisualDelivery();
+  const retryConfirmed: number[] = [];
+  visuals.confirmations.set("tc-retry-1", frames => {
+    for (const frame of frames) if (frame.timeMs != null) retryConfirmed.push(frame.timeMs);
+  });
+  visuals.project([
+    { role: "assistant", content: [] },
+    {
+      role: "toolResult",
+      toolName: "read_artifact",
+      toolCallId: "tc-retry-1",
+      isError: false,
+      details: { visualRequestId: "req-retry-503", revisionId: "rev-retry-1", preparedFrameTimesMs: [1500] },
+      content: [{ type: "image", mimeType: "image/png", data: VALID_PNG_BASE64 }],
+    },
+  ]);
+  visuals.beforeRequest({
+    contents: [
+      {
+        role: "user",
+        parts: [{ functionResponse: { parts: [{ inlineData: { mimeType: "image/png", data: VALID_PNG_BASE64 } }] } }],
+      },
+    ],
+  });
+  visuals.afterResponse(503);
+  assert.deepEqual(visuals.revisions("req-retry-503"), [], "503 不得提前确认");
+  visuals.afterResponse(200);
+  visuals.finish(true);
+  assert.deepEqual(retryConfirmed, [1500], "503 后重试 200 仍应保留 pending 并完成回调确认");
+  assert.deepEqual(visuals.revisions("req-retry-503"), ["rev-retry-1"]);
 });

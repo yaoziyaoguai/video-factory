@@ -79,7 +79,7 @@ server {
         if ($request_method = OPTIONS) {
             return 204;
         }
-        client_max_body_size 513m;
+        client_max_body_size 1025m;
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_pass http://127.0.0.1:4317;
@@ -106,7 +106,7 @@ server {
     client_max_body_size 256m;
 
     location ~ ^/api/agent/v1/conversations/[^/]+/uploads$ {
-        client_max_body_size 513m;
+        client_max_body_size 1025m;
         proxy_request_buffering off;
         proxy_buffering off;
         proxy_pass http://127.0.0.1:4317;
@@ -178,7 +178,7 @@ server {
     }
 
     location ~ ^/api/agent/v1/conversations/[^/]+/(?:uploads|upload-sessions(?:/.*)?)$ {
-        client_max_body_size 513m;
+        client_max_body_size 1025m;
         proxy_request_buffering off;
         proxy_pass http://127.0.0.1:4317;
     }
@@ -199,7 +199,7 @@ server {
 
     location ~ ^/api/agent/v1/conversations/[^/]+/uploads$ {
         proxy_set_header X-Secret-Token "SECRET_HEADER_SHOULD_NEVER_LEAK";
-        client_max_body_size 513m;
+        client_max_body_size 1025m;
         proxy_request_buffering off;
         proxy_pass http://127.0.0.1:4317;
     }

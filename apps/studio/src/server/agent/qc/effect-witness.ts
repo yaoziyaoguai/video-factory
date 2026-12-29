@@ -66,11 +66,12 @@ export async function decodePlanes(
 ) {
   return runInMediaLane("ffmpeg", async () => {
     options.signal?.throwIfAborted();
+    const timeoutMs = Math.max(180_000, Math.min(600_000, Math.ceil((frames / 24) * 500)));
     const child = spawn(options.ffmpegPath ?? "ffmpeg", [
       "-nostdin", "-v", "error", "-xerror", ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS, ...LOCAL_AV_MEDIA_FORMATS, "-i", file,
       "-map", "0:v:0", "-vf", filter, "-fps_mode", "passthrough", "-pix_fmt", "gray", "-threads", "1",
       "-f", "rawvideo", "pipe:1",
-    ], { stdio: ["ignore", "pipe", "ignore"], signal: options.signal, timeout: 180_000, killSignal: "SIGKILL" });
+    ], { stdio: ["ignore", "pipe", "ignore"], signal: options.signal, timeout: timeoutMs, killSignal: "SIGKILL" });
     const closed = new Promise<boolean>(resolve => {
       child.once("error", () => resolve(false));
       child.once("close", code => resolve(code === 0));

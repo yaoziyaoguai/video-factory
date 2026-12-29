@@ -160,7 +160,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       prepareLibraryInputs ? { ensure: prepareLibraryInputs } : undefined),
     ...(options.creative ? { creativeSkills: () => skillPackages.resources().skills.map(skill => ({ id: skill.name, directory: skill.baseDir })) } : {}),
     ...(prepareLibraryInputs ? { prepareLibraryInputs } : {}),
-    ...(options.limits ? { limits: options.limits } : {}),
+    limits: options.limits ?? { maxToolCalls: 64 },
     ...(options.transientRetry ? { transientRetry: options.transientRetry } : {}),
     ...(options.diagnosticLog ? { diagnosticLog: options.diagnosticLog } : {}),
     ...(options.crashPoint ? { crashPoint: options.crashPoint } : {}),

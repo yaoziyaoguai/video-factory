@@ -9,7 +9,7 @@ import { mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { InMemoryCredentialStore, fauxProvider, getCurrentTools, type FauxProviderHandle, type Model } from "@earendil-works/pi-ai";
-import { findNativeTextModel, thinkingCapabilityOf } from "./text-model.js";
+import { findNativeTextModel, inferUnknownOpenAICompletionsCompat, thinkingCapabilityOf } from "./text-model.js";
 import { AgentError } from "./errors.js";
 import {
   CONTINUATION_ACTIVE_TOOLS,
@@ -691,13 +691,13 @@ export class PiVisualDelivery {
     const counts = new Map<number, number>();
     for (const { batchIndex } of this.pending) counts.set(batchIndex, (counts.get(batchIndex) ?? 0) + 1);
     this.received = status >= 200 && status < 300
-      ? this.pending.reverse().filter(frame => counts.get(frame.batchIndex) === frame.batchSize)
+      ? [...this.pending].reverse().filter(frame => counts.get(frame.batchIndex) === frame.batchSize)
       : [];
-    this.pending = [];
   }
 
   finish(success: boolean): void {
     // HTTP 2xx 之后流仍可能失败或被取消。只有完整响应（且非 local_only）才能把内存候选写为收据与本请求已确认修订集合。
+    this.pending = [];
     if (!success) {
       this.received = [];
     } else {
@@ -832,7 +832,7 @@ export class PiRuntimeHost {
     const resolve = this.options.textVersions;
     if (!resolve) throw new Error(`模型绑定无法解析: ${binding.providerId}`);
     const registration = resolve(binding);
-    if (!registration) throw new Error("请求绑定的文本模型版本已不存在或缺少密钥，不能执行；请重新发送消息。");
+    if (!registration) throw new AgentError("INVALID_INPUT", "请求绑定的文本模型版本已不存在或缺少密钥，不能执行；请重新发送消息。");
     const effectiveThinkingLevel = await this.ensureTextProvider(registration);
     const model = this.runtime.getModel(registration.providerId, binding.modelId);
     if (!model) throw new Error(`模型不存在: ${binding.modelId}`);
@@ -874,11 +874,16 @@ export class PiRuntimeHost {
     if (this.textProviders.has(registration.providerId)) return effectiveThinkingLevel;
     const effectiveApi = upgradedGoogle ? "google-generative-ai" : registration.protocol;
     const effectiveBaseUrl = upgradedGoogle ? known.baseUrl : registration.baseUrl;
+    // 未知自定义 OpenAI Chat Completions 网关型号按名称安全推断视觉输入与 max_completion_tokens；
+    // 已知目录型号与 openai-responses 未知路由保持既有契约（M4）不变。
+    const inferredCompletions = !known && effectiveApi === "openai-completions"
+      ? inferUnknownOpenAICompletionsCompat(registration.modelId)
+      : null;
     // 协议序列化、工具交互及型号能力均交给 Pi 原生适配器。
     this.runtime.registerProvider(registration.providerId, {
       baseUrl: effectiveBaseUrl,
       api: effectiveApi,
-      models: [{ id: registration.modelId, name: registration.modelId, input: known?.input ?? ["text"], reasoning: known?.reasoning ?? false,
+      models: [{ id: registration.modelId, name: registration.modelId, input: known?.input ?? inferredCompletions?.input ?? ["text"], reasoning: known?.reasoning ?? false,
         ...(known?.thinkingLevelMap ? { thinkingLevelMap: known.thinkingLevelMap } : {}),
         ...(known?.inputLimits ? { inputLimits: known.inputLimits } : {}),
         contextWindow: registration.contextWindowTokens, maxTokens: registration.maxOutputTokens,
@@ -887,7 +892,7 @@ export class PiRuntimeHost {
         ...(known && "compat" in known && known.compat
           ? { compat: known.compat }
           : effectiveApi !== "anthropic-messages" && effectiveApi !== "google-generative-ai"
-            ? { compat: { maxTokensField: "max_tokens", supportsStore: false, supportsDeveloperRole: false } }
+            ? { compat: { maxTokensField: inferredCompletions?.maxTokensField ?? "max_tokens", supportsStore: false, supportsDeveloperRole: false } }
             : {}),
       }],
     });
@@ -906,7 +911,13 @@ export class PiRuntimeHost {
     session.settingsManager.applyOverrides({ compaction: this.compactionSettings(model.contextWindow, model.maxTokens) });
   }
 
-  private resourceLoaderFor(cwd: string, currentContext: () => string | null, visuals: PiVisualDelivery, turnHooks?: PiTurnDiagnosticHooks): DefaultResourceLoader {
+  private resourceLoaderFor(
+    cwd: string,
+    currentContext: () => string | null,
+    visuals: PiVisualDelivery,
+    turnHooks?: PiTurnDiagnosticHooks,
+    responseTracker: { pending2xx: boolean } = { pending2xx: false },
+  ): DefaultResourceLoader {
     const loader: DefaultResourceLoader = new DefaultResourceLoader({
       cwd,
       agentDir: cwd,
@@ -921,6 +932,7 @@ export class PiRuntimeHost {
       extensionFactories: [pi => {
         // 原生 Responses 托管搜索与 Google 历史无签名工具调用迁移兜底：仍由 Pi 驱动会话/工具续轮。
         pi.on("before_provider_request", (event, ctx) => {
+          responseTracker.pending2xx = true;
           visuals.beforeRequest(event.payload);
           turnHooks?.onProviderRequest?.();
           if (ctx.model?.api === "openai-responses") {
@@ -936,6 +948,9 @@ export class PiRuntimeHost {
           }
         });
         pi.on("after_provider_response", event => {
+          if (event.status >= 200 && event.status < 300) {
+            responseTracker.pending2xx = false;
+          }
           visuals.afterResponse(event.status);
           turnHooks?.onProviderResponse?.(event.status);
         });
@@ -958,6 +973,25 @@ export class PiRuntimeHost {
           const collapsedPriorVisualToolResultIndices = currentTurn >= 0 && !isLocalOnly
             ? computeCollapsedPriorVisualToolResultIndices(event.messages, currentTurn)
             : new Set<number>();
+          // 长会话历史用户原图窗口折叠：保留当前轮与最近 2 条含图历史用户消息原图，
+          // 更早轮次用户消息自带的原始图像块仅在本次请求投影中折叠为文字说明，避免每轮重复上传数 MB 字节，绝不改持久 JSONL。
+          const collapsedPriorUserImageIndices = new Set<number>();
+          if (currentTurn > 0 && !isLocalOnly && !textOnly) {
+            const priorImageUserIndices: number[] = [];
+            for (let i = 0; i < currentTurn; i++) {
+              const msg = event.messages[i] as { role?: string; content?: unknown } | undefined;
+              if (
+                msg?.role === "user"
+                && Array.isArray(msg.content)
+                && msg.content.some(block => Boolean(block && typeof block === "object" && (block as { type?: unknown }).type === "image"))
+              ) {
+                priorImageUserIndices.push(i);
+              }
+            }
+            for (const oldIdx of priorImageUserIndices.slice(0, -2)) {
+              collapsedPriorUserImageIndices.add(oldIdx);
+            }
+          }
           const seenLiveEvidenceInTurn = new Set<string>();
           const { project, unsafeSummary } = historyProjector(
             event.messages.some(message => message.role === "compactionSummary") ? ctx.sessionManager.getBranch() : [],
@@ -982,6 +1016,28 @@ export class PiRuntimeHost {
                   : block,
               );
               messages.push({ ...original, content: sanitized } as typeof original);
+              continue;
+            }
+            // 长会话较早轮次用户原图折叠：仅保留近期 2 条含图历史用户消息及当前轮原图。
+            if (collapsedPriorUserImageIndices.has(index) && original.role === "user") {
+              const foldedContent: typeof content = [];
+              let insertedFoldNotice = false;
+              const foldNotice = "[较早历史轮次用户附带的原图已在请求上下文中折叠以降低延迟；文字说明与近期参考图完整保留，如需重新查看该素材可调用 read_artifact]";
+              for (const block of content) {
+                if (block.type === "image") {
+                  const prev = foldedContent.at(-1);
+                  if (prev?.type === "text" && IMAGE_DIMENSION_NOTE_LINE_RE.test(prev.text)) {
+                    foldedContent.pop();
+                  }
+                  if (!insertedFoldNotice) {
+                    foldedContent.push({ type: "text", text: foldNotice });
+                    insertedFoldNotice = true;
+                  }
+                  continue;
+                }
+                foldedContent.push(block);
+              }
+              messages.push({ ...original, content: foldedContent } as typeof original);
               continue;
             }
             // 同回合活跃视觉窗口折叠：保留全部非图像文字事实，仅折叠超出近期窗口的前序步骤图像块并移除紧贴其前的纯尺寸行；
@@ -1209,7 +1265,8 @@ export class PiRuntimeHost {
     protectSessionHistory(sessionManager);
     const visuals = new PiVisualDelivery();
     sessionVisuals.set(sessionManager, visuals);
-    const resourceLoader = this.resourceLoaderFor(workspaceDir, currentContext, visuals, turnHooks);
+    const responseTracker = { pending2xx: false };
+    const resourceLoader = this.resourceLoaderFor(workspaceDir, currentContext, visuals, turnHooks, responseTracker);
     await resourceLoader.reload();
     const settingsManager = this.settingsManager(selection.model.contextWindow, selection.model.maxTokens);
     const rawNativeTools = this.options.creativeRunner?.tools(currentCreativeContext) ?? [];
@@ -1242,10 +1299,26 @@ export class PiRuntimeHost {
       };
     }
     session.agent.subscribe(event => {
-      if (event.type === "message_end" && event.message.role === "assistant") {
-        visuals.finish((event.message.stopReason === "stop" || event.message.stopReason === "toolUse")
-          && turnHooks?.mediaOutboundPolicy?.() !== "local_only");
+      if (event.type === "message_update" && event.message.role === "assistant") {
+        // 原生 google-generative-ai 适配器在 HTTP 200 流式成功时不调用 onResponse/onStreamEvent，
+        // 仅在首个助手流增量抵达时补齐一次 200 响应确认，避免视觉回执与响应状态缺失。
+        if (responseTracker.pending2xx) {
+          responseTracker.pending2xx = false;
+          visuals.afterResponse(200);
+          turnHooks?.onProviderResponse?.(200);
+        }
+      } else if (event.type === "message_end" && event.message.role === "assistant") {
+        const ok = event.message.stopReason === "stop" || event.message.stopReason === "toolUse";
+        if (ok && responseTracker.pending2xx) {
+          responseTracker.pending2xx = false;
+          visuals.afterResponse(200);
+          turnHooks?.onProviderResponse?.(200);
+        } else {
+          responseTracker.pending2xx = false;
+        }
+        visuals.finish(ok && turnHooks?.mediaOutboundPolicy?.() !== "local_only");
       } else if (event.type === "agent_end") {
+        responseTracker.pending2xx = false;
         visuals.confirmations.clear();
       }
     });

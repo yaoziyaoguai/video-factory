@@ -130,7 +130,7 @@ export interface ContinuityVisualPatchKeyframe {
 
 export interface ContinuityVisualPatch {
   id?: string;
-  kind: "blur_mask" | "text_patch" | "image_patch";
+  kind: "blur_mask" | "delogo_mask" | "text_patch" | "image_patch";
   startMs: number;
   endMs: number;
   keyframeCount: number;
@@ -256,7 +256,7 @@ function projectVisualPatches(
   for (const item of rawPatches.slice(0, MAX_VISUAL_PATCHES)) {
     if (!item || typeof item !== "object") continue;
     const p = item as Record<string, unknown>;
-    if (p.kind !== "blur_mask" && p.kind !== "text_patch" && p.kind !== "image_patch") continue;
+    if (p.kind !== "blur_mask" && p.kind !== "delogo_mask" && p.kind !== "text_patch" && p.kind !== "image_patch") continue;
     if (typeof p.startMs !== "number" || typeof p.endMs !== "number" || !Array.isArray(p.keyframes)) continue;
 
     const allFrames: ContinuityVisualPatchKeyframe[] = [];

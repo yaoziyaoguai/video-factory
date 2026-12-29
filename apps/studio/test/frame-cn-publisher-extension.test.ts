@@ -44,6 +44,8 @@ interface ExtensionAdaptersApi {
   readonly MEDIA_STREAM_PORT_NAME: string;
   readonly MAX_WIRE_CHUNK_BYTES: number;
   readonly RAW_MEDIA_CHUNK_BYTES: number;
+  readonly MAX_VIDEO_STREAM_BYTES: number;
+  readonly LARGE_VIDEO_SERIAL_THRESHOLD_BYTES: number;
   readonly LOGIN_REQUIRED_NOTE: string;
   readonly PREFILLED_REVIEW_NOTE: string;
   readonly AUTO_SUBMITTED_NOTE: string;
@@ -110,6 +112,7 @@ interface ExtensionBackgroundApi {
     maxPosterBytes?: number;
     maxInFlightChunks?: number;
     maxConcurrentStreams?: number;
+    serialStreamThresholdBytes?: number;
     reconnectGraceMs?: number;
     maxReconnects?: number;
     confirmTimeoutMs?: number;
@@ -3731,6 +3734,490 @@ describe("frame-cn-publisher Chrome/Edge MV3 扩展安全边界、协议加固�
       await new Promise((r) => setTimeout(r, 40));
       const sem = (bg._state as unknown as { streamSemaphore: { getActiveCount(): number } }).streamSemaphore;
       assert.equal(sem.getActiveCount(), 0);
+    }
+  });
+
+  it("支持 2 GiB 视频上限并对超过 512 MiB 的大视频自动切换单标签页串行传输", async () => {
+    const TWO_GIB = 2 * 1024 * 1024 * 1024;
+    const FIVE_TWELVE_MIB = 512 * 1024 * 1024;
+    assert.equal(adapters.MAX_VIDEO_STREAM_BYTES, TWO_GIB);
+    assert.equal(adapters.LARGE_VIDEO_SERIAL_THRESHOLD_BYTES, FIVE_TWELVE_MIB);
+
+    const frameOrigin = "https://video.wangjinkun333.me";
+
+    // 1. 默认上限放行 1.5 GiB 权威分发单，拒绝 2 GiB + 1 字节
+    {
+      const harness = createMockChromeHarness();
+      const ticketOk = makeTicket("size_1_5g");
+      const ticketOver = makeTicket("size_over_2g");
+      const okPayload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-size-1-5g",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticketOk),
+        videoFileName: "big-1-5g.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: Math.floor(1.5 * 1024 * 1024 * 1024),
+        targets: [makeTarget("douyin", { posterUrl: "" })],
+      };
+      const overPayload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-size-over-2g",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticketOver),
+        videoFileName: "too-big.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: TWO_GIB + 1,
+        targets: [makeTarget("douyin", { posterUrl: "" })],
+      };
+      const bg = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        fetchImpl: async (url) => {
+          if (url === makeDispatchTicketUrl(frameOrigin, ticketOk)) {
+            return new Response(JSON.stringify(makeServerDispatchResponse(okPayload)), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (url === makeDispatchTicketUrl(frameOrigin, ticketOver)) {
+            return new Response(JSON.stringify(makeServerDispatchResponse(overPayload)), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(null, { status: 404 });
+        },
+      });
+      bg.attach();
+
+      const frameTab = harness.createTabChrome({ id: 1, url: `${frameOrigin}/` });
+      const okAck = await new Promise<{ ok?: boolean; error?: string }>((resolve) => {
+        frameTab.runtime.sendMessage(
+          {
+            channel: FRAME_CN_PUBLISHER_CHANNEL,
+            type: "FRAME_BRIDGE_DISPATCH",
+            requestId: "req-1-5g",
+            bridgeToken: VALID_BRIDGE_TOKEN,
+            payload: okPayload,
+          },
+          (resp: unknown) => resolve(resp as { ok?: boolean; error?: string }),
+        );
+      });
+      assert.equal(okAck.ok, true, okAck.error);
+
+      const overAck = await new Promise<{ ok?: boolean; error?: string }>((resolve) => {
+        frameTab.runtime.sendMessage(
+          {
+            channel: FRAME_CN_PUBLISHER_CHANNEL,
+            type: "FRAME_BRIDGE_DISPATCH",
+            requestId: "req-over-2g",
+            bridgeToken: VALID_BRIDGE_TOKEN,
+            payload: overPayload,
+          },
+          (resp: unknown) => resolve(resp as { ok?: boolean; error?: string }),
+        );
+      });
+      assert.equal(overAck.ok, false);
+      assert.match(String(overAck.error || ""), /超过扩展安全上限/);
+    }
+
+    // 2. 超过 serialStreamThresholdBytes 时即使 maxConcurrentStreams=2 也严格单路串行（peakConcurrentFetches === 1）
+    {
+      const harness = createMockChromeHarness();
+      const ticket = makeTicket("serial_big");
+      const largeBytes = new Uint8Array(2048);
+      for (let i = 0; i < largeBytes.length; i++) largeBytes[i] = i & 0xff;
+      const payload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-serial-big",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoFileName: "large-serial.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: largeBytes.byteLength,
+        targets: [
+          makeTarget("douyin", { posterUrl: "" }),
+          makeTarget("bilibili", { posterUrl: "" }),
+          makeTarget("kuaishou", { posterUrl: "" }),
+        ],
+      };
+
+      let activeFetches = 0;
+      let peakConcurrentFetches = 0;
+      const bg = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        maxConcurrentStreams: 2,
+        serialStreamThresholdBytes: 1024,
+        maxRawChunkBytes: 512,
+        fetchImpl: async (url) => {
+          if (url === makeDispatchTicketUrl(frameOrigin, ticket)) {
+            return new Response(JSON.stringify(makeServerDispatchResponse(payload)), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          activeFetches += 1;
+          peakConcurrentFetches = Math.max(peakConcurrentFetches, activeFetches);
+          let offset = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              await new Promise((r) => setTimeout(r, 10));
+              if (offset >= largeBytes.byteLength) {
+                activeFetches = Math.max(0, activeFetches - 1);
+                controller.close();
+                return;
+              }
+              const next = largeBytes.subarray(offset, Math.min(offset + 512, largeBytes.byteLength));
+              offset += next.byteLength;
+              controller.enqueue(next);
+            },
+            cancel() {
+              activeFetches = Math.max(0, activeFetches - 1);
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "video/mp4", "content-length": String(largeBytes.byteLength) },
+          });
+        },
+      });
+      bg.attach();
+
+      const frameTab = harness.createTabChrome({ id: 1, url: `${frameOrigin}/` });
+      frameTab.runtime.sendMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        type: "FRAME_BRIDGE_DISPATCH",
+        requestId: "req-serial-big",
+        bridgeToken: VALID_BRIDGE_TOKEN,
+        payload,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(harness.createdTabs.length, 3);
+
+      const donePromises = harness.createdTabs.map((tab) => new Promise<void>((resolve) => {
+        const port = harness
+          .createTabChrome({ id: tab.id, url: tab.url })
+          .runtime.connect({ name: adapters.MEDIA_STREAM_PORT_NAME });
+        port.onMessage.addListener((raw) => {
+          const msg = raw as { type?: string; kind?: string; seq?: number };
+          if (msg.type === "MEDIA_CHUNK" && typeof msg.seq === "number") {
+            port.postMessage({ type: "MEDIA_CHUNK_ACK", kind: msg.kind, seq: msg.seq });
+          } else if (msg.type === "MEDIA_STREAM_DONE") {
+            port.postMessage({ type: "ADAPTER_RESULT", status: "prefilled", note: "ok" });
+            resolve();
+          }
+        });
+        port.postMessage({ type: "CREATOR_TAB_READY", url: tab.url, isLoginRedirect: false });
+      }));
+
+      await Promise.all(donePromises);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(peakConcurrentFetches, 1, "超过 512 MiB 的大视频必须严格单标签页串行传输");
+      const popup = await bg.getPopupState();
+      assert.deepEqual(
+        popup.dispatches[0]?.targets.map((t) => t.status),
+        ["prefilled", "prefilled", "prefilled"],
+      );
+
+      // 3. 验证带权信号量严格 FIFO 防饿死，且取消队头高权重等待者会立即唤醒队尾小权重等待者
+      const sem = (bg._state as unknown as {
+        streamSemaphore: {
+          getActiveCount(): number;
+          isSaturated(weight?: number): boolean;
+          acquire(weight?: number): { promise: Promise<() => void>; cancel(reason?: string): void };
+        };
+      }).streamSemaphore;
+      const releaseFirst = await sem.acquire(1).promise;
+      assert.equal(sem.getActiveCount(), 1);
+      assert.equal(sem.isSaturated(2), true);
+      assert.equal(sem.isSaturated(1), false);
+
+      const bigWaiter = sem.acquire(2);
+      const smallWaiter = sem.acquire(1);
+      let smallGranted = false;
+      const smallPromise = smallWaiter.promise.then((rel) => {
+        smallGranted = true;
+        return rel;
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(smallGranted, false, "队头高权重等待期间，后续小权重不得插队饿死大视频");
+
+      bigWaiter.cancel("取消大视频排队");
+      await assert.rejects(bigWaiter.promise, /取消大视频排队/);
+      const releaseSmall = await smallPromise;
+      assert.equal(smallGranted, true, "队头高权重取消后必须立即唤醒满足剩余槽位的小权重等待者");
+      assert.equal(sem.getActiveCount(), 2);
+      releaseFirst();
+      releaseSmall();
+      assert.equal(sem.getActiveCount(), 0);
+    }
+  });
+
+  it("Batch 3：customPoster=false 跳过封面与 auto_submit、60m TTL、多平台单次拉取缓存与关页票据回执兜底", async () => {
+    const frameOrigin = "https://video.wangjinkun333.me";
+
+    // 1) 60m ticketExpiresAt（>128 MiB 大视频）通过权威分发校验
+    {
+      const nowMs = Date.now();
+      const ticket = makeTicket("b3_60m_ttl");
+      const envelope = {
+        dispatchId: "disp-b3-60m",
+        bridgeToken: VALID_BRIDGE_TOKEN,
+        frameTabId: 1,
+        frameOrigin,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoTicket: ticket,
+      };
+      const serverDispatch = {
+        dispatch: {
+          dispatchId: "disp-b3-60m",
+          mode: "prefill_review",
+          scheduledPublishAt: null,
+          videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+          videoFileName: "big-200m.mp4",
+          mimeType: "video/mp4",
+          sizeBytes: 200 * 1024 * 1024,
+          ticketExpiresAt: new Date(nowMs + 60 * 60 * 1000).toISOString(),
+          targets: [
+            {
+              ...makeTarget("douyin", { posterUrl: makePosterTicketUrl(frameOrigin, makeTicket("b3_60m_p")) }),
+              customPoster: false,
+            },
+          ],
+        },
+      };
+      const res = backgroundModule.validateAuthoritativeServerDispatch(serverDispatch.dispatch, envelope, {
+        maxVideoBytes: adapters.MAX_VIDEO_STREAM_BYTES,
+        nowMs,
+      });
+      assert.equal(res.ok, true);
+      assert.ok(res.normalized && res.normalized.expiresAtMs - nowMs >= 59 * 60 * 1000);
+      assert.equal((res.normalized?.targets[0] as { customPoster?: boolean }).customPoster, false);
+    }
+
+    // 2) customPoster=false：跳过 /poster 拉取，hasPoster=false，无封面 input 时 auto_submit 仍成功 submitted
+    //    同时验证多平台（douyin + bilibili，<=128 MiB）共享单次 /video 拉取缓存并在终态释放
+    {
+      const harness = createMockChromeHarness();
+      const ticket = makeTicket("b3_cache_cover");
+      const posterTicketD = makeTicket("b3_poster_d");
+      const posterTicketB = makeTicket("b3_poster_b");
+      const sampleVideo = new Uint8Array(4096);
+      for (let i = 0; i < sampleVideo.length; i++) sampleVideo[i] = (i * 17) & 0xff;
+
+      let videoFetchCount = 0;
+      let posterFetchCount = 0;
+
+      const payload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-b3-cache",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoFileName: "multi.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: sampleVideo.byteLength,
+        targets: [
+          makeTarget("douyin", { posterUrl: makePosterTicketUrl(frameOrigin, posterTicketD) }),
+          makeTarget("bilibili", { posterUrl: makePosterTicketUrl(frameOrigin, posterTicketB) }),
+        ],
+      };
+
+      const serverResp = makeServerDispatchResponse(payload);
+      (serverResp.dispatch.targets as Array<Record<string, unknown>>).forEach((t) => {
+        t.customPoster = false;
+      });
+
+      const bg = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        maxRawChunkBytes: 1024,
+        fetchImpl: async (url) => {
+          if (url === makeDispatchTicketUrl(frameOrigin, ticket)) {
+            return new Response(JSON.stringify(serverResp), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (url === payload.videoUrl) {
+            videoFetchCount += 1;
+            return new Response(sampleVideo, {
+              status: 200,
+              headers: { "content-type": "video/mp4", "content-length": String(sampleVideo.byteLength) },
+            });
+          }
+          if (url.endsWith("/poster")) {
+            posterFetchCount += 1;
+            return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+              status: 200,
+              headers: { "content-type": "image/jpeg" },
+            });
+          }
+          throw new Error(`unexpected fetch: ${url}`);
+        },
+      });
+      bg.attach();
+
+      const frameTab = harness.createTabChrome({ id: 1, url: `${frameOrigin}/` });
+      frameTab.runtime.sendMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        type: "FRAME_BRIDGE_DISPATCH",
+        requestId: "req-b3-cache",
+        bridgeToken: VALID_BRIDGE_TOKEN,
+        payload,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(harness.createdTabs.length, 2);
+
+      const seenHasPoster: boolean[] = [];
+      const donePromises = harness.createdTabs.map((tab) => new Promise<void>((resolve) => {
+        const port = harness
+          .createTabChrome({ id: tab.id, url: tab.url })
+          .runtime.connect({ name: adapters.MEDIA_STREAM_PORT_NAME });
+        port.onMessage.addListener((raw) => {
+          const msg = raw as { type?: string; kind?: string; seq?: number; target?: { hasPoster?: boolean } };
+          if (msg.type === "TASK_ASSIGNED") {
+            seenHasPoster.push(Boolean(msg.target?.hasPoster));
+          } else if (msg.type === "MEDIA_CHUNK" && typeof msg.seq === "number") {
+            port.postMessage({ type: "MEDIA_CHUNK_ACK", kind: msg.kind, seq: msg.seq });
+          } else if (msg.type === "MEDIA_STREAM_DONE") {
+            port.postMessage({ type: "ADAPTER_RESULT", status: "prefilled", note: "ok" });
+            resolve();
+          }
+        });
+        port.postMessage({ type: "CREATOR_TAB_READY", url: tab.url, isLoginRedirect: false });
+      }));
+
+      await Promise.all(donePromises);
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(videoFetchCount, 1, "同批多平台 <=128 MiB 分发应只拉取 1 次视频流");
+      assert.equal(posterFetchCount, 0, "customPoster=false 时不得拉取 /poster");
+      assert.deepEqual(seenHasPoster, [false, false]);
+
+      // 验证适配器在 hasPoster=false（posterExpected=false）且页面无封面 input 时，auto_submit 仍可成功 submitted
+      const dom = new JSDOM(
+        `<!doctype html><html><body>
+          <input type="file" accept="video/*" />
+          <input data-testid="douyin-title-input" />
+          <div data-testid="douyin-desc-editor" contenteditable="true"></div>
+          <div data-testid="upload-complete">上传成功</div>
+          <button type="button">发布</button>
+        </body></html>`,
+        { url: "https://creator.douyin.com/creator-micro/content/upload" },
+      );
+      const submitBtn = dom.window.document.querySelector("button")!;
+      submitBtn.addEventListener("click", () => { submitBtn.disabled = true; });
+      const videoFile = new dom.window.File([sampleVideo], "multi.mp4", { type: "video/mp4" });
+      const res = await adapters.runPlatformAdapter({
+        doc: dom.window.document,
+        win: dom.window,
+        mode: "auto_submit",
+        scheduledPublishAt: null,
+        target: { ...makeTarget("douyin", { posterUrl: "" }), hasPoster: false },
+        videoFile,
+        posterFile: null,
+        posterExpected: false,
+        options: { uploadInputTimeoutMs: 500, fieldTimeoutMs: 500, submitReadyTimeoutMs: 500, postSubmitWaitMs: 200, pollIntervalMs: 10 },
+      });
+      assert.equal(res.status, "submitted");
+    }
+
+    // 3) 工作台标签页关闭（tabs.sendMessage 抛错）时，终态自动通过 POST /tickets/:ticket/receipts 回写
+    {
+      const harness = createMockChromeHarness();
+      const ticket = makeTicket("b3_closed_tab");
+      const sampleVideo = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+      const payload: FramePublisherBridgeDispatchPayload = {
+        dispatchId: "disp-b3-closed",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        videoUrl: makeVideoTicketUrl(frameOrigin, ticket),
+        videoFileName: "closed.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: sampleVideo.byteLength,
+        targets: [makeTarget("douyin", { posterUrl: "" })],
+      };
+
+      const fallbackCalls: Array<{ url: string; method?: string; headers?: Record<string, string>; body?: string; credentials?: string }> = [];
+      let simulateClosedFrameTab = false;
+      const origSendMessage = harness.backgroundChrome.tabs.sendMessage;
+      harness.backgroundChrome.tabs.sendMessage = ((tabId: number, msg: unknown, opts?: unknown, cb?: () => void) => {
+        if (simulateClosedFrameTab) {
+          throw new Error("No tab with id: 1");
+        }
+        return origSendMessage(tabId, msg, opts as { frameId?: number }, cb);
+      }) as typeof origSendMessage;
+
+      const bg = backgroundModule.createBackgroundController({
+        chromeApi: harness.backgroundChrome,
+        fetchImpl: async (url, init) => {
+          if (url === makeDispatchTicketUrl(frameOrigin, ticket)) {
+            return new Response(JSON.stringify(makeServerDispatchResponse(payload)), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (url === payload.videoUrl) {
+            return new Response(sampleVideo, {
+              status: 200,
+              headers: { "content-type": "video/mp4", "content-length": String(sampleVideo.byteLength) },
+            });
+          }
+          if (url.endsWith("/receipts")) {
+            fallbackCalls.push({
+              url,
+              method: init?.method,
+              headers: init?.headers as Record<string, string>,
+              body: typeof init?.body === "string" ? init.body : undefined,
+              credentials: init?.credentials,
+            });
+            return new Response(JSON.stringify(makeServerDispatchResponse(payload).dispatch), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          throw new Error(`unexpected fetch: ${url}`);
+        },
+      });
+      bg.attach();
+
+      const frameTab = harness.createTabChrome({ id: 1, url: `${frameOrigin}/` });
+      frameTab.runtime.sendMessage({
+        channel: FRAME_CN_PUBLISHER_CHANNEL,
+        type: "FRAME_BRIDGE_DISPATCH",
+        requestId: "req-b3-closed",
+        bridgeToken: VALID_BRIDGE_TOKEN,
+        payload,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const creatorTab = harness.createdTabs[0]!;
+      simulateClosedFrameTab = true;
+
+      const port = harness
+        .createTabChrome({ id: creatorTab.id, url: creatorTab.url })
+        .runtime.connect({ name: adapters.MEDIA_STREAM_PORT_NAME });
+      await new Promise<void>((resolve) => {
+        port.onMessage.addListener((raw) => {
+          const msg = raw as { type?: string; kind?: string; seq?: number };
+          if (msg.type === "MEDIA_CHUNK" && typeof msg.seq === "number") {
+            port.postMessage({ type: "MEDIA_CHUNK_ACK", kind: msg.kind, seq: msg.seq });
+          } else if (msg.type === "MEDIA_STREAM_DONE") {
+            port.postMessage({ type: "ADAPTER_RESULT", status: "prefilled", note: "关闭标签后兜底直写" });
+            resolve();
+          }
+        });
+        port.postMessage({ type: "CREATOR_TAB_READY", url: creatorTab.url, isLoginRedirect: false });
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(fallbackCalls.length, 1, "工作台关闭后终态必须触发 1 次 /tickets/:ticket/receipts 直写兜底");
+      assert.equal(fallbackCalls[0]?.url, `${frameOrigin}/api/agent/v1/social-publish/tickets/${ticket}/receipts`);
+      assert.equal(fallbackCalls[0]?.method, "POST");
+      assert.equal(fallbackCalls[0]?.credentials, "omit");
+      assert.equal(fallbackCalls[0]?.headers?.["X-Video-Factory-Request"], "studio");
+      const parsedBody = JSON.parse(fallbackCalls[0]?.body ?? "{}") as { platform?: string; status?: string; note?: string };
+      assert.equal(parsedBody.platform, "douyin");
+      assert.equal(parsedBody.status, "prefilled");
+      assert.equal(parsedBody.note, "关闭标签后兜底直写");
     }
   });
 });

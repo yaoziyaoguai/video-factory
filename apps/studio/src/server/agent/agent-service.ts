@@ -94,6 +94,7 @@ import {
   readSocialPublishTicketDispatch as readSocialTicketDispatch,
   readSocialPublishTicketPoster as readSocialTicketPoster,
   recordSocialPublishReceipt as writeSocialReceipt,
+  recordSocialPublishTicketReceipt as writeSocialTicketReceipt,
   resolveSocialPublishTicketVideo as resolveSocialTicketVideo,
   saveSocialPublishDraft as writeSocialDraft,
   sweepExpiredSocialPublishTickets,
@@ -1922,6 +1923,10 @@ export class AgentService {
 
   recordSocialPublishReceipt(ownerId: string, dispatchId: string, rawBody: unknown): SocialPublishDispatch {
     return writeSocialReceipt(this.socialPublishContext(), ownerId, dispatchId, rawBody);
+  }
+
+  recordSocialPublishTicketReceipt(ticket: string, rawBody: unknown): SocialPublishDispatch {
+    return writeSocialTicketReceipt(this.socialPublishContext(), ticket, rawBody);
   }
 
   readSocialPublishTicketDispatch(ticket: string): SocialPublishTicketDispatchResponse {

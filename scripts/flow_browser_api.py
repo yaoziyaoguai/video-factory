@@ -611,6 +611,8 @@ class FlowBrowserApiService:
         self.probe_timeout_s = probe_timeout_s
         self._thread_lock = threading.Lock()
         self._last_cleanup_monotonic = time.monotonic()
+        self._last_rss_check_monotonic = 0.0
+        self._last_browser_recycle_monotonic = 0.0
         self._init_quotes_table()
         self._cleanup_stale_staging()
 
@@ -1799,16 +1801,148 @@ class FlowBrowserApiService:
                     meta_file.unlink()
                     removed_attempt_files += 1
 
+        removed_download_files = 0
+        dl_dir = getattr(self.driver, "_browser_downloads_dir", None)
+        if isinstance(dl_dir, pathlib.Path) and dl_dir.is_dir() and not dl_dir.is_symlink():
+            dl_cutoff_ts = (now_dt - dt.timedelta(hours=24 if retention_days > 0 else 0)).timestamp()
+            for entry in dl_dir.iterdir():
+                if not entry.is_file() or entry.is_symlink():
+                    continue
+                if entry.name.startswith(".") or entry.name.endswith((".crdownload", ".part", ".tmp")):
+                    continue
+                try:
+                    if entry.stat().st_mtime <= dl_cutoff_ts:
+                        entry.unlink()
+                        removed_download_files += 1
+                except OSError:
+                    continue
+
         self._last_cleanup_monotonic = time.monotonic()
-        return {
+        summary = {
             "removed_media_dirs": removed_media_dirs,
             "removed_attempt_files": removed_attempt_files,
         }
+        if removed_download_files > 0:
+            summary["removed_download_files"] = removed_download_files
+        return summary
 
     def _maybe_cleanup_expired_artifacts(self) -> None:
         if time.monotonic() - self._last_cleanup_monotonic < ARTIFACT_CLEANUP_INTERVAL_SECONDS:
             return
         self.cleanup_expired_artifacts()
+
+    @staticmethod
+    def _chromium_rss_mib() -> float | None:
+        proc_root = pathlib.Path("/proc")
+        if not proc_root.is_dir():
+            return None
+        total_kib = 0
+        matched = 0
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                if "chrom" not in comm:
+                    continue
+                status_txt = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for line in status_txt.splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        total_kib += int(parts[1])
+                        matched += 1
+                    break
+        return (total_kib / 1024.0) if matched > 0 else None
+
+    def maybe_recycle_idle_high_rss_browser(
+        self,
+        *,
+        threshold_mib: float | None = None,
+        rss_probe: Any = None,
+        graceful_close_fn: Any = None,
+        force_check: bool = False,
+    ) -> dict[str, Any]:
+        """当侧车完全空闲且 Chromium 总 RSS 超过高水位时，通过 SIGHUP 优雅刷盘重启 Chromium 释放多日碎片。"""
+        if threshold_mib is None:
+            raw_thresh = (os.environ.get("FLOW_BROWSER_IDLE_RECYCLE_RSS_MIB") or "1400").strip()
+            try:
+                threshold_mib = float(raw_thresh)
+            except ValueError:
+                threshold_mib = 1400.0
+        if threshold_mib <= 0:
+            return {"recycled": False, "reason": "disabled"}
+
+        now_mono = time.monotonic()
+        if not force_check:
+            if (now_mono - self._last_rss_check_monotonic) < 60.0:
+                return {"recycled": False, "reason": "check_throttled"}
+            if self._last_browser_recycle_monotonic > 0.0 and (now_mono - self._last_browser_recycle_monotonic) < 600.0:
+                return {"recycled": False, "reason": "cooldown"}
+        self._last_rss_check_monotonic = now_mono
+
+        rss_mib = rss_probe() if callable(rss_probe) else self._chromium_rss_mib()
+        if rss_mib is None or rss_mib < threshold_mib:
+            return {"recycled": False, "reason": "below_threshold", "rss_mib": rss_mib}
+
+        profile_dir = getattr(self.driver, "_profile_dir", None)
+        if not isinstance(profile_dir, pathlib.Path):
+            return {"recycled": False, "reason": "no_profile_dir", "rss_mib": rss_mib}
+
+        if not self._thread_lock.acquire(blocking=False):
+            return {"recycled": False, "reason": "busy_lock", "rss_mib": rss_mib}
+        try:
+            _ensure_dir(self.lock_path.parent, 0o700)
+            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return {"recycled": False, "reason": "busy_flock", "rss_mib": rss_mib}
+                try:
+                    # 仍有近期非终态任务或在途高清下载时绝不打断浏览器。
+                    pending_video = getattr(self.driver, "_pending_video_path", None)
+                    if isinstance(pending_video, pathlib.Path) and pending_video.exists():
+                        return {"recycled": False, "reason": "pending_video_download", "rss_mib": rss_mib}
+                    now_dt = _parse_iso_utc(str(self.clock())) or dt.datetime.now(dt.timezone.utc)
+                    active_cutoff = (now_dt - dt.timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+                    conn = self._connect()
+                    try:
+                        active_cnt = int(
+                            conn.execute(
+                                """
+                                SELECT COUNT(*) FROM external_tasks
+                                WHERE status NOT IN ('succeeded', 'failed', 'cancelled')
+                                  AND updated_at >= ?
+                                """,
+                                (active_cutoff,),
+                            ).fetchone()[0]
+                        )
+                    finally:
+                        conn.close()
+                    if active_cnt > 0:
+                        return {"recycled": False, "reason": "active_tasks", "rss_mib": rss_mib}
+
+                    close_fn = graceful_close_fn
+                    if close_fn is None:
+                        p0_mod = importlib.import_module("scripts.flow_browser_p0")
+                        close_fn = p0_mod.graceful_close_browser
+                    res = close_fn(profile_dir=profile_dir, timeout_s=10.0)
+                    self._last_browser_recycle_monotonic = time.monotonic()
+                    print(
+                        f"[flow-browser-api] idle high-RSS browser recycle rss_mib={rss_mib:.1f} threshold_mib={threshold_mib:.1f} result={res}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return {"recycled": True, "rss_mib": rss_mib, "result": res}
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        finally:
+            self._thread_lock.release()
 
     @staticmethod
     def _serialize_task(
@@ -2096,6 +2230,9 @@ class _FlowUdsRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             if method == "GET" and route == "/health":
                 self._send_json(200, {"status": "ok", "transport": "unix"})
+                with contextlib.suppress(Exception):
+                    self.server.service._maybe_cleanup_expired_artifacts()
+                    self.server.service.maybe_recycle_idle_high_rss_browser()
                 return
             if method == "POST" and route == "/quote":
                 ctype = (self.headers.get("Content-Type") or "application/json").split(";", 1)[0].strip().lower()

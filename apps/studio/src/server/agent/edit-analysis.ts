@@ -5,6 +5,7 @@ import { cutCount, HIGHLIGHTS_DIALOGUE_ITEM_MAX_CHARS, wantsHighlightsDialogue, 
 import type { EditCandidate, EditJob, EditSource, ToolEditVideo } from "../../shared/agent/generated/contracts.js";
 import { AgentError } from "./errors.js";
 import { planDialogueRhythmCuts } from "./finishing-rhythm.js";
+import { runInMediaLane } from "./local-media-scheduler.js";
 import { speechCues, type SpeechTiming } from "./subtitle-track.js";
 
 export type RequiredRanges = NonNullable<Extract<ToolEditVideo, { action: "suggest" }>["mustKeep"]>;
@@ -549,35 +550,36 @@ export async function sceneChoices(
   speechTiming?: SpeechTiming,
   options?: SceneChoicesOptions,
 ) {
-  const child = spawn("ffmpeg", ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-threads", "2", "-i", file,
-    "-an", "-vf", "fps=4,scale=32:18:flags=area,format=gray", "-f", "rawvideo", "pipe:1"], { signal, stdio: ["ignore", "pipe", "ignore"] });
-  const closed = new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+  // 视频抽帧与音频包络扫描分阶段串行进入统一 ffmpeg 媒体通道，避免单次分析并发拉起两个 FFmpeg 进程争抢内存与 CPU。
   const allFrames: Buffer[] = [];
-  let pending = Buffer.alloc(0);
-  const scanFrames = async () => {
-    for await (const chunk of child.stdout) {
-      pending = Buffer.concat([pending, chunk]);
-      while (pending.length >= 576) {
-        const current = pending.subarray(0, 576);
-        pending = pending.subarray(576);
-        const ms = allFrames.length * 250;
-        if (ms >= source.durationMs) break;
-        allFrames.push(Buffer.from(current));
-        if (allFrames.length % 40 === 0) progress(ms);
-        if (allFrames.length > 48_000) throw new AgentError("INVALID_INPUT", "镜头过多，请按事件拆分原片再分析。");
+  await runInMediaLane("ffmpeg", async () => {
+    const child = spawn("ffmpeg", ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-threads", "2", "-i", file,
+      "-an", "-vf", "fps=4,scale=32:18:flags=area,format=gray", "-f", "rawvideo", "pipe:1"], { signal, stdio: ["ignore", "pipe", "ignore"] });
+    const closed = new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+    let pending = Buffer.alloc(0);
+    const scanFrames = async () => {
+      for await (const chunk of child.stdout) {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 576) {
+          const current = pending.subarray(0, 576);
+          pending = pending.subarray(576);
+          const ms = allFrames.length * 250;
+          if (ms >= source.durationMs) break;
+          allFrames.push(Buffer.from(current));
+          if (allFrames.length % 40 === 0) progress(ms);
+          if (allFrames.length > 48_000) throw new AgentError("INVALID_INPUT", "镜头过多，请按事件拆分原片再分析。");
+        }
       }
-    }
-  };
-  let audioBuckets: AudioBucket[] = [];
-  try {
-    const [code, , scannedAudio] = await Promise.all([
-      closed,
-      scanFrames(),
-      source.hasAudio ? scanAudioProfile(file, signal) : Promise.resolve<AudioBucket[]>([]),
-    ]);
-    if (code !== 0 || pending.length) throw new AgentError("INVALID_INPUT", "镜头扫描没有完整结束，请核对原片。");
-    audioBuckets = scannedAudio;
-  } finally { if (child.exitCode === null && !child.killed) child.kill(); }
+    };
+    try {
+      const [code] = await Promise.all([closed, scanFrames()]);
+      if (code !== 0 || pending.length) throw new AgentError("INVALID_INPUT", "镜头扫描没有完整结束，请核对原片。");
+    } finally { if (child.exitCode === null && !child.killed) child.kill(); }
+  }, signal);
+
+  const audioBuckets: AudioBucket[] = source.hasAudio
+    ? await runInMediaLane("ffmpeg", () => scanAudioProfile(file, signal), signal)
+    : [];
 
   if (!allFrames.length) throw new AgentError("INVALID_INPUT", `第 ${slot + 1} 个视频没有可分析的画面。`);
 

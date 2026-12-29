@@ -582,7 +582,7 @@ export type Id3 = string;
  */
 export type MixedConcatDataCards = [TimedDataCard, ...TimedDataCard[]];
 /**
- * 归一化移动柔化遮罩/安全文字/图片贴片，先于字卡与字幕合成。
+ * 归一化移动柔化遮罩/无痕去水印遮罩(delogo_mask)/安全文字/图片贴片，先于字卡与字幕合成。
  *
  * @minItems 1
  * @maxItems 32
@@ -595,7 +595,7 @@ export type MixedConcatVisualPatches = [MixedConcatVisualPatch, ...MixedConcatVi
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "VisualPatchKind".
  */
-export type VisualPatchKind = "blur_mask" | "text_patch" | "image_patch";
+export type VisualPatchKind = "blur_mask" | "delogo_mask" | "text_patch" | "image_patch";
 /**
  * @minItems 1
  * @maxItems 32
@@ -1688,7 +1688,7 @@ export type ToolEditVideo =
       reason?: string;
     };
 /**
- * 归一化移动贴片；image_patch 须引用本会话图片 source。
+ * 归一化移动贴片（含无痕去水印遮罩 delogo_mask）；image_patch 须引用本会话图片 source。
  *
  * @minItems 1
  * @maxItems 32
@@ -5818,7 +5818,7 @@ export interface UploadForm {
   expectedRevision: number;
   rights: UploadRights;
   /**
-   * 单个上传文件的原始字节。图片、音频、视频分别限 30、100、512 MiB。
+   * 单个上传文件的原始字节。图片、音频、视频分别限 30、100、1024 MiB。
    */
   file: string;
 }
@@ -6441,7 +6441,7 @@ export interface UploadSessionState {
   chunkSize: number;
   totalChunks: number;
   /**
-   * @maxItems 2048
+   * @maxItems 4096
    */
   uploadedChunks: number[];
   completedReceipt?: UploadReceipt;
@@ -6649,6 +6649,10 @@ export interface SocialPublishDispatchTarget {
   status: SocialPublishDispatchTargetStatus;
   note: string | null;
   updatedAt: Time;
+  /**
+   * 是否显式指定了自定义封面关键帧时刻（posterAtMs !== null）；false 时扩展优先保留平台原生智能默认封面。
+   */
+  customPoster?: boolean;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema

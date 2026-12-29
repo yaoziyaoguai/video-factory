@@ -656,7 +656,29 @@ export class ColabLtxVideoPort implements MediaExecutionPort {
       await mkdir(attemptDir, { recursive: true, mode: 0o700 });
       await copyFile(executorMp4Path, deterministicMp4);
     }
-    return this.settleLocalDownload(query, usage, sampleReplay);
+    const obs = await this.settleLocalDownload(query, usage, sampleReplay);
+    if (obs.state === "succeeded") {
+      // 入库成功后清理执行器侧受管临时成片，避免每条 Colab 镜头在磁盘留存双份 MP4。
+      const resolvedExec = path.resolve(executorMp4Path);
+      const resolvedDet = path.resolve(deterministicMp4);
+      const managedRoots = [
+        path.resolve(this.options.stateDir ?? path.join(this.options.workRoot, "_colab-ledger")),
+        path.resolve(this.options.workRoot),
+      ];
+      const protectedFixtures = new Set(
+        [this.options.replaySampleMp4Path, this.options.mockRemoteMp4Path]
+          .filter((item): item is string => Boolean(item))
+          .map(item => path.resolve(item)),
+      );
+      const insideManaged = managedRoots.some(root => {
+        const rel = path.relative(root, resolvedExec);
+        return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+      });
+      if (resolvedExec !== resolvedDet && insideManaged && !protectedFixtures.has(resolvedExec)) {
+        await rm(resolvedExec, { force: true }).catch(() => undefined);
+      }
+    }
+    return obs;
   }
 
   private async settleLocalDownload(

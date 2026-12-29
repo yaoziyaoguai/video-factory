@@ -69,7 +69,7 @@ export const uploadLimits = {
   files: 1,
   fields: 3,
   parts: 5,
-  fileSize: 512 * MiB + 1,
+  fileSize: 1024 * MiB + 1,
   fieldSize: 1024,
   fieldNameSize: 40,
 };
@@ -255,7 +255,7 @@ export function readUploadReceipt(
 }
 
 function sizeLimitForMime(mimeType: UploadMime): number {
-  return (mimeType.startsWith("image/") ? 30 : mimeType.startsWith("audio/") ? 100 : 512) * MiB;
+  return (mimeType.startsWith("image/") ? 30 : mimeType.startsWith("audio/") ? 100 : 1024) * MiB;
 }
 
 function normalizeDeclaredMime(raw: string): string {

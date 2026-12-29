@@ -5964,7 +5964,7 @@ describe("SSE 断流有界慢试与业务快照完整重连", () => {
     } finally { vi.useRealTimers(); env.restore(); }
   });
 
-  it("慢试每 30 秒最多 6 次封顶，后台与离线暂停、前台与 online 立即恢复，切会话与卸载清理", async () => {
+  it("前台在线持续每 30 秒慢试不放弃，后台与离线暂停、前台与 online 立即恢复，切会话与卸载清理", async () => {
     const convA = conversationFixture("cap-a", "慢试 A"), convB = conversationFixture("cap-b", "慢试 B");
     let failA = false, failB = false, cursorA = "ca-1", cursorB = "cb-1";
     const calls = installWorkbenchRoutes({
@@ -5984,7 +5984,7 @@ describe("SSE 断流有界慢试与业务快照完整重连", () => {
       await advance(0);
       await stabilize();
 
-      // 1) 6 次快退 + 6 次每 30 秒慢试后停止，耗尽状态与手工入口保留。
+      // 1) 6 次快退后进入每 30 秒可见在线持续慢试（不再因固定次数永久放弃），耗尽提示与手工入口保留。
       failA = true;
       const baseA = snapshotCount(calls, convA.id);
       act(() => FakeEventSource.instances.at(-1)!.onerror?.());
@@ -5995,7 +5995,7 @@ describe("SSE 断流有界慢试与业务快照完整重连", () => {
       expect(screen.getByText(/连接尚未恢复/)).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "重新连接" })).toBeInTheDocument();
       await advance(180_000);
-      expect(snapshotCount(calls, convA.id) - baseA).toBe(12);
+      expect(snapshotCount(calls, convA.id) - baseA).toBe(18);
 
       // 2) 慢试期切后台不发请求，回前台立即恢复并只订阅一次。
       await act(async () => { env.setOnline(true, true); });

@@ -169,6 +169,30 @@ const EMPTY_VIEW: ConversationView = {
   messages: [], requestMessages: [], artifacts: [], proposals: [], runs: [], works: [], materialBatches: [], activeRequestId: null, olderCursor: null, artifactCursor: null, proposalCursor: null, runCursor: null, workCursor: null, windowAnchor: null, queuedOffPage: [],
 };
 
+export function validateClientUploadFile(file: File, options?: { forRecovery?: boolean }): string | null {
+  if (file.size <= 0) return "不能上传空文件（0 字节）。";
+  const ext = file.name.includes(".") ? file.name.slice(file.name.lastIndexOf(".")).toLowerCase() : "";
+  if (ext === ".jpg" || ext === ".jpeg" || ext === ".png" || ext === ".webp") {
+    if (file.size > 30 * 1024 * 1024) {
+      return options?.forRecovery ? "单张图片不能超过 30 MiB，请选择原文件。" : "单张图片不能超过 30 MiB，请压缩后再上传。";
+    }
+    return null;
+  }
+  if (ext === ".mp3" || ext === ".wav") {
+    if (file.size > 100 * 1024 * 1024) {
+      return options?.forRecovery ? "单个音频不能超过 100 MiB，请选择原文件。" : "单个音频不能超过 100 MiB，请缩小文件后再上传。";
+    }
+    return null;
+  }
+  if (ext === ".mp4" || ext === ".mov" || ext === ".webm") {
+    if (file.size > 1024 * 1024 * 1024) {
+      return options?.forRecovery ? "单个视频不能超过 1024 MiB，请选择原文件。" : "单个视频不能超过 1024 MiB，请缩小文件后再上传。";
+    }
+    return null;
+  }
+  return "请上传单个 JPG、PNG、WebP、MP4、MOV、WebM、MP3 或 WAV 文件，并保留对应扩展名。";
+}
+
 export function AgentWorkbench({ onLogout, storageOwner }: {
   onLogout?: (() => Promise<void>) | undefined; storageOwner?: string | undefined;
 } = {}) {
@@ -1669,8 +1693,12 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
   const attachFiles = (files: File[]) => {
     const transfer = creatingConversation.current;
     if (transfer) {
-      if (files.some(f => f.size > 512 * 1024 * 1024) || files.length + transfer.files.length + (transfer.origin === "new" ? pendingFiles.length + readyUploads.length : 0) > 24)
-        return setActionError("最多 24 件素材，每件不超过 512 MiB。");
+      for (const file of files) {
+        const err = validateClientUploadFile(file);
+        if (err) return setActionError(err);
+      }
+      if (files.length + transfer.files.length + (transfer.origin === "new" ? pendingFiles.length + readyUploads.length : 0) > 24)
+        return setActionError("最多 24 件素材，图片限 30 MiB、音频限 100 MiB、视频限 1024 MiB。");
       rememberTransfer({ ...transfer, files: [...transfer.files, ...files] });
       return;
     }
@@ -1679,7 +1707,10 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     if (hasPendingRecovery) {
       setActionError("有上次上传结果待核对的素材：请先选择原文件继续或移除，再添加新素材。"); return;
     }
-    if (files.some(file => file.size > 512 * 1024 * 1024)) { setActionError("单个视频不能超过 512 MiB，请缩小文件后再上传。"); return; }
+    for (const file of files) {
+      const err = validateClientUploadFile(file);
+      if (err) { setActionError(err); return; }
+    }
     if (readyUploads.length + pendingFiles.length + files.length > 24) {
       setActionError("每条消息最多附带 24 个上传素材，请减少文件数量。"); return;
     }
@@ -1788,7 +1819,8 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
     const picked = recoveryIntentRef.current;
     recoveryIntentRef.current = null;
     if (!ownsComposer() || !picked || picked.draftId !== draftId) return;
-    if (file.size > 512 * 1024 * 1024) { setActionError("单个视频不能超过 512 MiB，请选择原文件。"); return; }
+    const validationError = validateClientUploadFile(file, { forRecovery: true });
+    if (validationError) { setActionError(validationError); return; }
     const { commandId } = picked.intent;
     const intent = readDraftUploads(draftId)?.find(record => record.intent?.commandId === commandId)?.intent;
     if (!intent || resumeChecks.current.has(commandId)) return;

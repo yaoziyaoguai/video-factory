@@ -26,8 +26,10 @@
   const RAW_MEDIA_CHUNK_BYTES = 3 * 1024 * 1024 - 768;
   /** 默认单连接在途未确认 MEDIA_CHUNK 滑动窗口上限（<= 2 块，即在途 Base64 <= 8 MiB）。 */
   const DEFAULT_MAX_IN_FLIGHT_CHUNKS = 2;
-  /** 默认视频流字节上限：512 MiB（防止超大文件撑爆标签页内存）。 */
-  const MAX_VIDEO_STREAM_BYTES = 512 * 1024 * 1024;
+  /** 默认视频流字节上限：2 GiB（配合 > 512 MiB 自动单标签页串行传输，防止多标签页同时拼装大文件 OOM）。 */
+  const MAX_VIDEO_STREAM_BYTES = 2 * 1024 * 1024 * 1024;
+  /** 大视频串行传输阈值：超过 512 MiB 时后台自动切换为单标签页串行流式注入。 */
+  const LARGE_VIDEO_SERIAL_THRESHOLD_BYTES = 512 * 1024 * 1024;
   /** 默认封面图字节上限：20 MiB。 */
   const MAX_POSTER_STREAM_BYTES = 20 * 1024 * 1024;
 
@@ -1585,6 +1587,40 @@
     return baseNote;
   }
 
+  const COVER_EDITOR_TRIGGER_TEXTS = Object.freeze([
+    "上传封面",
+    "更换封面",
+    "修改封面",
+    "编辑封面",
+    "设置封面",
+  ]);
+
+  function openCoverUploadTriggerIfPresent(doc, win) {
+    if (!doc) return false;
+    const explicit = queryDeepSelector(doc, ['[data-testid="open-cover-editor"]']);
+    if (explicit && !isElementHidden(explicit, win) && !isButtonDisabled(explicit)) {
+      if (typeof explicit.click === "function") {
+        explicit.click();
+        return true;
+      }
+    }
+    const candidates = queryDeepSelectorAll(
+      doc,
+      'button, [role="button"], .cover-edit-btn, [class*="cover-upload"], [class*="upload-cover"]',
+    );
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (!el || isElementHidden(el, win) || isButtonDisabled(el)) continue;
+      if (el.closest && el.closest('[role="dialog"], .weui-desktop-dialog')) continue;
+      const text = normalizeText(el.textContent);
+      if (COVER_EDITOR_TRIGGER_TEXTS.includes(text) && typeof el.click === "function") {
+        el.click();
+        return true;
+      }
+    }
+    return false;
+  }
+
   async function tryEnsureCoverInjected(ctx, videoInput) {
     if (!ctx || ctx.posterInjected || !ctx.posterFile) return;
     const immediate = findPosterFileInput(ctx.doc, videoInput);
@@ -1594,6 +1630,7 @@
       return;
     }
     if (ctx.posterExpected) {
+      openCoverUploadTriggerIfPresent(ctx.doc, ctx.win);
       const polled = await waitForCoverFileInput(ctx.doc, videoInput, ctx.options);
       if (polled) {
         assignFileToInput(polled, ctx.posterFile, ctx.win);
@@ -2469,6 +2506,7 @@
     RAW_MEDIA_CHUNK_BYTES,
     DEFAULT_MAX_IN_FLIGHT_CHUNKS,
     MAX_VIDEO_STREAM_BYTES,
+    LARGE_VIDEO_SERIAL_THRESHOLD_BYTES,
     MAX_POSTER_STREAM_BYTES,
     BEIJING_UTC_OFFSET_MS,
     LOGIN_REQUIRED_NOTE,

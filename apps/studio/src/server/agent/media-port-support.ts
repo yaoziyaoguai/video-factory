@@ -102,7 +102,7 @@ export function withZeroCostBilling(observation: ExecutionObservation): Executio
 }
 
 export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
-export const DEFAULT_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024;
 
 export interface DownloadOptions {
   downloadTimeoutMs?: number | undefined;

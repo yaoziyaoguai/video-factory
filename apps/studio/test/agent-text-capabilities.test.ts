@@ -752,3 +752,49 @@ test("compaction 余量随冻结模型窗口与最大输出动态更新：首次
   await overrideHost.applySessionModel(ovOpen.session, await overrideHost.modelForBinding(bindingOf(registrations[3]!)));
   assert.deepEqual(compactionOf(ovOpen.session), { enabled: true, reserveTokens: 7_777, keepRecentTokens: 1_234 });
 });
+
+test("自定义 openai-completions 网关安全推断视觉与 max_completion_tokens，不影响纯文本与 openai-responses(M4)", async t => {
+  const registrations: PiTextRegistration[] = [
+    {
+      providerId: "gw-qwen-vl", protocol: "openai-completions", baseUrl: "https://gateway.example.test/v1", apiKey: "sk-gw-1",
+      modelId: "qwen2.5-vl-72b-instruct", contextWindowTokens: 128_000, maxOutputTokens: 8_192, thinkingLevel: "off",
+    },
+    {
+      providerId: "gw-gpt4o", protocol: "openai-completions", baseUrl: "https://gateway.example.test/v1", apiKey: "sk-gw-2",
+      modelId: "openai/gpt-4o", contextWindowTokens: 128_000, maxOutputTokens: 8_192, thinkingLevel: "off",
+    },
+    {
+      providerId: "gw-o3", protocol: "openai-completions", baseUrl: "https://gateway.example.test/v1", apiKey: "sk-gw-3",
+      modelId: "openai/o3-mini", contextWindowTokens: 128_000, maxOutputTokens: 8_192, thinkingLevel: "off",
+    },
+    {
+      providerId: "gw-gpt5", protocol: "openai-completions", baseUrl: "https://gateway.example.test/v1", apiKey: "sk-gw-4",
+      modelId: "gpt-5-mini", contextWindowTokens: 128_000, maxOutputTokens: 8_192, thinkingLevel: "off",
+    },
+    {
+      providerId: "gw-text-only", protocol: "openai-completions", baseUrl: "https://gateway.example.test/v1", apiKey: "sk-gw-5",
+      modelId: "deepseek-chat", contextWindowTokens: 128_000, maxOutputTokens: 8_192, thinkingLevel: "off",
+    },
+  ];
+  const host = await hostFor(t, registrations);
+
+  const qwenVl = (await host.modelForBinding(bindingOf(registrations[0]!))).model;
+  assert.deepEqual(qwenVl.input, ["text", "image"]);
+  assert.deepEqual(qwenVl.compat, { maxTokensField: "max_tokens", supportsStore: false, supportsDeveloperRole: false });
+
+  const gpt4o = (await host.modelForBinding(bindingOf(registrations[1]!))).model;
+  assert.deepEqual(gpt4o.input, ["text", "image"]);
+  assert.deepEqual(gpt4o.compat, { maxTokensField: "max_tokens", supportsStore: false, supportsDeveloperRole: false });
+
+  const o3 = (await host.modelForBinding(bindingOf(registrations[2]!))).model;
+  assert.deepEqual(o3.input, ["text"]);
+  assert.deepEqual(o3.compat, { maxTokensField: "max_completion_tokens", supportsStore: false, supportsDeveloperRole: false });
+
+  const gpt5 = (await host.modelForBinding(bindingOf(registrations[3]!))).model;
+  assert.deepEqual(gpt5.input, ["text", "image"]);
+  assert.deepEqual(gpt5.compat, { maxTokensField: "max_completion_tokens", supportsStore: false, supportsDeveloperRole: false });
+
+  const textOnly = (await host.modelForBinding(bindingOf(registrations[4]!))).model;
+  assert.deepEqual(textOnly.input, ["text"]);
+  assert.deepEqual(textOnly.compat, { maxTokensField: "max_tokens", supportsStore: false, supportsDeveloperRole: false });
+});

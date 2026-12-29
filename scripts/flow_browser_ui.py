@@ -1609,6 +1609,9 @@ def walk(acc, depth, max_depth, out_texts, out_texts_set, out_controls, out_card
 
     now_in_doc = in_doc
     if not in_doc:
+        if role == "page tab":
+            address_holder["tab_count"] += 1
+            return [], [], False, ""
         if role in CHROME_LEAF_SKIP_ROLES:
             return [], [], False, ""
         if role == "entry":
@@ -2396,6 +2399,7 @@ def collect(live_controls=None, live_card_roots=None, *, skip_grid_tiles=False):
         skipped_grid_tiles=0,
         walk_nodes_visited=0,
         doc_nodes_visited=0,
+        tab_count=0,
     )
     walk(target, 0, 28, texts, texts_set, controls, cards, holder, False, skip_grid_tiles=skip_grid_tiles)
     if (
@@ -2429,6 +2433,7 @@ def collect(live_controls=None, live_card_roots=None, *, skip_grid_tiles=False):
     return {
         "window_title": (target.name or "").strip(),
         "window_bbox": window_bbox,
+        "tab_count": holder["tab_count"],
         "doc_title": holder["doc_title"],
         "doc_bbox": holder["doc_bbox"],
         "has_document": holder["has_doc"],
@@ -2790,6 +2795,76 @@ def main():
         except Exception:
             focused = False
         print(json.dumps({"ok": True, "focused": focused, "bbox": bbox}))
+        return 0
+    if cmd == "close_redundant_tabs":
+        frames = find_chromium_frames()
+        if find_file_dialog_windows(frames):
+            print(json.dumps({"ok": True, "closed": 0, "skipped": "file_dialog"}))
+            return 0
+        target, _ = select_target_frame()
+        if target is None:
+            print(json.dumps({"ok": False, "reason": "NO_CHROMIUM_WINDOW"}))
+            return 1
+        tabs = []
+        collect_browser_tabs(target, 0, 16, tabs)
+        auth_markers = ("sign in", "google accounts", "accounts.google", "登录", "选择账号")
+        for _, title, _ in tabs:
+            low_title = (title or "").lower()
+            if any(marker in low_title for marker in auth_markers):
+                print(json.dumps({"ok": True, "closed": 0, "skipped": "auth_tab", "tab_count": len(tabs)}))
+                return 0
+        keep_indices = set()
+        kept_channels = set()
+        for idx_ord, (_, title, states) in enumerate(tabs):
+            if "selected" in states:
+                keep_indices.add(idx_ord)
+                for ch in ("flow_video", "flow_music"):
+                    if match_channel_tab_rank(ch, title) is not None:
+                        kept_channels.add(ch)
+        for ch in ("flow_video", "flow_music"):
+            if ch in kept_channels:
+                continue
+            ch_candidates = []
+            for idx_ord, (_, title, _) in enumerate(tabs):
+                if idx_ord in keep_indices:
+                    continue
+                rank = match_channel_tab_rank(ch, title)
+                if rank is not None:
+                    ch_candidates.append((rank, idx_ord))
+            if ch_candidates:
+                ch_candidates.sort(key=lambda item: (item[0], item[1]))
+                keep_indices.add(ch_candidates[0][1])
+                kept_channels.add(ch)
+        closed = 0
+        for idx_ord in range(len(tabs) - 1, -1, -1):
+            if idx_ord in keep_indices:
+                continue
+            tab_acc = tabs[idx_ord][0]
+            close_btn = None
+            try:
+                child_count = tab_acc.childCount
+            except Exception:
+                child_count = 0
+            for c_idx in range(child_count):
+                try:
+                    child = tab_acc.getChildAtIndex(c_idx)
+                    c_role = child.getRoleName()
+                    c_name = (child.name or "").strip().lower()
+                except Exception:
+                    continue
+                if c_role == "push button" and ("close" in c_name or "关闭" in c_name):
+                    close_btn = child
+                    break
+            if close_btn is not None:
+                _, acted = _do_exact_press(close_btn)
+                if acted:
+                    closed += 1
+        print(
+            json.dumps(
+                {"ok": True, "closed": closed, "kept": len(keep_indices), "tab_count": len(tabs)},
+                ensure_ascii=False,
+            )
+        )
         return 0
     if cmd == "download_receipt":
         print(json.dumps({"ok": True, "do_action": activate_receipt(*sys.argv[2:])}))
@@ -8756,7 +8831,39 @@ class OfficialFlowUiDriver:
             if _is_flow_marketing_or_signed_out_home(snap, channel=channel, base_url=base_url):
                 # 官方未登录营销首页（无创作框且带 Create with Google Flow/登录入口）：直接报 AUTH_REQUIRED，不循环开新页。
                 raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
+        def _prune_tabs_if_bloated(ready_snap: dict[str, Any]) -> dict[str, Any]:
+            # 仅当真实页面标签数 > 2 时关闭多余非活动旧标签（保留当前页及各渠道最多 1 个标签），避免历史标签无限累积。
+            tab_count = ready_snap.get("tab_count")
+            if isinstance(tab_count, int) and tab_count > 2:
+                try:
+                    self._run_atspi("close_redundant_tabs", not_submitted=not_submitted)
+                except UiDriverError:
+                    pass
+            return ready_snap
+
+        def _try_navigate_tab_in_place(cur_snap: Mapping[str, Any]) -> bool:
+            # 已停留在同渠道且无未提交草稿时，通过地址栏原地跳转，避免 ProcessSingleton 反复新开标签。
+            if project_only or channel not in ("flow_video", "flow_music"):
+                return False
+            cur_url = str(cur_snap.get("address_url") or "")
+            if not _url_matches_channel(cur_url, base_url):
+                return False
+            if _has_non_empty_user_draft(cur_snap):
+                return False
+            focus_res = self._run_atspi("focus_address", not_submitted=not_submitted)
+            if not focus_res.get("ok"):
+                return False
+            if not focus_res.get("focused"):
+                bbox = focus_res.get("bbox")
+                if not (isinstance(bbox, list) and len(bbox) == 4 and int(bbox[2]) > 0 and int(bbox[3]) > 0):
+                    return False
+                self._click_bbox(bbox, not_submitted=not_submitted)
+            self._paste_text(target_url, not_submitted=not_submitted)
+            self._press_key("Return", not_submitted=not_submitted)
+            return True
+
         project_only = False
+        active_snap = snap
         if preserve_if_same_origin and _snap_on_target(snap) and (
             _snap_ready(snap)
             or (channel == "flow_music" and (_is_flow_music_side_chat_view(snap) or _has_flow_music_attached_draft(snap)))
@@ -8775,7 +8882,7 @@ class OfficialFlowUiDriver:
                     and _find_generate_control(snap, allow_disabled=True) is None
                 )
             if not project_only:
-                return snap
+                return _prune_tabs_if_bloated(snap)
 
         # 跨渠道切换优先复用已打开的目标渠道标签（如已有项目页标签），避免重复新开首页标签
         if preserve_if_same_origin:
@@ -8817,33 +8924,43 @@ class OfficialFlowUiDriver:
                         )
                         if route is not None and _project_route(ready) != (route[0], None):
                             raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
-                        return ready
+                        return _prune_tabs_if_bloated(ready)
+                    if (
+                        not project_only
+                        and valid_project_id is not None
+                        and _url_matches_channel(str(tab_snap.get("address_url") or ""), base_url)
+                        and _snap_ready(tab_snap)
+                    ):
+                        active_snap = tab_snap
+                        break
                     if not project_only and not clicked_bbox and has_valid_bbox and (time.monotonic() - tab_start) >= 0.6:
                         self._click_bbox(bbox, not_submitted=not_submitted)
                         clicked_bbox = True
             if project_only:
                 raise UiDriverError("CAPABILITY_UNAVAILABLE", not_submitted=not_submitted)
 
-        browser_bin = detect_browser(os.environ.get("FLOW_BROWSER_CHANNEL"))
-        if not browser_bin:
-            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
+        navigated_in_place = _try_navigate_tab_in_place(active_snap)
+        if not navigated_in_place:
+            browser_bin = detect_browser(os.environ.get("FLOW_BROWSER_CHANNEL"))
+            if not browser_bin:
+                raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
 
-        # 通过 Chromium 原生 ProcessSingleton 在同一常驻实例的前台标签页打开目标官方 URL（无 CDP，不依赖窗口焦点状态）
-        try:
-            subprocess.run(
-                [browser_bin, f"--user-data-dir={self._profile_dir}", target_url],
-                env=self._ui_env(),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=15,
-                check=False,
-            )
-        except (subprocess.SubprocessError, OSError) as exc:
-            raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
+            # 通过 Chromium 原生 ProcessSingleton 在同一常驻实例的前台标签页打开目标官方 URL（无 CDP，不依赖窗口焦点状态）
+            try:
+                subprocess.run(
+                    [browser_bin, f"--user-data-dir={self._profile_dir}", target_url],
+                    env=self._ui_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            except (subprocess.SubprocessError, OSError) as exc:
+                raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted) from exc
 
         nav_start = time.monotonic()
         deadline = nav_start + self._page_ready_timeout_s
-        last_snap = snap
+        last_snap = active_snap
         while time.monotonic() < deadline:
             time.sleep(0.35)
             last_snap = self._snapshot(not_submitted=not_submitted)
@@ -8861,13 +8978,15 @@ class OfficialFlowUiDriver:
                     raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
             if last_snap.get("has_document") and _snap_on_target(last_snap):
                 if not last_snap.get("doc_busy") and len(last_snap.get("texts", [])) >= 1:
-                    return self._dismiss_whats_new_modal(
+                    ready = self._dismiss_whats_new_modal(
                         _exit_detail_if_needed(last_snap), channel=channel, not_submitted=not_submitted
                     )
+                    return _prune_tabs_if_bloated(ready)
                 if (time.monotonic() - nav_start) >= 1.5 and _snap_ready(last_snap):
-                    return self._dismiss_whats_new_modal(
+                    ready = self._dismiss_whats_new_modal(
                         _exit_detail_if_needed(last_snap), channel=channel, not_submitted=not_submitted
                     )
+                    return _prune_tabs_if_bloated(ready)
         raw_final_url = last_snap.get("address_url")
         final_url = raw_final_url if isinstance(raw_final_url, str) else ""
         if channel in ("flow_video", "flow_music"):
@@ -8877,9 +8996,10 @@ class OfficialFlowUiDriver:
                 raise UiDriverError("AUTH_REQUIRED", not_submitted=not_submitted)
         if not last_snap.get("has_document") or not _snap_ready(last_snap) or not _snap_on_target(last_snap):
             raise UiDriverError("BROWSER_UNAVAILABLE", not_submitted=not_submitted)
-        return self._dismiss_whats_new_modal(
+        ready = self._dismiss_whats_new_modal(
             _exit_detail_if_needed(last_snap), channel=channel, not_submitted=not_submitted
         )
+        return _prune_tabs_if_bloated(ready)
 
     def _recover_native_video_project_mode(
         self,

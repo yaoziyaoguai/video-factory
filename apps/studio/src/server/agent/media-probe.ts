@@ -283,6 +283,7 @@ export function buildExtractVideoFramesBatchArgs(
   seekSecs: readonly string[],
   side: number,
   codec: "png" | "mjpeg",
+  jpegQuality?: number,
 ): string[] {
   const args: string[] = [
     "-nostdin",
@@ -311,6 +312,7 @@ export function buildExtractVideoFramesBatchArgs(
     ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
     "-f", "image2pipe",
     "-c:v", codec,
+    ...(codec === "mjpeg" && jpegQuality !== undefined ? ["-q:v", String(jpegQuality)] : []),
     "pipe:1",
   );
   return args;
@@ -319,11 +321,12 @@ export function buildExtractVideoFramesBatchArgs(
 // read_artifact 的视频抽帧：按反馈目标毫秒位抽帧；不执行任意命令、不接受模型参数。
 // 多时间点在单次受控 FFmpeg 进程内按批次合并快速定位（每批至多 8 帧、占用单个 ffmpeg 调度槽，不扩大并发峰值），
 // 既大幅减少逐点拉起进程的开销，又在任何边缘时间点异常时回退到单帧精确抽取以保持原有容错语义。
-export async function extractVideoFrames(file: string, timesMs: readonly number[], signal?: AbortSignal, format: "analysis" | "poster" | "reference" = "analysis"): Promise<Buffer[]> {
+export async function extractVideoFrames(file: string, timesMs: readonly number[], signal?: AbortSignal, format: "analysis" | "poster" | "reference" | "social_poster" = "analysis"): Promise<Buffer[]> {
   if (signal?.aborted) throw createAbortError(signal);
   if (timesMs.length === 0) return [];
-  const side = format === "poster" ? 512 : format === "reference" ? 1280 : 2000;
+  const side = format === "poster" ? 512 : format === "reference" ? 1280 : format === "social_poster" ? 1920 : 2000;
   const codec = format === "analysis" ? "png" : "mjpeg";
+  const jpegQuality = format === "social_poster" ? 2 : undefined;
   const seekKeyOf = (timeMs: number) => (Math.max(0, timeMs) / 1000).toFixed(3);
 
   const extractOne = (seekSec: string, frameSignal?: AbortSignal): Promise<Buffer> =>
@@ -340,6 +343,7 @@ export async function extractVideoFrames(file: string, timesMs: readonly number[
         ...LIGHTWEIGHT_FFMPEG_OUTPUT_THREAD_ARGS,
         "-f", "image2",
         "-c:v", codec,
+        ...(codec === "mjpeg" && jpegQuality !== undefined ? ["-q:v", String(jpegQuality)] : []),
         "pipe:1",
       ], { timeout: 30_000, maxBuffer: 16 * 1024 * 1024, encoding: "buffer", ...(frameSignal ? { signal: frameSignal } : {}) });
       if (!stdout.length) throw new InvalidVideoFile("指定时间点没有可抽取的画面。");
@@ -349,7 +353,7 @@ export async function extractVideoFrames(file: string, timesMs: readonly number[
   const extractBatch = (seekSecs: readonly string[], batchSignal?: AbortSignal): Promise<Buffer[] | null> =>
     runInMediaLane("ffmpeg", async () => {
       const execScope = createExecutionSignal(batchSignal, 30_000 + seekSecs.length * 5_000);
-      const args = buildExtractVideoFramesBatchArgs(file, seekSecs, side, codec);
+      const args = buildExtractVideoFramesBatchArgs(file, seekSecs, side, codec, jpegQuality);
       const child = spawn("ffmpeg", args, { signal: execScope.signal, stdio: ["ignore", "pipe", "ignore"] });
       const chunks: Buffer[] = [];
       let totalBytes = 0;
@@ -890,7 +894,11 @@ export async function copySilentVideo(file: string, output: string) {
 export async function createVideoPreview(file: string, output: string, bytes: number, video: VideoFileFacts, signal: AbortSignal) {
   if (video.mimeType === "video/webm" || (video.mimeType === "video/mp4" && video.h264Preview && video.aacPreview)) return false;
   const disk = await statfs(file);
-  const budget = (video.h264Preview ? bytes : video.durationMs * 250) + video.durationMs * 16 + 16 * 1024 * 1024;
+  // 原片 AAC 直拷时保留最高 512 kbps（不超过原文件体积）余量，避免长视频高码率原声触发 -fs 截断误删分片。
+  const audioBudget = video.aacPreview
+    ? Math.max(video.durationMs * 16, Math.min(bytes, video.durationMs * 64))
+    : video.durationMs * 24;
+  const budget = (video.h264Preview ? bytes : video.durationMs * 250) + audioBudget + 16 * 1024 * 1024;
   if (disk.bavail * disk.bsize < budget) throw new AgentError("TEMPORARILY_UNAVAILABLE", "可用空间不足，无法生成视频预览。请稍后重试。");
   const picture = video.h264Preview ? ["-c:v", "copy"] : ["-vf", "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
     "-fps_mode", "vfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "2", "-preset", "veryfast", "-maxrate", "2M", "-bufsize", "4M"];
@@ -948,7 +956,10 @@ export async function decodeUploadedVideo(
           "mov,matroska,webm",
           "-protocol_whitelist",
           "file,pipe",
-          ...LIGHTWEIGHT_FFMPEG_INPUT_THREAD_ARGS,
+          "-threads",
+          "2",
+          "-filter_threads",
+          "1",
           "-i",
           file,
           "-map",

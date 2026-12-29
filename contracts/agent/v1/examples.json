@@ -12166,7 +12166,7 @@
       "rights": "owned_or_licensed",
       "fileName": "phone.mov",
       "mimeType": "video/quicktime",
-      "sizeBytes": 536870912
+      "sizeBytes": 1073741824
     },
     "valid": true
   },
@@ -14219,6 +14219,48 @@
       "platform": "douyin",
       "status": "prefilled",
       "note": "已在抖音创作者中心填入视频、封面与话题。"
+    }
+  },
+  {
+    "name": "mixed_concat longform 7m21s with delogo_mask corner watermark removal",
+    "schema": "RenderParameters",
+    "valid": true,
+    "value": {
+      "assembly": "mixed_concat",
+      "format": "mp4",
+      "width": 1280,
+      "height": 720,
+      "fps": 24,
+      "segments": [
+        {
+          "kind": "video",
+          "inputSlot": 0,
+          "startMs": 0,
+          "durationMs": 441000,
+          "originalGain": 1
+        }
+      ],
+      "visualPatches": [
+        {
+          "id": "corner-watermark",
+          "kind": "delogo_mask",
+          "startMs": 0,
+          "endMs": 441000,
+          "keyframes": [
+            {
+              "timeMs": 0,
+              "x": 0.84,
+              "y": 0.9,
+              "width": 0.16,
+              "height": 0.1
+            }
+          ]
+        }
+      ],
+      "audioProtection": "copy_if_compatible",
+      "segmentIds": [
+        "seg_1"
+      ]
     }
   }
 ]

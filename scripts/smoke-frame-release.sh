@@ -77,8 +77,10 @@ collect() {
       fi
     done
   done
-  docker logs "$container" > "$evidence/final-app.log" 2>&1
-  docker inspect --format '{{json .Id}} {{json .Image}} {{json .State}} {{json .Mounts}} {{json .Config.Labels}}' "$container" > "$evidence/final-app.inspect.txt"
+  if docker inspect "$container" >/dev/null 2>&1; then
+    docker logs "$container" > "$evidence/final-app.log" 2>&1
+    docker inspect --format '{{json .Id}} {{json .Image}} {{json .State}} {{json .Mounts}} {{json .Config.Labels}}' "$container" > "$evidence/final-app.inspect.txt"
+  fi
   journalctl --no-pager --since "@$started" -u frame-creative.service -u nginx.service > "$evidence/systemd.log" 2>&1
   [[ ! -f /var/log/nginx/access.log ]] || cp /var/log/nginx/access.log "$evidence/nginx-access.log"
   [[ ! -f /var/log/nginx/error.log ]] || cp /var/log/nginx/error.log "$evidence/nginx-error.log"
@@ -90,9 +92,18 @@ collect() {
   exit "$rc"
 }
 trap collect EXIT
-[[ -f "$RELEASE_MANIFEST" && -f "$repo/scripts/deploy-frame.sh" && -f "$repo/scripts/smoke-creative-container.mjs" ]]
-[[ ! -e "$PROJECT_PATH" && ! -e "${PROJECT_PATH}.release" && ! -L "${PROJECT_PATH}.release" ]]
-[[ ! -e "$FRAME_CREATIVE_WORKSPACE_ROOT" && ! -e /opt/frame-creative && ! -e "$unit" && ! -e "$FRAME_NGINX_SITE" && ! -e "$maintenance" ]]
+[[ -f "$RELEASE_MANIFEST" && -f "$repo/scripts/deploy-frame.sh" && -f "$repo/scripts/smoke-creative-container.mjs" ]] || {
+  printf 'Preflight failed: missing release manifest or deploy/smoke scripts.\n' >&2
+  exit 1
+}
+[[ ! -e "$PROJECT_PATH" && ! -e "${PROJECT_PATH}.release" && ! -L "${PROJECT_PATH}.release" ]] || {
+  printf 'Preflight failed: fixture project path already exists: %s\n' "$PROJECT_PATH" >&2
+  exit 1
+}
+[[ ! -e "$FRAME_CREATIVE_WORKSPACE_ROOT" && ! -e /opt/frame-creative && ! -e "$unit" && ! -e "$FRAME_NGINX_SITE" && ! -e "$maintenance" ]] || {
+  printf 'Preflight failed: fixed creative/nginx/maintenance paths already exist on runner.\n' >&2
+  exit 1
+}
 if systemctl is-active --quiet frame-creative.service \
   || docker inspect "$container" >/dev/null 2>&1 \
   || docker volume inspect "$volume" >/dev/null 2>&1 \
@@ -101,10 +112,22 @@ if systemctl is-active --quiet frame-creative.service \
   printf '%s\n' 'The fixed release resources must be unused on this disposable VM.' >&2
   exit 1
 fi
-[[ -z "$(ss -H -ltn 'sport = :4317 or sport = :443')" ]]
+for svc in apache2 nginx; do
+  if systemctl is-active --quiet "$svc" 2>/dev/null; then
+    systemctl stop "$svc" || true
+  fi
+done
+busy_ports="$(ss -H -ltnp 'sport = :4317 or sport = :443' || ss -H -ltn 'sport = :4317 or sport = :443' || true)"
+if [[ -n "$busy_ports" ]]; then
+  printf 'Preflight port conflict on :4317 or :443:\n%s\n' "$busy_ports" >&2
+  exit 1
+fi
 docker compose version
 docker info --format '{{.OSType}}/{{.Architecture}}'
-[[ "$(git -C "$repo" rev-parse "$old_sha^{commit}")" == "$old_sha" ]]
+[[ "$(git -C "$repo" rev-parse "$old_sha^{commit}")" == "$old_sha" ]] || {
+  printf 'Preflight failed: historical baseline commit %s is missing from git history.\n' "$old_sha" >&2
+  exit 1
+}
 ids="$(python3 -I - "$RELEASE_MANIFEST" "$RELEASE_SHA" <<'PY'
 import json,subprocess,sys
 m=json.load(open(sys.argv[1])); sha=sys.argv[2]

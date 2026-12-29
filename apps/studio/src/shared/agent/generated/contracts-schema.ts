@@ -2,7 +2,7 @@
 export const contractsSchema: Record<string, unknown> = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frame.invalid/contracts/v1/payloads",
-  "title": "Frame contract payloads 0.1.71",
+  "title": "Frame contract payloads 0.1.72",
   "$defs": {
     "FreeServiceSettings": {
       "oneOf": [
@@ -4537,7 +4537,7 @@ export const contractsSchema: Record<string, unknown> = {
             {
               "type": "integer",
               "minimum": 1,
-              "maximum": 120000
+              "maximum": 1800000
             },
             {
               "type": "null"
@@ -8740,7 +8740,7 @@ export const contractsSchema: Record<string, unknown> = {
                 "timelineStartMs": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 120000
+                  "maximum": 1800000
                 },
                 "playDurationMs": {
                   "type": "integer",
@@ -8758,12 +8758,12 @@ export const contractsSchema: Record<string, unknown> = {
                 "fadeInMs": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 120000
+                  "maximum": 1800000
                 },
                 "fadeOutMs": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 120000
+                  "maximum": 1800000
                 },
                 "duckUnderNarration": {
                   "type": "boolean"
@@ -8781,12 +8781,12 @@ export const contractsSchema: Record<string, unknown> = {
                       "durationMs": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 120000
+                        "maximum": 1800000
                       },
                       "timelineStartMs": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 119999
+                        "maximum": 1799999
                       }
                     },
                     "required": [
@@ -8878,7 +8878,7 @@ export const contractsSchema: Record<string, unknown> = {
                 "timelineStartMs": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 120000
+                  "maximum": 1800000
                 },
                 "gain": {
                   "type": "number",
@@ -12881,7 +12881,7 @@ export const contractsSchema: Record<string, unknown> = {
               "durationMs": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 120000
+                "maximum": 1800000
               },
               "originalGain": {
                 "type": "number",
@@ -12945,7 +12945,7 @@ export const contractsSchema: Record<string, unknown> = {
               "durationMs": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 120000
+                "maximum": 1800000
               },
               "fitMode": {
                 "$ref": "#/$defs/RenderFitMode"
@@ -12992,7 +12992,7 @@ export const contractsSchema: Record<string, unknown> = {
         "timelineStartMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "playDurationMs": {
           "type": "integer",
@@ -13010,12 +13010,12 @@ export const contractsSchema: Record<string, unknown> = {
         "fadeInMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "fadeOutMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "duckUnderNarration": {
           "type": "boolean"
@@ -13033,12 +13033,12 @@ export const contractsSchema: Record<string, unknown> = {
               "durationMs": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 120000
+                "maximum": 1800000
               },
               "timelineStartMs": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 119999
+                "maximum": 1799999
               }
             },
             "required": [
@@ -13077,7 +13077,7 @@ export const contractsSchema: Record<string, unknown> = {
         "timelineStartMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "gain": {
           "type": "number",
@@ -13139,12 +13139,12 @@ export const contractsSchema: Record<string, unknown> = {
         "startMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 119999
+          "maximum": 1799999
         },
         "endMs": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "label": {
           "type": "string",
@@ -13244,12 +13244,12 @@ export const contractsSchema: Record<string, unknown> = {
         "startMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 119999
+          "maximum": 1799999
         },
         "endMs": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "source": {
           "$ref": "#/$defs/RevisionRef"
@@ -13411,12 +13411,12 @@ export const contractsSchema: Record<string, unknown> = {
         "timelineStartMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "playDurationMs": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "repeat": {
           "type": "boolean"
@@ -13429,12 +13429,12 @@ export const contractsSchema: Record<string, unknown> = {
         "fadeInMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "fadeOutMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "duckUnderNarration": {
           "type": "boolean"
@@ -13499,7 +13499,7 @@ export const contractsSchema: Record<string, unknown> = {
         "file": {
           "type": "string",
           "contentMediaType": "application/octet-stream",
-          "description": "单个上传文件的原始字节。图片、音频、视频分别限 30、100、512 MiB。"
+          "description": "单个上传文件的原始字节。图片、音频、视频分别限 30、100、1024 MiB。"
         }
       },
       "required": [
@@ -13549,7 +13549,7 @@ export const contractsSchema: Record<string, unknown> = {
         "sizeBytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 536870912
+          "maximum": 1073741824
         },
         "rights": {
           "$ref": "#/$defs/UploadRights"
@@ -13892,7 +13892,7 @@ export const contractsSchema: Record<string, unknown> = {
         "durationMs": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 120000
+          "maximum": 1800000
         }
       },
       "required": [
@@ -13928,7 +13928,7 @@ export const contractsSchema: Record<string, unknown> = {
         "durationMs": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "sourceDurationMs": {
           "anyOf": [
@@ -16725,7 +16725,7 @@ export const contractsSchema: Record<string, unknown> = {
             "restoreHeadMs": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 120000,
+              "maximum": 1800000,
               "description": "从第一段原片入点之前恢复指定毫秒，不改变其余保留段。"
             },
             "autoQc": {
@@ -16979,7 +16979,7 @@ export const contractsSchema: Record<string, unknown> = {
         "sizeBytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 536870912
+          "maximum": 1073741824
         },
         "chunkSize": {
           "type": "integer",
@@ -17028,16 +17028,16 @@ export const contractsSchema: Record<string, unknown> = {
         "totalChunks": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 2048
+          "maximum": 4096
         },
         "uploadedChunks": {
           "type": "array",
           "items": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 2047
+            "maximum": 4095
           },
-          "maxItems": 2048
+          "maxItems": 4096
         },
         "completedReceipt": {
           "$ref": "#/$defs/UploadReceipt"
@@ -17060,7 +17060,7 @@ export const contractsSchema: Record<string, unknown> = {
         "chunkIndex": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 2047
+          "maximum": 4095
         },
         "sizeBytes": {
           "type": "integer",
@@ -17515,7 +17515,7 @@ export const contractsSchema: Record<string, unknown> = {
         "targetMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 120000
+          "maximum": 1800000
         }
       },
       "required": [
@@ -17539,7 +17539,7 @@ export const contractsSchema: Record<string, unknown> = {
         "timeMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "x": {
           "type": "number",
@@ -17629,12 +17629,12 @@ export const contractsSchema: Record<string, unknown> = {
         "startMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 119999
+          "maximum": 1799999
         },
         "endMs": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "keyframes": {
           "$ref": "#/$defs/VisualPatchKeyframes"
@@ -17731,7 +17731,7 @@ export const contractsSchema: Record<string, unknown> = {
       },
       "minItems": 1,
       "maxItems": 32,
-      "description": "归一化移动柔化遮罩/安全文字/图片贴片，先于字卡与字幕合成。"
+      "description": "归一化移动柔化遮罩/无痕去水印遮罩(delogo_mask)/安全文字/图片贴片，先于字卡与字幕合成。"
     },
     "EditVisualPatch": {
       "type": "object",
@@ -17745,12 +17745,12 @@ export const contractsSchema: Record<string, unknown> = {
         "startMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 119999
+          "maximum": 1799999
         },
         "endMs": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "keyframes": {
           "$ref": "#/$defs/VisualPatchKeyframes"
@@ -17845,7 +17845,7 @@ export const contractsSchema: Record<string, unknown> = {
       },
       "minItems": 1,
       "maxItems": 32,
-      "description": "归一化移动贴片；image_patch 须引用本会话图片 source。"
+      "description": "归一化移动贴片（含无痕去水印遮罩 delogo_mask）；image_patch 须引用本会话图片 source。"
     },
     "EditSegmentTransform": {
       "type": "object",
@@ -17853,12 +17853,12 @@ export const contractsSchema: Record<string, unknown> = {
         "startMs": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 119999
+          "maximum": 1799999
         },
         "endMs": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 120000
+          "maximum": 1800000
         },
         "shotIndex": {
           "type": "integer",
@@ -17908,6 +17908,7 @@ export const contractsSchema: Record<string, unknown> = {
       "type": "string",
       "enum": [
         "blur_mask",
+        "delogo_mask",
         "text_patch",
         "image_patch"
       ]
@@ -18424,6 +18425,10 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "updatedAt": {
           "$ref": "#/$defs/Time"
+        },
+        "customPoster": {
+          "type": "boolean",
+          "description": "是否显式指定了自定义封面关键帧时刻（posterAtMs !== null）；false 时扩展优先保留平台原生智能默认封面。"
         }
       }
     },

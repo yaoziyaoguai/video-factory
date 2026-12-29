@@ -3,9 +3,11 @@ import { AgentError } from "./errors.js";
 
 export type MusicWindow = NonNullable<MixedConcatMusic["windows"]>[number];
 
-/** 成片时间轴与循环选区上限（120 秒），严防 repeat+aloop 缓存或解码数小时音频。 */
+/** 循环配乐的时间轴与单次循环选区上限（120 秒），严防 repeat+aloop 缓存或解码数小时音频。 */
 export const MAX_TIMELINE_MUSIC_MS = 120_000;
 export const MAX_REPEAT_SOURCE_MS = 120_000;
+/** 非循环配乐在 mixed_concat 长片时间轴上的落点上限（30 分钟）。 */
+export const MAX_MIXED_TIMELINE_DURATION_MS = 1_800_000;
 /** 非循环分段定位来源上限（20 分钟），覆盖常规完整主题曲保首尾缩编而不放开 24 小时解码。 */
 export const MAX_WINDOW_SOURCE_MS = 1_200_000;
 
@@ -69,14 +71,14 @@ export function validateMusicTiming(music: MixedConcatMusic, duration: number) {
       throw new AgentError("INVALID_INPUT", "循环配乐的播放总长不能超过 120 秒成片边界。");
     }
   } else {
-    const maxPlayMs = music.windows ? MAX_WINDOW_SOURCE_MS : MAX_TIMELINE_MUSIC_MS;
+    const maxPlayMs = MAX_WINDOW_SOURCE_MS;
     if (music.playDurationMs > maxPlayMs) {
-      throw new AgentError("INVALID_INPUT", music.windows ? "配乐来源窗口定位超出 20 分钟安全上限。" : "音乐播放超出 120 秒成片边界。");
+      throw new AgentError("INVALID_INPUT", music.windows ? "配乐来源窗口定位超出 20 分钟安全上限。" : "音乐播放超出 20 分钟安全上限。");
     }
   }
   if (music.fadeInMs + music.fadeOutMs > music.playDurationMs)
     throw new AgentError("INVALID_INPUT", "音乐淡入与淡出总长不能超过播放时长。");
-  const maxTimelineEnd = Math.min(duration, MAX_TIMELINE_MUSIC_MS);
+  const maxTimelineEnd = Math.min(duration, music.repeat ? MAX_TIMELINE_MUSIC_MS : MAX_MIXED_TIMELINE_DURATION_MS);
   const windows = musicWindows(music);
   let maxEnd = music.timelineStartMs;
   for (const [i, w] of windows.entries()) {

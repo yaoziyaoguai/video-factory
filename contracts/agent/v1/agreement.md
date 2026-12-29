@@ -1,6 +1,13 @@
 # Frame v1 的行为约定
 
-本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.71**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+本文件解释 [OpenAPI](openapi.json) 和 [JSON Schema](contracts.schema.json) 的使用语义。当前修订为 **0.1.72**；接口字段、错误码及可选项以这两份机器可读文档为准。Schema 是 HTTP、SSE、工具和执行端口的同一形状来源。
+
+**0.1.72 视频上传容量扩展至 1 GiB、本地长片混剪与无痕去水印、分发票据回执**
+
+- 单个视频上传与事实记录上限（`UploadForm`、`UploadFacts.sizeBytes`、`OpenUploadSession.sizeBytes`）由 `512 MiB` 扩展至 `1024 MiB`（`1,073,741,824` 字节）；图片（`30 MiB`）与音频（`100 MiB`）上限保持不变。
+- 配合 `256 KiB` 最小分片尺寸，分片上传会话 `UploadSessionState.totalChunks` 与 `uploadedChunks` 上限扩展至 `4096`（分片序号 `0..4095`），`UploadChunkReceipt.chunkIndex` 上限同步扩展至 `4095`。
+- 本地 `mixed_concat` 与 `edit_video`（`direct`/`patch`/`recut`）成片时间轴上限由 `120000 ms`（2 分钟）扩展至 `1800000 ms`（30 分钟），保留 `timed_narrated_concat` 与 `EditService` 精选建议 `120000 ms` 边界不变；`VisualPatchKind` 新增 `delogo_mask`（无痕边缘插值去水印遮罩）。
+- `SocialPublishDispatchTarget` 新增可选字段 `customPoster`（`posterAtMs !== null`），区分显式自定义 1080p 封面帧与平台原生智能默认封面；超过 `128 MiB` 的大视频分发票据有效期自适应扩展至 `60` 分钟；新增免会话能力端点 `POST /social-publish/tickets/{ticket}/receipts`（要求 `Origin` 与 `x-video-factory-request: studio`），供扩展在工作台标签页已关闭时可靠回写终态回执。
 
 **0.1.71 国内五平台分发权威查询与安全加固**
 

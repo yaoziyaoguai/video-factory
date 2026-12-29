@@ -198,6 +198,38 @@ export class StudioAuthenticator {
     return { id: account.id, username: account.username, sessionVersion: account.sessionVersion };
   }
 
+  /**
+   * 滑动续签：当已验签会话剩余有效期不超过总 TTL 一半（默认 12h 过半即 <=6h）时签发新 Cookie。
+   * 刻意复用原 nonce，确保用户主动退出（revokeSession）一次即可同时吊销续签前后的会话副本。
+   */
+  maybeRefreshSessionCookie(cookieHeader: string | undefined): string | null {
+    const account = this.authenticatedAccount(cookieHeader);
+    if (!account) return null;
+    const token = readCookie(cookieHeader, COOKIE_NAME);
+    if (!token) return null;
+    const [encoded] = token.split(".");
+    if (!encoded) return null;
+    let payload: Partial<SessionPayload>;
+    try {
+      payload = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as Partial<SessionPayload>;
+    } catch {
+      return null;
+    }
+    if (payload.version !== 1 || typeof payload.nonce !== "string" || typeof payload.expiresAt !== "number") return null;
+    const now = this.now();
+    const ttlMs = this.sessionTtlSeconds * 1000;
+    if (payload.expiresAt - now > ttlMs / 2) return null;
+    const refreshed: SessionPayload = {
+      version: 1,
+      username: account.username,
+      sessionVersion: account.sessionVersion,
+      expiresAt: now + ttlMs,
+      nonce: payload.nonce,
+    };
+    const nextEncoded = Buffer.from(JSON.stringify(refreshed), "utf8").toString("base64url");
+    return serializeCookie(`${nextEncoded}.${this.sign(nextEncoded)}`, this.sessionTtlSeconds, this.options.secureCookie);
+  }
+
   // 读取已验签会话的过期时间戳（毫秒）。仅解码负载、不做 HMAC——调用方必须先用
   // authenticatedUsername 验签同一请求的 Cookie；流式推送据此做廉价的逐帧时间戳比对。
   sessionExpiryMs(cookieHeader: string | undefined): number | null {
@@ -288,7 +320,7 @@ function serializeCookie(value: string, maxAge: number, secure: boolean): string
     `${COOKIE_NAME}=${encodeURIComponent(value)}`,
     "Path=/",
     "HttpOnly",
-    "SameSite=Strict",
+    "SameSite=Lax",
     ...(secure ? ["Secure"] : []),
     `Max-Age=${maxAge}`,
   ].join("; ");

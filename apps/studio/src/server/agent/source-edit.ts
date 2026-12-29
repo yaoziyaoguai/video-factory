@@ -86,6 +86,9 @@ export function formatDirectEditTitle(
   return `${clipCodepoints(base, budget)}${suffix}`;
 }
 
+/** 本地 direct/patch/recut 混剪成片时长上限（30 分钟），供去水印与长片剪辑使用。 */
+export const MAX_LOCAL_EDIT_DURATION_MS = 1_800_000;
+
 /** 供权限门预先收集 patch 新引入的媒体修订 ID（完整复用与新增输入亦都在编译结果的 op.inputs 内）。 */
 export function patchSourceRevisionIds(input: Patch): string[] {
   const ids = new Set<string>();
@@ -240,7 +243,7 @@ function assemble(
   if (!merged.length) throw new AgentError("INVALID_INPUT", "至少保留一段画面。");
   if (merged.length > 24 || inputs.length > 24) throw new AgentError("INVALID_INPUT", "连续原片已合并，仍超过 24 段或 24 个输入，请减少剪点或改选。");
   const duration = merged.reduce((ms, cut) => ms + cut.segment.durationMs, 0);
-  if (duration > 120000) throw new AgentError("INVALID_INPUT", "成片超过 120 秒，请指定要保留的范围或改做精选建议。不会截取前两分钟。");
+  if (duration > MAX_LOCAL_EDIT_DURATION_MS) throw new AgentError("INVALID_INPUT", "成片超过 30 分钟（1800 秒），请指定要保留的范围或分段处理。");
   return { segments: merged.map(c => c.segment) as MixedConcatSegments,
     segmentIds: merged.map(c => c.key) as [string, ...string[]],
     sourceIds: merged.map(c => c.sourceId ?? null), duration };
@@ -703,8 +706,8 @@ function standalonePatchEdit(
   if (totalDurationMs === null || totalDurationMs <= 0) {
     throw new AgentError("INVALID_INPUT", "无法核对独立视频的实际时长，不能执行局部换画。");
   }
-  if (totalDurationMs > 120_000) {
-    throw new AgentError("INVALID_INPUT", "独立视频总长超过 120 秒上限，请先用 direct 或 recut 裁出 120 秒以内的范围。");
+  if (totalDurationMs > MAX_LOCAL_EDIT_DURATION_MS) {
+    throw new AgentError("INVALID_INPUT", "独立视频总长超过 30 分钟（1800 秒）上限，请先用 direct 或 recut 裁出 30 分钟以内的范围。");
   }
 
   const nextInputs: InputRef[] = [

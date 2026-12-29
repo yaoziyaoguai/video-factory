@@ -182,7 +182,7 @@ export class CreativeRunner {
     const directory = path.join(transferRoot, creativeWorkspaceId(workspace) + "-inputs");
     await mkdir(directory, { recursive: true, mode: 0o700 });
     // 只接受 codeProjectInputPath 的槽位文件名，容器不能据此访问内容寻址库的其他文件。
-    if (inputs.some(input => !/^\d+\.(?:png|jpe?g|webp|mp4|webm|mp3|wav)$/.test(input.alias))) throw new AgentError("INVALID_INPUT", "工程输入槽位无效。");
+    if (inputs.some(input => !/^\d+\.(?:png|jpe?g|webp|mp4|webm|mov|mp3|wav)$/.test(input.alias))) throw new AgentError("INVALID_INPUT", "工程输入槽位无效。");
     const links = await Promise.allSettled(inputs.map(input => link(input.file, path.join(directory, input.alias))));
     for (const result of links) if (result.status === "rejected") throw result.reason;
   }

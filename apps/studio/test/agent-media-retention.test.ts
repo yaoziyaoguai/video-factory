@@ -308,3 +308,81 @@ test("已生成外部媒体原片永久受保护（含旧记录/未选候选/部
   assert.ok(existsSync(blobs.filePath(flowVideo.digest)), "ownerA 的外部生成原片物理文件必须完好");
   assert.equal(blobs.get(ownerA, flowVideo.id).id, flowVideo.id);
 });
+
+test("已归档（删除）会话的未定稿上传与近期本地草稿可立即回收，仍保护已定稿作品、外部原片与活跃会话共享摘要", async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), "frame-archived-conv-retention-"));
+  const now = "2026-12-20T10:00:00.000Z";
+  const recentTime = "2026-12-19T10:00:00.000Z";
+  const app = await assembleOfflineAgent({ dataDir: dir, uiOrigin: "http://127.0.0.1:4321", clock: () => now });
+  t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
+  const owner = "local-owner", db = app.database;
+  const blobs = new ProductionBlobs(db, dir, () => recentTime);
+  const retention = new MediaRetention(db, blobs, () => now, 30);
+
+  const liveConv = app.service.createConversation(owner, { commandId: "arch-live-conv", title: "活跃会话" }).conversation.id;
+  const deadConv = app.service.createConversation(owner, { commandId: "arch-dead-conv", title: "待删除会话" }).conversation.id;
+  const deadWork = createWork(db, recentTime, { ownerId: owner, conversationId: deadConv }, "已删会话作品");
+
+  let seq = 0;
+  const makeBlob = (convId: string, label: string, size: number) => {
+    const buf = Buffer.alloc(size);
+    buf.write(label);
+    return blobs.persist(owner, convId, buf, "video/mp4", 3000);
+  };
+  const makeRev = (convId: string, workId: string | null, id: string, blobId: string, originKind = "delivered", upload?: unknown) => {
+    const a = `art-${id}`;
+    const content = { format: "media", blobId, mimeType: "video/mp4", durationMs: 3000, ...(upload ? { upload } : {}) };
+    db.prepare("INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,?,?,?)")
+      .run(a, convId, owner, id, "video", workId, id, ++seq, recentTime, recentTime);
+    db.prepare("INSERT INTO artifact_revisions(id,artifact_id,revision_number,digest,origin_kind,content_json,created_at) VALUES(?,?,1,?,?,?,?)")
+      .run(id, a, digestOf(content), originKind, JSON.stringify(content), recentTime);
+    return { artifactId: a, revisionId: id };
+  };
+
+  // 1) 待删会话内的近期未定稿上传与本地剪辑稿（均 <30 天）
+  const deadUpload = makeBlob(deadConv, "dead-conv-upload", 8192);
+  makeRev(deadConv, null, "dead-upload-rev", deadUpload.id, "user_upload", { fileName: "raw.mp4", sizeBytes: 8192, rights: "owned_or_licensed" });
+  const deadLocalDraft = makeBlob(deadConv, "dead-conv-local", 6144);
+  makeRev(deadConv, deadWork.id, "dead-local-rev", deadLocalDraft.id);
+
+  // 2) 待删会话内已定稿作品（finalize_video）与外部生成原片（Flow）仍受保护
+  const deadFinal = makeBlob(deadConv, "dead-conv-final", 4096);
+  const deadFinalRev = makeRev(deadConv, deadWork.id, "dead-final-rev", deadFinal.id);
+  db.prepare("INSERT INTO work_review_confirmations(id,owner_id,conversation_id,subject_scope,work_id,group_id,item_id,action,subject_json,source_kind,source_id,created_at) VALUES('arch-fin',?,?,'work_item',?,'group','output','finalize_video',?,'user_message','m1',?)")
+    .run(owner, deadConv, deadWork.id, JSON.stringify({ kind: "artifact_revision", ...deadFinalRev }), recentTime);
+
+  const deadFlow = makeBlob(deadConv, "dead-conv-flow", 5120);
+  const flowSpec = { operations: [{ operationId: "op-flow", kind: "video", model: { providerId: "flow-browser", modelId: "omni" } }] };
+  db.prepare("INSERT INTO production_snapshots(id,spec_json,digest,created_at) VALUES(?,?,?,?)")
+    .run("snap-dead-flow", JSON.stringify(flowSpec), digestOf(flowSpec), recentTime);
+  db.prepare("INSERT INTO production_runs(id,owner_id,conversation_id,work_id,snapshot_id,title,state,created_seq,created_at,updated_at) VALUES(?,?,?,?,?,?,'succeeded',?,?,?)")
+    .run("run-dead-flow", owner, deadConv, deadWork.id, "snap-dead-flow", "Flow", ++seq, recentTime, recentTime);
+  db.prepare("INSERT INTO production_operations(run_id,id,spec_json,state,output_blob_id) VALUES('run-dead-flow','op-flow',?,'succeeded',?)")
+    .run(JSON.stringify(flowSpec.operations[0]), deadFlow.id);
+
+  // 3) 跨会话共享同摘要：deadConv 与 liveConv 各自拥有同字节上传，删除 deadConv 绝不误删 liveConv 物理文件
+  const sharedBytes = Buffer.alloc(3072);
+  sharedBytes.write("shared-between-live-and-dead");
+  const deadShared = blobs.persist(owner, deadConv, sharedBytes, "video/mp4", 3000);
+  const liveShared = blobs.persist(owner, liveConv, sharedBytes, "video/mp4", 3000);
+  makeRev(liveConv, null, "live-shared-rev", liveShared.id, "user_upload", { fileName: "keep.mp4", sizeBytes: 3072, rights: "owned_or_licensed" });
+
+  // 归档前：<30 天全部受保护，reclaimableBytes 为 0。
+  assert.equal(retention.usage(owner).reclaimableBytes, 0);
+
+  // 用户删除（归档）deadConv 后：其独有未定稿上传与本地草稿立即可回收；已定稿、外部原片与共享文件仍受保护。
+  app.service.archiveConversation(owner, deadConv);
+  const usageAfterArchive = retention.usage(owner);
+  assert.equal(usageAfterArchive.reclaimableBytes, deadUpload.size_bytes + deadLocalDraft.size_bytes);
+
+  const swept = retention.sweepUnpinnedDraftBlobs(owner, { commandId: "cleanup-archived-conv", expectedRevision: 0 });
+  assert.equal(swept.freedBytes, deadUpload.size_bytes + deadLocalDraft.size_bytes);
+  assert.equal(swept.freedFiles, 2);
+  assert.equal(existsSync(blobs.filePath(deadUpload.digest)), false);
+  assert.equal(existsSync(blobs.filePath(deadLocalDraft.digest)), false);
+  assert.equal(existsSync(blobs.filePath(deadFinal.digest)), true);
+  assert.equal(existsSync(blobs.filePath(deadFlow.digest)), true);
+  assert.equal(existsSync(blobs.filePath(liveShared.digest)), true);
+  assert.equal(blobs.get(owner, liveShared.id).id, liveShared.id);
+  assert.throws(() => blobs.get(owner, deadShared.id), /已归档/);
+});

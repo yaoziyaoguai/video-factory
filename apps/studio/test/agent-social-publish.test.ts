@@ -28,7 +28,11 @@ import type { ProductionBlobs } from "../src/server/agent/production-blobs.js";
 import {
   hashSocialPublishTicket,
   redactSensitiveSecrets,
+  resolveSocialPublishTicketTtlMs,
+  SOCIAL_PUBLISH_LARGE_TICKET_TTL_MS,
+  SOCIAL_PUBLISH_TICKET_TTL_MS,
 } from "../src/server/agent/social-publish.js";
+import { trimAgentHistory } from "../src/server/agent/history-trim.js";
 import { canonicalJson, digestOf, newAgentId } from "../src/server/agent/util.js";
 import { createPasswordHash } from "../src/server/auth.js";
 import type {
@@ -2443,4 +2447,184 @@ test("10. S31 服务端安全回归：F14 仅按哈希查票据、F15 主密钥�
   });
   assert.equal(replayReceiptAfterRotate.statusCode, 200);
   assert.deepEqual(replayReceiptAfterRotate.json(), receiptBefore.json());
+});
+
+test("Batch 3：迁移 48 索引、1080p 高清封面、customPoster 标志、大视频 60m TTL 与票据直写回执端点", { timeout: 120_000 }, async t => {
+  const h = await createSocialPublishHarness(t);
+  const owner = "owner-batch3";
+
+  // 1) Migration 48 索引已建立
+  const indexRows = h.db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_social_publish_tickets_owner_expires', 'idx_social_publish_dispatches_owner_created')")
+    .all() as { name: string }[];
+  assert.equal(indexRows.length, 2, "Migration 48 必须创建两个社媒分发复合索引");
+
+  // 2) Size-adaptive TTL：<=128 MiB 保持 15m，>128 MiB 扩展至 60m
+  assert.equal(resolveSocialPublishTicketTtlMs(128 * 1024 * 1024), SOCIAL_PUBLISH_TICKET_TTL_MS);
+  assert.equal(resolveSocialPublishTicketTtlMs(128 * 1024 * 1024 + 1), SOCIAL_PUBLISH_LARGE_TICKET_TTL_MS);
+
+  // 3) 1280×720 源视频验证 customPoster（posterAtMs=null -> false, 1000 -> true）与 1920px HD 封面输出
+  const hdFile = path.join(h.dataDir, "hd-source.mp4");
+  await runExec("ffmpeg", [
+    "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "color=c=0x1864ab:s=1280x720:r=15:d=3",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    hdFile,
+  ]);
+  const hdBytes = await readFile(hdFile);
+  const convId = h.runtime.service.createConversation(owner, {
+    commandId: "cmd-b3-conv",
+    title: "高清分发会话",
+  }).conversation.id;
+  const hdSeed = seedVideoWithSubtitlesAndScript({
+    db: h.db,
+    blobs: h.blobs,
+    ownerId: owner,
+    conversationId: convId,
+    videoBytes: hdBytes,
+    artifactTitle: "高清分发验证",
+    durationMs: 3000,
+    width: 1280,
+    height: 720,
+    nowIso: new Date(h.nowMs()).toISOString(),
+  });
+
+  const view = h.runtime.service.getSocialPublishView(owner, hdSeed.artifactId, hdSeed.revisionId);
+  const platforms = view.draft.platforms.map(item =>
+    item.platform === "douyin"
+      ? { ...item, enabled: true, posterAtMs: null }
+      : item.platform === "bilibili"
+        ? { ...item, enabled: true, posterAtMs: 1000 }
+        : { ...item, enabled: false },
+  ) as SocialPublishDraft["platforms"];
+
+  const createdRes = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${hdSeed.artifactId}/revisions/${hdSeed.revisionId}/social-publish/dispatches`,
+    headers: studioMutationHeaders(owner),
+    payload: {
+      commandId: "cmd-b3-dispatch",
+      confirmExternalPublish: true,
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms,
+    },
+  });
+  assert.equal(createdRes.statusCode, 200);
+  const dispatch = createdRes.json() as SocialPublishDispatch;
+  const douyinTarget = dispatch.targets.find(item => item.platform === "douyin")!;
+  const biliTarget = dispatch.targets.find(item => item.platform === "bilibili")!;
+  assert.equal(douyinTarget.customPoster, false);
+  assert.equal(biliTarget.customPoster, true);
+
+  // 拉取封面票据：1280×720 源视频应保持 1280×720 高清 JPEG（远超旧 512px 缩略图）
+  const posterRes = await h.app.inject({
+    method: "GET",
+    url: biliTarget.posterUrl,
+  });
+  assert.equal(posterRes.statusCode, 200);
+  const posterOut = path.join(h.dataDir, "fetched-hd-poster.jpg");
+  await import("node:fs/promises").then(fs => fs.writeFile(posterOut, posterRes.rawPayload));
+  const posterInfo = await probeImageFile(posterOut);
+  assert.equal(posterInfo.width, 1280);
+  assert.equal(posterInfo.height, 720);
+
+  // 4) POST /social-publish/tickets/:ticket/receipts：扩展 Origin + x-video-factory-request: studio 直写回执
+  const videoTicket = /\/tickets\/([^/]+)\/video$/.exec(dispatch.videoUrl)?.[1];
+  assert.ok(videoTicket);
+  const extOrigin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+
+  // 缺少 x-video-factory-request 返回 403
+  const missingHeaderRes = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/social-publish/tickets/${videoTicket}/receipts`,
+    headers: {
+      origin: extOrigin,
+      "content-type": "application/json",
+    },
+    payload: {
+      commandId: "cmd-b3-rcpt-1",
+      platform: "douyin",
+      status: "prefilled",
+      note: "缺安全头应拒",
+    },
+  });
+  assert.equal(missingHeaderRes.statusCode, 403);
+
+  // OPTIONS 预检允许 POST 与 X-Video-Factory-Request
+  const preflightRes = await h.app.inject({
+    method: "OPTIONS",
+    url: `/api/agent/v1/social-publish/tickets/${videoTicket}/receipts`,
+    headers: { origin: extOrigin },
+  });
+  assert.equal(preflightRes.statusCode, 204);
+  assert.match(String(preflightRes.headers["access-control-allow-methods"] ?? ""), /\bPOST\b/);
+  assert.match(String(preflightRes.headers["access-control-allow-headers"] ?? ""), /X-Video-Factory-Request/i);
+
+  // 合法扩展直写回执并幂等重放
+  const receiptBody = {
+    commandId: "cmd-b3-rcpt-1",
+    platform: "douyin",
+    status: "prefilled",
+    note: "工作台关闭后直写终态回执",
+  };
+  const ticketReceiptRes = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/social-publish/tickets/${videoTicket}/receipts`,
+    headers: {
+      origin: extOrigin,
+      "content-type": "application/json",
+      "x-video-factory-request": "studio",
+    },
+    payload: receiptBody,
+  });
+  assert.equal(ticketReceiptRes.statusCode, 200);
+  const updated = ticketReceiptRes.json() as SocialPublishDispatch;
+  assert.equal(updated.targets.find(item => item.platform === "douyin")?.status, "prefilled");
+  assert.equal(updated.targets.find(item => item.platform === "douyin")?.note, "工作台关闭后直写终态回执");
+
+  const replayRes = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/social-publish/tickets/${videoTicket}/receipts`,
+    headers: {
+      origin: extOrigin,
+      "content-type": "application/json",
+      "x-video-factory-request": "studio",
+    },
+    payload: receiptBody,
+  });
+  assert.equal(replayRes.statusCode, 200);
+  assert.deepEqual(replayRes.json(), updated);
+
+  // 日志 URL 脱敏覆盖 /receipts
+  assert.equal(
+    redactSocialPublishTicketUrl(`/api/agent/v1/social-publish/tickets/${videoTicket}/receipts`),
+    "/api/agent/v1/social-publish/tickets/[REDACTED]/receipts",
+  );
+
+  // 过期票据直写返回 410；history-trim 清理已过期票据与 >30d 命令回执
+  h.advanceClockMs(16 * 60 * 1000);
+  const expiredRes = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/social-publish/tickets/${videoTicket}/receipts`,
+    headers: {
+      origin: extOrigin,
+      "content-type": "application/json",
+      "x-video-factory-request": "studio",
+    },
+    payload: {
+      commandId: "cmd-b3-rcpt-2",
+      platform: "bilibili",
+      status: "submitted",
+      note: "已过期",
+    },
+  });
+  assert.equal(expiredRes.statusCode, 410);
+
+  trimAgentHistory(h.db, { now: () => new Date(h.nowMs() + 31 * 24 * 60 * 60 * 1000) });
+  const remainingTickets = Number(h.db.prepare("SELECT COUNT(*) FROM social_publish_tickets").pluck().get());
+  const remainingReceipts = Number(h.db.prepare("SELECT COUNT(*) FROM social_publish_command_receipts").pluck().get());
+  assert.equal(remainingTickets, 0);
+  assert.equal(remainingReceipts, 0);
 });

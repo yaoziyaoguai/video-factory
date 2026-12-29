@@ -24,7 +24,10 @@ export function trimAgentHistory(db: AgentDatabase, options: HistoryTrimOptions 
   const retentionMs = options.retentionMs ?? 7 * 24 * 60 * 60 * 1000;
   const perConversationEvents = options.perConversationEvents ?? 2_000;
   const perConversationDiagnostics = options.perConversationDiagnostics ?? 500;
-  const cutoff = new Date((options.now ?? (() => new Date()))().getTime() - retentionMs).toISOString();
+  const nowDate = (options.now ?? (() => new Date()))();
+  const nowIso = nowDate.toISOString();
+  const cutoff = new Date(nowDate.getTime() - retentionMs).toISOString();
+  const socialReceiptCutoff = new Date(nowDate.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
   const eventsDeleted = db.prepare(`DELETE FROM events WHERE created_at < ? AND seq IN (
     SELECT seq FROM (
       SELECT seq, ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY seq DESC) AS recency FROM events
@@ -36,6 +39,9 @@ export function trimAgentHistory(db: AgentDatabase, options: HistoryTrimOptions 
       FROM turn_diagnostics
     ) WHERE recency > ?
   )`).run(cutoff, perConversationDiagnostics);
+  // 定期回收已过期的社媒分发票据与超过 30 天的社媒命令回执，避免长期运行后表体积无界增长。
+  db.prepare("DELETE FROM social_publish_tickets WHERE expires_at < ?").run(nowIso);
+  db.prepare("DELETE FROM social_publish_command_receipts WHERE created_at < ?").run(socialReceiptCutoff);
   return { eventsDeleted };
 }
 

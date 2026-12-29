@@ -1274,7 +1274,7 @@ test("M1 FreeToUse 歌曲/未知声乐与全部作者，音频批次跨轮采用
   oversized = true;
   await assert.rejects(importMaterial(a.db, systemClock, new ProductionBlobs(a.db, a.directory, systemClock), path.join(a.directory, "music-work"),
     client, { ...scope, requestId: "request-next" }, { executionEpoch: next.epoch }, results[0]!.candidateId, undefined, "personal_social_ugc"),
-  (error: any) => error.code === "TEMPORARILY_UNAVAILABLE" && /大小上限/.test(error.message), "音频采用上限为 100 MiB，不能沿用视频的 512 MiB");
+  (error: any) => error.code === "TEMPORARILY_UNAVAILABLE" && /大小上限/.test(error.message), "音频采用上限为 100 MiB，不能沿用视频的 1024 MiB");
   oversized = false;
   mediaFailure = true;
   await assert.rejects(importMaterial(a.db, systemClock, new ProductionBlobs(a.db, a.directory, systemClock), path.join(a.directory, "music-work"),

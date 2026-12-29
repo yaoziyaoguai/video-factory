@@ -332,8 +332,8 @@ else:
             )
 
         if kind in ("upload_legacy", "upload_chunk"):
-            min_bytes = 513 * 1024 * 1024 if kind == "upload_legacy" else 8 * 1024 * 1024
-            min_label = ">=513m or 0" if kind == "upload_legacy" else ">=8m or 0"
+            min_bytes = 1025 * 1024 * 1024 if kind == "upload_legacy" else 8 * 1024 * 1024
+            min_label = ">=1025m or 0" if kind == "upload_legacy" else ">=8m or 0"
             body_bytes, body_label = parse_size_bytes(
                 directive_value(loc_top, "client_max_body_size") or server_max_body,
                 1024 * 1024,

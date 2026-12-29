@@ -47,11 +47,12 @@ const REPLAY_WRITE_BYTES = 4_096;
 const MAX_REPLAY_DRAFTS = 32;
 // 仅精确放行已声明的短效能力票据端点，避免未来在 /tickets/ 下新增路由意外绕过会话鉴权。
 const SOCIAL_PUBLISH_TICKET_ROUTE_RE =
-  /^\/api\/agent\/v1\/social-publish\/tickets\/[^/]+\/(?:video|poster|dispatch)$/;
+  /^\/api\/agent\/v1\/social-publish\/tickets\/[^/]+\/(?:video|poster|dispatch|receipts)$/;
 const SOCIAL_PUBLISH_TICKET_ROUTE_URLS = new Set([
   "/api/agent/v1/social-publish/tickets/:ticket/video",
   "/api/agent/v1/social-publish/tickets/:ticket/poster",
   "/api/agent/v1/social-publish/tickets/:ticket/dispatch",
+  "/api/agent/v1/social-publish/tickets/:ticket/receipts",
 ]);
 const inlineMedia = new Map([
   ["video/mp4", "mp4"], ["video/webm", "webm"], ["video/quicktime", "mov"], ["audio/mpeg", "mp3"], ["audio/wav", "wav"],
@@ -132,8 +133,8 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
       if (origin) {
         reply
           .header("access-control-allow-origin", origin)
-          .header("access-control-allow-methods", "GET, HEAD, OPTIONS")
-          .header("access-control-allow-headers", "Range, If-None-Match, Content-Type")
+          .header("access-control-allow-methods", "GET, HEAD, POST, OPTIONS")
+          .header("access-control-allow-headers", "Range, If-None-Match, Content-Type, X-Video-Factory-Request")
           .header("access-control-expose-headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type, ETag")
           .header("access-control-allow-private-network", "true")
           .header("vary", "Origin");
@@ -142,6 +143,15 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
         return reply.code(204).send();
       }
       if (request.method === "GET" || request.method === "HEAD") {
+        return;
+      }
+      if (request.method === "POST" && pathname.endsWith("/receipts")) {
+        if (request.headers["content-type"]?.split(";")[0]?.trim() !== "application/json") {
+          throw new AgentError("INVALID_INPUT", "请使用 application/json 请求正文。");
+        }
+        if (request.headers["x-video-factory-request"] !== "studio") {
+          throw new AgentError("FORBIDDEN", "请求缺少安全校验，请刷新页面后重试。");
+        }
         return;
       }
     }
@@ -485,22 +495,20 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   app.post<{ Params: { conversationId: string; uploadId: string } }>(
     "/conversations/:conversationId/upload-sessions/:uploadId/complete",
     async (request, reply) => {
+      // 不在客户端或代理超时断连时 abort 合并与预览转码：允许服务端在后台完成落库，
+      // 供前端 58s 只读对账接口领回回执；真正取消走 DELETE /upload-sessions/:uploadId。
       const controller = new AbortController();
-      const close = () => { if (!reply.raw.writableEnded) controller.abort(); };
-      reply.raw.once("close", close);
-      try {
-        const receipt = await service.completeUploadSession(
-          requireOwner(request),
-          request.params.conversationId,
-          request.params.uploadId,
-          body(request),
-          controller.signal,
-        );
-        return reply.code(201).send(receipt);
-      } catch (error) {
-        if (controller.signal.aborted && (request.raw.aborted || reply.raw.destroyed)) return reply.hijack();
-        throw error;
-      } finally { reply.raw.off("close", close); }
+      const receipt = await service.completeUploadSession(
+        requireOwner(request),
+        request.params.conversationId,
+        request.params.uploadId,
+        body(request),
+        controller.signal,
+      );
+      if (request.raw.aborted || reply.raw.destroyed || reply.raw.writableEnded) {
+        return reply.hijack();
+      }
+      return reply.code(201).send(receipt);
     },
   );
 
@@ -814,6 +822,12 @@ export async function agentRoutes(app: FastifyInstance, options: AgentPluginOpti
   app.options("/social-publish/tickets/:ticket/dispatch", async (_request, reply) => reply.code(204).send());
   app.options("/social-publish/tickets/:ticket/video", async (_request, reply) => reply.code(204).send());
   app.options("/social-publish/tickets/:ticket/poster", async (_request, reply) => reply.code(204).send());
+  app.options("/social-publish/tickets/:ticket/receipts", async (_request, reply) => reply.code(204).send());
+
+  app.post("/social-publish/tickets/:ticket/receipts", async request => {
+    const { ticket } = request.params as { ticket: string };
+    return service.recordSocialPublishTicketReceipt(ticket, body(request));
+  });
 
   app.get("/social-publish/tickets/:ticket/dispatch", async request => {
     const { ticket } = request.params as { ticket: string };

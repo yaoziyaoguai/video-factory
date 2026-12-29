@@ -3,8 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentWorkbench } from "../src/client/agent/AgentWorkbench.js";
-import { agentApi } from "../src/client/agent/api.js";
-import { saveDraft } from "../src/client/agent/workspace-state.js";
+import { agentApi, recoverSnapshot } from "../src/client/agent/api.js";
+import { loadDraft, saveDraft } from "../src/client/agent/workspace-state.js";
 import { authApi, clearInitialBootstrap, notifyAuthenticationLoss, type StudioAuthSession } from "../src/client/auth-api.js";
 import { AuthGate } from "../src/client/components/AuthGate.js";
 import type {
@@ -777,5 +777,70 @@ describe("AuthGate + AgentWorkbench 同页 401 草稿与附件恢复", () => {
       body: { receiptId: "rcpt-late", requestId: "req-late", messageId: "msg-late", state: "completed", replayed: true, runId: null },
     }));
     expect(calls.length).toBe(callCountBeforeUnmount);
+  });
+
+  it("多会话草稿在被动 401 后经 sessionStorage 同号重登恢复，换号或登出立即销毁", async () => {
+    const user = userEvent.setup();
+    const activeConv = convFixture("conv-active-draft", "当前草稿会话");
+    const otherConv = convFixture("conv-bg-draft", "后台草稿会话");
+    let session: StudioAuthSession = { enabled: true, authenticated: true, username: "alice", ownerId: "usr-alice" };
+    installFetchRouter({
+      session: () => session,
+      login: username => {
+        session = { enabled: true, authenticated: true, username, ownerId: `usr-${username}` };
+        return session;
+      },
+      conversations: [activeConv, otherConv],
+      snapshots: { [activeConv.id]: snapFixture(activeConv), [otherConv.id]: snapFixture(otherConv) },
+    });
+
+    // 登录后写入同账号后台会话草稿，同时在当前会话输入未发送正文后触发被动 401。
+    renderWithAuth(`/agent/${activeConv.id}`);
+    await screen.findByRole("heading", { name: activeConv.title });
+    saveDraft(otherConv.id, { text: "后台未发完的脚本构想", targetArtifactId: null, targetRevisionId: null }, "usr-alice");
+    const composer = screen.getByRole("textbox", { name: "消息输入" });
+    fireEvent.change(composer, { target: { value: "当前会话构思" } });
+
+    act(() => notifyAuthenticationLoss(`/api/agent/v1/conversations/${activeConv.id}/snapshot`, 401));
+    expect(await screen.findByRole("heading", { name: "回到创作现场" })).toBeInTheDocument();
+    // 401 期间 localStorage 已彻底清空，且 sessionStorage 留存同号短期交接快照。
+    expect(agentStorageKeys()).toEqual([]);
+    expect(window.sessionStorage.getItem("vf:auth-recovery-stash")).toBeTruthy();
+
+    // 同号重登：同时恢复当前会话草稿与后台其他会话的 localStorage 草稿。
+    await loginAs(user, "alice");
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("当前会话构思"));
+    expect(loadDraft(otherConv.id, "usr-alice")?.text).toBe("后台未发完的脚本构想");
+
+    // 再次 401 后换号为 bob：sessionStorage 交接与后台草稿全部销毁，bob 看不到任何 alice 草稿。
+    act(() => notifyAuthenticationLoss(`/api/agent/v1/conversations/${activeConv.id}/snapshot`, 401));
+    expect(await screen.findByRole("heading", { name: "回到创作现场" })).toBeInTheDocument();
+    await loginAs(user, "bob");
+    await screen.findByRole("heading", { name: activeConv.title });
+    expect(screen.getByRole("textbox", { name: "消息输入" })).toHaveValue("");
+    expect(loadDraft(otherConv.id, "usr-alice")).toBeNull();
+    expect(window.sessionStorage.getItem("vf:auth-recovery-stash")).toBeNull();
+  });
+
+  it("recoverSnapshot 在页面可见且在线时超过 12 次后仍按 30s 持续慢重连，恢复成功即停止", async () => {
+    vi.useFakeTimers();
+    let reads = 0;
+    let exhaustedCalls = 0;
+    const stop = recoverSnapshot(
+      async () => {
+        reads += 1;
+        return reads >= 15;
+      },
+      () => { exhaustedCalls += 1; },
+    );
+
+    // 6 次快试（1+2+4+8+15=30s）+ 9 次 30s 慢试（270s），第 15 次恢复成功。
+    await vi.advanceTimersByTimeAsync(350_000);
+    expect(reads).toBe(15);
+    expect(exhaustedCalls).toBeGreaterThanOrEqual(1);
+    // 恢复成功后不再继续调度。
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(reads).toBe(15);
+    stop();
   });
 });
