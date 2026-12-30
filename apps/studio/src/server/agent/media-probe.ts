@@ -29,7 +29,7 @@ const MAX_EXTRACT_FRAME_CACHE_BYTES = 32 * 1024 * 1024;
 const extractedFrameCache = new Map<string, Buffer>();
 let extractedFrameCacheBytes = 0;
 
-const PROBE_VIDEO_CACHE_VERSION = 1;
+const PROBE_VIDEO_CACHE_VERSION = 2;
 const MAX_PROBE_VIDEO_CACHE_ENTRIES = 128;
 const probeVideoCache = new Map<string, VideoFileFacts>();
 
@@ -174,6 +174,7 @@ export interface VideoFileFacts {
   hdr?: boolean;
   videoCodec?: string;
   audioCodec?: string;
+  audioBitRate?: number;
   audioSampleRate?: number;
   audioChannels?: number;
   subtitleStreamCount?: number;
@@ -464,16 +465,38 @@ export function scenePosters(file: string, times: [number, number, number], sign
 }
 
 interface RawAudioProbe {
-  streams?: { codec_name?: string; channels?: number; sample_rate?: string }[];
-  format?: { duration?: string; format_name?: string };
+  streams?: {
+    codec_type?: string;
+    codec_name?: string;
+    channels?: number;
+    sample_rate?: string;
+    bit_rate?: string;
+    duration?: string;
+    disposition?: { attached_pic?: number };
+  }[];
+  format?: { duration?: string; format_name?: string; bit_rate?: string };
+}
+
+async function hasIsoBmffNonQuickTimeHeader(file: string): Promise<boolean> {
+  const handle = await open(file, "r");
+  try {
+    const head = Buffer.alloc(16);
+    const { bytesRead } = await handle.read(head, 0, head.length, 0);
+    if (bytesRead < 12) return false;
+    if (head.subarray(4, 8).toString("ascii") !== "ftyp") return false;
+    const majorBrand = head.subarray(8, 12).toString("ascii");
+    return majorBrand !== "qt  ";
+  } finally {
+    await handle.close();
+  }
 }
 
 async function runAudioProbeAndDecode(file: string, signal?: AbortSignal): Promise<RawAudioProbe> {
   const { stdout } = await runInMediaLane(
     "probe",
     () => run("ffprobe", [
-      "-v", "error", ...localMediaFormats, "-select_streams", "a:0",
-      "-show_entries", "stream=codec_name,channels,sample_rate:format=duration,format_name", "-of", "json", file,
+      "-v", "error", ...localMediaFormats,
+      "-show_entries", "stream=codec_type,codec_name,channels,sample_rate,bit_rate,duration:stream_disposition=attached_pic:format=duration,format_name,bit_rate", "-of", "json", file,
     ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }),
     signal,
   );
@@ -500,10 +523,17 @@ export async function probeAudioFile(file: string, signal?: AbortSignal): Promis
     if (typeof (error as { code?: unknown }).code === "number") throw new InvalidAudioFile("音频无法解码。");
     throw error;
   }
-  const audio = parsed.streams?.[0];
+  const hasRealVideo = (parsed.streams ?? []).some(
+    s => s.codec_type === "video" && s.disposition?.attached_pic !== 1,
+  );
+  if (hasRealVideo) throw new InvalidAudioFile("文件包含视频流，不是纯 MP3 音频。");
+  const audio = (parsed.streams ?? []).find(s => !s.codec_type || s.codec_type === "audio");
   if (!audio || audio.codec_name !== "mp3") throw new InvalidAudioFile("不是可解码的 MP3 音频。");
   if (!parsed.format?.format_name?.split(",").includes("mp3")) throw new InvalidAudioFile("输出不是 MP3 容器。");
-  const duration = Number(parsed.format?.duration ?? Number.NaN);
+  const streamDuration = Number(audio.duration ?? Number.NaN);
+  const duration = Number.isFinite(streamDuration) && streamDuration > 0
+    ? streamDuration
+    : Number(parsed.format?.duration ?? Number.NaN);
   if (!Number.isFinite(duration) || duration <= 0) throw new InvalidAudioFile("音频时长不可读。");
   return { durationMs: Math.round(duration * 1000), sampleRate: Number(audio.sample_rate), channels: audio.channels ?? 0, mimeType: "audio/mpeg" };
 }
@@ -512,13 +542,14 @@ export interface AudioOutputFacts {
   durationMs: number;
   sampleRate: number;
   channels: number;
-  mimeType: "audio/mpeg" | "audio/wav";
+  bitRate?: number;
+  mimeType: "audio/mpeg" | "audio/wav" | "audio/mp4";
 }
 
 export class InvalidAudioOutput extends Error {}
 
-// 已登记音频（code_project 成品与本地渲染的音乐/旁白输入）核验：契约只允许 wav 与 mp3，
-// 事实按文件本身核对；与 probeAudioFile 的供应商 MP3 旁白契约分开，不改变其语义。
+// 已登记音频（用户上传 MP3/WAV/M4A、code_project 成品与本地渲染的音乐/旁白/播客输入）核验：
+// 严格区分纯音频 MP4 容器（.m4a，无真实视频流）与含视频流的 MP4 视频文件；与 probeAudioFile 的供应商 MP3 契约分开。
 export async function probeAudioOutputFile(file: string, signal?: AbortSignal): Promise<AudioOutputFacts> {
   if (signal?.aborted) throw createAbortError(signal);
   let parsed: RawAudioProbe;
@@ -529,16 +560,42 @@ export async function probeAudioOutputFile(file: string, signal?: AbortSignal): 
     if (typeof (error as { code?: unknown }).code === "number") throw new InvalidAudioOutput("音频无法解码。");
     throw error;
   }
-  const audio = parsed.streams?.[0];
+  const streams = parsed.streams ?? [];
+  const hasRealVideo = streams.some(
+    s => s.codec_type === "video" && s.disposition?.attached_pic !== 1,
+  );
+  if (hasRealVideo) {
+    throw new InvalidAudioOutput("文件包含视频画面轨，不是纯音频文件。");
+  }
+  const audio = streams.find(s => !s.codec_type || s.codec_type === "audio");
   const container = parsed.format?.format_name?.split(",") ?? [];
   const wav = container.includes("wav");
   const mp3 = audio?.codec_name === "mp3" && container.includes("mp3");
-  if (!audio || !(wav || mp3)) throw new InvalidAudioOutput("输出不是 WAV 或 MP3 音频。");
-  const duration = Number(parsed.format?.duration ?? Number.NaN);
+  const m4aCandidate =
+    !wav
+    && !mp3
+    && (container.includes("m4a") || container.includes("mp4") || container.includes("mov"))
+    && ["aac", "alac", "mp4a"].includes(audio?.codec_name ?? "");
+  const m4a = m4aCandidate ? await hasIsoBmffNonQuickTimeHeader(file) : false;
+  if (!audio || !(wav || mp3 || m4a)) {
+    throw new InvalidAudioOutput("输出不是有效的 WAV、MP3 或 M4A 纯音频文件。");
+  }
+  const streamDuration = Number(audio.duration ?? Number.NaN);
+  const duration = Number.isFinite(streamDuration) && streamDuration > 0
+    ? streamDuration
+    : Number(parsed.format?.duration ?? Number.NaN);
   if (!Number.isFinite(duration) || duration <= 0) throw new InvalidAudioOutput("音频时长不可读。");
   const sampleRate = Number(audio.sample_rate);
   if (!Number.isFinite(sampleRate) || sampleRate <= 0 || !audio.channels) throw new InvalidAudioOutput("音频采样率或声道不可读。");
-  return { durationMs: Math.round(duration * 1000), sampleRate, channels: audio.channels, mimeType: wav ? "audio/wav" : "audio/mpeg" };
+  const rawBitRate = Number(audio.bit_rate ?? parsed.format?.bit_rate ?? Number.NaN);
+  const bitRate = Number.isFinite(rawBitRate) && rawBitRate > 0 ? Math.round(rawBitRate) : undefined;
+  return {
+    durationMs: Math.round(duration * 1000),
+    sampleRate,
+    channels: audio.channels,
+    ...(bitRate !== undefined ? { bitRate } : {}),
+    mimeType: wav ? "audio/wav" : mp3 ? "audio/mpeg" : "audio/mp4",
+  };
 }
 
 function parseFrameRate(value: string | undefined): number | null {
@@ -616,7 +673,7 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
       "probe",
       () => run(ffprobePath, [
         "-v", "error", ...localMediaFormats, "-show_entries",
-        "format=duration,start_time,format_name:format_tags=major_brand:stream=codec_type,codec_name,pix_fmt,color_transfer,start_time,nb_frames,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration,channels,sample_rate:stream_side_data=rotation:stream_tags=DURATION",
+        "format=duration,start_time,format_name:format_tags=major_brand:stream=codec_type,codec_name,pix_fmt,color_transfer,start_time,nb_frames,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,duration,channels,sample_rate,bit_rate:stream_side_data=rotation:stream_tags=DURATION",
         "-of", "json", file,
       ], { timeout: 30_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}) }),
       signal,
@@ -627,7 +684,7 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
     throw error;
   }
   const parsed = JSON.parse(stdout) as {
-    streams?: { codec_type?: string; start_time?: string; codec_name?: string; pix_fmt?: string; color_transfer?: string; nb_frames?: string; width?: number; height?: number; sample_aspect_ratio?: string; side_data_list?: { rotation?: number }[]; avg_frame_rate?: string; r_frame_rate?: string; duration?: string; channels?: number; sample_rate?: string; tags?: { DURATION?: string } }[];
+    streams?: { codec_type?: string; start_time?: string; codec_name?: string; pix_fmt?: string; color_transfer?: string; nb_frames?: string; width?: number; height?: number; sample_aspect_ratio?: string; side_data_list?: { rotation?: number }[]; avg_frame_rate?: string; r_frame_rate?: string; duration?: string; channels?: number; sample_rate?: string; bit_rate?: string; tags?: { DURATION?: string } }[];
     format?: { duration?: string; start_time?: string; format_name?: string; tags?: { major_brand?: string } };
   };
   const video = parsed.streams?.find(stream => stream.codec_type === "video");
@@ -643,6 +700,7 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
   const hasAudio = audio !== undefined;
   const audioSampleRate = audio?.sample_rate ? Number(audio.sample_rate) : undefined;
   const audioChannels = typeof audio?.channels === "number" && audio.channels > 0 ? audio.channels : undefined;
+  const audioBitRate = audio?.bit_rate ? Number(audio.bit_rate) : undefined;
   const offset = Number(video.start_time) - Number(parsed.format?.start_time);
   const audioLead = Number(video.start_time) - Number(audio?.start_time);
   // 轨级画面时长：MP4 常见于 stream.duration（秒）；WebM/Matroska 写在视频轨自身标签 DURATION
@@ -675,6 +733,7 @@ export async function probeVideoFile(file: string, ffprobePath = "ffprobe", sign
     ...(audio?.duration !== undefined ? { audioDurationMs: Math.round(Number(audio.duration) * 1000) } : {}),
     ...(video.codec_name ? { videoCodec: video.codec_name } : {}),
     ...(audio?.codec_name ? { audioCodec: audio.codec_name } : {}),
+    ...(audioBitRate !== undefined && Number.isFinite(audioBitRate) && audioBitRate > 0 ? { audioBitRate: Math.round(audioBitRate) } : {}),
     ...(audioSampleRate !== undefined && Number.isFinite(audioSampleRate) && audioSampleRate > 0 ? { audioSampleRate } : {}),
     ...(audioChannels !== undefined ? { audioChannels } : {}),
     ...(subtitleStreamCount > 0 ? { subtitleStreamCount } : {}),

@@ -21,6 +21,7 @@ import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js"
 import { getEditRestoreSource } from "./source-edit.js";
 import { validatorFor } from "./validate.js";
 import { formatFfmpegMemoryGuardResubmitBlockedMessage } from "./ffmpeg-memory-guard.js";
+import { audioPodcastRenderCatalogEntry } from "./media-config.js";
 import { ProductionBlobs } from "./production-blobs.js";
 import { runRow, terminal, toRun, type RunRow } from "./production-store.js";
 import {
@@ -290,17 +291,42 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
         if (content.format === "media") this.blobs.verify(this.blobs.get(ownerId, content.blobId));
       }
     }
-    for (const op of spec.operations) for (const input of op.inputs) {
-      if (input.kind === "project_revision") {
-        // code_project 的工程数据输入：核对冻结修订仍可用；执行语义在端口内展开。
-        const revision = getRevisionRow(this.db, input.projectRevision.artifactId, input.projectRevision.revisionId);
-        if (!revision || revision.digest !== input.digest) throw new AgentError("PROPOSAL_STALE", "工程输入已更新，请重新准备提案。");
-        continue;
+    for (const op of spec.operations) {
+      if (op.kind === "render" && op.parameters.assembly === "code_project") {
+        const projArtifact = getArtifactRow(this.db, ownerId, op.parameters.projectRevision.artifactId);
+        const projRevision = projArtifact
+          ? getRevisionRow(this.db, op.parameters.projectRevision.artifactId, op.parameters.projectRevision.revisionId)
+          : undefined;
+        if (!projArtifact || projArtifact.conversation_id !== proposal.conversation_id || !projRevision) {
+          throw new AgentError("PROPOSAL_STALE", "工程输入已更新，请重新准备提案。");
+        }
+        if (projArtifact.work_id !== null && projArtifact.work_id !== spec.workId) {
+          throw new AgentError("TARGET_SCOPE_MISMATCH", "不能把其他作品的专属工程混入当前作品制作。");
+        }
       }
-      if (input.kind !== "blob") continue;
-      const blob = this.blobs.get(ownerId, input.blobId);
-      if (blob.digest !== input.digest || blob.conversation_id !== proposal.conversation_id) throw new AgentError("PROPOSAL_STALE", "媒体输入已失效。");
-      this.blobs.verify(blob);
+      if (op.kind === "render" && op.parameters.assembly === "audio_podcast" && op.inputs.some(inp => inp.kind === "project_revision")) {
+        throw new AgentError("INVALID_INPUT", "播客音频拼接槽位只接受真实音频输入，不支持 project_revision。");
+      }
+      for (const input of op.inputs) {
+        if (input.kind === "project_revision") {
+          // code_project 的工程数据输入：核对冻结修订仍可用且未跨作品越界；执行语义在端口内展开。
+          const projArtifact = getArtifactRow(this.db, ownerId, input.projectRevision.artifactId);
+          const revision = projArtifact
+            ? getRevisionRow(this.db, input.projectRevision.artifactId, input.projectRevision.revisionId)
+            : undefined;
+          if (!projArtifact || projArtifact.conversation_id !== proposal.conversation_id || !revision || revision.digest !== input.digest) {
+            throw new AgentError("PROPOSAL_STALE", "工程输入已更新，请重新准备提案。");
+          }
+          if (projArtifact.work_id !== null && projArtifact.work_id !== spec.workId) {
+            throw new AgentError("TARGET_SCOPE_MISMATCH", "不能把其他作品的专属工程混入当前作品制作。");
+          }
+          continue;
+        }
+        if (input.kind !== "blob") continue;
+        const blob = this.blobs.get(ownerId, input.blobId);
+        if (blob.digest !== input.digest || blob.conversation_id !== proposal.conversation_id) throw new AgentError("PROPOSAL_STALE", "媒体输入已失效。");
+        this.blobs.verify(blob);
+      }
     }
     const total = spec.operations.reduce((sum, op) => sum + (op.quotePerAttempt.amountMinor ?? 0) * op.maxCreateAttempts, 0);
     if (total > spec.maxSpend.amountMinor) throw new AgentError("BUDGET_INSUFFICIENT", "授权金额不足以覆盖提案内的操作与尝试次数。");
@@ -422,14 +448,28 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       if (source.kind === "artifact_revision") assertSameWorkRevision(source.artifactId);
     }
     for (const op of intent.operations) {
+      if (op.parameters.assembly === "code_project") {
+        assertSameWorkRevision(op.parameters.projectRevision.artifactId);
+      }
+      if (op.parameters.assembly === "audio_podcast" && op.inputs.some(inp => inp.kind === "project_revision")) {
+        throw new AgentError("INVALID_INPUT", "播客音频拼接槽位只接受真实音频输入，不支持 project_revision。");
+      }
       for (const inp of op.inputs) {
         if (inp.kind === "artifact_revision") assertSameWorkRevision(inp.artifactId);
+        else if (inp.kind === "project_revision") assertSameWorkRevision(inp.projectRevision.artifactId);
       }
     }
     const reviewInputs = intent.reviewInputs.map(input => verifyReviewInput(this.db, scope, input, { workId: work.id }));
     const lastOperation = intent.operations[intent.operations.length - 1]!;
-    // 认可门覆盖整个受理批次：视频输出不在最后一项时（如成片后追加封面图）同样受正式认可约束。
-    if (intent.purpose === "production" && intent.operations.some(op => op.parameters.assembly !== "code_project" || op.parameters.expectedMediaKind === "video")) {
+    // 认可门覆盖整个受理批次：视频输出不在最后一项时（如成片后追加封面图）同样受正式认可约束；纯音频播客与非视频代码工程不阻塞。
+    if (
+      intent.purpose === "production"
+      && intent.operations.some(op =>
+        op.parameters.assembly === "code_project"
+          ? op.parameters.expectedMediaKind === "video"
+          : op.parameters.assembly !== "audio_podcast",
+      )
+    ) {
       if (reviewInputs.length === 0) {
         throw new AgentError("INVALID_INPUT", "正式视频制作需要先获得组审阅认可，再发起这次渲染。");
       }
@@ -511,7 +551,8 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
       if (parameters.assembly === "code_project") {
         projectArtifactIds.push(parameters.projectRevision.artifactId);
       } else {
-        const entry = catalog[`render:${parameters.assembly}`];
+        const entry = catalog[`render:${parameters.assembly}`]
+          ?? (parameters.assembly === "audio_podcast" ? audioPodcastRenderCatalogEntry() : undefined);
         if (!entry || entry.binding !== null) throw new AgentError("CAPABILITY_UNAVAILABLE", "本地合成能力尚未启用，不能受理这次渲染。");
         const requested = requestedOperations.find(op => op.operationId === operation.operationId)!;
         entry.validate?.({ ...requested, parameters }, validation.trusted.get(operation.operationId), validation);

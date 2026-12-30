@@ -46,7 +46,7 @@ test("原参数往返、深复制与等价包装解包", () => {
   };
   const wrapper: LocalRenderOperation = {
     ...op, operationId: "wrap", inputs: [{ kind: "operation_output", producerOperationId: "base", outputSlot: "video" }],
-    parameters: { ...canvas, segmentIds: ["wrap"], segments: [{ kind: "video", inputSlot: 0, startMs: 0, durationMs: 3000, originalGain: 1 }] },
+    parameters: { ...canvas, segmentIds: ["wrap"] as [string], segments: [{ kind: "video" as const, inputSlot: 0, startMs: 0, durationMs: 3000, originalGain: 1 }] },
   };
   for (const mode of ["trace_source", "flatten_edit"] as const) {
     for (const targetOp of [op, wrapper]) {
@@ -140,9 +140,9 @@ test("本地渲染冻结后连续调整入点、拆镜、重排与换源，时�
     operations: [{ operationId: "tail", outputSlot: "video", inputs, target: finalVideoTarget(), parameters: {
       ...params, narration: { inputSlot: 1, timelineStartMs: 1500, gain: 1 },
       segments: [
-        { kind: "video", inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 0 },
-        { kind: "video", inputSlot: 0, startMs: 1000, durationMs: 2000, originalGain: 0 },
-        { kind: "video", inputSlot: 0, startMs: 3000, durationMs: 500, originalGain: 0 },
+        { kind: "video" as const, inputSlot: 0, startMs: 0, durationMs: 2000, originalGain: 0 },
+        { kind: "video" as const, inputSlot: 0, startMs: 1000, durationMs: 2000, originalGain: 0 },
+        { kind: "video" as const, inputSlot: 0, startMs: 3000, durationMs: 500, originalGain: 0 },
       ],
     } }],
   };

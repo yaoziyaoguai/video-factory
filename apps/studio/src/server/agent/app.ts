@@ -8,10 +8,13 @@ import { StudioAuthenticator, type StudioAuthOptions } from "../auth.js";
 import { agentRoutes, mutationOriginError, type AgentPluginOptions } from "./routes.js";
 
 const SOCIAL_PUBLISH_TICKET_URL_RE = /(\/api\/agent\/v1\/social-publish\/tickets\/)[^/?#\s'"]+/g;
+const PODCAST_FEED_TOKEN_URL_RE = /(\/api\/agent\/v1\/podcasts\/feeds\/)[^/?#\s'"]+/g;
 
-/** 脱敏日志中的短效分发媒体票据路径段，防止能力 URL 泄漏进生产日志。 */
+/** 脱敏日志中的短效分发能力票据与自托管播客 RSS feedToken 路径段，防止能力 URL 泄漏进生产日志。 */
 export function redactSocialPublishTicketUrl(value: string): string {
-  return value.replace(SOCIAL_PUBLISH_TICKET_URL_RE, "$1[REDACTED]");
+  return value
+    .replace(SOCIAL_PUBLISH_TICKET_URL_RE, "$1[REDACTED]")
+    .replace(PODCAST_FEED_TOKEN_URL_RE, "$1[REDACTED]");
 }
 
 function isLoopback(ip: string | undefined): boolean {
@@ -33,9 +36,10 @@ export function buildFrameApp(options: {
         ...(typeof options.logger === "object" && options.logger.level ? { level: options.logger.level } : {}),
         serializers: {
           req(request: FastifyRequest) {
+            const pathname = request.url.split("?", 1)[0] ?? request.url;
             return {
               method: request.method,
-              url: redactSocialPublishTicketUrl(request.url),
+              url: redactSocialPublishTicketUrl(pathname),
               hostname: request.hostname,
               remoteAddress: request.ip,
               remotePort: request.socket?.remotePort ?? 0,
@@ -113,9 +117,17 @@ export function buildFrameApp(options: {
   });
   if (auth) {
     // 活跃普通 API 请求在会话剩余有效期 <=50% 时自动滑动续签 Cookie，避免长时段创作中途突然 401；
-    // 跳过 SSE 长连接（/events），避免干扰流式响应头。
+    // 跳过 SSE 长连接（/events）、公开可缓存播客 RSS/媒体路由及免 Cookie 分发票据路由，杜绝公开响应附带 Set-Cookie。
     app.addHook("onRequest", async (request, reply) => {
-      if (!request.url.startsWith("/api/agent/v1/") || request.url.includes("/events")) return;
+      const rawPath = request.url.split("?", 1)[0] ?? request.url;
+      if (
+        !rawPath.startsWith("/api/agent/v1/")
+        || rawPath.includes("/events")
+        || rawPath.startsWith("/api/agent/v1/podcasts/feeds/")
+        || rawPath.startsWith("/api/agent/v1/social-publish/tickets/")
+      ) {
+        return;
+      }
       const refreshed = auth.maybeRefreshSessionCookie(request.headers.cookie);
       if (refreshed) reply.header("set-cookie", refreshed);
     });

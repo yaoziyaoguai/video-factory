@@ -193,6 +193,9 @@ function readFrozenRender(
     mode: "flatten_edit",
   });
   if (canonical.kind !== "resolved") return null;
+  // RemixTimeline 契约锁定 segments.maxItems = 24 且 available:false 分支 additionalProperties:false；
+  // 超过 24 段的混剪成片不支持时间线再次精剪（readTimeline 返回 { available: false }），同时保留 subtitles 用途读取。
+  if (purpose === "edit" && canonical.parameters.segments.length > 24) return null;
   const scope = { ownerId, conversationId: run.conversation_id };
   const binding: CreationBinding = JSON.parse(output.creation_binding_json);
   const parameters = { ...canonical.parameters };

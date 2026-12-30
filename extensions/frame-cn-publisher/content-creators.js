@@ -194,10 +194,224 @@
           finishWithResult("failed", "未收到有效的平台分发任务元数据。");
           return;
         }
+        const rawTaskModality = assignedTask.modality || msg.modality || "video";
+        const taskModality =
+          rawTaskModality === "podcast_episode"
+          || rawTaskModality === "music_release"
+          || rawTaskModality === "image_set"
+          || rawTaskModality === "article"
+            ? rawTaskModality
+            : "video";
         const videoFile = assembler.getFile("video");
-        const posterFile = msg.posterStreamed === false ? null : assembler.getFile("poster");
+        let posterFile = msg.posterStreamed === false ? null : assembler.getFile("poster");
+        const assembledAssets = typeof assembler.getAssets === "function" ? assembler.getAssets() : [];
         const posterExpected = Boolean(assignedTask.target.hasPoster || msg.posterRequested);
-        if (!videoFile) {
+
+        let docFile = null;
+        let imageFiles = null;
+        let imageCaptions = null;
+        let inlineImageFiles = null;
+        let inlineImagesByKey = null;
+        let articleRich = null;
+        let alternateTitles = null;
+        let audioFile = null;
+        let instrumentalFile = null;
+        let lrcFile = null;
+
+        if (taskModality === "podcast_episode" || taskModality === "music_release") {
+          const isInst = (a) =>
+            Boolean(
+              a
+              && a.file
+              && (a.role === "audio_inst"
+                || a.role === "audio_instrumental"
+                || a.assetKey === "audio_inst"
+                || a.assetKey === "audio_instrumental"
+                || /^audio:(?:inst|instrumental)/i.test(String(a.assetKey || ""))),
+            );
+          const isCover = (a) =>
+            Boolean(
+              a
+              && a.file
+              && (a.role === "cover_image"
+                || a.role === "poster"
+                || a.assetKey === "cover_image"
+                || a.assetKey === "poster"
+                || /^(?:cover|poster)(?:$|:)/i.test(String(a.assetKey || ""))),
+            );
+          const isLrc = (a) =>
+            Boolean(
+              a
+              && a.file
+              && (a.role === "lyrics_lrc"
+                || a.assetKey === "lyrics_lrc"
+                || /^lyrics/i.test(String(a.assetKey || ""))
+                || /\.lrc$/i.test(String(a.fileName || a.file.name || ""))),
+            );
+
+          const masterHit =
+            assembledAssets.find(
+              (a) =>
+                a
+                && a.file
+                && !isInst(a)
+                && (a.role === "audio_master"
+                  || a.assetKey === "audio_master"
+                  || /^audio:(?:master|0)/i.test(String(a.assetKey || ""))),
+            )
+            || assembledAssets.find(
+              (a) =>
+                a
+                && a.file
+                && !isInst(a)
+                && !isCover(a)
+                && !isLrc(a)
+                && String(a.mimeType || a.file.type || "").toLowerCase().startsWith("audio/"),
+            );
+          audioFile = (masterHit && masterHit.file) || videoFile || null;
+
+          const instHit = assembledAssets.find(isInst);
+          instrumentalFile = (instHit && instHit.file) || null;
+
+          if (!posterFile) {
+            const coverHit = assembledAssets.find(isCover);
+            posterFile = (coverHit && coverHit.file) || null;
+          }
+
+          const lrcHit = assembledAssets.find(isLrc);
+          lrcFile = (lrcHit && lrcHit.file) || null;
+
+          if (!audioFile) {
+            finishWithResult("failed", "未完整接收到播客主音频或商业音乐母带音轨流。");
+            return;
+          }
+        } else if (taskModality === "image_set") {
+          const assetByKey = new Map();
+          for (let i = 0; i < assembledAssets.length; i++) {
+            const item = assembledAssets[i];
+            if (item && typeof item.assetKey === "string" && item.file) {
+              assetByKey.set(item.assetKey, item);
+            }
+          }
+          const reqKeys = Array.isArray(assignedTask.target.targetAssetKeys)
+            ? assignedTask.target.targetAssetKeys.filter((k) => typeof k === "string" && k.trim().length > 0)
+            : [];
+          const targetCaps = Array.isArray(assignedTask.target.imageCaptions)
+            ? assignedTask.target.imageCaptions
+            : [];
+
+          if (reqKeys.length > 0) {
+            imageFiles = [];
+            imageCaptions = [];
+            for (let i = 0; i < reqKeys.length; i++) {
+              const hit = assetByKey.get(reqKeys[i]);
+              if (!hit || !hit.file) {
+                finishWithResult("failed", `套图卡片资产 ${reqKeys[i]} 未完整接收，已停止注入以防丢图或乱序。`);
+                return;
+              }
+              imageFiles.push(hit.file);
+              const cap =
+                typeof targetCaps[i] === "string" && targetCaps[i].trim()
+                  ? targetCaps[i]
+                  : (typeof hit.caption === "string" ? hit.caption : "");
+              imageCaptions.push(cap);
+            }
+          } else {
+            const orderedImages = assembledAssets
+              .filter((a) => a && a.file && (a.role === "image_item" || /^image:\d+$/.test(String(a.assetKey || ""))))
+              .sort((a, b) => (typeof a.ordinal === "number" ? a.ordinal : 0) - (typeof b.ordinal === "number" ? b.ordinal : 0));
+            imageFiles = orderedImages.map((a) => a.file);
+            imageCaptions = orderedImages.map((a, idx) =>
+              typeof targetCaps[idx] === "string" && targetCaps[idx].trim()
+                ? targetCaps[idx]
+                : (typeof a.caption === "string" ? a.caption : ""),
+            );
+          }
+
+          if (!imageFiles || imageFiles.length === 0) {
+            finishWithResult("failed", "套图卡片图片流未完整接收。");
+            return;
+          }
+        } else if (taskModality === "article") {
+          docFile =
+            assembler.getFile("doc:docx")
+            || assembler.getFile("doc:pdf")
+            || (
+              assembledAssets.find(
+                (a) => a && a.file && a.role === "doc_file" && a.mimeType !== "text/markdown" && !/\.md$/i.test(a.fileName || ""),
+              ) || {}
+            ).file
+            || (assembledAssets.find((a) => a && a.file && a.role === "doc_file") || {}).file
+            || null;
+
+          // F-32：当封面通过多资产流（extraAssets 的 poster / cover_image）传输导致顶层 poster 桶未命中时，从 assembledAssets 恢复封面 File
+          if (!posterFile) {
+            const articleCoverHit = assembledAssets.find(
+              (a) =>
+                a
+                && a.file
+                && (a.role === "poster"
+                  || a.role === "cover_image"
+                  || a.assetKey === "poster"
+                  || a.assetKey === "cover_image"
+                  || /^(?:poster|cover)(?:$|:)/i.test(String(a.assetKey || ""))),
+            );
+            posterFile = (articleCoverHit && articleCoverHit.file) || null;
+          }
+
+          const inlineAssets = assembledAssets
+            .filter((a) => a && a.file && (a.role === "inline_image" || /^inline:\d+$/.test(String(a.assetKey || ""))))
+            .sort((a, b) => (typeof a.ordinal === "number" ? a.ordinal : 0) - (typeof b.ordinal === "number" ? b.ordinal : 0));
+          inlineImagesByKey = {};
+          inlineImageFiles = [];
+          for (let i = 0; i < inlineAssets.length; i++) {
+            const item = inlineAssets[i];
+            if (typeof item.assetKey === "string" && item.assetKey) {
+              inlineImagesByKey[item.assetKey] = item.file;
+            }
+            inlineImageFiles.push(item.file);
+          }
+
+          if (Array.isArray(assignedTask.target.targetAssetKeys)) {
+            for (let i = 0; i < assignedTask.target.targetAssetKeys.length; i++) {
+              const reqKey = assignedTask.target.targetAssetKeys[i];
+              if (typeof reqKey === "string" && /^inline:\d+$/.test(reqKey) && !inlineImagesByKey[reqKey]) {
+                finishWithResult("failed", `长文内嵌配图资产 ${reqKey} 未完整接收，已停止注入以防丢图。`);
+                return;
+              }
+            }
+          }
+
+          if (
+            assignedTask.target.articleRich
+            && typeof assignedTask.target.articleRich === "object"
+            && typeof assignedTask.target.articleRich.fullHtml === "string"
+            && assignedTask.target.articleRich.fullHtml.trim().length > 0
+          ) {
+            articleRich = assignedTask.target.articleRich;
+          }
+          if (Array.isArray(assignedTask.target.alternateTitles)) {
+            alternateTitles = assignedTask.target.alternateTitles.filter((t) => typeof t === "string" && t.trim().length > 0);
+          }
+
+          const hasTargetMarkdown =
+            typeof assignedTask.target.articleMarkdown === "string"
+            && assignedTask.target.articleMarkdown.trim().length > 0;
+          const hasMdAsset = assembledAssets.some(
+            (a) =>
+              a
+              && a.file
+              && (a.assetKey === "doc:md"
+                || a.assetKey === "article:md"
+                || a.mimeType === "text/markdown"
+                || a.mimeType === "text/plain"
+                || /\.md$/i.test(a.fileName || "")),
+          );
+          if (!docFile && !hasTargetMarkdown && !hasMdAsset && !articleRich) {
+            finishWithResult("failed", "长文文档文件（.docx/.pdf）、富文本载荷或 Markdown 正文流未完整接收。");
+            return;
+          }
+        } else if (!videoFile) {
           finishWithResult("failed", "成片视频流未完整接收。");
           return;
         }
@@ -207,8 +421,25 @@
           .runPlatformAdapter({
             doc,
             win,
+            modality: taskModality,
             videoFile,
+            audioFile,
+            instrumentalFile,
+            coverFile: posterFile,
+            lrcFile,
+            docFile,
+            imageFiles,
+            imageCaptions,
+            inlineImageFiles,
+            inlineImagesByKey,
+            articleRich,
+            alternateTitles,
+            articleMarkdown:
+              typeof assignedTask.target.articleMarkdown === "string"
+                ? assignedTask.target.articleMarkdown
+                : null,
             posterFile,
+            assets: assembledAssets,
             posterExpected,
             target: assignedTask.target,
             mode: assignedTask.mode,
@@ -254,6 +485,7 @@
 
   if (
     typeof root.window !== "undefined"
+    && (!root.window.top || root.window === root.window.top)
     && typeof root.chrome !== "undefined"
     && root.chrome
     && root.chrome.runtime

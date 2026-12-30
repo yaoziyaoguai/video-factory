@@ -62,7 +62,7 @@ function ownDefined(record: object, key: string): unknown {
 const RENDER_TITLE_MAX_CODEPOINTS = 120;
 const ALLOWED_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
-const ALLOWED_AUDIO_MIMES = new Set(["audio/mpeg", "audio/wav"]);
+const ALLOWED_AUDIO_MIMES = new Set(["audio/mpeg", "audio/wav", "audio/mp4"]);
 
 function clipCodepoints(text: string, maxCodepoints: number): string {
   const chars = [...text];

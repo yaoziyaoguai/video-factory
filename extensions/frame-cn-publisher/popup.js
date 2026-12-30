@@ -17,8 +17,144 @@
     "https://creator.douyin.com",
     "https://channels.weixin.qq.com",
     "https://creator.xiaohongshu.com",
+    "https://podcaster.xiaohongshu.com",
     "https://member.bilibili.com",
+    "https://t.bilibili.com",
     "https://cp.kuaishou.com",
+    "https://mp.toutiao.com",
+    "https://studio.ixigua.com",
+    "https://baijiahao.baidu.com",
+    "https://om.qq.com",
+    "https://mp.dayu.com",
+    "https://mp.youku.com",
+    "https://creator.guanghe.taobao.com",
+    "https://guanghe.taobao.com",
+    "https://s.alipay.com",
+    "https://c.alipay.com",
+    "https://b.alipay.com",
+    "https://weibo.com",
+    "https://d.weibo.com",
+    "https://card.weibo.com",
+    "https://mp.weixin.qq.com",
+    "https://zhuanlan.zhihu.com",
+    "https://www.zhihu.com",
+    "https://wenku.baidu.com",
+    "https://cp.baidu.com",
+    "https://podcaster.xiaoyuzhoufm.com",
+    "https://studio.ximalaya.com",
+    "https://www.ximalaya.com",
+    "https://mp.tencentmusic.com",
+    "https://www.novelfm.com",
+    "https://y.tencent.com",
+    "https://y.qq.com",
+    "https://creator.music.163.com",
+    "https://musician.163.com",
+    "https://musician.douyin.com",
+  ]);
+
+  const EXTENDED_CREATOR_PLATFORM_SPECS = Object.freeze([
+    {
+      platform: "toutiao",
+      label: "今日头条",
+      origins: ["https://mp.toutiao.com"],
+      matchPatterns: ["https://mp.toutiao.com/*"],
+    },
+    {
+      platform: "ixigua",
+      label: "西瓜视频",
+      origins: ["https://studio.ixigua.com"],
+      matchPatterns: ["https://studio.ixigua.com/*"],
+    },
+    {
+      platform: "baijiahao",
+      label: "百家号",
+      origins: ["https://baijiahao.baidu.com"],
+      matchPatterns: ["https://baijiahao.baidu.com/*"],
+    },
+    {
+      platform: "penguin",
+      label: "企鹅号",
+      origins: ["https://om.qq.com"],
+      matchPatterns: ["https://om.qq.com/*"],
+    },
+    {
+      platform: "dayu",
+      label: "大鱼号",
+      origins: ["https://mp.dayu.com", "https://mp.youku.com"],
+      matchPatterns: ["https://mp.dayu.com/*", "https://mp.youku.com/*"],
+    },
+    {
+      platform: "taobao_guanghe",
+      label: "淘宝光合",
+      origins: ["https://creator.guanghe.taobao.com", "https://guanghe.taobao.com"],
+      matchPatterns: ["https://creator.guanghe.taobao.com/*", "https://guanghe.taobao.com/*"],
+    },
+    {
+      platform: "alipay_life",
+      label: "支付宝生活号+",
+      origins: ["https://s.alipay.com", "https://c.alipay.com", "https://b.alipay.com"],
+      matchPatterns: ["https://s.alipay.com/*", "https://c.alipay.com/*", "https://b.alipay.com/*"],
+    },
+    {
+      platform: "weibo",
+      label: "新浪微博 / 头条文章",
+      origins: ["https://weibo.com", "https://d.weibo.com", "https://card.weibo.com"],
+      matchPatterns: ["https://weibo.com/*", "https://d.weibo.com/*", "https://card.weibo.com/*"],
+    },
+    {
+      platform: "bilibili",
+      label: "B站图文动态",
+      origins: ["https://t.bilibili.com"],
+      matchPatterns: ["https://t.bilibili.com/*"],
+    },
+    {
+      platform: "zhihu",
+      label: "知乎专栏 / 想法",
+      origins: ["https://zhuanlan.zhihu.com", "https://www.zhihu.com"],
+      matchPatterns: ["https://zhuanlan.zhihu.com/*", "https://www.zhihu.com/*"],
+    },
+    {
+      platform: "baidu_wenku",
+      label: "百度文库",
+      origins: ["https://wenku.baidu.com", "https://cp.baidu.com"],
+      matchPatterns: ["https://wenku.baidu.com/*", "https://cp.baidu.com/*"],
+    },
+    {
+      platform: "tme_podcast",
+      label: "TME 声播（QQ音乐播客）",
+      origins: ["https://mp.tencentmusic.com"],
+      matchPatterns: ["https://mp.tencentmusic.com/*"],
+    },
+    {
+      platform: "tomato_audio",
+      label: "番茄音频",
+      origins: ["https://www.novelfm.com"],
+      matchPatterns: ["https://www.novelfm.com/*"],
+    },
+    {
+      platform: "wechat_mp",
+      label: "公众号独立音频（PC Web）",
+      origins: ["https://mp.weixin.qq.com"],
+      matchPatterns: ["https://mp.weixin.qq.com/*"],
+    },
+    {
+      platform: "tencent_musician",
+      label: "腾讯音乐人",
+      origins: ["https://y.tencent.com", "https://y.qq.com"],
+      matchPatterns: ["https://y.tencent.com/*", "https://y.qq.com/*"],
+    },
+    {
+      platform: "netease_creator",
+      label: "网易云音乐创作者中心",
+      origins: ["https://creator.music.163.com", "https://musician.163.com"],
+      matchPatterns: ["https://creator.music.163.com/*", "https://musician.163.com/*"],
+    },
+    {
+      platform: "douyin_musician",
+      label: "抖音音乐人（炙热星河）",
+      origins: ["https://musician.douyin.com"],
+      matchPatterns: ["https://musician.douyin.com/*"],
+    },
   ]);
 
   const STATUS_VIEW = Object.freeze({
@@ -346,6 +482,247 @@
     panel.appendChild(revokeErr);
   }
 
+  function requestCreatorPermissionsWithGesture(chromeApi, matchPatterns, onDone) {
+    if (!chromeApi || !chromeApi.permissions || typeof chromeApi.permissions.request !== "function") {
+      onDone(false, "当前浏览器环境不支持动态权限申请。");
+      return;
+    }
+    let settled = false;
+    const finish = (granted, errMsg) => {
+      if (settled) return;
+      settled = true;
+      onDone(Boolean(granted), errMsg || "");
+    };
+    try {
+      const maybePromise = chromeApi.permissions.request(
+        { origins: matchPatterns },
+        (allowed) => {
+          const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+          finish(Boolean(allowed) && !lastErr, lastErr ? lastErr.message : "");
+        },
+      );
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(
+          (allowed) => finish(Boolean(allowed), ""),
+          (err) => finish(false, err instanceof Error ? err.message : "权限申请失败。"),
+        );
+      }
+    } catch (err) {
+      finish(false, err instanceof Error ? err.message : "权限申请失败。");
+    }
+  }
+
+  async function renderCreatorPermissionsSection(doc, chromeApi) {
+    const panel = doc.getElementById("creator-permissions-panel");
+    if (!panel) return;
+    while (panel.firstChild) {
+      panel.removeChild(panel.firstChild);
+    }
+
+    const statuses = [];
+    for (let i = 0; i < EXTENDED_CREATOR_PLATFORM_SPECS.length; i++) {
+      const spec = EXTENDED_CREATOR_PLATFORM_SPECS[i];
+      let granted = false;
+      if (chromeApi && chromeApi.permissions && typeof chromeApi.permissions.contains === "function") {
+        granted = Boolean(
+          await invokeChromeCallbackOrPromise(
+            chromeApi,
+            chromeApi.permissions.contains.bind(chromeApi.permissions),
+            { origins: spec.matchPatterns },
+          ),
+        );
+      }
+      statuses.push({ spec, granted });
+    }
+
+    const grantedCount = statuses.filter((s) => s.granted).length;
+    const missingItems = statuses.filter((s) => !s.granted);
+
+    const headRow = doc.createElement("div");
+    headRow.className = "origin-status-row";
+    const titleSpan = doc.createElement("span");
+    titleSpan.className = "origin-hint";
+    titleSpan.textContent = "创作者后台权限（基础 5 台已内置）";
+    const countBadge = doc.createElement("span");
+    countBadge.className = "badge";
+    countBadge.dataset.tone = grantedCount === statuses.length ? "green" : "blue";
+    countBadge.textContent = `扩展 ${grantedCount}/${statuses.length} 已授权`;
+    headRow.appendChild(titleSpan);
+    headRow.appendChild(countBadge);
+    panel.appendChild(headRow);
+
+    const feedbackHint = doc.createElement("p");
+    feedbackHint.id = "creator-perm-feedback";
+    feedbackHint.className = "origin-hint";
+    feedbackHint.hidden = true;
+    panel.appendChild(feedbackHint);
+
+    const showFeedback = (text) => {
+      feedbackHint.textContent = text;
+      feedbackHint.hidden = !text;
+    };
+
+    if (missingItems.length > 0) {
+      const authAllBtn = doc.createElement("button");
+      authAllBtn.id = "authorize-all-creators-btn";
+      authAllBtn.type = "button";
+      authAllBtn.className = "primary-cta-btn";
+      authAllBtn.textContent = `一键授权全部扩展创作者平台（${missingItems.length} 个）`;
+      authAllBtn.addEventListener("click", () => {
+        authAllBtn.disabled = true;
+        showFeedback("");
+        const allPatterns = [];
+        const allPlatforms = [];
+        for (let i = 0; i < missingItems.length; i++) {
+          allPlatforms.push(missingItems[i].spec.platform);
+          for (let j = 0; j < missingItems[i].spec.matchPatterns.length; j++) {
+            const p = missingItems[i].spec.matchPatterns[j];
+            if (!allPatterns.includes(p)) allPatterns.push(p);
+          }
+        }
+        requestCreatorPermissionsWithGesture(chromeApi, allPatterns, (granted, errMsg) => {
+          if (!granted) {
+            authAllBtn.disabled = false;
+            showFeedback(errMsg || "未获得浏览器域名访问授权。");
+            return;
+          }
+          chromeApi.runtime.sendMessage(
+            { type: "REGISTER_OPTIONAL_CREATOR_ORIGINS", platforms: allPlatforms },
+            (res) => {
+              const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+              if (lastErr || !res || !res.ok) {
+                authAllBtn.disabled = false;
+                showFeedback((res && res.error) || (lastErr && lastErr.message) || "注册创作者脚本失败。");
+                return;
+              }
+              void renderCreatorPermissionsSection(doc, chromeApi);
+            },
+          );
+        });
+      });
+      panel.appendChild(authAllBtn);
+    }
+
+    const grid = doc.createElement("div");
+    grid.className = "creator-perm-grid";
+    for (let i = 0; i < statuses.length; i++) {
+      const { spec, granted } = statuses[i];
+      const row = doc.createElement("div");
+      row.className = "creator-perm-row";
+
+      const info = doc.createElement("div");
+      info.className = "creator-perm-info";
+      const nameSpan = doc.createElement("span");
+      nameSpan.className = "creator-perm-name";
+      nameSpan.textContent = spec.label;
+      const hostSpan = doc.createElement("span");
+      hostSpan.className = "creator-perm-host";
+      hostSpan.textContent = spec.origins.map((o) => o.replace(/^https:\/\//, "")).join(" / ");
+      info.appendChild(nameSpan);
+      info.appendChild(hostSpan);
+
+      const actions = doc.createElement("div");
+      actions.className = "target-actions";
+      const stateBadge = doc.createElement("span");
+      stateBadge.className = "badge";
+      stateBadge.dataset.tone = granted ? "green" : "neutral";
+      stateBadge.textContent = granted ? "已授权" : "按需授权";
+      actions.appendChild(stateBadge);
+
+      if (!granted) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = "target-row-btn";
+        btn.dataset.authorizeCreator = spec.platform;
+        btn.textContent = "授权";
+        btn.addEventListener("click", () => {
+          btn.disabled = true;
+          showFeedback("");
+          requestCreatorPermissionsWithGesture(chromeApi, spec.matchPatterns, (allowed, errMsg) => {
+            if (!allowed) {
+              btn.disabled = false;
+              showFeedback(errMsg || `未授予${spec.label}域名权限。`);
+              return;
+            }
+            chromeApi.runtime.sendMessage(
+              { type: "REGISTER_OPTIONAL_CREATOR_ORIGINS", platforms: [spec.platform] },
+              (res) => {
+                const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+                if (lastErr || !res || !res.ok) {
+                  btn.disabled = false;
+                  showFeedback((res && res.error) || (lastErr && lastErr.message) || `注册${spec.label}脚本失败。`);
+                  return;
+                }
+                void renderCreatorPermissionsSection(doc, chromeApi);
+              },
+            );
+          });
+        });
+        actions.appendChild(btn);
+      } else {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = "ghost-btn";
+        btn.dataset.revokeCreator = spec.platform;
+        btn.textContent = "撤销";
+        btn.addEventListener("click", () => {
+          btn.disabled = true;
+          showFeedback("");
+          chromeApi.runtime.sendMessage(
+            { type: "REVOKE_OPTIONAL_CREATOR_ORIGINS", platforms: [spec.platform] },
+            (res) => {
+              const lastErr = chromeApi.runtime && chromeApi.runtime.lastError;
+              if (lastErr || !res || !res.ok) {
+                btn.disabled = false;
+                showFeedback((res && res.error) || (lastErr && lastErr.message) || `撤销${spec.label}失败。`);
+                return;
+              }
+              if (chromeApi.permissions && typeof chromeApi.permissions.remove === "function") {
+                let removeSettled = false;
+                const finishRemove = (removed, errMsg) => {
+                  if (removeSettled) return;
+                  removeSettled = true;
+                  if (!removed) {
+                    btn.disabled = false;
+                    showFeedback(errMsg || `已移除${spec.label}脚本，但浏览器站点权限撤销失败，请在扩展设置中手动收回。`);
+                    return;
+                  }
+                  void renderCreatorPermissionsSection(doc, chromeApi);
+                };
+                try {
+                  const maybePromise = chromeApi.permissions.remove(
+                    { origins: spec.matchPatterns },
+                    (removed) => {
+                      const permErr = chromeApi.runtime && chromeApi.runtime.lastError;
+                      finishRemove(Boolean(removed) && !permErr, permErr ? permErr.message : "");
+                    },
+                  );
+                  if (maybePromise && typeof maybePromise.then === "function") {
+                    maybePromise.then(
+                      (removed) => finishRemove(Boolean(removed), ""),
+                      (err) => finishRemove(false, err instanceof Error ? err.message : ""),
+                    );
+                  }
+                } catch (err) {
+                  finishRemove(false, err instanceof Error ? err.message : "");
+                }
+              } else {
+                void renderCreatorPermissionsSection(doc, chromeApi);
+              }
+            },
+          );
+        });
+        actions.appendChild(btn);
+      }
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      grid.appendChild(row);
+    }
+
+    panel.appendChild(grid);
+  }
+
   function renderDispatches(doc, chromeApi, state) {
     const versionEl = doc.getElementById("ext-version");
     const summaryEl = doc.getElementById("summary-label");
@@ -481,6 +858,7 @@
     if (!doc || !chromeApi || !chromeApi.runtime) return;
 
     await renderOriginConnectionSection(doc, chromeApi);
+    await renderCreatorPermissionsSection(doc, chromeApi);
 
     const refresh = () => {
       chromeApi.runtime.sendMessage({ type: "GET_POPUP_STATE" }, (state) => {
@@ -505,10 +883,12 @@
   root.FrameCnPublisherPopup = {
     BUILTIN_WORKBENCH_ORIGINS,
     AUTHORIZED_ORIGINS_STORAGE_KEY,
+    EXTENDED_CREATOR_PLATFORM_SPECS,
     formatBeijingDateTime,
     formatBytes,
     classifyTabOrigin,
     renderOriginConnectionSection,
+    renderCreatorPermissionsSection,
     renderDispatches,
     initPopup,
   };

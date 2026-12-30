@@ -1,6 +1,16 @@
 # Frame Agent v1 接口索引
 
-工作台 API 前缀是 `/api/agent/v1`。当前契约修订 **0.1.72**；HTTP 操作以 [OpenAPI](openapi.json) 为准，HTTP、SSE、Pi 工具和领域对象的结构以 [JSON Schema](contracts.schema.json) 为准。
+工作台 API 前缀是 `/api/agent/v1`。当前契约修订 **0.1.77**；HTTP 操作以 [OpenAPI](openapi.json) 为准，HTTP、SSE、Pi 工具和领域对象的结构以 [JSON Schema](contracts.schema.json) 为准。
+
+**0.1.77** 扩容分发票据资产上限（`SocialPublishAsset.ordinal` 上限 `128`、`SocialPublishDispatch.assets` 与 `SocialPublishDispatchTarget.targetAssetKeys` 上限 `80`）以支撑多配图深度长文；新增异构富文本分段与外链/私域导流合规净化载荷 `SocialPublishArticleSanitizedCounts`、`SocialPublishArticleSegment`（`html` / `image` 交错段）与 `SocialPublishArticleRichPayload`（L1 `fullHtml` 锚点流 + L2 `segments` 交错贴图流）；`SocialPublishPlatformCopy` 新增可选 `alternateTitles`（A/B 多候选标题，最多 5 条）与 `geoSummaryLead`（GEO 核心摘要导语前置开关），`SocialPublishDispatchTarget` 新增可选 `alternateTitles` 与 `articleRich`，点亮百家号 `?type=news`、今日头条图文、B站 Opus 专栏、抖音长文、企鹅号富文本、大鱼号图文、生活号+图文与微博头条文章共 11 台 `article` 矩阵。详见[行为约定](agreement.md)。
+
+**0.1.76** `UploadMime` 新增 `audio/mp4`（`.m4a`），字幕下载 `format` 新增 `lrc`；提案 `operations` 与渲染 `inputs`/`resolvedInputs` 上限升至 `48`，`RenderParameters` 新增 `AudioPodcastParameters`（`assembly: "audio_podcast"`，支持多主播气口、配乐避让与 `-16 LUFS` 标准化）；`DomesticVideoPlatform` 补齐最后 7 个音频与音乐人平台达 **23** 台全满格（小宇宙、喜马拉雅、TME 声播、番茄音频、腾讯音乐人、网易云创作者中心、字节炙热星河 `musician.douyin.com`），`SocialPublishChannel` 新增 `podcast_rss`，新增 `SocialPublishAudioReleaseConfig`、`PodcastShowView` 与 `SavePodcastShowInput`。详见[行为约定](agreement.md)。
+
+**0.1.75** 新增 `ImageAspectRatio`（扩展 `3:4` 与 `4:3`）与有序套图修订 `ImageSetContent`（`format: "image_set"`, `1..35` 张 `ImageSetItem`，复用 `kind === "image"`）；`CodeProjectParameters` 新增 `expectedMediaKind: "image_set"`（单实例沙盒批量产出 `1..35` 张高清卡片），`DeliveryItem` 支持 `image_set` 全量组装与 `replaceItems` 局部单张/多张替换；`DomesticVideoPlatform` 扩至 16 个平台（新增新浪微博 `weibo`）并启用 14 平台 `image_set` 多图卡片矩阵（含微信公众号小绿书 `newspic` 20 图官方草稿直推），`SocialPublishPlatformCopy` 新增 `selectedImageIndices` / `imageCaptions`，`SocialPublishDispatchTarget` 新增 `doubleHashTag` / `targetAssetKeys`，`SocialPublishDraft` / `SocialPublishDispatch` 放行 `image/*` MIME。详见[行为约定](agreement.md)。
+
+**0.1.74** `MarkdownContent` 新增可选 `embeddedMedia`（`MarkdownEmbeddedMediaItem[]`）支持带会话配图的深度长文主稿（`frame-media://<slotKey>`）；`DomesticVideoPlatform` 扩至 15 个平台（新增 `wechat_mp` 微信公众号、`zhihu` 知乎专栏、`baidu_wenku` 百度文库，并为 `penguin` 企鹅号启用图文模态）；新增 `SocialPublishChannel`（`browser_extension` / `server_api`）、`SocialPublishDispatchTarget.externalDraftId`，放宽 `SocialPublishDraft` / `SocialPublishDispatch` 支持 `article` 模态（`blobId: null`、`text/markdown` 与 `.docx`/`.pdf` MIME、空 `videoUrl`/`posterUrl`）；新增微信公众号只写密钥连接类型 `WechatMpConnectionView`、`SaveWechatMpConnectionInput`、`DeleteWechatMpConnectionInput`。详见[行为约定](agreement.md)。
+
+**0.1.73** `MixedConcatAudioMix` 新增可选 `audioBitrateKbps`（`192/256/320`）与 `audioCodec`（`aac/alac`），`MixedConcatMusic.playDurationMs` 上限升至 `30 分钟`（`1,800,000 ms`），`mixed_concat` 片段与渲染输入槽上限升至 `36`；`DomesticVideoPlatform` 扩至 12 个视频平台（新增今日头条、西瓜视频、百家号、企鹅号、大鱼号、淘宝光合、支付宝生活号+）并补齐 B站音乐细分叶子分区；新增多模态通用分发票据结构 `SocialPublishModality`、`SocialPublishAsset` 与 `GET /social-publish/tickets/{ticket}/asset`（向后兼容保留 `videoUrl`/`posterUrl`）。详见[行为约定](agreement.md)。
 
 **0.1.72** 单视频上传与事实记录上限由 `512 MiB` 扩展至 `1024 MiB`（`1,073,741,824` 字节），分片上传会话最大分片数扩展至 `4096`（序号 `0..4095`）；本地 `mixed_concat`/`edit_video` 时间轴上限扩展至 `30 分钟`（`1,800,000 ms`）并新增 `VisualPatchKind.delogo_mask`；国内分发新增 `SocialPublishDispatchTarget.customPoster` 与票据直写回执端点 `POST /social-publish/tickets/{ticket}/receipts`。详见[行为约定](agreement.md)。
 

@@ -12,7 +12,7 @@ export const LIP_SYNC_REMOVED_MESSAGE =
 // - 复用唯一契约校验器（validatorFor），不删未知键、不猜宽高帧率/增益/媒体 ID、不转换 blob 或非法类型、不查库。
 
 const MAX_RENDER_INPUT_SOURCES = 64;
-const MAX_MIXED_CONCAT_SEGMENTS = 24;
+const MAX_MIXED_CONCAT_SEGMENTS = 36;
 const ALLOWED_ARTIFACT_REVISION_INPUT_REF_KEYS = new Set(["kind", "artifactId", "revisionId", "digest"]);
 const validateReviewTarget = validatorFor("ReviewTarget");
 const validateInputRef = validatorFor("InputRef");
@@ -272,7 +272,14 @@ export function normalizeRenderProjectInput(rawArgs: unknown): unknown {
   const rawOp = workingArgs.operations[0];
   if (!isPlainObject(rawOp) || rawOp.baseRevisionId !== undefined) return workingArgs;
   const rawParams = rawOp.parameters;
-  if (!isPlainObject(rawParams) || rawParams.assembly !== "mixed_concat") return workingArgs;
+  if (
+    !isPlainObject(rawParams)
+    || (rawParams.assembly !== "mixed_concat" && rawParams.assembly !== "code_project" && rawParams.assembly !== "audio_podcast")
+  ) {
+    return workingArgs;
+  }
+  const isCodeProject = rawParams.assembly === "code_project";
+  const isAudioPodcast = rawParams.assembly === "audio_podcast";
 
   // 1) 唯一新草稿单操作：仅将误置在根且操作缺少 target 的明确新建 target 移回 operations[0].target。
   const hasRootTarget = Object.hasOwn(workingArgs, "target") && workingArgs.target !== undefined;
@@ -383,25 +390,31 @@ export function normalizeRenderProjectInput(rawArgs: unknown): unknown {
       : undefined;
   const operationIdChanged = rawOp.operationId === undefined;
   const outputSlotChanged = rawOp.outputSlot === undefined;
-  const formatChanged = rawParams.format === undefined;
+  const formatChanged = !isCodeProject && !isAudioPodcast && rawParams.format === undefined;
   const derivedSegmentIds =
-    rawParams.segmentIds === undefined
+    !isCodeProject
+    && !isAudioPodcast
+    && rawParams.segmentIds === undefined
     && Array.isArray(rawParams.segments)
     && rawParams.segments.length >= 1
     && rawParams.segments.length <= MAX_MIXED_CONCAT_SEGMENTS
       ? Array.from({ length: rawParams.segments.length }, (_, idx) => `seg_${idx + 1}`)
       : undefined;
 
-  const subtitlesNorm = Object.hasOwn(rawParams, "subtitles")
+  const projectRevisionNorm = isCodeProject && Object.hasOwn(rawParams, "projectRevision")
+    ? normalizeExactArtifactRevisionInputRef(rawParams.projectRevision)
+    : { changed: false, value: rawParams.projectRevision };
+  const subtitlesNorm = !isCodeProject && !isAudioPodcast && Object.hasOwn(rawParams, "subtitles")
     ? normalizeSubtitlesRefs(rawParams.subtitles)
     : { changed: false, value: rawParams.subtitles };
-  const visualPatchesNorm = Object.hasOwn(rawParams, "visualPatches")
+  const visualPatchesNorm = !isCodeProject && !isAudioPodcast && Object.hasOwn(rawParams, "visualPatches")
     ? normalizeArrayItemFieldRefs(rawParams.visualPatches, ["image"])
     : { changed: false, value: rawParams.visualPatches };
 
   const paramsChanged =
     formatChanged
     || derivedSegmentIds !== undefined
+    || projectRevisionNorm.changed
     || subtitlesNorm.changed
     || visualPatchesNorm.changed;
   const opChanged = movedRootTarget || operationIdChanged || outputSlotChanged || paramsChanged;
@@ -427,11 +440,18 @@ export function normalizeRenderProjectInput(rawArgs: unknown): unknown {
     const nextOp: Record<string, unknown> = { ...rawOp };
     if (movedRootTarget) nextOp.target = effectiveTarget;
     if (operationIdChanged) nextOp.operationId = "op_render_1";
-    if (outputSlotChanged) nextOp.outputSlot = "video";
+    if (outputSlotChanged) {
+      nextOp.outputSlot = isCodeProject
+        ? (rawParams.expectedMediaKind === "image_set" ? "cards" : "output")
+        : isAudioPodcast
+          ? "podcast_audio"
+          : "video";
+    }
     if (paramsChanged) {
       const nextParams: Record<string, unknown> = { ...rawParams };
       if (formatChanged) nextParams.format = "mp4";
       if (derivedSegmentIds !== undefined) nextParams.segmentIds = derivedSegmentIds;
+      if (projectRevisionNorm.changed) nextParams.projectRevision = projectRevisionNorm.value;
       if (subtitlesNorm.changed) nextParams.subtitles = subtitlesNorm.value;
       if (visualPatchesNorm.changed) nextParams.visualPatches = visualPatchesNorm.value;
       nextOp.parameters = nextParams;

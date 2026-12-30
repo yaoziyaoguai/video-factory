@@ -48,6 +48,8 @@ interface TargetRevisionRow {
   conversation_id: string;
   work_id: string | null;
   origin_kind: string;
+  creation_binding_json: string | null;
+  content_json: string;
 }
 
 interface ConsumedMessageEvidenceRow {
@@ -101,14 +103,14 @@ function resolveTargetRevision(
   if (params.revisionId) {
     row = stmt(
       db,
-      `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind
+      `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind, r.creation_binding_json, r.content_json
        FROM artifact_revisions r JOIN artifacts a ON a.id = r.artifact_id WHERE r.id = ?`,
     ).get(params.revisionId) as TargetRevisionRow | undefined;
     if (row && params.artifactId && row.artifact_id !== params.artifactId) row = undefined;
   } else if (params.artifactId) {
     row = stmt(
       db,
-      `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind
+      `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind, r.creation_binding_json, r.content_json
        FROM artifacts a JOIN artifact_revisions r ON r.id = a.head_revision_id AND r.artifact_id = a.id WHERE a.id = ?`,
     ).get(params.artifactId) as TargetRevisionRow | undefined;
   }
@@ -177,6 +179,171 @@ export function resolveRequestMediaOutboundPolicy(
   return isMediaOutboundPolicy(conv.media_outbound_policy) ? conv.media_outbound_policy : DEFAULT_MEDIA_OUTBOUND_POLICY;
 }
 
+const MAX_UPSTREAM_LINEAGE_DEPTH = 16;
+const MAX_UPSTREAM_LINEAGE_NODES = 256;
+
+function extractUpstreamRevisionRefs(
+  db: AgentDatabase,
+  node: TargetRevisionRow,
+): Array<{ artifactId: string; revisionId: string }> {
+  const refs: Array<{ artifactId: string; revisionId: string }> = [];
+  const pushRef = (artifactId: unknown, revisionId: unknown) => {
+    if (typeof artifactId === "string" && artifactId && typeof revisionId === "string" && revisionId) {
+      refs.push({ artifactId, revisionId });
+    }
+  };
+
+  // 1) 标准 creation_binding_json 上游来源（inputSources、adoptedFrom 及历史 source）
+  const parsedBinding = parseJsonSafely(node.creation_binding_json);
+  if (parsedBinding && typeof parsedBinding === "object" && !Array.isArray(parsedBinding)) {
+    const record = parsedBinding as {
+      inputSources?: unknown;
+      adoptedFrom?: unknown;
+      source?: unknown;
+    };
+    if (Array.isArray(record.inputSources)) {
+      for (const src of record.inputSources) {
+        if (src && typeof src === "object" && (src as { kind?: unknown }).kind === "artifact_revision") {
+          pushRef((src as { artifactId?: unknown }).artifactId, (src as { revisionId?: unknown }).revisionId);
+        }
+      }
+    }
+    if (record.adoptedFrom && typeof record.adoptedFrom === "object") {
+      pushRef(
+        (record.adoptedFrom as { artifactId?: unknown }).artifactId,
+        (record.adoptedFrom as { revisionId?: unknown }).revisionId,
+      );
+    }
+    if (record.source && typeof record.source === "object" && (record.source as { kind?: unknown }).kind === "artifact_revision") {
+      pushRef(
+        (record.source as { artifactId?: unknown }).artifactId,
+        (record.source as { revisionId?: unknown }).revisionId,
+      );
+    }
+  }
+
+  // 2) 本地视频截帧等 tool_auxiliary 派生素材（capture_video_frame 记录在 content_json.sources 署名与源 blob 链接中）
+  if (node.origin_kind === "tool_auxiliary") {
+    const parsedContent = parseJsonSafely(node.content_json);
+    if (parsedContent && typeof parsedContent === "object" && !Array.isArray(parsedContent)) {
+      const sources = (parsedContent as { sources?: unknown }).sources;
+      if (Array.isArray(sources)) {
+        for (const prov of sources) {
+          if (!prov || typeof prov !== "object") continue;
+          const licenseName = typeof (prov as { licenseName?: unknown }).licenseName === "string"
+            ? ((prov as { licenseName: string }).licenseName)
+            : "";
+          const revMatch = /^本地视频截帧（[\s\S]*·\s*([A-Za-z0-9_-]+)）$/.exec(licenseName);
+          if (revMatch?.[1]) {
+            const upRow = stmt(
+              db,
+              `SELECT a.id AS artifact_id, r.id AS revision_id
+                 FROM artifact_revisions r
+                 JOIN artifacts a ON a.id = r.artifact_id
+                WHERE r.id = ? AND a.owner_id = ? AND a.conversation_id = ?`,
+            ).get(revMatch[1], node.owner_id, node.conversation_id) as { artifact_id: string; revision_id: string } | undefined;
+            if (upRow) {
+              pushRef(upRow.artifact_id, upRow.revision_id);
+              continue;
+            }
+          }
+          const sourceUrl = typeof (prov as { sourceUrl?: unknown }).sourceUrl === "string"
+            ? ((prov as { sourceUrl: string }).sourceUrl)
+            : "";
+          const blobMatch = /^\/api\/agent\/v1\/blobs\/([A-Za-z0-9_-]+)\/content(?:#|$)/.exec(sourceUrl);
+          if (blobMatch?.[1]) {
+            const linkedRows = stmt(
+              db,
+              `SELECT a.id AS artifact_id, r.id AS revision_id
+                 FROM revision_blob_links l
+                 JOIN artifact_revisions r ON r.id = l.revision_id
+                 JOIN artifacts a ON a.id = r.artifact_id
+                WHERE l.blob_id = ? AND a.owner_id = ? AND a.conversation_id = ? AND r.id <> ?`,
+            ).all(blobMatch[1], node.owner_id, node.conversation_id, node.revision_id) as Array<{
+              artifact_id: string;
+              revision_id: string;
+            }>;
+            for (const lr of linkedRows) pushRef(lr.artifact_id, lr.revision_id);
+          }
+        }
+      }
+    }
+  }
+
+  return refs;
+}
+
+function collectLineageLibraryImportTargets(
+  db: AgentDatabase,
+  root: TargetRevisionRow,
+): {
+  candidates: Array<{ artifactId: string; revisionId: string }>;
+  budgetExceeded: boolean;
+} {
+  const unconfirmedCandidates: Array<{ artifactId: string; revisionId: string }> = [];
+  const visited = new Set<string>([`${root.artifact_id}:${root.revision_id}`]);
+  const queue: Array<{ row: TargetRevisionRow; depth: number }> = [{ row: root, depth: 0 }];
+  let budgetExceeded = false;
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (current.row.origin_kind === "library_import") {
+      unconfirmedCandidates.push({
+        artifactId: current.row.artifact_id,
+        revisionId: current.row.revision_id,
+      });
+    }
+    const unvisitedRefs = extractUpstreamRevisionRefs(db, current.row).filter(
+      ref => !visited.has(`${ref.artifactId}:${ref.revisionId}`),
+    );
+    if (unvisitedRefs.length === 0) continue;
+
+    if (current.depth >= MAX_UPSTREAM_LINEAGE_DEPTH) {
+      budgetExceeded = true;
+      break;
+    }
+
+    for (const ref of unvisitedRefs) {
+      const key = `${ref.artifactId}:${ref.revisionId}`;
+      if (visited.has(key)) continue;
+      if (visited.size >= MAX_UPSTREAM_LINEAGE_NODES) {
+        budgetExceeded = true;
+        break;
+      }
+      visited.add(key);
+      const upstream = stmt(
+        db,
+        `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind, r.creation_binding_json, r.content_json
+           FROM artifact_revisions r
+           JOIN artifacts a ON a.id = r.artifact_id
+          WHERE a.id = ? AND r.id = ? AND a.owner_id = ?`,
+      ).get(ref.artifactId, ref.revisionId, root.owner_id) as TargetRevisionRow | undefined;
+      if (upstream) {
+        queue.push({ row: upstream, depth: current.depth + 1 });
+      }
+    }
+    if (budgetExceeded) break;
+  }
+
+  return { candidates: unconfirmedCandidates, budgetExceeded };
+}
+
+function isConfirmedInMessages(
+  messages: readonly ConsumedMessageEvidenceRow[],
+  artifactId: string,
+  revisionId: string,
+): boolean {
+  for (const msg of messages) {
+    if (
+      hasExactUploadMount(msg.uploads_json, artifactId, revisionId)
+      || hasExactUiLibrarySelection(msg.library_selections_json, msg.references_json, artifactId, revisionId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function checkMediaOutboundAccess(
   db: AgentDatabase,
   params: MediaOutboundAccessParams,
@@ -186,16 +353,28 @@ export function checkMediaOutboundAccess(
   if (policy === "local_only") {
     return { policy, localOnly: true, visualAllowed: false, transcriptAllowed: false, reason: "local_only_policy" };
   }
-  if (!target || target.origin_kind !== "library_import") {
+  if (!target) {
     return { policy, localOnly: false, visualAllowed: true, transcriptAllowed: true };
   }
-  for (const msg of loadConsumedRequestMessages(db, params)) {
-    if (
-      hasExactUploadMount(msg.uploads_json, target.artifact_id, target.revision_id)
-      || hasExactUiLibrarySelection(msg.library_selections_json, msg.references_json, target.artifact_id, target.revision_id)
-    ) {
-      return { policy, localOnly: false, visualAllowed: true, transcriptAllowed: true };
-    }
+  const { candidates: libraryImportsInLineage, budgetExceeded } = collectLineageLibraryImportTargets(db, target);
+  if (budgetExceeded) {
+    return {
+      policy,
+      localOnly: false,
+      visualAllowed: false,
+      transcriptAllowed: false,
+      reason: "cross_session_library_import_unconfirmed",
+    };
+  }
+  if (libraryImportsInLineage.length === 0) {
+    return { policy, localOnly: false, visualAllowed: true, transcriptAllowed: true };
+  }
+  const consumedMessages = loadConsumedRequestMessages(db, params);
+  const allConfirmed = libraryImportsInLineage.every(item =>
+    isConfirmedInMessages(consumedMessages, item.artifactId, item.revisionId),
+  );
+  if (allConfirmed) {
+    return { policy, localOnly: false, visualAllowed: true, transcriptAllowed: true };
   }
   return {
     policy,

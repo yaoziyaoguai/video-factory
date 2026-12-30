@@ -43,6 +43,7 @@ export const OFFLINE_QUOTE_CATALOG = {
   "render:narrated_concat": { binding: null, quoteMinor: 0, priceKind: "bounded" },
   // 仅供离线界面/协议旅程回放；真实混音证据由LocalRenderPort测试提供。
   "render:mixed_concat": { binding: null, quoteMinor: 0, priceKind: "bounded" },
+  "render:audio_podcast": { binding: null, quoteMinor: 0, priceKind: "bounded" },
 } as const;
 
 export interface OfflineAgentOptions {

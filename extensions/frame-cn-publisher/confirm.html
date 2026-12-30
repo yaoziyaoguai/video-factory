@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>确认自动发布 — Frame 国内多平台分发助手</title>
+    <title>扩展独立确认 — Frame 国内多平台分发助手</title>
     <style>
       :root {
         color-scheme: dark;
@@ -21,6 +21,9 @@
         --frame-amber: #fbbf24;
         --frame-amber-tint: #291f09;
         --frame-amber-border: #573f12;
+        --frame-accent: #60a5fa;
+        --frame-accent-tint: #10203b;
+        --frame-accent-border: #1f4278;
         --frame-danger: #fb7185;
         --frame-danger-tint: #2c1219;
         --frame-danger-border: #5c2231;
@@ -147,6 +150,13 @@
         border: 1px solid var(--frame-line);
       }
 
+      .perm-item {
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--frame-accent-tint);
+        border: 1px solid var(--frame-accent-border);
+      }
+
       .target-platform {
         font-weight: 600;
         font-size: 12px;
@@ -157,6 +167,14 @@
         font-size: 12px;
         color: var(--frame-muted);
         word-break: break-word;
+      }
+
+      .perm-origins {
+        margin: 2px 0 0;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--frame-accent);
+        word-break: break-all;
       }
 
       .error-box {
@@ -216,11 +234,11 @@
   <body>
     <main class="card">
       <header class="header">
-        <h1 class="title">确认自动发布</h1>
-        <span class="warn-pill">扩展独立确认</span>
+        <h1 id="confirm-heading" class="title">确认自动发布</h1>
+        <span id="confirm-pill" class="warn-pill">扩展独立确认</span>
       </header>
       <section class="body">
-        <p class="notice">
+        <p id="confirm-notice" class="notice">
           当前任务请求在已登录创作者后台自动点击「发布 / 投稿」按钮。请核对来源工作台、目标平台与发布时间；关闭此窗口或超时将自动取消。
         </p>
         <div class="meta-grid">
@@ -229,13 +247,17 @@
             <span id="confirm-origin" class="meta-value">-</span>
           </div>
           <div class="meta-row">
-            <span class="meta-label">视频文件</span>
+            <span id="confirm-file-label" class="meta-label">视频文件</span>
             <span id="confirm-file" class="meta-value">-</span>
           </div>
           <div class="meta-row">
             <span class="meta-label">发布时间</span>
             <span id="confirm-schedule" class="meta-value">-</span>
           </div>
+        </div>
+        <div id="confirm-permissions-section" class="targets-section" hidden>
+          <p class="section-title">需按需授权的官方创作者后台域名</p>
+          <ul id="confirm-permissions-list" class="target-list"></ul>
         </div>
         <div class="targets-section">
           <p class="section-title">目标平台与标题预览</p>
@@ -244,6 +266,7 @@
         <p id="confirm-error" class="error-box" hidden></p>
       </section>
       <footer class="actions">
+        <button id="btn-authorize-prefill" class="btn btn-primary" type="button" hidden disabled>授权域名并开始预填</button>
         <button id="btn-approve-auto-submit" class="btn btn-danger" type="button" disabled>确认自动发布</button>
         <button id="btn-downgrade-prefill" class="btn btn-primary" type="button" disabled>改为仅预填</button>
         <button id="btn-cancel-dispatch" class="btn btn-ghost" type="button">取消</button>

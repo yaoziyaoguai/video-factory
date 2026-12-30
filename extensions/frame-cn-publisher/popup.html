@@ -325,6 +325,42 @@
         color: var(--frame-muted);
         font-size: 11px;
       }
+
+      .creator-perm-grid {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .creator-perm-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 5px 8px;
+        border-radius: 8px;
+        background: var(--frame-surface);
+        border: 1px solid var(--frame-line);
+      }
+
+      .creator-perm-info {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+
+      .creator-perm-name {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--frame-ink);
+      }
+
+      .creator-perm-host {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        color: var(--frame-muted);
+        word-break: break-all;
+      }
     </style>
   </head>
   <body>
@@ -333,9 +369,10 @@
         <span class="status-dot" aria-hidden="true"></span>
         <h1 class="brand-title">Frame 国内多平台分发助手</h1>
       </div>
-      <span id="ext-version" class="version-pill">v1.0.0</span>
+      <span id="ext-version" class="version-pill">v1.5.0</span>
     </header>
     <section id="origin-panel" class="origin-panel" aria-label="工作台域名连接状态"></section>
+    <section id="creator-permissions-panel" class="origin-panel" aria-label="扩展创作者平台授权管理"></section>
     <div class="toolbar">
       <span id="summary-label">工作台桥接已就绪</span>
       <button id="clear-btn" class="ghost-btn" type="button" hidden>清空已完成</button>

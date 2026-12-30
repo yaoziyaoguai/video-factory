@@ -332,6 +332,28 @@ export function timedNarratedRenderValidator(
   }
 }
 
+export function audioPodcastRenderCatalogEntry(): QuoteCatalogEntry {
+  return {
+    binding: null, quoteMinor: 0, priceKind: "bounded", probeRenderInputs: true, maxCreateAttempts: 1,
+    validate: (op, inputs, ctx) => {
+      if (op.kind !== "render" || op.parameters.assembly !== "audio_podcast") {
+        throw new AgentError("CAPABILITY_UNAVAILABLE", "该目录条目只支持 audio_podcast 播客音频合成。");
+      }
+      for (const [slot, input] of (inputs ?? []).entries()) {
+        const blobId = input.kind === "blob" ? input.blobId
+          : input.kind === "artifact_revision" && input.content.format === "media" ? input.content.blobId : null;
+        if (!blobId) continue;
+        const probe = ctx?.renderFileProbes?.get(blobId);
+        if (!probe) continue;
+        if (!probe.ok) throw new AgentError("INVALID_INPUT", `播客音频输入不可读：${probe.reason}`);
+        if (probe.kind !== renderSlotRole(op.parameters, slot)) {
+          throw new AgentError("INVALID_INPUT", "播客音频输入与冻结槽位用途不一致。");
+        }
+      }
+    },
+  };
+}
+
 export function mixedRenderCatalogEntry(): QuoteCatalogEntry {
   return {
     binding: null, quoteMinor: 0, priceKind: "bounded", probeRenderInputs: true, maxCreateAttempts: 1,
@@ -486,14 +508,72 @@ export function imageBinding(profile: ImageProfile, connectionId: string): Model
   };
 }
 
+export const IMAGE_ASPECT_RATIOS = ["16:9", "9:16", "1:1", "3:4", "4:3"] as const;
+export type SupportedImageAspectRatio = (typeof IMAGE_ASPECT_RATIOS)[number];
+
+export const IMAGE_ASPECT_RESOLUTIONS: Readonly<
+  Record<ImageProfile["providerId"], Readonly<Record<SupportedImageAspectRatio, readonly [string, ...string[]]>>>
+> = {
+  ark: {
+    "16:9": ["2560x1440"],
+    "9:16": ["1440x2560"],
+    "1:1": ["2048x2048"],
+    "3:4": ["1728x2304"],
+    "4:3": ["2304x1728"],
+  },
+  openai: {
+    "16:9": ["1536x864", "1536x1024"],
+    "9:16": ["1024x1536"],
+    "1:1": ["1024x1024"],
+    "3:4": ["1024x1536"],
+    "4:3": ["1536x1024"],
+  },
+};
+
+export function allowedImageResolutions(
+  providerId: ImageProfile["providerId"],
+  aspectRatio: string,
+): readonly string[] {
+  const byAspect = IMAGE_ASPECT_RESOLUTIONS[providerId] as Readonly<Record<string, readonly string[]>> | undefined;
+  return byAspect && Object.hasOwn(byAspect, aspectRatio) ? byAspect[aspectRatio]! : [];
+}
+
+export function defaultImageResolutionForProvider(
+  providerId: ImageProfile["providerId"],
+  aspectRatio: string,
+  currentResolution?: string,
+): string {
+  const allowed = allowedImageResolutions(providerId, aspectRatio);
+  if (allowed.length === 0) {
+    return providerId === "ark" ? "2560x1440" : "1536x864";
+  }
+  if (currentResolution && allowed.includes(currentResolution)) {
+    return currentResolution;
+  }
+  return allowed[0]!;
+}
+
+function providerSupportedResolutions(providerId: ImageProfile["providerId"]): [string, ...string[]] {
+  const byAspect = IMAGE_ASPECT_RESOLUTIONS[providerId];
+  const deduped = [...new Set(IMAGE_ASPECT_RATIOS.flatMap(ratio => byAspect[ratio]))];
+  return deduped as [string, ...string[]];
+}
+
 // 目录操作参数（contract ImageParameters）只承载画幅与分辨率；quality/format 是服务端冻结执行参数。
 function imageValidator(profile: ImageProfile): NonNullable<QuoteCatalogEntry["validate"]> {
   return (op, inputs): void => {
     if (op.kind !== "image") throw new AgentError("CAPABILITY_UNAVAILABLE", "该目录条目只支持 image 操作。");
     if (op.maxCreateAttempts !== 1) throw new AgentError("INVALID_INPUT", "本通道每个操作只允许一次创建尝试。");
     const { aspectRatio, resolution } = op.parameters;
-    if (aspectRatio !== profile.image.aspectRatio || resolution !== profile.image.resolution) {
-      throw new AgentError("CAPABILITY_UNAVAILABLE", `图片参数与已核实的启用组合不一致（${profile.image.resolution}/${profile.image.aspectRatio} 单张 ${profile.image.format.toUpperCase()}）。`);
+    const allowed = allowedImageResolutions(profile.providerId, aspectRatio);
+    if (!allowed.includes(resolution)) {
+      const supportedText = IMAGE_ASPECT_RATIOS
+        .map(ratio => `${ratio}(${IMAGE_ASPECT_RESOLUTIONS[profile.providerId][ratio].join("/")})`)
+        .join("、");
+      throw new AgentError(
+        "CAPABILITY_UNAVAILABLE",
+        `图片参数与已核实的启用组合不一致（请求 ${resolution}/${aspectRatio}；当前通道支持 ${supportedText} 单张 ${profile.image.format.toUpperCase()}）。`,
+      );
     }
     if (!inputs) return;
     const input = inputs[0];
@@ -514,18 +594,20 @@ export function imageCatalogEntry(profile: ImageProfile, binding: ModelBinding):
 
 export function imageModelView(profile: ImageProfile, binding: ModelBinding, displayName: string): Bootstrap["models"][number] {
   const costSummary = `¥${(profile.quote.quoteMinor / 100).toFixed(2)}/张 估价`;
+  const resolutions = providerSupportedResolutions(profile.providerId);
+  const aspectRatios: [SupportedImageAspectRatio, ...SupportedImageAspectRatio[]] = [...IMAGE_ASPECT_RATIOS];
   return {
     binding, name: displayName, kind: "image",
-    features: ["text-to-image", profile.image.resolution, profile.image.aspectRatio, profile.image.format.toUpperCase()],
+    features: ["text-to-image", ...aspectRatios, profile.image.format.toUpperCase()],
     availability: "configured",
     verificationNote: profile.providerId === "ark"
-      ? `单张 JPEG，${profile.image.resolution} · ¥${(profile.quote.quoteMinor / 100).toFixed(2)}/张（火山方舟公开估价）。`
-      : `已核实范围：${profile.image.resolution}、${profile.image.aspectRatio}、low 单张 PNG。估价 ${(profile.quote.quoteMinor / 100).toFixed(2)} CNY/次（estimate：官方 Standard 美元单价 ${profile.quote.pricedAt} 采价，USD→CNY ${profile.quote.usdCny}；low 档每张 token 数官方未公布，按实测 medium 档保守估）；不是供应商账单。`,
+      ? `单张 JPEG，支持 ${aspectRatios.join("/")}（${resolutions.join("、")}） · ¥${(profile.quote.quoteMinor / 100).toFixed(2)}/张（火山方舟公开估价）。`
+      : `已核实范围：${aspectRatios.join("/")}（${resolutions.join("、")}）、low 单张 PNG。估价 ${(profile.quote.quoteMinor / 100).toFixed(2)} CNY/次（estimate：官方 Standard 美元单价 ${profile.quote.pricedAt} 采价，USD→CNY ${profile.quote.usdCny}；low 档每张 token 数官方未公布，按实测 medium 档保守估）；不是供应商账单。`,
     isDefault: false,
     costSummary,
     capabilitySummary: {
-      resolutions: [profile.image.resolution],
-      aspectRatios: [profile.image.aspectRatio],
+      resolutions,
+      aspectRatios,
     },
   };
 }

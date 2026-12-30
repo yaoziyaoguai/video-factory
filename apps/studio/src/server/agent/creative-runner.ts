@@ -19,7 +19,7 @@ const TRANSFER_MAX_BYTES = 512 * 1024 * 1024;
 // code_project 媒体输入在执行工作区的落位规则：inputs/<slot>.<扩展名>。
 // 受理边界用同一映射核对输出路径与输入落位分离，执行处用它真实落文件；作品库选材输入复用同一扩展映射。
 export const MEDIA_INPUT_EXTENSION: Record<MediaContent["mimeType"], string> = {
-  "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov", "audio/mpeg": ".mp3", "audio/wav": ".wav",
+  "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov", "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/mp4": ".m4a",
 };
 export const CODE_PROJECT_INPUT_EXTENSIONS: readonly string[] = [...new Set(Object.values(MEDIA_INPUT_EXTENSION))];
 export function codeProjectInputPath(slot: number, mimeType: MediaContent["mimeType"]): string {
@@ -182,7 +182,7 @@ export class CreativeRunner {
     const directory = path.join(transferRoot, creativeWorkspaceId(workspace) + "-inputs");
     await mkdir(directory, { recursive: true, mode: 0o700 });
     // 只接受 codeProjectInputPath 的槽位文件名，容器不能据此访问内容寻址库的其他文件。
-    if (inputs.some(input => !/^\d+\.(?:png|jpe?g|webp|mp4|webm|mov|mp3|wav)$/.test(input.alias))) throw new AgentError("INVALID_INPUT", "工程输入槽位无效。");
+    if (inputs.some(input => !/^\d+\.(?:png|jpe?g|webp|mp4|webm|mov|mp3|wav|m4a)$/.test(input.alias))) throw new AgentError("INVALID_INPUT", "工程输入槽位无效。");
     const links = await Promise.allSettled(inputs.map(input => link(input.file, path.join(directory, input.alias))));
     for (const result of links) if (result.status === "rejected") throw result.reason;
   }

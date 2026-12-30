@@ -1,11 +1,11 @@
 import {queueUnsettled} from "./billing-statements.js";
 import type { MediaExecutionPort } from "../../shared/agent/ports.js";
-import type { ContentSource, CreationBinding, ExecutionInput, ExecutionObservation, FrozenReviewTarget, LocalRenderOperation, MediaContent, OperationSpec, RecoveryQuery, RevisionRef, Run, SubtitleTrack } from "../../shared/agent/generated/contracts.js";
+import type { ContentSource, CreationBinding, ExecutionInput, ExecutionObservation, FrozenReviewTarget, ImageMime, ImageSetContent, ImageSetItem, LocalRenderOperation, MediaContent, OperationSpec, RecoveryQuery, RevisionRef, Run, SubtitleCue, SubtitleCues, SubtitleTrack } from "../../shared/agent/generated/contracts.js";
 import { stmt, type AgentDatabase } from "./db.js";
 import { renderSlotRole } from "./render-inputs.js";
 import { type EventHub, insertEvent } from "./event-log.js";
 import { emptyReferences, insertMessage, nextSeq } from "./conversation-store.js";
-import { getArtifactRow, getRevisionRow, insertRevision, maxArtifactSeq, proposalPlanSource } from "./artifact-store.js";
+import { getArtifactRow, getRevisionRow, insertRevision, maxArtifactSeq, proposalPlanSource, type AuxiliaryCreationBinding } from "./artifact-store.js";
 import { AgentError } from "./errors.js";
 import { canonicalJson, digestOf, newAgentId, type AgentClock } from "./util.js";
 import { ProductionBlobs, type BlobRow } from "./production-blobs.js";
@@ -22,6 +22,7 @@ import {
 import { issueSubmitPermit } from "./submit-permit.js";
 import { getWorkRow, parseCreationState, setReviewItemDraft, setVideoOutput, type WorkRow } from "./creative-work.js";
 import { parseEdgeAttemptDub } from "./edge-speech.js";
+import { parseAudioPodcastReceipt, parseImageSetAttemptReceipt } from "./local-render.js";
 import {
   isUnverifiedRecoveryQcReceipt,
   mergeDeliveryQcIntoReceipt,
@@ -1019,8 +1020,10 @@ export class ProductionWorker {
       if (ref.kind === "text" || ref.kind === "project_revision") continue;
       const role = op.kind === "render" && !codeProject ? renderSlotRole(op.parameters, slot) : "none";
       const audio = role === "audio", image = role === "image";
-      // 上传的干声与配乐可以直接采用 WAV。
-      const musicSlot = op.kind === "render" && op.parameters.assembly === "mixed_concat" ? op.parameters.music?.inputSlot : undefined;
+      // 上传的干声与配乐可以直接采用 WAV 或纯音频 M4A。
+      const musicSlot = op.kind === "render" && (op.parameters.assembly === "mixed_concat" || op.parameters.assembly === "audio_podcast")
+        ? op.parameters.music?.inputSlot
+        : undefined;
       let id: string | undefined;
       if (ref.kind === "blob") id = ref.blobId;
       else if (ref.kind === "operation_output") id = operationsFor(this.db, run.id).find(o => o.id === ref.producerOperationId)?.output_blob_id ?? undefined;
@@ -1037,7 +1040,7 @@ export class ProductionWorker {
         this.blobs.verify(blob);
         // code_project 的媒体类型由端口按 MEDIA_INPUT_EXTENSION 落位，不支持的类型在执行处确定性失败。
         if (op.kind === "render" && !codeProject) {
-          const accepted = audio ? blob.mime_type === "audio/mpeg" || blob.mime_type === "audio/wav" : image ? blob.mime_type.startsWith("image/") : blob.mime_type === "video/mp4" || blob.mime_type === "video/webm" || blob.mime_type === "video/quicktime";
+          const accepted = audio ? (blob.mime_type === "audio/mpeg" || blob.mime_type === "audio/wav" || blob.mime_type === "audio/mp4") : image ? blob.mime_type.startsWith("image/") : blob.mime_type === "video/mp4" || blob.mime_type === "video/webm" || blob.mime_type === "video/quicktime";
           if (!accepted) throw new AgentError("INVALID_INPUT", audio ? slot === musicSlot ? "音乐槽只接受音频。" : "旁白槽只接受音频。" : image ? "图片片段只接受图片。" : "有序拼接只接受视频片段。");
         }
         resolvedInputs.push({ slot, blobId: id, digest: blob.digest });
@@ -1280,15 +1283,55 @@ export class ProductionWorker {
           if (!observation.blob) throw new AgentError("CAPABILITY_UNAVAILABLE", "输出尚未落盘。");
           const blob = this.blobs.get(run.owner_id, observation.blob.id);
           if (blob.conversation_id !== run.conversation_id || blob.digest !== observation.blob.digest || blob.mime_type !== observation.blob.mimeType) throw new AgentError("INVALID_INPUT", "输出身份不一致。");
-          // code_project 的期望输出类型按冻结参数核对；其余 render 仍以视频为准。
+          // code_project 与 audio_podcast 的期望输出类型按冻结参数核对；其余 render 仍以视频为准。
           const expected = op.kind === "render" && op.parameters.assembly === "code_project"
-            ? op.parameters.expectedMediaKind === "image" ? "image/" : op.parameters.expectedMediaKind === "audio" ? "audio/" : "video/"
+            ? (op.parameters.expectedMediaKind === "image" || op.parameters.expectedMediaKind === "image_set") ? "image/" : op.parameters.expectedMediaKind === "audio" ? "audio/" : "video/"
+            : op.kind === "render" && op.parameters.assembly === "audio_podcast" ? "audio/"
             : op.kind === "render" || op.kind === "video" ? "video/" : op.kind === "speech" || op.kind === "music" ? "audio/" : "image/";
           if (!blob.mime_type.startsWith(expected)) throw new AgentError("INVALID_INPUT", "输出类型不匹配。");
           this.blobs.verify(blob);
+          let imageSetBlobs: BlobRow[] | undefined;
+          if (op.kind === "render" && op.parameters.assembly === "code_project" && op.parameters.expectedMediaKind === "image_set") {
+            const expectedCardMime = op.parameters.format === "png" ? "image/png" : "image/jpeg";
+            const attemptDetail = attemptOutput(this.db, attempt.id)?.detail;
+            const ordinalReceipt = parseImageSetAttemptReceipt(attemptDetail);
+            const rawDescriptors: Array<{ id: string; digest: string }> = observation.blobs?.length
+              ? observation.blobs.map(entry => ({ id: entry.id, digest: entry.digest }))
+              : ordinalReceipt
+                ? ordinalReceipt.map(entry => ({ id: entry.blobId, digest: entry.digest }))
+                : [
+                    { id: blob.id, digest: blob.digest },
+                    ...parseAttemptAdditionalOutputs(attemptDetail).map(extra => ({
+                      id: extra.blobId,
+                      digest: extra.digest,
+                    })),
+                  ];
+            if (rawDescriptors.length !== op.parameters.outputPaths.length) {
+              throw new AgentError(
+                "INVALID_INPUT",
+                `套图输出张数 ${rawDescriptors.length} 与冻结声明 ${op.parameters.outputPaths.length} 不一致。`,
+              );
+            }
+            if (rawDescriptors[0]!.id !== blob.id || rawDescriptors[0]!.digest !== blob.digest) {
+              throw new AgentError("INVALID_INPUT", "套图首张输出与主输出身份不一致。");
+            }
+            imageSetBlobs = [];
+            for (const desc of rawDescriptors) {
+              const cardBlob = this.blobs.get(run.owner_id, desc.id);
+              if (
+                cardBlob.conversation_id !== run.conversation_id
+                || cardBlob.digest !== desc.digest
+                || cardBlob.mime_type !== expectedCardMime
+              ) {
+                throw new AgentError("INVALID_INPUT", "套图卡片输出身份或格式不一致。");
+              }
+              this.blobs.verify(cardBlob);
+              imageSetBlobs.push(cardBlob);
+            }
+          }
           // 业务错误会在外层转成 unknown，发布写入须先由保存点整体撤回。
           this.db.transaction(() => {
-            this.publish(run, op, blob);
+            this.publish(run, op, blob, imageSetBlobs);
             this.verifyAttemptAdditionalOutputs(run, attempt.id, blob.id, expected);
           })();
         } catch (error) {
@@ -1376,7 +1419,7 @@ export class ProductionWorker {
         .run(sanitizedDetail, this.clock(), attemptId);
     }
   }
-  private publish(run: RunRow, op: OperationSpec, blob: BlobRow): void {
+  private publish(run: RunRow, op: OperationSpec, blob: BlobRow, imageSetBlobs?: readonly BlobRow[]): void {
     const operation = operationsFor(this.db, run.id).find(o => o.id === op.operationId)!;
     if (operation.output_blob_id) {
       if (operation.output_blob_id !== blob.id) throw new AgentError("INVALID_INPUT", "输出槽位已绑定其他媒体。");
@@ -1394,7 +1437,8 @@ export class ProductionWorker {
     const final = snapshot.spec.finalOutput.operationId === op.operationId;
     const kindLabel = op.kind === "speech" ? "配音" : op.kind === "music" ? "音乐" : op.kind === "image" ? "图片" : op.kind === "video" ? "视频片段"
       : op.kind === "render" && op.parameters.assembly === "code_project"
-        ? { image: "图片", audio: "音频", video: "合成视频" }[op.parameters.expectedMediaKind]
+        ? { image: "图片", image_set: "套图", audio: "音频", video: "合成视频" }[op.parameters.expectedMediaKind]
+      : op.kind === "render" && op.parameters.assembly === "audio_podcast" ? "播客音频"
       : "合成视频";
     const candidatePlan = "scope" in snapshot.spec ? isSingleShotCandidatePlan(snapshot.spec) : null;
     const peerIndex = snapshot.spec.operations.filter(item => item.kind === op.kind).findIndex(item => item.operationId === op.operationId) + 1;
@@ -1402,36 +1446,74 @@ export class ProductionWorker {
       ? `${run.title} · 候选 ${peerIndex}`
       : final ? run.title : `${run.title} · ${kindLabel} ${peerIndex}`;
     const artifactKind = op.kind === "speech" || op.kind === "music" ? "audio" : op.kind === "image" ? "image" : op.kind === "video" ? "video"
-      : op.kind === "render" && op.parameters.assembly === "code_project" ? op.parameters.expectedMediaKind
+      : op.kind === "render" && op.parameters.assembly === "code_project"
+        ? (op.parameters.expectedMediaKind === "image_set" ? "image" : op.parameters.expectedMediaKind)
+      : op.kind === "render" && op.parameters.assembly === "audio_podcast" ? "audio"
       : "video";
-    const content: MediaContent = { format: "media", blobId: blob.id, mimeType: blob.mime_type as MediaContent["mimeType"], durationMs: blob.duration_ms };
-    if (op.kind === "speech" && op.model.providerId === "edge-tts") {
-      const matchedAttempt = [...attemptsFor(this.db, run.id)].reverse().find(item => item.operation_id === op.operationId);
-      const dub = matchedAttempt ? parseEdgeAttemptDub(attemptOutput(this.db, matchedAttempt.id)?.detail) : null;
-      if (dub) content.dub = dub;
-    }
-    if (op.kind === "render") {
-      if((op.parameters.assembly==="mixed_concat" || op.parameters.assembly==="timed_narrated_concat") && op.parameters.subtitles) content.subtitles=op.parameters.subtitles;
-      // 成片署名：按实际可见画面与实际可听音轨顺序聚合素材来源（去重、保持首次使用顺序），
-      // 与修订同事务登记；本地生成或无来源输入的成品不带 sources。
-      // 获许可曲目（op.musicSource 存在）保留带二次加工声明的平台署名路径；
-      // 非候选音乐（如用户上传音频）由 renderInputBlobIds 按实际可听输入 blob 聚合。
-      const licensedMusicSources = op.parameters.assembly === "mixed_concat"
-        && isAudibleMixedMusic(op.parameters.music)
-        && op.musicSource
-        ? [op.musicSource]
-        : [];
-      const sources = recordBlobSources(this.db, blob.id, mergeSources([
-        aggregateSources(this.db, renderInputBlobIds(this.db, run.id, op)),
-        licensedMusicSources,
-      ]));
-      if (sources.length > 0) content.sources = sources;
+    let content: MediaContent | ImageSetContent;
+    if (op.kind === "render" && op.parameters.assembly === "code_project" && op.parameters.expectedMediaKind === "image_set") {
+      const codeSetParams = op.parameters;
+      const cards = imageSetBlobs ?? [blob];
+      const aggregated = aggregateSources(this.db, renderInputBlobIds(this.db, run.id, op));
+      if (aggregated.length > 0) {
+        for (const cardBlob of cards) {
+          recordBlobSources(this.db, cardBlob.id, aggregated);
+        }
+      }
+      content = {
+        format: "image_set",
+        ...(codeSetParams.aspectRatio ? { aspectRatio: codeSetParams.aspectRatio } : {}),
+        items: cards.map((cardBlob, idx): ImageSetItem => {
+          const caption = codeSetParams.captions?.[idx];
+          return {
+            itemId: `card-${idx + 1}`,
+            blobId: cardBlob.id,
+            mimeType: cardBlob.mime_type as ImageMime,
+            width: codeSetParams.width,
+            height: codeSetParams.height,
+            ...(typeof caption === "string" ? { caption } : {}),
+          };
+        }) as [ImageSetItem, ...ImageSetItem[]],
+      };
+    } else {
+      const mediaContent: MediaContent = {
+        format: "media",
+        blobId: blob.id,
+        mimeType: blob.mime_type as MediaContent["mimeType"],
+        durationMs: blob.duration_ms,
+      };
+      if (op.kind === "speech" && op.model.providerId === "edge-tts") {
+        const matchedAttempt = [...attemptsFor(this.db, run.id)].reverse().find(item => item.operation_id === op.operationId);
+        const dub = matchedAttempt ? parseEdgeAttemptDub(attemptOutput(this.db, matchedAttempt.id)?.detail) : null;
+        if (dub) mediaContent.dub = dub;
+      }
+      if (op.kind === "render") {
+        if ((op.parameters.assembly === "mixed_concat" || op.parameters.assembly === "timed_narrated_concat") && op.parameters.subtitles) {
+          mediaContent.subtitles = op.parameters.subtitles;
+        }
+        const licensedMusicSources = op.parameters.assembly === "mixed_concat"
+          && isAudibleMixedMusic(op.parameters.music)
+          && op.musicSource
+          ? [op.musicSource]
+          : [];
+        const provenance = recordBlobSources(this.db, blob.id, mergeSources([
+          aggregateSources(this.db, renderInputBlobIds(this.db, run.id, op)),
+          licensedMusicSources,
+        ]));
+        if (provenance.length > 0) mediaContent.sources = provenance;
+      }
+      content = mediaContent;
     }
     // 新写入只用新组模型 binding（§4.3）：本地运行按操作冻结目标；付费成片按受理冻结目标，
     // 首个成片（受理时还没有视频事项）按实际落位目标登记来源。旧固定阶段形状不再写。
     // 付费非成片输出保留无绑定修订。
     const localOperation = snapshot.kind === "local" ? JSON.parse(operation.spec_json) as LocalRenderOperation : null;
-    const finalVideoDraft = final && (op.kind === "render" || op.kind === "video");
+    const finalVideoDraft = final && (
+      op.kind === "video"
+      || (op.kind === "render"
+        && op.parameters.assembly !== "audio_podcast"
+        && (op.parameters.assembly !== "code_project" || op.parameters.expectedMediaKind === "video"))
+    );
     // 本操作自己的工程在前，继承工程在后；projectRevision 仍只表示本操作执行的工程（§11.7 来源3）。
     const projectFields: Pick<CreationBinding, "projectRevision" | "projectRevisions"> =
       op.kind === "render" && op.parameters.assembly === "code_project"
@@ -1492,11 +1574,178 @@ export class ProductionWorker {
         .run(artifactId, run.conversation_id, run.owner_id, title, artifactKind, run.work_id, revisionId, maxArtifactSeq(this.db, run.conversation_id) + 1, now, now);
       this.db.prepare("INSERT INTO artifact_revisions(id,artifact_id,revision_number,run_id,origin_kind,digest,content_json,creation_binding_json,created_at) VALUES(?,?,1,?,'production_output',?,?,?,?)")
         .run(revisionId, artifactId, run.id, source.digest, canonicalJson(content), binding ? canonicalJson(binding) : null, now);
-      this.db.prepare("INSERT INTO revision_blob_links(revision_id,blob_id) VALUES(?,?)").run(revisionId, blob.id);
+      if (content.format === "image_set") {
+        const linkStmt = this.db.prepare("INSERT OR IGNORE INTO revision_blob_links(revision_id, blob_id) VALUES (?, ?)");
+        for (const card of content.items) {
+          linkStmt.run(revisionId, card.blobId);
+        }
+      } else {
+        this.db.prepare("INSERT INTO revision_blob_links(revision_id,blob_id) VALUES(?,?)").run(revisionId, blob.id);
+      }
     }
     this.db.prepare("UPDATE production_operations SET output_blob_id=?,output_revision_id=? WHERE run_id=? AND id=?").run(blob.id, revisionId, run.id, op.operationId);
     insertEvent(this.db, now, { ownerId: run.owner_id, conversationId: run.conversation_id, kind: "artifact.delivered", entityId: artifactId, entityVersion: continued?.revision_number ?? 1, notification: "new_output" });
-    if (op.kind === "speech" && content.dub && content.dub.boundaries.length > 0 && blob.duration_ms) {
+    if (op.kind === "render" && op.parameters.assembly === "audio_podcast" && content.format === "media" && blob.duration_ms) {
+      const matchedAttempt = [...attemptsFor(this.db, run.id)].reverse().find(item => item.operation_id === op.operationId);
+      const podcastReceipt = matchedAttempt ? parseAudioPodcastReceipt(attemptOutput(this.db, matchedAttempt.id)?.detail) : null;
+      if (podcastReceipt) {
+        const realWork = snapshot.spec.workId ? (getWorkRow(this.db, run.owner_id, snapshot.spec.workId) ?? null) : null;
+        const autoRequestId = "requestSource" in snapshot.spec ? snapshot.spec.requestSource.requestId : (run.source_request_id ?? run.id);
+        // 1) 若分段输入含 TTS 词边界或已有字幕，按每段真实起始偏移零漂移平移合并为整集多人字幕轨并挂载到音频修订
+        const mergedCues: SubtitleCue[] = [];
+        let lastEndMs = 0;
+        for (const segTiming of podcastReceipt.segments) {
+          const inputRef = op.inputs[segTiming.inputSlot];
+          let segRevRow: ReturnType<typeof getRevisionRow> | undefined;
+          if (inputRef?.kind === "artifact_revision") {
+            segRevRow = getRevisionRow(this.db, inputRef.artifactId, inputRef.revisionId);
+          } else if (inputRef?.kind === "operation_output") {
+            segRevRow = operationOutputRevision(this.db, run.id, inputRef.producerOperationId);
+          }
+          if (!segRevRow) continue;
+          const segContent = JSON.parse(segRevRow.content_json) as MediaContent;
+          if (segContent.format !== "media" || !segContent.dub?.boundaries?.length) continue;
+          const srcEndLimit = segTiming.sourceStartMs + segTiming.durationMs;
+          const clippedWords = segContent.dub.boundaries
+            .filter(w => w.durationMs > 0 && w.offsetMs >= segTiming.sourceStartMs && w.offsetMs < srcEndLimit)
+            .map(w => ({
+              ...w,
+              offsetMs: Math.max(0, w.offsetMs - segTiming.sourceStartMs),
+              durationMs: Math.min(w.durationMs, srcEndLimit - w.offsetMs),
+            }));
+          if (clippedWords.length === 0) continue;
+          const localCues = speechCues({ words: clippedWords, starts: [], ends: [] }, segTiming.durationMs);
+          for (const localCue of localCues) {
+            const shiftedStart = Math.max(lastEndMs, segTiming.timelineStartMs + localCue.startMs);
+            const shiftedEnd = Math.min(blob.duration_ms, segTiming.timelineStartMs + localCue.endMs);
+            if (shiftedEnd <= shiftedStart) continue;
+            mergedCues.push({
+              id: `pod-cue-${mergedCues.length + 1}`,
+              startMs: shiftedStart,
+              endMs: shiftedEnd,
+              text: localCue.text,
+              ...(segTiming.speaker ? { speaker: segTiming.speaker } : localCue.speaker ? { speaker: localCue.speaker } : {}),
+            });
+            lastEndMs = shiftedEnd;
+          }
+        }
+        let finalAudioDigest = source.digest;
+        if (mergedCues.length > 0) {
+          const sourceRef = { artifactId, revisionId };
+          const podcastSubtitleTrack: SubtitleTrack = {
+            format: "subtitles",
+            source: sourceRef,
+            alignment: "tts_word",
+            stylePreset: "clean_bottom",
+            cues: mergedCues as SubtitleCues,
+          };
+          const subReceipt = registerSubtitle(
+            this.db,
+            now,
+            { ownerId: run.owner_id, conversationId: run.conversation_id },
+            realWork,
+            sourceRef,
+            podcastSubtitleTrack,
+            autoRequestId,
+            run.id,
+          );
+          const updatedContent: MediaContent = {
+            ...content,
+            subtitles: { track: subReceipt.artifact, mode: "soft" },
+          };
+          const updatedDigest = digestOf(updatedContent);
+          finalAudioDigest = updatedDigest;
+          this.db.prepare("UPDATE artifact_revisions SET digest = ?, content_json = ? WHERE id = ?")
+            .run(updatedDigest, canonicalJson(updatedContent), revisionId);
+          // 同步刷新刚登记的播客字幕修订 creation_binding_json 中对应音频来源的 digest，防止后续 resolveContentSource 摘要失配。
+          const subRevRow = getRevisionRow(this.db, subReceipt.artifact.artifactId, subReceipt.artifact.revisionId);
+          if (subRevRow?.creation_binding_json) {
+            const subBinding = JSON.parse(subRevRow.creation_binding_json) as CreationBinding;
+            if (Array.isArray(subBinding.inputSources)) {
+              let subBindingChanged = false;
+              const nextSubSources = subBinding.inputSources.map(src => {
+                if (
+                  src.kind === "artifact_revision"
+                  && src.artifactId === artifactId
+                  && src.revisionId === revisionId
+                  && src.digest !== updatedDigest
+                ) {
+                  subBindingChanged = true;
+                  return { ...src, digest: updatedDigest };
+                }
+                return src;
+              });
+              if (subBindingChanged) {
+                this.db.prepare("UPDATE artifact_revisions SET creation_binding_json = ? WHERE id = ?")
+                  .run(canonicalJson({ ...subBinding, inputSources: nextSubSources }), subRevRow.id);
+              }
+            }
+          }
+          if (work && localOperation && canLand) {
+            const refreshedWork = getWorkRow(this.db, run.owner_id, work.id);
+            if (refreshedWork) {
+              setReviewItemDraft(this.db, now, refreshedWork, localOperation.target, {
+                kind: "artifact_revision",
+                artifactId,
+                revisionId,
+                digest: updatedDigest,
+              });
+            }
+          }
+        }
+        // 2) 若含章节标题，自动落盘配套零漂移 01:23 Shownotes 文稿产物修订（kind="script"）
+        if (podcastReceipt.chapters.length > 0 && podcastReceipt.shownotes.markdown.trim().length > 0) {
+          const notesTitle = `Shownotes · ${title}`.slice(0, 120);
+          const notesArtId = newAgentId("art");
+          this.db.prepare(
+            "INSERT INTO artifacts(id,conversation_id,owner_id,title,kind,work_id,head_revision_id,head_revision_number,created_seq,created_at,updated_at) VALUES(?,?,?,?,'script',?,NULL,0,?,?,?)",
+          ).run(
+            notesArtId,
+            run.conversation_id,
+            run.owner_id,
+            notesTitle,
+            run.work_id,
+            maxArtifactSeq(this.db, run.conversation_id) + 1,
+            now,
+            now,
+          );
+          const notesArtRow = getArtifactRow(this.db, run.owner_id, notesArtId)!;
+          // 严禁复制原音频的 groupId / itemId，防止后续修订 Shownotes 隐式覆盖原音频审阅项草稿槽位。
+          const notesBinding: AuxiliaryCreationBinding | null = binding
+            ? {
+                workId: binding.workId,
+                runId: run.id,
+                purpose: binding.purpose,
+                inputSources: [{ kind: "artifact_revision", artifactId, revisionId, digest: finalAudioDigest }],
+              }
+            : null;
+          const notesRev = insertRevision(
+            this.db,
+            now,
+            notesArtRow,
+            null,
+            {
+              title: notesTitle,
+              kind: "script",
+              content: { format: "markdown", text: podcastReceipt.shownotes.markdown },
+            },
+            autoRequestId,
+            "tool_auxiliary",
+            notesBinding,
+            run.id,
+          );
+          insertEvent(this.db, now, {
+            ownerId: run.owner_id,
+            conversationId: run.conversation_id,
+            kind: "artifact.delivered",
+            entityId: notesArtId,
+            entityVersion: notesRev.revision_number,
+            notification: "new_output",
+          });
+        }
+      }
+    }
+    if (op.kind === "speech" && content.format === "media" && content.dub && content.dub.boundaries.length > 0 && blob.duration_ms) {
       const realWork = snapshot.spec.workId ? (getWorkRow(this.db, run.owner_id, snapshot.spec.workId) ?? null) : null;
       const sourceRef = { artifactId, revisionId };
       // 自动字幕与运行关联的非空追溯 ID：升版机器字幕时区分用户手改（baseRevisionId !== null && requestId === null）。
@@ -1853,6 +2102,13 @@ function renderInputBlobIds(db: AgentDatabase, runId: string, op: OperationSpec)
     // 非候选音频（如用户上传 daybreak.wav / 本地音频）在此按输入 blob 聚合来源。
     if (isAudibleMixedMusic(parameters.music) && !op.musicSource) {
       slots.push(parameters.music!.inputSlot);
+    }
+    return dedupeSlots(slots);
+  }
+  if (op.kind === "render" && op.parameters.assembly === "audio_podcast") {
+    const slots: number[] = op.parameters.segments.map(seg => seg.inputSlot);
+    if (op.parameters.music && (op.parameters.music.gain ?? 0.18) > 0 && !op.musicSource) {
+      slots.push(op.parameters.music.inputSlot);
     }
     return dedupeSlots(slots);
   }

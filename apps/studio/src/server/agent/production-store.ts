@@ -553,7 +553,7 @@ export function batchToRuns(db: AgentDatabase, rows: readonly (RunRow & { _rowid
         anyMixedConcat = true;
         if (row._rowid === undefined) missingRowidRunIds.add(row.id);
       }
-      if (finalOp.parameters.assembly !== "code_project" && finalOp.parameters.segmentIds) {
+      if (finalOp.parameters.assembly !== "code_project" && finalOp.parameters.assembly !== "audio_podcast" && finalOp.parameters.segmentIds) {
         if ("type" in spec) {
           for (const input of spec.reviewInputs) {
             if (input.source.kind === "artifact_revision") segmentRevisionIds.add(input.source.revisionId);
@@ -648,7 +648,7 @@ export function runSegments(
   const finalOperation = findFinalOutputOperationSpec(spec);
   if (!finalOperation || finalOperation.kind !== "render") return [];
   const parameters = finalOperation.parameters;
-  if (parameters.assembly === "code_project") return [];
+  if (parameters.assembly === "code_project" || parameters.assembly === "audio_podcast") return [];
   const segmentIds = parameters.segmentIds;
   if (!segmentIds) return [];
   const readRevision = (artifactId: string, revisionId: string): SegmentRevisionFacts | undefined => {

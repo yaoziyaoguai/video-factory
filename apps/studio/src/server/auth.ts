@@ -170,7 +170,12 @@ export class StudioAuthenticator {
           this.revokedSessions.delete(oldestNonce);
         }
       }
-      this.revokedSessions.set(payload.nonce, payload.expiresAt);
+      const revokeUntil = Math.max(
+        this.revokedSessions.get(payload.nonce) ?? 0,
+        payload.expiresAt,
+        now + this.sessionTtlSeconds * 1000,
+      );
+      this.revokedSessions.set(payload.nonce, revokeUntil);
     } catch { /* 无法解析的 Cookie 无需吊销。 */ }
   }
 

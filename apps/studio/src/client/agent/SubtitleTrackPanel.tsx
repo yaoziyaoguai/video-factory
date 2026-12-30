@@ -7,7 +7,7 @@ import { subtitleDownloadUrl, subtitleStyles, useReviewEdit, type ReviewBuffers 
 import "./review-media-tools.css";
 
 export function SubtitleDownloads({ source }: { source: RevisionRef }) {
-  return <span className="frame-caption-downloads"><a download href={subtitleDownloadUrl(source, "srt")}>下载 SRT</a><a download href={subtitleDownloadUrl(source, "vtt")}>下载 VTT</a></span>;
+  return <span className="frame-caption-downloads"><a download href={subtitleDownloadUrl(source, "srt")}>下载 SRT</a><a download href={subtitleDownloadUrl(source, "vtt")}>下载 VTT</a><a download href={subtitleDownloadUrl(source, "lrc")}>下载 LRC</a></span>;
 }
 export function StylePicker({ value, onChange }: { value: SubtitleStyle; onChange: (value: SubtitleStyle) => void }) {
   return <label className="frame-caption-style">字幕样式<select value={value} onChange={e => onChange(e.currentTarget.value as SubtitleStyle)}>

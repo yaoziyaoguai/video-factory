@@ -42,8 +42,10 @@ test("原片位置与片长、槽位与段数相互独立", () => {
   assert.ok(check([{ ...cuts(12000)[0], startMs: 1900000 }]).ok);
   assert.ok(check(cuts(441000, 1)).ok);
   assert.ok(!check(cuts(1800001, 1)).ok);
-  assert.ok(!check(cuts(1100, 25)).ok);
-  assert.ok(!check([{ ...cuts(1100)[0], inputSlot: 24 }]).ok);
+  assert.ok(check(cuts(1100, 36)).ok);
+  assert.ok(!check(cuts(1100, 37)).ok);
+  assert.ok(check([{ ...cuts(1100)[0], inputSlot: 35 }]).ok);
+  assert.ok(!check([{ ...cuts(1100)[0], inputSlot: 36 }]).ok);
 });
 
 test("没有词对齐的旧字幕横跨删减时要求校对，不重复整句", () => {

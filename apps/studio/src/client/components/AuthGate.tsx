@@ -27,11 +27,16 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
   const [loadError, setLoadError] = useState("");
   const [logoutNotice, setLogoutNotice] = useState("");
   const sessionRef = useRef<StudioAuthSession | undefined>(undefined);
+  const authEnabledRef = useRef<boolean | undefined>(undefined);
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const manualLogoutRef = useRef(false);
 
   const acceptSession = (next: StudioAuthSession) => {
+    loadSeqRef.current += 1;
     const prev = sessionRef.current;
     sessionRef.current = next;
+    authEnabledRef.current = next.enabled;
     if (!next.authenticated) {
       clearInitialBootstrap();
     }
@@ -54,22 +59,67 @@ export function AuthGate({ children }: { children: (studio: AuthenticatedStudio)
     setSession(next);
   };
   const load = async (isActive?: () => boolean) => {
+    const seq = ++loadSeqRef.current;
     setLoadError("");
     try {
       const next = await authApi.authSession();
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       if (!isActive || isActive()) acceptSession(next);
     } catch (error) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       clearInitialBootstrap();
       clearAuthDraftRecovery();
       if (!isActive || isActive()) setLoadError(error instanceof Error ? error.message : "无法检查登录状态。");
     }
   };
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
     void load(() => active);
-    return () => { active = false; };
+    return () => {
+      active = false;
+      mountedRef.current = false;
+    };
   }, []);
   useEffect(() => () => clearAuthDraftRecovery(), []);
+  useEffect(() => {
+    let active = true;
+    const handleStorage = (event: StorageEvent) => {
+      if (!active) return;
+      if (event.storageArea && event.storageArea !== window.localStorage) return;
+      if (event.key !== null && event.key !== LAST_AUTH_OWNER) return;
+      if (!authEnabledRef.current) return;
+      const current = sessionRef.current;
+      const nextStoredOwner =
+        event.key === null ? window.localStorage.getItem(LAST_AUTH_OWNER) : event.newValue;
+      if (!current) {
+        // 刷新在途（sessionRef.current 已被置空）期间若再次收到跨标签页换号或退登事件，递增序号并发起最新核验。
+        advanceAuthGeneration();
+        clearInitialBootstrap();
+        clearAuthDraftRecovery();
+        setLoadError("");
+        void load(() => active);
+      } else if (current.enabled && current.authenticated) {
+        if (nextStoredOwner && nextStoredOwner === current.ownerId) return;
+        advanceAuthGeneration();
+        clearInitialBootstrap();
+        clearAuthDraftRecovery();
+        sessionRef.current = undefined;
+        setLoadError("");
+        setSession(undefined);
+        void load(() => active);
+      } else if (nextStoredOwner) {
+        advanceAuthGeneration();
+        clearInitialBootstrap();
+        void load(() => active);
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      active = false;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, []);
   useEffect(() => subscribeToAuthenticationLoss(() => {
     const current = sessionRef.current;
     if (manualLogoutRef.current) {

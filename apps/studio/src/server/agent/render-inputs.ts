@@ -63,6 +63,11 @@ export function renderSlotRole(parameters: RenderInputParameters, slot: number):
     return slot === parameters.narrationInputSlot ? "audio"
       : parameters.segments.find(segment => segment.inputSlot === slot)?.kind ?? "none";
   }
+  if (parameters.assembly === "audio_podcast") {
+    if (slot === parameters.music?.inputSlot) return "audio";
+    if (parameters.segments.some(segment => segment.inputSlot === slot)) return "audio";
+    return "none";
+  }
   if (parameters.assembly === "mixed_concat") {
     if (slot === parameters.music?.inputSlot || slot === parameters.narration?.inputSlot) return "audio";
     const direct = parameters.segments.find(segment => segment.inputSlot === slot);
@@ -74,11 +79,15 @@ export function renderSlotRole(parameters: RenderInputParameters, slot: number):
   return "video";
 }
 
-type NativeInput = Exclude<RenderInputParameters, { assembly: "code_project" }>;
-type Canvas = Pick<Exclude<RenderParameters, { assembly: "code_project" }>, "width" | "height" | "fps">;
+type NativeInput = Exclude<RenderInputParameters, { assembly: "code_project" | "audio_podcast" }>;
+type Canvas = Pick<Exclude<RenderParameters, { assembly: "code_project" | "audio_podcast" }>, "width" | "height" | "fps">;
 const ratios = [[16, 9], [9, 16], [1, 1], [4, 3], [3, 4]] as const;
 
-export function validateRenderCanvas(parameters: Pick<NativeInput, "width" | "height" | "fps">): void {
+export function validateRenderCanvas(parameters: {
+  width?: number | undefined;
+  height?: number | undefined;
+  fps?: number | undefined;
+}): void {
   const { width, height, fps } = parameters;
   if (width === undefined || height === undefined || fps === undefined
     || ![width, height].every(n => Number.isInteger(n) && n >= 360 && n <= 2160 && n % 2 === 0)
@@ -114,8 +123,10 @@ export function resolveRenderCanvas(parameters: NativeInput, inputs: OperationRe
     if (ref.kind === "operation_output") {
       const upstream = producers.get(ref.producerOperationId)!;
       if (upstream.kind === "render") {
-        const spec = frozen.get(upstream.operationId)!;
-        if ("width" in spec && "height" in spec) source = spec;
+        const spec = frozen.get(upstream.operationId);
+        if (spec && "width" in spec && "height" in spec && (spec.assembly !== "code_project" || spec.expectedMediaKind === "video")) {
+          source = spec;
+        }
       } else if (upstream.kind === "video" || upstream.kind === "image") {
         const [w, h] = upstream.parameters.aspectRatio.split(":").map(Number) as [number, number];
         const resolution = upstream.parameters.resolution;

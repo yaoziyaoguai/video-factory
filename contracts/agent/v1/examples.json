@@ -350,14 +350,14 @@
     }
   },
   {
-    "name": "raw library input position follows the existing 24 input cap",
+    "name": "raw library input position follows the existing 48 input cap",
     "schema": "LibrarySelectionSource",
     "valid": false,
     "value": {
       "kind": "run_input",
       "runId": "run_preview",
       "operationId": "concat",
-      "inputIndex": 24,
+      "inputIndex": 48,
       "blobId": "blob_raw_video"
     }
   },
@@ -14261,6 +14261,1094 @@
       "segmentIds": [
         "seg_1"
       ]
+    }
+  },
+  {
+    "name": "mixed_concat 36-slot carousel with 320kbps AAC / ALAC audioMix and 30m playDurationMs",
+    "schema": "RenderParameters",
+    "valid": true,
+    "value": {
+      "assembly": "mixed_concat",
+      "format": "mp4",
+      "width": 1080,
+      "height": 1440,
+      "fps": 30,
+      "segments": [
+        { "kind": "image", "inputSlot": 0, "durationMs": 3000 },
+        { "kind": "image", "inputSlot": 34, "durationMs": 3000 }
+      ],
+      "segmentIds": [
+        "card_01",
+        "card_35"
+      ],
+      "music": {
+        "inputSlot": 35,
+        "sourceStartMs": 0,
+        "sourceDurationMs": 1800000,
+        "timelineStartMs": 0,
+        "playDurationMs": 1800000,
+        "repeat": false,
+        "gain": 0.9,
+        "fadeInMs": 500,
+        "fadeOutMs": 1500,
+        "duckUnderNarration": false
+      },
+      "audioMix": {
+        "preset": "balanced",
+        "audioCodec": "alac",
+        "audioBitrateKbps": 320
+      }
+    }
+  },
+  {
+    "name": "mixed_concat rejects unsupported audioBitrateKbps value",
+    "schema": "MixedConcatAudioMix",
+    "valid": false,
+    "value": {
+      "audioBitrateKbps": 128,
+      "audioCodec": "aac"
+    }
+  },
+  {
+    "name": "mixed_concat rejects inputSlot >= 36",
+    "schema": "MixedConcatSegments",
+    "valid": false,
+    "value": [
+      {
+        "kind": "image",
+        "inputSlot": 36,
+        "durationMs": 3000
+      }
+    ]
+  },
+  {
+    "name": "0.1.73 国内 12 平台扩展目标与多模态通用资产票据投递单",
+    "schema": "SocialPublishDispatch",
+    "valid": true,
+    "value": {
+      "dispatchId": "sp_disp_0173",
+      "artifactId": "video_1",
+      "revisionId": "video_v1",
+      "modality": "video",
+      "mode": "prefill_review",
+      "scheduledPublishAt": null,
+      "videoUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/video",
+      "videoFileName": "雾林红缆车-v1.mp4",
+      "mimeType": "video/mp4",
+      "sizeBytes": 4194304,
+      "ticketExpiresAt": "2026-12-29T08:15:00Z",
+      "dispatchTicketUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/dispatch",
+      "receiptsTicketUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/receipts",
+      "assets": [
+        {
+          "assetKey": "video:0",
+          "role": "video",
+          "ordinal": 0,
+          "url": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/asset",
+          "fileName": "雾林红缆车-v1.mp4",
+          "mimeType": "video/mp4",
+          "sizeBytes": 4194304,
+          "caption": null
+        }
+      ],
+      "targets": [
+        {
+          "platform": "baijiahao",
+          "creatorUploadUrl": "https://baijiahao.baidu.com/builder/rc/edit?type=videoV2",
+          "title": "雾林红缆车穿行记：山谷二十秒实录",
+          "description": "穿过山雾的红色缆车实拍混剪。",
+          "tags": [
+            "旅行短片",
+            "雾林"
+          ],
+          "declareOriginal": true,
+          "bilibiliTid": null,
+          "posterUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef_bjh/poster",
+          "customPoster": false,
+          "status": "pending",
+          "note": null,
+          "updatedAt": "2026-12-29T08:00:00Z"
+        },
+        {
+          "platform": "alipay_life",
+          "creatorUploadUrl": "https://s.alipay.com",
+          "title": "雾林红缆车山谷实录",
+          "description": "二十秒看穿山雾里的红缆车。",
+          "tags": [
+            "旅行记录"
+          ],
+          "declareOriginal": true,
+          "bilibiliTid": null,
+          "posterUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef_ali/poster",
+          "customPoster": false,
+          "status": "pending",
+          "note": null,
+          "updatedAt": "2026-12-29T08:00:00Z"
+        }
+      ],
+      "createdAt": "2026-12-29T08:00:00Z"
+    }
+  },
+  {
+    "name": "0.1.73 SocialPublishAsset 拒绝非法 assetKey 字符与空平台列表",
+    "schema": "SocialPublishAsset",
+    "valid": false,
+    "value": {
+      "assetKey": "../bad key",
+      "role": "image_item",
+      "ordinal": 0,
+      "url": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/asset",
+      "fileName": "card-01.png",
+      "mimeType": "image/png",
+      "sizeBytes": 1024
+    }
+  },
+  {
+    "name": "0.1.73 SaveSocialPublishDraftInput 拒绝空 platforms 数组",
+    "schema": "SaveSocialPublishDraftInput",
+    "valid": false,
+    "value": {
+      "commandId": "cmd_social_empty",
+      "mode": "prefill_review",
+      "scheduledPublishAt": null,
+      "platforms": []
+    }
+  },
+  {
+    "name": "0.1.74 MarkdownContent 支持 embeddedMedia 绑定会话内嵌图片槽位",
+    "schema": "MarkdownContent",
+    "valid": true,
+    "value": {
+      "format": "markdown",
+      "text": "# 深度技术解析\n\n架构概览如下：\n\n![系统架构图](frame-media://fig_arch_1)\n",
+      "embeddedMedia": [
+        {
+          "slotKey": "fig_arch_1",
+          "artifactId": "art_img_1",
+          "revisionId": "rev_img_1",
+          "blobId": "blob_img_1",
+          "mimeType": "image/png",
+          "width": 1600,
+          "height": 900,
+          "caption": "图 1：多模态分发系统架构"
+        }
+      ]
+    }
+  },
+  {
+    "name": "0.1.74 MarkdownEmbeddedMediaItem 拒绝非图片 mimeType 与非法 slotKey",
+    "schema": "MarkdownEmbeddedMediaItem",
+    "valid": false,
+    "value": {
+      "slotKey": "bad/slot",
+      "artifactId": "art_img_1",
+      "revisionId": "rev_img_1",
+      "blobId": "blob_img_1",
+      "mimeType": "video/mp4"
+    }
+  },
+  {
+    "name": "0.1.74 深度长文 article 模态草稿与公众号/知乎/企鹅号/文库混合通道投递视图",
+    "schema": "SocialPublishView",
+    "valid": true,
+    "value": {
+      "draft": {
+        "artifactId": "art_doc_1",
+        "revisionId": "rev_doc_1",
+        "revisionNumber": 2,
+        "videoTitle": "个人创作者多平台深度长文自动化工作流实践",
+        "blobId": null,
+        "mimeType": "text/markdown",
+        "sizeBytes": 18432,
+        "durationMs": null,
+        "width": null,
+        "height": null,
+        "finalized": true,
+        "modality": "article",
+        "mode": "prefill_review",
+        "scheduledPublishAt": null,
+        "platforms": [
+          {
+            "platform": "wechat_mp",
+            "enabled": true,
+            "title": "个人创作者多平台长文自动化实践",
+            "description": "使用官方草稿箱接口与离线 OpenXML 引擎实现一稿四投。",
+            "tags": [],
+            "declareOriginal": true,
+            "bilibiliTid": null,
+            "posterAtMs": null
+          },
+          {
+            "platform": "zhihu",
+            "enabled": true,
+            "title": "个人创作者如何构建零排版损耗的多平台深度长文自动化发布工作流（含架构与实测对比）",
+            "description": "知乎专栏通过 .docx 文档导入保留完整标题层级、代码块、表格与高清插图。",
+            "tags": [
+              "内容创作",
+              "自动化工作流"
+            ],
+            "declareOriginal": true,
+            "bilibiliTid": null,
+            "posterAtMs": null
+          },
+          {
+            "platform": "penguin",
+            "enabled": false,
+            "title": "多平台深度长文自动化实践指南",
+            "description": "企鹅号原生 Markdown 预填方案。",
+            "tags": [
+              "技术实践"
+            ],
+            "declareOriginal": true,
+            "bilibiliTid": null,
+            "posterAtMs": null
+          },
+          {
+            "platform": "baidu_wenku",
+            "enabled": false,
+            "title": "个人创作者多平台深度长文工作流技术白皮书",
+            "description": "百度文库标准 .docx 文档直传。",
+            "tags": [
+              "技术文档"
+            ],
+            "declareOriginal": true,
+            "bilibiliTid": null,
+            "posterAtMs": null
+          }
+        ],
+        "updatedAt": "2026-12-29T09:30:00Z"
+      },
+      "recentDispatches": [
+        {
+          "dispatchId": "spd_article_0174",
+          "artifactId": "art_doc_1",
+          "revisionId": "rev_doc_1",
+          "modality": "article",
+          "mode": "prefill_review",
+          "scheduledPublishAt": null,
+          "videoUrl": "",
+          "videoFileName": "个人创作者多平台深度长文自动化工作流实践-v2.docx",
+          "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "sizeBytes": 126976,
+          "ticketExpiresAt": "2026-12-29T09:45:00Z",
+          "dispatchTicketUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/dispatch",
+          "receiptsTicketUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/receipts",
+          "assets": [
+            {
+              "assetKey": "doc:docx",
+              "role": "doc_file",
+              "ordinal": 0,
+              "url": "/api/agent/v1/social-publish/tickets/tkt_fedcba9876543210fedcba9876543210/asset",
+              "fileName": "个人创作者多平台深度长文自动化工作流实践-v2.docx",
+              "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+              "sizeBytes": 126976,
+              "caption": null
+            }
+          ],
+          "targets": [
+            {
+              "platform": "wechat_mp",
+              "channel": "server_api",
+              "creatorUploadUrl": "https://mp.weixin.qq.com",
+              "title": "个人创作者多平台长文自动化实践",
+              "description": "使用官方草稿箱接口与离线 OpenXML 引擎实现一稿四投。",
+              "tags": [],
+              "declareOriginal": true,
+              "bilibiliTid": null,
+              "posterUrl": "",
+              "status": "prefilled",
+              "externalDraftId": "wx_draft_media_id_001",
+              "note": "已直推入微信公众号官方草稿箱（media_id=wx_draft_media_id_001）。",
+              "updatedAt": "2026-12-29T09:30:05Z"
+            },
+            {
+              "platform": "zhihu",
+              "channel": "browser_extension",
+              "creatorUploadUrl": "https://zhuanlan.zhihu.com/write",
+              "title": "个人创作者如何构建零排版损耗的多平台深度长文自动化发布工作流（含架构与实测对比）",
+              "description": "知乎专栏通过 .docx 文档导入保留完整标题层级、代码块、表格与高清插图。",
+              "tags": [
+                "内容创作",
+                "自动化工作流"
+              ],
+              "declareOriginal": true,
+              "bilibiliTid": null,
+              "posterUrl": "",
+              "status": "pending",
+              "externalDraftId": null,
+              "note": null,
+              "updatedAt": "2026-12-29T09:30:00Z"
+            }
+          ],
+          "createdAt": "2026-12-29T09:30:00Z"
+        }
+      ]
+    }
+  },
+  {
+    "name": "0.1.74 微信公众号连接只读视图（不含 appSecret）与保存/删除命令",
+    "schema": "WechatMpConnectionView",
+    "valid": true,
+    "value": {
+      "configured": true,
+      "appId": "wx1234567890abcdef",
+      "defaultAuthor": "Frame创作者",
+      "egressIpHint": "47.100.20.30",
+      "updatedAt": "2026-12-29T09:00:00Z"
+    }
+  },
+  {
+    "name": "0.1.74 WechatMpConnectionView 严禁回传 appSecret 字段",
+    "schema": "WechatMpConnectionView",
+    "valid": false,
+    "value": {
+      "configured": true,
+      "appId": "wx1234567890abcdef",
+      "appSecret": "leaked_secret_value",
+      "defaultAuthor": null,
+      "egressIpHint": null,
+      "updatedAt": "2026-12-29T09:00:00Z"
+    }
+  },
+  {
+    "name": "0.1.74 SaveWechatMpConnectionInput 合法保存与过短 appSecret 拒绝",
+    "schema": "SaveWechatMpConnectionInput",
+    "valid": true,
+    "value": {
+      "commandId": "cmd_wx_save_1",
+      "appId": "wx1234567890abcdef",
+      "appSecret": "0123456789abcdef0123456789abcdef",
+      "defaultAuthor": "Jinkun"
+    }
+  },
+  {
+    "name": "0.1.74 SaveWechatMpConnectionInput 拒绝非法 appId 字符",
+    "schema": "SaveWechatMpConnectionInput",
+    "valid": false,
+    "value": {
+      "commandId": "cmd_wx_save_bad",
+      "appId": "wx bad/id",
+      "appSecret": "0123456789abcdef"
+    }
+  },
+  {
+    "name": "0.1.74 DeleteWechatMpConnectionInput 删除命令",
+    "schema": "DeleteWechatMpConnectionInput",
+    "valid": true,
+    "value": {
+      "commandId": "cmd_wx_del_1"
+    }
+  },
+  {
+    "name": "0.1.75 ImageParameters 支持 3:4 与 4:3 画幅及杂志高清分辨率",
+    "schema": "ImageParameters",
+    "valid": true,
+    "value": {
+      "aspectRatio": "3:4",
+      "resolution": "1728x2304"
+    }
+  },
+  {
+    "name": "0.1.75 ImageParameters 拒绝未收录画幅枚举",
+    "schema": "ImageParameters",
+    "valid": false,
+    "value": {
+      "aspectRatio": "21:9",
+      "resolution": "2560x1080"
+    }
+  },
+  {
+    "name": "0.1.75 ImageSetContent 有序杂志套图修订内容（1..35 张）",
+    "schema": "ImageSetContent",
+    "valid": true,
+    "value": {
+      "format": "image_set",
+      "aspectRatio": "3:4",
+      "items": [
+        {
+          "itemId": "card_01",
+          "blobId": "blob_card_01",
+          "mimeType": "image/png",
+          "width": 1080,
+          "height": 1440,
+          "caption": "封面：个人创作者全网多图分发工程指南",
+          "sourceRevision": null
+        },
+        {
+          "itemId": "card_02",
+          "blobId": "blob_card_02",
+          "mimeType": "image/png",
+          "width": 1080,
+          "height": 1440,
+          "caption": "第 2 页：单实例 Chromium 连拍与小红书 80% 安全区布局",
+          "sourceRevision": {
+            "artifactId": "art_img_replace_2",
+            "revisionId": "rev_img_replace_2"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "0.1.75 ImageSetContent 拒绝空 items 数组",
+    "schema": "ImageSetContent",
+    "valid": false,
+    "value": {
+      "format": "image_set",
+      "aspectRatio": "3:4",
+      "items": []
+    }
+  },
+  {
+    "name": "0.1.75 CodeProjectParameters expectedMediaKind=image_set 批量产出 3:4 卡片",
+    "schema": "CodeProjectParameters",
+    "valid": true,
+    "value": {
+      "assembly": "code_project",
+      "projectRevision": {
+        "artifactId": "proj_cards_1",
+        "revisionId": "proj_cards_v1"
+      },
+      "entrypoint": {
+        "argv": [
+          "node",
+          "render-cards.mjs"
+        ]
+      },
+      "expectedMediaKind": "image_set",
+      "outputPaths": [
+        "cards/01.png",
+        "cards/02.png",
+        "cards/03.png"
+      ],
+      "format": "png",
+      "width": 1080,
+      "height": 1440,
+      "aspectRatio": "3:4",
+      "captions": [
+        "封面主标题与核心结论导读",
+        "核心架构分层与票据权限边界",
+        "实测延迟对比与最佳实践清单"
+      ]
+    }
+  },
+  {
+    "name": "0.1.75 CodeProjectParameters image_set 拒绝过小尺寸 width < 64",
+    "schema": "CodeProjectParameters",
+    "valid": false,
+    "value": {
+      "assembly": "code_project",
+      "projectRevision": {
+        "artifactId": "proj_cards_1",
+        "revisionId": "proj_cards_v1"
+      },
+      "expectedMediaKind": "image_set",
+      "outputPaths": [
+        "cards/01.png"
+      ],
+      "format": "png",
+      "width": 32,
+      "height": 1440
+    }
+  },
+  {
+    "name": "0.1.75 ToolDelivery 支持交付 image_set 套图创建与 replaceItems 单张局部替换",
+    "schema": "ToolDelivery",
+    "valid": true,
+    "value": {
+      "items": [
+        {
+          "mode": "create",
+          "title": "AI 视频工作流杂志图卡",
+          "kind": "image",
+          "content": {
+            "format": "image_set",
+            "aspectRatio": "3:4",
+            "items": [
+              {
+                "itemId": "card_01",
+                "source": {
+                  "kind": "run_output",
+                  "runId": "run_cards_1",
+                  "operationId": "op_cards_1",
+                  "outputSlot": "cards_out",
+                  "outputIndex": 0
+                },
+                "caption": "01 / 02 封面导读"
+              },
+              {
+                "itemId": "card_02",
+                "source": {
+                  "kind": "artifact_revision",
+                  "artifactId": "art_single_img_1",
+                  "revisionId": "rev_single_img_1"
+                },
+                "caption": "02 / 02 AI 插画配图页"
+              }
+            ]
+          }
+        },
+        {
+          "mode": "revise",
+          "artifactId": "art_deck_existing",
+          "baseRevisionId": "rev_deck_v1",
+          "title": "AI 视频工作流杂志图卡（第 3 张重绘）",
+          "kind": "image",
+          "content": {
+            "format": "image_set",
+            "replaceItems": [
+              {
+                "index": 2,
+                "itemId": "card_03",
+                "source": {
+                  "kind": "blob",
+                  "blobId": "blob_uploaded_card_3"
+                },
+                "caption": "替换后的第 3 张高清对比图"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "0.1.75 DeliveryItem image_set replaceItems 拒绝越界 index >= 35",
+    "schema": "DeliveryItem",
+    "valid": false,
+    "value": {
+      "mode": "revise",
+      "artifactId": "art_deck_existing",
+      "baseRevisionId": "rev_deck_v1",
+      "title": "越界替换测试",
+      "kind": "image",
+      "content": {
+        "format": "image_set",
+        "replaceItems": [
+          {
+            "index": 35,
+            "source": {
+              "kind": "blob",
+              "blobId": "blob_uploaded_card"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "0.1.75 image_set 多图卡片分发视图（含公众号小绿书 newspic、小红书 18 图与微博 9 图子集勾选 + 双井号话题）",
+    "schema": "SocialPublishView",
+    "valid": true,
+    "value": {
+      "draft": {
+        "artifactId": "art_deck_1",
+        "revisionId": "rev_deck_1",
+        "revisionNumber": 1,
+        "videoTitle": "个人创作者多平台杂志图卡实测",
+        "blobId": "blob_card_01",
+        "mimeType": "image/png",
+        "sizeBytes": 6291456,
+        "durationMs": null,
+        "width": 1080,
+        "height": 1440,
+        "finalized": true,
+        "modality": "image_set",
+        "mode": "prefill_review",
+        "scheduledPublishAt": null,
+        "platforms": [
+          {
+            "platform": "xiaohongshu",
+            "enabled": true,
+            "title": "个人创作者多平台杂志图卡实测",
+            "description": "一套 12 张 3:4 杂志图卡同步覆盖小红书、小绿书与微博。",
+            "tags": [
+              "内容创作",
+              "效率工具"
+            ],
+            "declareOriginal": true,
+            "bilibiliTid": null,
+            "posterAtMs": null
+          },
+          {
+            "platform": "wechat_mp",
+            "enabled": true,
+            "title": "个人创作者多平台杂志图卡实测",
+            "description": "官方草稿箱 newspic 接口直推 12 张高清图卡。",
+            "tags": [],
+            "declareOriginal": true,
+            "bilibiliTid": null,
+            "posterAtMs": null
+          },
+          {
+            "platform": "weibo",
+            "enabled": true,
+            "title": "多平台杂志图卡实测",
+            "description": "精选 9 张核心架构与对比卡片发布普通博文。",
+            "tags": [
+              "AI工作流",
+              "独立开发"
+            ],
+            "declareOriginal": true,
+            "bilibiliTid": null,
+            "posterAtMs": null,
+            "selectedImageIndices": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              11
+            ]
+          }
+        ],
+        "updatedAt": "2026-12-29T10:30:00Z"
+      },
+      "recentDispatches": [
+        {
+          "dispatchId": "spd_imgset_0175",
+          "artifactId": "art_deck_1",
+          "revisionId": "rev_deck_1",
+          "modality": "image_set",
+          "mode": "prefill_review",
+          "scheduledPublishAt": null,
+          "videoUrl": "",
+          "videoFileName": "个人创作者多平台杂志图卡实测-01.png",
+          "mimeType": "image/png",
+          "sizeBytes": 6291456,
+          "ticketExpiresAt": "2026-12-29T10:45:00Z",
+          "dispatchTicketUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/dispatch",
+          "receiptsTicketUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/receipts",
+          "assets": [
+            {
+              "assetKey": "image:0",
+              "role": "image_item",
+              "ordinal": 0,
+              "url": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef_0/asset",
+              "fileName": "card-01.png",
+              "mimeType": "image/png",
+              "sizeBytes": 524288,
+              "caption": "封面导读"
+            },
+            {
+              "assetKey": "image:1",
+              "role": "image_item",
+              "ordinal": 1,
+              "url": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef_1/asset",
+              "fileName": "card-02.png",
+              "mimeType": "image/png",
+              "sizeBytes": 524288,
+              "caption": "核心架构"
+            }
+          ],
+          "targets": [
+            {
+              "platform": "wechat_mp",
+              "channel": "server_api",
+              "creatorUploadUrl": "https://mp.weixin.qq.com",
+              "title": "个人创作者多平台杂志图卡实测",
+              "description": "官方草稿箱 newspic 接口直推高清图卡。",
+              "tags": [],
+              "declareOriginal": true,
+              "bilibiliTid": null,
+              "posterUrl": "",
+              "status": "prefilled",
+              "externalDraftId": "wx_newspic_draft_001",
+              "note": "已直推入微信公众号小绿书草稿箱（media_id=wx_newspic_draft_001）。",
+              "updatedAt": "2026-12-29T10:30:03Z"
+            },
+            {
+              "platform": "weibo",
+              "channel": "browser_extension",
+              "creatorUploadUrl": "https://weibo.com",
+              "title": "多平台杂志图卡实测",
+              "description": "精选核心架构卡片发布普通博文。",
+              "tags": [
+                "AI工作流",
+                "独立开发"
+              ],
+              "declareOriginal": true,
+              "bilibiliTid": null,
+              "posterUrl": "",
+              "doubleHashTag": true,
+              "targetAssetKeys": [
+                "image:0",
+                "image:1"
+              ],
+              "status": "pending",
+              "note": null,
+              "updatedAt": "2026-12-29T10:30:00Z"
+            }
+          ],
+          "createdAt": "2026-12-29T10:30:00Z"
+        }
+      ]
+    }
+  },
+  {
+    "name": "0.1.76 UploadMime 支持 audio/mp4 (.m4a)",
+    "schema": "UploadMime",
+    "valid": true,
+    "value": "audio/mp4"
+  },
+  {
+    "name": "0.1.76 AudioPodcastParameters 支持多段对谈气口、配乐避让与 -16 LUFS 播客合成",
+    "schema": "AudioPodcastParameters",
+    "valid": true,
+    "value": {
+      "assembly": "audio_podcast",
+      "segments": [
+        {
+          "inputSlot": 0,
+          "pauseAfterMs": 320,
+          "speaker": "主播A",
+          "chapterTitle": "开场导读与问题背景"
+        },
+        {
+          "inputSlot": 1,
+          "startMs": 0,
+          "durationMs": 45000,
+          "pauseAfterMs": 400,
+          "speaker": "主播B",
+          "chapterTitle": "核心工程方案拆解"
+        }
+      ],
+      "music": {
+        "inputSlot": 2,
+        "gain": 0.25,
+        "fadeInMs": 1500,
+        "fadeOutMs": 3000,
+        "duckUnderSpeech": true
+      },
+      "targetLufs": -16,
+      "sampleRate": 44100,
+      "bitrateKbps": 192,
+      "format": "mp3"
+    }
+  },
+  {
+    "name": "0.1.76 AudioPodcastParameters 拒绝越界 targetLufs 与 inputSlot >= 48",
+    "schema": "AudioPodcastParameters",
+    "valid": false,
+    "value": {
+      "assembly": "audio_podcast",
+      "segments": [
+        {
+          "inputSlot": 48
+        }
+      ],
+      "targetLufs": -5
+    }
+  },
+  {
+    "name": "0.1.76 PodcastShowView 与 SavePodcastShowInput 自托管播客 RSS 专辑配置",
+    "schema": "PodcastShowView",
+    "valid": true,
+    "value": {
+      "configured": true,
+      "showId": "pod_show_01",
+      "title": "独立创作者技术电台",
+      "subtitle": "每周深潜多模态内容工程",
+      "description": "围绕个人创作者工具链、音视频工程与内容自动化的深度对谈节目。",
+      "authorName": "Jinkun",
+      "ownerEmail": "podcast@example.com",
+      "category": "Technology",
+      "language": "zh-CN",
+      "coverArtifactId": "art_pod_cover_1",
+      "coverRevisionId": "rev_pod_cover_1",
+      "feedUrl": "https://video.wangjinkun333.me/api/agent/v1/podcasts/feeds/ftok_0123456789abcdef0123456789abcdef/rss.xml",
+      "episodeCount": 3,
+      "updatedAt": "2026-12-29T11:30:00Z"
+    }
+  },
+  {
+    "name": "0.1.76 SavePodcastShowInput 拒绝空专辑标题",
+    "schema": "SavePodcastShowInput",
+    "valid": false,
+    "value": {
+      "commandId": "cmd_pod_bad",
+      "title": "",
+      "description": "节目简介",
+      "authorName": "Jinkun"
+    }
+  },
+  {
+    "name": "0.1.76 播客单集 podcast_episode RSS 自动同步与音乐人 music_release 三件套分发视图",
+    "schema": "SocialPublishView",
+    "valid": true,
+    "value": {
+      "draft": {
+        "artifactId": "art_audio_1",
+        "revisionId": "rev_audio_1",
+        "revisionNumber": 1,
+        "videoTitle": "EP01 个人创作者全网 23 平台自动化分发架构",
+        "blobId": "blob_audio_ep1",
+        "mimeType": "audio/mpeg",
+        "sizeBytes": 25165824,
+        "durationMs": 1260000,
+        "width": null,
+        "height": null,
+        "finalized": true,
+        "modality": "podcast_episode",
+        "audioRelease": {
+          "coverArtifactId": "art_cover_1400",
+          "coverRevisionId": "rev_cover_1400",
+          "isAiGenerated": true
+        },
+        "mode": "prefill_review",
+        "scheduledPublishAt": null,
+        "platforms": [
+          {
+            "platform": "xiaoyuzhou",
+            "enabled": true,
+            "title": "EP01 个人创作者全网 23 平台自动化分发架构",
+            "description": "00:00 开场导读\n04:15 为什么选择扩展预填与官方 RSS 双轨并行\n12:40 完整复盘与踩坑指南",
+            "tags": [
+              "技术播客",
+              "独立开发"
+            ],
+            "declareOriginal": true,
+            "bilibiliTid": null,
+            "posterAtMs": null
+          },
+          {
+            "platform": "tme_podcast",
+            "enabled": true,
+            "title": "EP01 个人创作者全网 23 平台自动化分发架构",
+            "description": "00:00 开场导读\n04:15 双轨并行架构解析",
+            "tags": [
+              "技术播客"
+            ],
+            "declareOriginal": true,
+            "bilibiliTid": null,
+            "posterAtMs": null
+          }
+        ],
+        "updatedAt": "2026-12-29T11:35:00Z"
+      },
+      "recentDispatches": [
+        {
+          "dispatchId": "spd_music_0176",
+          "artifactId": "art_audio_1",
+          "revisionId": "rev_audio_1",
+          "modality": "music_release",
+          "mode": "prefill_review",
+          "scheduledPublishAt": null,
+          "videoUrl": "",
+          "videoFileName": "雾林夜航-master.wav",
+          "mimeType": "audio/wav",
+          "sizeBytes": 41943040,
+          "ticketExpiresAt": "2026-12-29T11:50:00Z",
+          "dispatchTicketUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/dispatch",
+          "receiptsTicketUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef/receipts",
+          "assets": [
+            {
+              "assetKey": "audio:master",
+              "role": "audio_master",
+              "ordinal": 0,
+              "url": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef_m/asset",
+              "fileName": "雾林夜航-master.wav",
+              "mimeType": "audio/wav",
+              "sizeBytes": 41943040,
+              "caption": null
+            },
+            {
+              "assetKey": "poster",
+              "role": "poster",
+              "ordinal": 1,
+              "url": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef_c/asset",
+              "fileName": "album-cover-3000.png",
+              "mimeType": "image/png",
+              "sizeBytes": 2097152,
+              "caption": null
+            }
+          ],
+          "targets": [
+            {
+              "platform": "douyin_musician",
+              "channel": "browser_extension",
+              "creatorUploadUrl": "https://musician.douyin.com",
+              "title": "雾林夜航",
+              "description": "48kHz 母带单曲发行说明。",
+              "tags": [
+                "独立电子"
+              ],
+              "declareOriginal": true,
+              "bilibiliTid": null,
+              "posterUrl": "",
+              "musicMetadata": {
+                "lyricist": "Jinkun",
+                "composer": "Jinkun",
+                "singer": "Frame Studio",
+                "genre": "电子",
+                "isInstrumental": false,
+                "isAiGenerated": true,
+                "lyricsText": "[00:00.00]穿过雾林的夜航灯火"
+              },
+              "status": "pending",
+              "note": null,
+              "updatedAt": "2026-12-29T11:35:00Z"
+            }
+          ],
+          "createdAt": "2026-12-29T11:35:00Z"
+        }
+      ]
+    }
+  },
+  {
+    "name": "0.1.77 rich-text article payload with L1/L2 segments, sanitization counts, and A/B alternate titles",
+    "schema": "SocialPublishDispatchTarget",
+    "valid": true,
+    "value": {
+      "platform": "toutiao",
+      "channel": "browser_extension",
+      "creatorUploadUrl": "https://mp.toutiao.com/profile_v4/graphic/publish",
+      "title": "个人创作者全网 23 平台自动化分发实战指南",
+      "alternateTitles": [
+        "为什么个人创作者应该用扩展预填替代静默一键发布？",
+        "从长文到播客：一套本地优先的 23 平台多模态分发方案"
+      ],
+      "description": "面向搜索与 AI 引擎结构化摘要的长文分发架构拆解。",
+      "tags": [
+        "独立开发",
+        "内容工程"
+      ],
+      "declareOriginal": true,
+      "bilibiliTid": null,
+      "posterUrl": "/api/agent/v1/social-publish/tickets/tkt_0123456789abcdef0123456789abcdef_p/asset",
+      "targetAssetKeys": [
+        "poster",
+        "inline:0"
+      ],
+      "articleRich": {
+        "fullHtml": "<blockquote><p><strong>核心摘要：</strong>基于分发票据与异构富文本交错贴图的稳健预填方案。</p></blockquote><h2>一、异构编辑器分级策略</h2><p data-frame-image-slot=\"fig-arch\" data-frame-image-index=\"1\"><strong>【插图 1：多模态分发架构总览】</strong></p><p>正文中所有外链与导流话术均已完成确定性净化。</p>",
+        "plainText": "核心摘要：基于分发票据与异构富文本交错贴图的稳健预填方案。\n\n一、异构编辑器分级策略\n\n正文中所有外链与导流话术均已完成确定性净化。",
+        "summaryLead": "基于分发票据与异构富文本交错贴图的稳健预填方案。",
+        "segments": [
+          {
+            "kind": "html",
+            "html": "<blockquote><p><strong>核心摘要：</strong>基于分发票据与异构富文本交错贴图的稳健预填方案。</p></blockquote><h2>一、异构编辑器分级策略</h2>",
+            "plainText": "核心摘要：基于分发票据与异构富文本交错贴图的稳健预填方案。\n\n一、异构编辑器分级策略"
+          },
+          {
+            "kind": "image",
+            "slotKey": "fig-arch",
+            "assetKey": "inline:0",
+            "ordinal": 0,
+            "caption": "多模态分发架构总览",
+            "alt": "架构图"
+          },
+          {
+            "kind": "html",
+            "html": "<p>正文中所有外链与导流话术均已完成确定性净化。</p>",
+            "plainText": "正文中所有外链与导流话术均已完成确定性净化。"
+          }
+        ],
+        "sanitizedCounts": {
+          "externalLinks": 2,
+          "bareUrls": 1,
+          "leadGenPhrases": 1
+        }
+      },
+      "status": "pending",
+      "note": null,
+      "updatedAt": "2026-12-29T14:20:00Z"
+    }
+  },
+  {
+    "name": "0.1.77 platform copy with alternateTitles and geoSummaryLead",
+    "schema": "SocialPublishPlatformCopy",
+    "valid": true,
+    "value": {
+      "platform": "baijiahao",
+      "enabled": true,
+      "title": "个人创作者 23 平台多模态分发技术实践",
+      "alternateTitles": [
+        "异构富文本编辑器带图预填与 GEO 合规净化指南"
+      ],
+      "geoSummaryLead": true,
+      "description": "面向百度搜索与文心 AI 问答优化的结构化图文实践。",
+      "tags": [
+        "技术架构"
+      ],
+      "declareOriginal": true,
+      "bilibiliTid": null,
+      "posterAtMs": null
+    }
+  },
+  {
+    "name": "0.1.77 rejects alternateTitles containing line breaks",
+    "schema": "SocialPublishPlatformCopy",
+    "valid": false,
+    "value": {
+      "platform": "toutiao",
+      "enabled": true,
+      "title": "合规主标题示例",
+      "alternateTitles": [
+        "第一行标题\n第二行非法换行"
+      ],
+      "description": "测试换行拦截",
+      "tags": [],
+      "declareOriginal": true,
+      "bilibiliTid": null,
+      "posterAtMs": null
+    }
+  },
+  {
+    "name": "0.1.77 rejects empty segments in SocialPublishArticleRichPayload",
+    "schema": "SocialPublishArticleRichPayload",
+    "valid": false,
+    "value": {
+      "fullHtml": "<p>正文</p>",
+      "plainText": "正文",
+      "summaryLead": null,
+      "segments": [],
+      "sanitizedCounts": {
+        "externalLinks": 0,
+        "bareUrls": 0,
+        "leadGenPhrases": 0
+      }
+    }
+  },
+  {
+    "name": "0.1.77 MessageReferences supports over 24 up to 96 artifact revision refs",
+    "schema": "MessageReferences",
+    "valid": true,
+    "value": {
+      "artifacts": [
+        { "artifactId": "art_01", "revisionId": "rev_01" },
+        { "artifactId": "art_02", "revisionId": "rev_02" },
+        { "artifactId": "art_03", "revisionId": "rev_03" },
+        { "artifactId": "art_04", "revisionId": "rev_04" },
+        { "artifactId": "art_05", "revisionId": "rev_05" },
+        { "artifactId": "art_06", "revisionId": "rev_06" },
+        { "artifactId": "art_07", "revisionId": "rev_07" },
+        { "artifactId": "art_08", "revisionId": "rev_08" },
+        { "artifactId": "art_09", "revisionId": "rev_09" },
+        { "artifactId": "art_10", "revisionId": "rev_10" },
+        { "artifactId": "art_11", "revisionId": "rev_11" },
+        { "artifactId": "art_12", "revisionId": "rev_12" },
+        { "artifactId": "art_13", "revisionId": "rev_13" },
+        { "artifactId": "art_14", "revisionId": "rev_14" },
+        { "artifactId": "art_15", "revisionId": "rev_15" },
+        { "artifactId": "art_16", "revisionId": "rev_16" },
+        { "artifactId": "art_17", "revisionId": "rev_17" },
+        { "artifactId": "art_18", "revisionId": "rev_18" },
+        { "artifactId": "art_19", "revisionId": "rev_19" },
+        { "artifactId": "art_20", "revisionId": "rev_20" },
+        { "artifactId": "art_21", "revisionId": "rev_21" },
+        { "artifactId": "art_22", "revisionId": "rev_22" },
+        { "artifactId": "art_23", "revisionId": "rev_23" },
+        { "artifactId": "art_24", "revisionId": "rev_24" },
+        { "artifactId": "art_25", "revisionId": "rev_25" },
+        { "artifactId": "art_26", "revisionId": "rev_26" }
+      ],
+      "proposalIds": [],
+      "runIds": [],
+      "materialBatchIds": []
     }
   }
 ]

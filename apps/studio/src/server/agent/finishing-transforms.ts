@@ -249,8 +249,13 @@ export function validateVisualPatches(
   canvasWidth: number,
   canvasHeight: number,
   totalDurationMs: number,
-  options: { availableImageSlots?: ReadonlySet<number>; fps?: number } = {},
+  options: { availableImageSlots?: ReadonlySet<number>; fps?: number; maxInputSlot?: number } = {},
 ): void {
+  const derivedMaxSlot =
+    options.availableImageSlots && options.availableImageSlots.size > 0
+      ? Math.max(23, Math.min(35, ...options.availableImageSlots))
+      : 23;
+  const maxInputSlot = options.maxInputSlot ?? derivedMaxSlot;
   if (!Array.isArray(patches) || patches.length === 0 || patches.length > MAX_VISUAL_PATCHES) {
     throw new AgentError("INVALID_INPUT", `画面贴片数量必须在 1 到 ${MAX_VISUAL_PATCHES} 之间。`);
   }
@@ -406,7 +411,7 @@ export function validateVisualPatches(
       ) {
         throw new AgentError("INVALID_INPUT", `${label}为图片贴片（image_patch），不接受文字或 blurStrength 专属字段（背景柔化请用 backdropBlur）。`);
       }
-      if (!Number.isInteger(patch.inputSlot) || patch.inputSlot! < 0 || patch.inputSlot! > 23) {
+      if (!Number.isInteger(patch.inputSlot) || patch.inputSlot! < 0 || patch.inputSlot! > maxInputSlot) {
         throw new AgentError("INVALID_INPUT", `${label}为图片贴片，必须指定有效的图片输入槽位 inputSlot。`);
       }
       if (options.availableImageSlots && !options.availableImageSlots.has(patch.inputSlot!)) {

@@ -1162,6 +1162,155 @@ export const MIGRATIONS: readonly {
          ON social_publish_dispatches(owner_id, created_at DESC)`,
     ],
   },
+  {
+    version: 49,
+    foreignKeys: "off",
+    statements: [
+      // 0.1.73 多模态通用分发票据基座：
+      // 1) social_publish_dispatches 扩展 modality、独立根能力票据 dispatch_ticket 与密封有序资产列表 assets_json；
+      // 2) social_publish_tickets 支持 ('dispatch', 'video', 'poster', 'asset') 四类票据、有序 ordinal 与 asset_key，
+      //    kind='dispatch' 允许 blob_id 为 NULL，其余资产票据强制绑定有效 blob_id，100% 保留存量票据与复合索引。
+      `ALTER TABLE social_publish_dispatches ADD COLUMN modality TEXT NOT NULL DEFAULT 'video'
+         CHECK (modality IN ('video', 'image_set', 'article', 'music_release', 'podcast_episode'))`,
+      `ALTER TABLE social_publish_dispatches ADD COLUMN dispatch_ticket TEXT`,
+      `ALTER TABLE social_publish_dispatches ADD COLUMN assets_json TEXT`,
+      `CREATE TABLE social_publish_tickets_v49(
+        ticket TEXT PRIMARY KEY,
+        dispatch_id TEXT NOT NULL REFERENCES social_publish_dispatches(dispatch_id),
+        owner_id TEXT NOT NULL,
+        blob_id TEXT REFERENCES production_blobs(id),
+        kind TEXT NOT NULL CHECK (kind IN ('dispatch', 'video', 'poster', 'asset')),
+        ordinal INTEGER NOT NULL DEFAULT 0 CHECK (ordinal >= 0),
+        asset_key TEXT NOT NULL DEFAULT '',
+        poster_at_ms INTEGER,
+        file_name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        CHECK ((kind = 'dispatch') OR (blob_id IS NOT NULL))
+      )`,
+      `INSERT INTO social_publish_tickets_v49(
+        ticket, dispatch_id, owner_id, blob_id, kind, ordinal, asset_key,
+        poster_at_ms, file_name, mime_type, expires_at, created_at
+      )
+      SELECT
+        ticket,
+        dispatch_id,
+        owner_id,
+        blob_id,
+        kind,
+        0,
+        CASE WHEN kind = 'video' THEN 'video:0' ELSE 'poster' END,
+        poster_at_ms,
+        file_name,
+        mime_type,
+        expires_at,
+        created_at
+      FROM social_publish_tickets`,
+      `DROP TABLE social_publish_tickets`,
+      `ALTER TABLE social_publish_tickets_v49 RENAME TO social_publish_tickets`,
+      `CREATE INDEX IF NOT EXISTS idx_social_publish_tickets_expires
+         ON social_publish_tickets(expires_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_social_publish_tickets_owner_expires
+         ON social_publish_tickets(owner_id, expires_at)`,
+    ],
+  },
+  {
+    version: 50,
+    foreignKeys: "off",
+    statements: [
+      // 0.1.74 深度长文多配图关联与微信公众号官方草稿箱连接：
+      // 1) revision_blob_links 由单列主键升级为复合主键 PRIMARY KEY(revision_id, blob_id)，支持单篇 Markdown 主稿关联多张内嵌图片 blob，100% 保留存量行与反向索引；
+      // 2) 新增个人微信公众号凭据表 wechat_mp_connections（app_secret_sealed 经 frame_seal 加密落盘，绝不明文回读）与图片上传去重缓存表 wechat_mp_media_cache。
+      `CREATE TABLE revision_blob_links_v50(
+        revision_id TEXT NOT NULL REFERENCES artifact_revisions(id),
+        blob_id TEXT NOT NULL REFERENCES production_blobs(id),
+        PRIMARY KEY(revision_id, blob_id)
+      )`,
+      `INSERT INTO revision_blob_links_v50(revision_id, blob_id)
+        SELECT revision_id, blob_id FROM revision_blob_links`,
+      `DROP TABLE revision_blob_links`,
+      `ALTER TABLE revision_blob_links_v50 RENAME TO revision_blob_links`,
+      `CREATE INDEX IF NOT EXISTS idx_revision_blob_links_blob
+         ON revision_blob_links(blob_id)`,
+      `CREATE TABLE IF NOT EXISTS wechat_mp_connections(
+        owner_id TEXT PRIMARY KEY,
+        app_id TEXT NOT NULL,
+        app_secret_sealed TEXT NOT NULL,
+        default_author TEXT,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS wechat_mp_media_cache(
+        owner_id TEXT NOT NULL,
+        app_id TEXT NOT NULL,
+        blob_digest TEXT NOT NULL,
+        usage_kind TEXT NOT NULL CHECK (usage_kind IN ('inline_img', 'thumb')),
+        wechat_url TEXT,
+        wechat_media_id TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(owner_id, app_id, blob_digest, usage_kind)
+      )`,
+    ],
+  },
+  {
+    version: 51,
+    statements: [
+      // 0.1.76 自托管 iTunes Podcast RSS 2.0 播客专辑与单集持久化 + 双音频模态独立草稿配置：
+      // 1) podcast_shows 保存每个 owner 的自托管订阅源专辑配置，feed_token_hash 存 SHA-256 摘要用于免 Cookie 恒定时间查询，
+      //    feed_token_sealed 经 frame_seal 加密落盘并纳入主密钥迁移与轮换；
+      // 2) podcast_episodes 保存已发布到 RSS 订阅源的单集元数据与媒体 blob 引用，未归档单集与专辑封面由 media-retention 钉入 finals 永久保护；
+      // 3) social_publish_drafts 扩展可空列 active_modality、podcast_draft_json、music_draft_json，使同一条 audio/* 修订可独立保存播客与音乐两套草稿及伴随资产配置。
+      `CREATE TABLE IF NOT EXISTS podcast_shows(
+        id TEXT PRIMARY KEY,
+        owner_id TEXT UNIQUE NOT NULL,
+        feed_token_hash TEXT UNIQUE NOT NULL,
+        feed_token_sealed TEXT NOT NULL,
+        title TEXT NOT NULL,
+        subtitle TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL,
+        author_name TEXT NOT NULL,
+        owner_email TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'Technology',
+        language TEXT NOT NULL DEFAULT 'zh-cn',
+        cover_artifact_id TEXT,
+        cover_revision_id TEXT,
+        cover_blob_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS podcast_episodes(
+        id TEXT PRIMARY KEY,
+        show_id TEXT NOT NULL REFERENCES podcast_shows(id) ON DELETE CASCADE,
+        owner_id TEXT NOT NULL,
+        guid TEXT UNIQUE NOT NULL,
+        artifact_id TEXT NOT NULL,
+        revision_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        shownotes_markdown TEXT NOT NULL DEFAULT '',
+        shownotes_html TEXT NOT NULL DEFAULT '',
+        audio_blob_id TEXT NOT NULL,
+        audio_mime_type TEXT NOT NULL,
+        audio_byte_length INTEGER NOT NULL,
+        duration_seconds INTEGER NOT NULL DEFAULT 0,
+        cover_blob_id TEXT,
+        cover_mime_type TEXT,
+        episode_number INTEGER,
+        published_at TEXT NOT NULL,
+        archived_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(show_id, artifact_id, revision_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_podcast_episodes_show_published
+         ON podcast_episodes(show_id, archived_at, published_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_podcast_episodes_owner_active
+         ON podcast_episodes(owner_id, archived_at)`,
+      `ALTER TABLE social_publish_drafts ADD COLUMN active_modality TEXT`,
+      `ALTER TABLE social_publish_drafts ADD COLUMN podcast_draft_json TEXT`,
+      `ALTER TABLE social_publish_drafts ADD COLUMN music_draft_json TEXT`,
+    ],
+  },
 ];
 
 const INSTRUCTION_FACTS_BACKFILL_BATCH_SIZE = 200;

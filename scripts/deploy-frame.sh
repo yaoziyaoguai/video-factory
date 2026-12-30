@@ -505,7 +505,7 @@ runner_image() {
       const r=new CreativeRunner({socketPath:process.env.AGENT_CREATIVE_RUNNER_SOCKET});
       console.log(await r.imageId({conversationId:"release-ready",workId:"release-ready",executionId:"project"}));'
 }
-queue_check='const D=require("better-sqlite3"),d=new D(process.argv[1] ?? "/data/factory/agent/agent.db",{readonly:true});if(d.prepare("SELECT 1 FROM requests WHERE state IN (\x27queued\x27,\x27running\x27) LIMIT 1").get()||d.prepare("SELECT 1 FROM production_runs WHERE state IN (\x27queued\x27,\x27running\x27,\x27cancel_requested\x27) LIMIT 1").get()){console.error("Active Frame work; deploy after it finishes.");process.exit(1)}'
+queue_check='const D=require("better-sqlite3"),d=new D(process.argv[1] ?? "/data/factory/agent/agent.db",{readonly:true});if(d.prepare("SELECT 1 FROM requests WHERE state IN (\x27queued\x27,\x27running\x27) LIMIT 1").get()||d.prepare("SELECT 1 FROM production_runs WHERE state IN (\x27queued\x27,\x27running\x27,\x27cancel_requested\x27) OR (state=\x27unknown\x27 AND (EXISTS(SELECT 1 FROM production_attempts a WHERE a.run_id=production_runs.id AND (a.phase IN (\x27prepared\x27,\x27submit_started\x27) OR (a.state=\x27unknown\x27 AND a.provider_task_id IS NOT NULL))) OR EXISTS(SELECT 1 FROM ledger_observations l JOIN production_attempts a ON a.id=l.attempt_id WHERE a.run_id=production_runs.id AND l.applied=0) OR EXISTS(SELECT 1 FROM production_operations o WHERE o.run_id=production_runs.id AND (o.state=\x27pending\x27 OR (o.state NOT IN (\x27succeeded\x27,\x27failed\x27,\x27cancelled\x27) AND json_extract(o.spec_json,\x27$.kind\x27)=\x27render\x27))))) LIMIT 1").get()){console.error("Active Frame work; deploy after it finishes.");process.exit(1)}'
 old_container="$(docker inspect --format '{{.Id}}' "$container")"
 old_image="$(docker inspect --format '{{.Image}}' "$container")"
 old_product="$(curl --noproxy '*' -fsS --max-time 10 "$health" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="ok"; print(r["product"])')"
@@ -515,6 +515,9 @@ old_write_status="$(entry_write_status)"
 old_alias="$(docker image inspect --format '{{.Id}}' "$alias" 2>/dev/null || true)"
 old_runner=''
 if [[ "$old_active" == active ]]; then old_runner="$(runner_image)"; [[ "$old_runner" =~ ^sha256:[a-f0-9]{64}$ ]]; fi
+
+# 创建备份目录与切 503 维护页前先做一次只读在途队列预检，避免有任务在跑时引发 503 闪断或遗留空备份目录；切 503 后仍保留最终复检。
+docker exec "$container" node -e "$queue_check"
 
 docker volume ls --format '{{.Name}}' --filter "name=$namespace-" | sort > /dev/null
 mkdir -m 700 -p "$backup"
@@ -602,9 +605,6 @@ restore() {
   exit "$rc"
 }
 trap restore EXIT
-
-# 切 503 维护页前先做一次只读在途队列预检，避免有任务在跑时引发全站 503 闪断；切 503 后仍保留最终复检。
-docker exec "$container" node -e "$queue_check"
 
 # 正式配置长期监听同一文件。先装好恢复 trap，再切换入口。
 maintenance_closed_sec=$SECONDS
@@ -738,7 +738,12 @@ for _, name in before_candidates:
 for name in failed_candidates:
     subprocess.run(["docker", "rm", name], stdout=subprocess.DEVNULL, check=False)
 
-# 默认仅保留最近 2 份 /var/backups/video-factory/frame-* 备份目录（必定保留本次 backup）
+# 默认仅保留最近 2 份有效 /var/backups/video-factory/frame-* 备份目录（必定保留本次 backup，且仅将含完整归档与文件清单的有效备份计入保留配额）
+def is_complete_backup(directory: pathlib.Path) -> bool:
+    return (directory / "workspace-files.txt").is_file() and (
+        (directory / "workspace.tar.gz.cms").is_file() or (directory / "workspace.tar.gz.age").is_file()
+    )
+
 backup_root = pathlib.Path("/var/backups/video-factory")
 if backup_root.is_dir():
     backup_dirs = [
@@ -752,7 +757,8 @@ if backup_root.is_dir():
     for entry in backup_dirs:
         if len(kept_backups) >= keep_backups_count:
             break
-        kept_backups.add(entry.resolve())
+        if is_complete_backup(entry):
+            kept_backups.add(entry.resolve())
     for entry in backup_dirs:
         if entry.resolve() not in kept_backups:
             shutil.rmtree(entry, ignore_errors=True)

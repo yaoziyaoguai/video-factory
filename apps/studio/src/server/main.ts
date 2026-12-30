@@ -48,6 +48,7 @@ const repositoryRoot = await findRepositoryRoot(process.cwd());
 const development = process.env.STUDIO_DEV === "1";
 if (!development && !process.env.FRAME_CREDENTIAL_SECRET) throw new Error("生产工作台需要配置 FRAME_CREDENTIAL_SECRET。");
 const port = Number(process.env.STUDIO_PORT ?? (development ? 4318 : 4317));
+const defaultUiPort = development ? Number(process.env.STUDIO_WEB_PORT ?? 4317) : port;
 const host = process.env.STUDIO_HOST ?? "127.0.0.1";
 const workspaceRoot = path.resolve(process.env.VIDEO_FACTORY_WORKSPACE ?? path.join(repositoryRoot, "workspace/factory"));
 const auth = readStudioAuthEnvironment(process.env, { required: !development, secureCookie: !development });
@@ -158,7 +159,7 @@ const app = buildFrameApp({ logger: true, ...(auth ? { auth } : {}),
   agent: {
     service: runtime.service, resolveOwner: () => "local-owner", localOwnerOnly: !auth,
     requireDraftSendVersion: () => !development,
-    uiOrigin: process.env.AGENT_UI_ORIGIN ?? `http://127.0.0.1:${port}`,
+    uiOrigin: process.env.AGENT_UI_ORIGIN ?? `http://127.0.0.1:${defaultUiPort}`,
   },
 });
 // 审计第三阶段：定期裁剪事件与回执，防止 agent.db 无界增长（规则见 history-trim.ts）。

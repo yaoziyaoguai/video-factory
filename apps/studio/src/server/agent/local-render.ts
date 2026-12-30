@@ -21,8 +21,11 @@ import { isFramingPreset } from "../../shared/agent/edit-assembly.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import {
+  buildPodcastShownotes,
   computeSubtitleSafeBox,
   inspectSubtitleLayout,
+  type PodcastChapterInput,
+  type PodcastShownotesOutput,
   subtitleAss,
   subtitleText,
   type CutParameters,
@@ -63,20 +66,25 @@ import { mkdir, rename, writeFile } from "node:fs/promises";
 import { withAttemptFiles } from "./media-port-support.js";
 import path from "node:path";
 import type { MediaExecutionPort, SubmitPermit } from "../../shared/agent/ports.js";
-import type { CodeProjectParameters, CreativeProjectContent, EditRange, ExecutionInput, ExecutionObservation, FramingPreset, MediaContent, MixedConcatSegments, OperationSpec, RecoveryQuery, RenderFitMode, RenderParameters, StillMotion, SubtitleCue, SubtitleLayout, SubtitleStyle } from "../../shared/agent/generated/contracts.js";
+import type { AudioPodcastParameters, CodeProjectParameters, CreativeProjectContent, EditRange, ExecutionInput, ExecutionObservation, FramingPreset, MediaContent, MixedConcatSegments, OperationSpec, RecoveryQuery, RenderFitMode, RenderParameters, StillMotion, SubtitleCue, SubtitleLayout, SubtitleStyle } from "../../shared/agent/generated/contracts.js";
 import type { AgentDatabase } from "./db.js";
 import { AgentError } from "./errors.js";
 import type { ProductionBlobs } from "./production-blobs.js";
 import type { CreativeRunner } from "./creative-runner.js";
 import { assertCreativeFileFits, codeProjectInputPath } from "./creative-runner.js";
+import {
+  mergeAttemptAdditionalOutputsDetail,
+  parseAttemptAdditionalOutputs,
+  type AttemptAdditionalOutputRecord,
+} from "./flow-browser-media.js";
 import { consumeSubmitPermit } from "./submit-permit.js";
 import { attemptOutput, operationsFor, recordAttemptOutput, runRow, snapshotFor } from "./production-store.js";
 import { resolveCanonicalRenderOperation } from "./run-output-locator.js";
 import {
   InvalidAudioOutput, InvalidImageFile, InvalidVideoFile, probeAudioOutputFile,
-  probeImageFile, probeVideoFile, type ImageFileFacts, type VideoFileFacts,
+  probeImageFile, probeVideoFile, type AudioOutputFacts, type ImageFileFacts, type VideoFileFacts,
 } from "./media-probe.js";
-import { digestOf, type AgentClock } from "./util.js";
+import { canonicalJson, digestOf, type AgentClock } from "./util.js";
 import {
   formatFfmpegMemoryGuardFailure,
   formatFfmpegMemoryGuardUserMessage,
@@ -462,11 +470,144 @@ export async function runMonitoredFfmpeg(
   return { kind: terminated ? "terminated" : "failed", detail };
 }
 
+export interface AudioPodcastSegmentTiming {
+  index: number;
+  inputSlot: number;
+  sourceStartMs: number;
+  durationMs: number;
+  pauseAfterMs: number;
+  timelineStartMs: number;
+  timelineEndMs: number;
+  speaker?: string;
+  chapterTitle?: string;
+}
+
+export interface AudioPodcastReceipt {
+  targetLufs: number;
+  sampleRate: 44100 | 48000;
+  format: "mp3" | "wav";
+  totalDurationMs: number;
+  chapters: PodcastChapterInput[];
+  segments: AudioPodcastSegmentTiming[];
+  shownotes: PodcastShownotesOutput;
+}
+
+export function parseAudioPodcastReceipt(detail: string | null | undefined): AudioPodcastReceipt | null {
+  if (!detail || typeof detail !== "string") return null;
+  try {
+    const parsed = JSON.parse(detail) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const candidate = (parsed as Record<string, unknown>).audioPodcast;
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+    const rec = candidate as Partial<AudioPodcastReceipt>;
+    if (
+      typeof rec.targetLufs !== "number"
+      || (rec.sampleRate !== 44100 && rec.sampleRate !== 48000)
+      || (rec.format !== "mp3" && rec.format !== "wav")
+      || typeof rec.totalDurationMs !== "number"
+      || !Array.isArray(rec.chapters)
+      || !Array.isArray(rec.segments)
+      || !rec.shownotes
+      || typeof rec.shownotes.markdown !== "string"
+      || typeof rec.shownotes.html !== "string"
+    ) {
+      return null;
+    }
+    return rec as AudioPodcastReceipt;
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+export interface ImageSetAttemptCardRecord {
+  ordinal: number;
+  blobId: string;
+  digest: string;
+  mimeType: "image/png" | "image/jpeg";
+}
+
+/**
+ * 按 1-based ordinal 封存套图每一张逻辑卡片输出，允许内容相同的两张卡片合法共享同一 blobId 而不被按 blobId 去重丢卡。
+ */
+export function serializeImageSetAttemptReceipt(
+  persisted: ReadonlyArray<{ id: string; digest: string }>,
+  mimeType: "image/png" | "image/jpeg",
+): string {
+  const imageSetOutputs: ImageSetAttemptCardRecord[] = persisted.map((item, idx) => ({
+    ordinal: idx + 1,
+    blobId: item.id,
+    digest: item.digest,
+    mimeType,
+  }));
+  const baseJson = canonicalJson({ imageSetOutputs });
+  const additionalRecords: AttemptAdditionalOutputRecord[] = persisted.slice(1).map((item, idx) => ({
+    blobId: item.id,
+    digest: item.digest,
+    mimeType,
+    durationMs: null,
+    ordinal: idx + 2,
+  }));
+  return additionalRecords.length > 0
+    ? (mergeAttemptAdditionalOutputsDetail(baseJson, additionalRecords) ?? baseJson)
+    : baseJson;
+}
+
+export function parseImageSetAttemptReceipt(detail: string | null | undefined): ImageSetAttemptCardRecord[] | null {
+  if (!detail || typeof detail !== "string") return null;
+  try {
+    const parsed = JSON.parse(detail) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rawList = (parsed as Record<string, unknown>).imageSetOutputs;
+    if (!Array.isArray(rawList) || rawList.length === 0) return null;
+    const normalized: ImageSetAttemptCardRecord[] = [];
+    const seenOrdinals = new Set<number>();
+    for (const raw of rawList) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const entry = raw as Record<string, unknown>;
+      const ordinal = entry.ordinal;
+      const blobId = typeof entry.blobId === "string" ? entry.blobId.trim() : "";
+      const digest = typeof entry.digest === "string" ? entry.digest.trim() : "";
+      const mimeType = entry.mimeType;
+      if (
+        typeof ordinal !== "number"
+        || !Number.isInteger(ordinal)
+        || ordinal < 1
+        || ordinal > 64
+        || seenOrdinals.has(ordinal)
+        || !blobId
+        || !digest
+        || (mimeType !== "image/png" && mimeType !== "image/jpeg")
+      ) {
+        return null;
+      }
+      seenOrdinals.add(ordinal);
+      normalized.push({ ordinal, blobId, digest, mimeType });
+    }
+    normalized.sort((a, b) => a.ordinal - b.ordinal);
+    for (let idx = 0; idx < normalized.length; idx++) {
+      if (normalized[idx]!.ordinal !== idx + 1) return null;
+    }
+    return normalized;
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+type SingleOutputCodeProjectParameters = Exclude<CodeProjectParameters, { expectedMediaKind: "image_set" }>;
+type ImageSetCodeProjectParameters = Extract<CodeProjectParameters, { expectedMediaKind: "image_set" }>;
+
 // code_project 成品的确定性文件名；执行、恢复与收据补齐共用同一映射。
-function codeProjectOutputFile(parameters: CodeProjectParameters): string {
+function codeProjectOutputFile(parameters: SingleOutputCodeProjectParameters): string {
   if (parameters.expectedMediaKind === "image") return parameters.format === "png" ? "output.png" : "output.jpg";
   if (parameters.expectedMediaKind === "audio") return parameters.format === "wav" ? "output.wav" : "output.mp3";
   return "output.mp4";
+}
+
+function codeProjectImageSetFiles(parameters: ImageSetCodeProjectParameters): string[] {
+  const ext = parameters.format === "png" ? "png" : "jpg";
+  return parameters.outputPaths.map((_, index) => `card-${String(index + 1).padStart(2, "0")}.${ext}`);
 }
 
 // 装配时核实本地渲染能力：ffmpeg/ffprobe 可执行且 ffmpeg 带 libx264（ordered_concat）；
@@ -532,6 +673,7 @@ export class LocalRenderPort implements MediaExecutionPort {
       }
     }
     if (parameters.assembly === "code_project") return this.submitCodeProject(input, run, parameters, signal);
+    if (parameters.assembly === "audio_podcast") return this.submitAudioPodcast(input, run, parameters, signal);
     const filesBySlot = new Map<number, { path: string; facts: VideoFileFacts }>();
     const filesByDigest = new Map<string, { path: string; facts: VideoFileFacts }>();
     for (const resolved of input.resolvedInputs) {
@@ -1309,6 +1451,8 @@ export class LocalRenderPort implements MediaExecutionPort {
       return this.terminal(input.attemptId, "failed", error instanceof Error ? error.message : String(error));
     }
     const mixConfig = resolveAudioMixConfig(parameters.audioMix);
+    const requestedAudioCodec = parameters.audioMix?.audioCodec;
+    const requestedAudioBitrateKbps = parameters.audioMix?.audioBitrateKbps;
     const hasAudibleOriginal = audioRuns.some(r => r.hasAudio && r.originalGain > 0);
     const hasAudibleNarration = Boolean(narration && parameters.narration && parameters.narration.gain > 0);
     const hasAudibleMusic = Boolean(music && parameters.music && parameters.music.gain > 0);
@@ -1320,6 +1464,10 @@ export class LocalRenderPort implements MediaExecutionPort {
       | { mode: "reencoded_fallback"; reason: string };
     const audioDecision: AudioCopyDecision = (() => {
       if (parameters.audioProtection !== "copy_if_compatible") return { mode: "reencoded" };
+      if (requestedAudioCodec === "alac") return { mode: "reencoded_fallback", reason: "已显式指定无损 ALAC 音轨编码" };
+      if (requestedAudioBitrateKbps !== undefined) {
+        return { mode: "reencoded_fallback", reason: `已显式指定 ${requestedAudioBitrateKbps}kbps 音频码率` };
+      }
       if (music && parameters.music) return { mode: "reencoded_fallback", reason: "当前成片包含配乐混音轨" };
       if (narration && parameters.narration) return { mode: "reencoded_fallback", reason: "当前成片包含独立旁白轨" };
       if (mixConfig.dialogueEnhance) return { mode: "reencoded_fallback", reason: "已启用对白清晰化处理" };
@@ -1834,7 +1982,9 @@ export class LocalRenderPort implements MediaExecutionPort {
         : ["-map", "[aout]"];
       const audioEncodeArgs = audioDecision.mode === "stream_copy"
         ? ["-c:a", "copy"]
-        : ["-c:a", "aac", "-ar", "48000", "-ac", "2"];
+        : requestedAudioCodec === "alac"
+          ? ["-c:a", "alac", "-ar", "48000", "-ac", "2"]
+          : ["-c:a", "aac", "-b:a", `${requestedAudioBitrateKbps ?? 192}k`, "-ar", "48000", "-ac", "2"];
 
       let args: string[];
       if (strategy.mode === "staged_copy") {
@@ -1921,6 +2071,7 @@ export class LocalRenderPort implements MediaExecutionPort {
       expectAudibleAudio: hasAudibleOriginal || hasAudibleNarration || hasAudibleMusic,
       expectedAudioSampleRate: audioDecision.mode === "stream_copy" ? audioDecision.sampleRate : 48000,
       expectedAudioChannels: audioDecision.mode === "stream_copy" ? audioDecision.channels : 2,
+      ...(requestedAudioCodec === "alac" ? { allowedAudioCodecs: ["alac"] as const } : {}),
       ...(audioDecision.mode === "stream_copy" ? { audioStreamCopied: true } : {}),
       audioMode,
       ...(audioDecision.mode === "reencoded_fallback" ? { audioFallbackReason: audioDecision.reason } : {}),
@@ -2030,6 +2181,9 @@ export class LocalRenderPort implements MediaExecutionPort {
       return this.terminal(input.attemptId, "failed",
         `工程封存于执行镜像 ${content.runtimeImage}，当前宿主是 ${image}；环境不匹配，本工程不能在此宿主执行。`);
     }
+    if (parameters.expectedMediaKind === "image_set") {
+      return this.submitCodeProjectImageSet(input, run, parameters, content, workspace, attemptDir, signal);
+    }
     const temporary = path.join(attemptDir, "output.part");
     const finalFile = path.join(attemptDir, codeProjectOutputFile(parameters));
     let executionTail = Buffer.alloc(0);
@@ -2078,8 +2232,134 @@ export class LocalRenderPort implements MediaExecutionPort {
     return this.succeeded(input.attemptId, blob.id, blob.digest, verified.mimeType);
   }
 
+  private async submitCodeProjectImageSet(
+    input: ExecutionInput,
+    run: ReturnType<typeof runRow>,
+    parameters: ImageSetCodeProjectParameters,
+    content: CreativeProjectContent,
+    workspace: { conversationId: string; workId: string; executionId: string; scope: "execution" },
+    attemptDir: string,
+    signal?: AbortSignal,
+  ): Promise<ExecutionObservation> {
+    if (!this.creative) return this.terminal(input.attemptId, "failed", "隔离创作环境未装配，无法执行代码工程。");
+    const finalNames = codeProjectImageSetFiles(parameters);
+    const tempFiles = finalNames.map((_, index) => path.join(attemptDir, `card-${String(index + 1).padStart(2, "0")}.part`));
+    const finalFiles = finalNames.map(name => path.join(attemptDir, name));
+    let executionTail = Buffer.alloc(0);
+    let stage = "恢复工程";
+    try {
+      for (const file of content.files) {
+        stage = `恢复文件 ${file.relativePath}`;
+        const blob = this.blobs.get(run.owner_id, file.blobId);
+        assertCreativeFileFits(file.relativePath, blob.size_bytes, `操作「${input.operationId}」冻结文件「${file.relativePath}」`);
+        await this.creative.transferFile(workspace, "import_file", file.relativePath, this.blobs.filePath(blob.digest), this.blobs.transferRoot);
+      }
+      const inputs = input.resolvedInputs.map(resolved => {
+        stage = `输入落位（slot=${resolved.slot}）`;
+        const blob = this.blobs.get(run.owner_id, resolved.blobId);
+        const file = codeProjectInputPath(resolved.slot, blob.mime_type as MediaContent["mimeType"]);
+        assertCreativeFileFits(file, blob.size_bytes, `操作「${input.operationId}」输入槽位 ${resolved.slot}：`);
+        this.blobs.verify(blob);
+        return { alias: path.basename(file), file: this.blobs.filePath(blob.digest) };
+      });
+      if (inputs.length) await this.creative.prepareInputs(workspace, inputs, this.blobs.transferRoot);
+      stage = "执行入口";
+      const execution = await this.creative.executeArgv(workspace, content.entrypoint.argv, {
+        timeout: Math.ceil((this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000),
+        inputAliases: inputs.map(item => item.alias),
+        ...(signal ? { signal } : {}),
+        onData: chunk => { executionTail = Buffer.concat([executionTail, chunk]).subarray(-8192); },
+      });
+      if (execution.exitCode !== 0) {
+        return this.terminal(
+          input.attemptId,
+          "failed",
+          `工程入口命令未成功结束（exit=${execution.exitCode ?? "null"}），未生成套图成品。${executionTail.length ? `\n执行输出（末尾）：\n${executionTail.toString("utf8").trim()}` : ""}`,
+        );
+      }
+      for (let index = 0; index < parameters.outputPaths.length; index++) {
+        const outPath = parameters.outputPaths[index]!;
+        stage = `读取套图输出 (${index + 1}/${parameters.outputPaths.length}) ${outPath}`;
+        await this.creative.transferFile(workspace, "export_file", outPath, tempFiles[index]!, this.blobs.transferRoot);
+      }
+    } catch (error) {
+      if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
+      return this.terminal(
+        input.attemptId,
+        "failed",
+        `代码工程${stage}失败：${error instanceof Error ? error.message : String(error)}；当前无法确认套图输出，尚未交付。${executionTail.length ? `\n执行输出（末尾）：\n${executionTail.toString("utf8").trim()}` : ""}`,
+      );
+    } finally {
+      await this.creative.destroyWorkspace(workspace, this.blobs.transferRoot);
+    }
+
+    const expectedMime: "image/png" | "image/jpeg" = parameters.format === "png" ? "image/png" : "image/jpeg";
+    try {
+      for (let index = 0; index < tempFiles.length; index++) {
+        const facts = await probeImageFile(tempFiles[index]!);
+        if (facts.mimeType !== expectedMime) {
+          throw new Error(`第 ${index + 1} 张输出封装 ${facts.mimeType} 与声明格式 ${expectedMime} 不符。`);
+        }
+        if (facts.width !== parameters.width || facts.height !== parameters.height) {
+          throw new Error(`第 ${index + 1} 张输出尺寸 ${facts.width}x${facts.height} 与声明 ${parameters.width}x${parameters.height} 不符。`);
+        }
+      }
+    } catch (error) {
+      return this.terminal(input.attemptId, "failed", `代码工程套图输出不可用：${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    const persisted: Array<{ id: string; digest: string }> = [];
+    for (let index = 0; index < tempFiles.length; index++) {
+      await rename(tempFiles[index]!, finalFiles[index]!);
+      const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, finalFiles[index]!, expectedMime, null);
+      persisted.push({ id: blob.id, digest: blob.digest });
+    }
+    const detail = serializeImageSetAttemptReceipt(persisted, expectedMime);
+    const primary = persisted[0]!;
+    this.db.transaction(() =>
+      recordAttemptOutput(this.db, this.clock(), input.attemptId, {
+        blobId: primary.id,
+        digest: primary.digest,
+        exitKind: "completed",
+        detail,
+      }),
+    )();
+    return this.imageSetSucceeded(input.attemptId, persisted, expectedMime, parameters);
+  }
+
+  private imageSetSucceeded(
+    attemptId: string,
+    persisted: ReadonlyArray<{ id: string; digest: string }>,
+    mimeType: "image/png" | "image/jpeg",
+    parameters: ImageSetCodeProjectParameters,
+  ): ExecutionObservation {
+    const primary = persisted[0]!;
+    const blobs = persisted.map((item, index) => {
+      const caption = parameters.captions?.[index];
+      return {
+        id: item.id,
+        digest: item.digest,
+        mimeType,
+        width: parameters.width,
+        height: parameters.height,
+        ...(typeof caption === "string" ? { caption } : {}),
+      };
+    }) as NonNullable<ExecutionObservation["blobs"]>;
+    return {
+      observationId: this.deterministicId(attemptId, "succeeded"),
+      attemptId,
+      state: "succeeded",
+      providerTaskId: null,
+      blob: { id: primary.id, digest: primary.digest, mimeType },
+      blobs,
+      observedAt: this.stableTime(attemptId),
+      message: `本地代码工程渲染完成（共 ${persisted.length} 张套图）。`,
+      billing: null,
+    };
+  }
+
   // 按声明媒体类型探测并核对成品；探测失败抛 Invalid*，封装/规格不符抛普通 Error。
-  private async verifyCodeProjectOutput(parameters: CodeProjectParameters, file: string): Promise<{ mimeType: MediaContent["mimeType"]; durationMs: number | null }> {
+  private async verifyCodeProjectOutput(parameters: SingleOutputCodeProjectParameters, file: string): Promise<{ mimeType: MediaContent["mimeType"]; durationMs: number | null }> {
     if (parameters.expectedMediaKind === "image") {
       const facts = await probeImageFile(file);
       if (facts.mimeType !== (parameters.format === "png" ? "image/png" : "image/jpeg")) throw new Error("输出封装与声明格式不符。");
@@ -2117,14 +2397,52 @@ export class LocalRenderPort implements MediaExecutionPort {
 
   private async recover(query: RecoveryQuery): Promise<ExecutionObservation> {
     const run = runRow(this.db, query.runId);
+    const renderParameters = this.renderParametersOf(query.runId, query.operationId);
     const receipt = attemptOutput(this.db, query.attemptId);
     if (receipt?.blob_id && receipt.digest) {
       try {
         const blob = this.blobs.get(run.owner_id, receipt.blob_id);
         if (blob.digest === receipt.digest) {
           this.blobs.verify(blob);
-          const qcWarnings = parseFinishingQcReceipt(receipt.detail)?.warnings ?? [];
-          return this.succeeded(query.attemptId, blob.id, blob.digest, blob.mime_type, qcWarnings);
+          if (renderParameters?.assembly === "code_project" && renderParameters.expectedMediaKind === "image_set") {
+            const expectedMime: "image/png" | "image/jpeg" = renderParameters.format === "png" ? "image/png" : "image/jpeg";
+            const ordinalCards = parseImageSetAttemptReceipt(receipt.detail);
+            if (ordinalCards && ordinalCards.length === renderParameters.outputPaths.length) {
+              const allPersisted: Array<{ id: string; digest: string }> = [];
+              let allValid = ordinalCards[0]?.blobId === blob.id && ordinalCards[0]?.digest === blob.digest && blob.mime_type === expectedMime;
+              for (let idx = 0; idx < ordinalCards.length && allValid; idx++) {
+                const card = ordinalCards[idx]!;
+                if (card.ordinal !== idx + 1 || card.mimeType !== expectedMime) { allValid = false; break; }
+                const cardBlob = this.blobs.get(run.owner_id, card.blobId);
+                if (cardBlob.digest !== card.digest || cardBlob.mime_type !== expectedMime) { allValid = false; break; }
+                this.blobs.verify(cardBlob);
+                allPersisted.push({ id: cardBlob.id, digest: cardBlob.digest });
+              }
+              if (allValid) {
+                return this.imageSetSucceeded(query.attemptId, allPersisted, expectedMime, renderParameters);
+              }
+            } else {
+              const extras = parseAttemptAdditionalOutputs(receipt.detail);
+              if (1 + extras.length === renderParameters.outputPaths.length) {
+                const allPersisted: Array<{ id: string; digest: string }> = [{ id: blob.id, digest: blob.digest }];
+                let allValid = blob.mime_type === expectedMime;
+                for (let idx = 0; idx < extras.length && allValid; idx++) {
+                  const extra = extras[idx]!;
+                  if (extra.ordinal !== idx + 2) { allValid = false; break; }
+                  const extraBlob = this.blobs.get(run.owner_id, extra.blobId);
+                  if (extraBlob.digest !== extra.digest || extraBlob.mime_type !== expectedMime) { allValid = false; break; }
+                  this.blobs.verify(extraBlob);
+                  allPersisted.push({ id: extraBlob.id, digest: extraBlob.digest });
+                }
+                if (allValid) {
+                  return this.imageSetSucceeded(query.attemptId, allPersisted, expectedMime, renderParameters);
+                }
+              }
+            }
+          } else {
+            const qcWarnings = parseFinishingQcReceipt(receipt.detail)?.warnings ?? [];
+            return this.succeeded(query.attemptId, blob.id, blob.digest, blob.mime_type, qcWarnings);
+          }
         }
       } catch (error) {
         // 成品已归档或物理文件缺失：如实继续恢复/返回未知，等待人工核对。
@@ -2137,8 +2455,8 @@ export class LocalRenderPort implements MediaExecutionPort {
     }
     if (receipt?.exit_kind === "terminated") return this.terminal(query.attemptId, "cancelled", receipt.detail ?? "本地渲染已停止。");
     // 收据缺失但确定性位置已有完整成品：重新探测并补齐收据（文件完成而业务未提交的窗口）。
-    const renderParameters = this.renderParametersOf(query.runId, query.operationId);
     if (renderParameters?.assembly === "code_project") return this.adoptCodeProjectFile(query.attemptId, run, renderParameters);
+    if (renderParameters?.assembly === "audio_podcast") return this.adoptAudioPodcastFile(query.attemptId, run, renderParameters);
     const attemptDir = path.join(this.options.workRoot, query.attemptId);
     const finalFile = path.join(attemptDir, "output.mp4");
     let facts: VideoFileFacts;
@@ -2169,8 +2487,317 @@ export class LocalRenderPort implements MediaExecutionPort {
     return this.succeeded(query.attemptId, blob.id, blob.digest);
   }
 
+  private async submitAudioPodcast(
+    input: ExecutionInput,
+    run: ReturnType<typeof runRow>,
+    parameters: AudioPodcastParameters,
+    signal?: AbortSignal,
+  ): Promise<ExecutionObservation> {
+    const sampleRate: 44100 | 48000 = parameters.sampleRate ?? 44100;
+    const targetLufs = parameters.targetLufs ?? -16;
+    const outFormat: "mp3" | "wav" = parameters.format ?? "mp3";
+    const bitrateKbps: 128 | 192 | 256 = parameters.bitrateKbps ?? 192;
+    const outMime: "audio/mpeg" | "audio/wav" = outFormat === "wav" ? "audio/wav" : "audio/mpeg";
+
+    const filesBySlot = new Map<number, { path: string; facts: AudioOutputFacts }>();
+    const filesByDigest = new Map<string, { path: string; facts: AudioOutputFacts }>();
+    for (const resolved of input.resolvedInputs) {
+      let file = filesByDigest.get(resolved.digest);
+      if (!file) {
+        const filePath = this.blobs.filePath(resolved.digest);
+        let facts: AudioOutputFacts;
+        try {
+          facts = await probeAudioOutputFile(filePath, signal);
+        } catch (error) {
+          return this.terminal(
+            input.attemptId,
+            "failed",
+            `播客音频输入不可读：${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        file = { path: filePath, facts };
+        filesByDigest.set(resolved.digest, file);
+      }
+      filesBySlot.set(resolved.slot, file);
+    }
+
+    const inputArgs: string[] = [];
+    const filterParts: string[] = [];
+    const segOutLabels: string[] = [];
+    const segmentTimings: AudioPodcastSegmentTiming[] = [];
+    const chapters: PodcastChapterInput[] = [];
+    let cursorSamples = 0;
+
+    for (let segIdx = 0; segIdx < parameters.segments.length; segIdx++) {
+      const seg = parameters.segments[segIdx]!;
+      const file = filesBySlot.get(seg.inputSlot);
+      if (!file) {
+        return this.terminal(input.attemptId, "failed", `播客音频输入槽位 ${seg.inputSlot} 缺失，未生成整集音频。`);
+      }
+      const startMs = seg.startMs ?? 0;
+      if (startMs >= file.facts.durationMs) {
+        return this.terminal(
+          input.attemptId,
+          "failed",
+          `第 ${segIdx + 1} 段播客音频起点 ${(startMs / 1000).toFixed(2)}s 超出源文件时长 ${(file.facts.durationMs / 1000).toFixed(2)}s。`,
+        );
+      }
+      const remainingMs = file.facts.durationMs - startMs;
+      if (seg.durationMs !== undefined && seg.durationMs > remainingMs + 25) {
+        return this.terminal(
+          input.attemptId,
+          "failed",
+          `第 ${segIdx + 1} 段播客音频截取 ${(seg.durationMs / 1000).toFixed(2)}s 超出源文件剩余可用时长 ${(remainingMs / 1000).toFixed(2)}s。`,
+        );
+      }
+      const effectiveDurMs = seg.durationMs !== undefined ? Math.min(seg.durationMs, remainingMs) : remainingMs;
+      const pauseAfterMs = seg.pauseAfterMs ?? 0;
+
+      const startSamples = Math.max(0, Math.round((startMs / 1000) * sampleRate));
+      const durSamples = Math.max(1, Math.round((effectiveDurMs / 1000) * sampleRate));
+      const pauseSamples = Math.max(0, Math.round((pauseAfterMs / 1000) * sampleRate));
+
+      const timelineStartMs = Math.round((cursorSamples / sampleRate) * 1000);
+      const timelineEndMs = Math.round(((cursorSamples + durSamples) / sampleRate) * 1000);
+
+      const cleanSpeaker = seg.speaker?.trim();
+      const cleanChapter = seg.chapterTitle?.trim();
+      if (cleanChapter) {
+        chapters.push({
+          offsetMs: timelineStartMs,
+          title: cleanChapter,
+          ...(cleanSpeaker ? { speaker: cleanSpeaker } : {}),
+        });
+      }
+      segmentTimings.push({
+        index: segIdx,
+        inputSlot: seg.inputSlot,
+        sourceStartMs: startMs,
+        durationMs: Math.round((durSamples / sampleRate) * 1000),
+        pauseAfterMs: Math.round((pauseSamples / sampleRate) * 1000),
+        timelineStartMs,
+        timelineEndMs,
+        ...(cleanSpeaker ? { speaker: cleanSpeaker } : {}),
+        ...(cleanChapter ? { chapterTitle: cleanChapter } : {}),
+      });
+
+      const ffmpegInputIdx = segIdx;
+      inputArgs.push("-i", file.path);
+      const label = `pseg${segIdx}`;
+      segOutLabels.push(`[${label}]`);
+      filterParts.push(
+        `[${ffmpegInputIdx}:a]aresample=${sampleRate},aformat=sample_fmts=fltp:channel_layouts=stereo,`
+        + `atrim=start_sample=${startSamples}:end_sample=${startSamples + durSamples},asetpts=PTS-STARTPTS`
+        + (pauseSamples > 0 ? `,apad=pad_len=${pauseSamples}` : "")
+        + `[${label}]`,
+      );
+      cursorSamples += durSamples + pauseSamples;
+    }
+
+    const totalSpeechSamples = Math.max(1, cursorSamples);
+    const totalDurationSec = totalSpeechSamples / sampleRate;
+    filterParts.push(`${segOutLabels.join("")}concat=n=${segOutLabels.length}:v=0:a=1[speech_bus]`);
+
+    let preLoudLabel = "speech_bus";
+    const musicCfg = parameters.music;
+    const musicGain = musicCfg ? (musicCfg.gain ?? 0.18) : 0;
+    if (musicCfg && musicGain > 0) {
+      const musicFile = filesBySlot.get(musicCfg.inputSlot);
+      if (!musicFile) {
+        return this.terminal(input.attemptId, "failed", `播客背景音乐输入槽位 ${musicCfg.inputSlot} 缺失。`);
+      }
+      const musicInputIdx = parameters.segments.length;
+      inputArgs.push("-stream_loop", "-1", "-i", musicFile.path);
+      const fadeChains: string[] = [];
+      const fadeInMs = musicCfg.fadeInMs ?? 0;
+      const fadeOutMs = musicCfg.fadeOutMs ?? 0;
+      if (fadeInMs > 0) {
+        fadeChains.push(`afade=t=in:st=0:d=${Math.min(totalDurationSec, fadeInMs / 1000).toFixed(3)}`);
+      }
+      if (fadeOutMs > 0) {
+        const dSec = Math.min(totalDurationSec, fadeOutMs / 1000);
+        const stSec = Math.max(0, totalDurationSec - dSec);
+        fadeChains.push(`afade=t=out:st=${stSec.toFixed(3)}:d=${dSec.toFixed(3)}`);
+      }
+      filterParts.push(
+        `[${musicInputIdx}:a]aresample=${sampleRate},aformat=sample_fmts=fltp:channel_layouts=stereo,`
+        + `atrim=end_sample=${totalSpeechSamples},asetpts=PTS-STARTPTS,`
+        + `volume=${musicGain.toFixed(4)}`
+        + (fadeChains.length > 0 ? `,${fadeChains.join(",")}` : "")
+        + `[bgm_bus]`,
+      );
+      if (musicCfg.duckUnderSpeech !== false) {
+        filterParts.push(`[speech_bus]asplit=2[speech_main][speech_sc]`);
+        filterParts.push(
+          `[bgm_bus][speech_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=380:makeup=1[bgm_ducked]`,
+        );
+        // amix=inputs=2 默认各 0.5 权重，乘以 volume=2 无损还原 1:1 求和且跨全版本 FFmpeg 兼容
+        filterParts.push(
+          `[speech_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=0,volume=2[mixed_bus]`,
+        );
+      } else {
+        filterParts.push(
+          `[speech_bus][bgm_bus]amix=inputs=2:duration=first:dropout_transition=0,volume=2[mixed_bus]`,
+        );
+      }
+      preLoudLabel = "mixed_bus";
+    }
+
+    const outSampleFmt = outFormat === "wav" ? "s16" : "fltp";
+    filterParts.push(
+      `[${preLoudLabel}]loudnorm=I=${targetLufs}:TP=-1.5:LRA=11,`
+      + `aresample=${sampleRate},aformat=sample_fmts=${outSampleFmt}:channel_layouts=stereo[aout]`,
+    );
+
+    const attemptDir = path.join(this.options.workRoot, input.attemptId);
+    await mkdir(attemptDir, { recursive: true, mode: 0o700 });
+    if (signal?.aborted) return this.terminal(input.attemptId, "cancelled", "本地渲染已停止。");
+
+    const temporary = path.join(attemptDir, "output.part");
+    const finalFile = path.join(attemptDir, outFormat === "wav" ? "output.wav" : "output.mp3");
+    const codecArgs = outFormat === "wav"
+      ? ["-c:a", "pcm_s16le", "-ar", String(sampleRate), "-ac", "2", "-f", "wav"]
+      : ["-c:a", "libmp3lame", "-b:a", `${bitrateKbps}k`, "-ar", String(sampleRate), "-ac", "2", "-f", "mp3"];
+
+    const args = [
+      "-y",
+      "-hide_banner",
+      "-loglevel", "error",
+      ...inputArgs,
+      "-filter_complex", filterParts.join(";"),
+      "-map", "[aout]",
+      "-vn",
+      ...codecArgs,
+      temporary,
+    ];
+
+    const outcome = await this.runFfmpeg(input.attemptId, args, signal);
+    if (outcome.kind !== "completed") {
+      return this.terminal(
+        input.attemptId,
+        outcome.kind === "terminated" ? "cancelled" : "failed",
+        outcome.detail ?? "本地播客音频渲染进程未成功结束。",
+      );
+    }
+
+    let verified: AudioOutputFacts;
+    try {
+      verified = await probeAudioOutputFile(temporary, signal);
+      if (verified.mimeType !== outMime) {
+        throw new Error(`播客输出封装 ${verified.mimeType} 与声明 ${outMime} 不符。`);
+      }
+      if (verified.sampleRate !== sampleRate) {
+        throw new Error(`播客输出采样率 ${verified.sampleRate}Hz 与声明 ${sampleRate}Hz 不符。`);
+      }
+    } catch (error) {
+      return this.terminal(
+        input.attemptId,
+        "failed",
+        `播客音频输出校验未通过：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    await rename(temporary, finalFile);
+    const blob = await this.blobs.persistFromFileAsync(
+      run.owner_id,
+      run.conversation_id,
+      finalFile,
+      outMime,
+      verified.durationMs,
+    );
+
+    const shownotes = buildPodcastShownotes({
+      summary: run.title,
+      chapters,
+    });
+    const podcastReceipt: AudioPodcastReceipt = {
+      targetLufs,
+      sampleRate,
+      format: outFormat,
+      totalDurationMs: verified.durationMs,
+      chapters,
+      segments: segmentTimings,
+      shownotes,
+    };
+    const detail = canonicalJson({ audioPodcast: podcastReceipt });
+    this.db.transaction(() =>
+      recordAttemptOutput(this.db, this.clock(), input.attemptId, {
+        blobId: blob.id,
+        digest: blob.digest,
+        exitKind: "completed",
+        detail,
+      }),
+    )();
+    return this.succeeded(input.attemptId, blob.id, blob.digest, outMime);
+  }
+
+  private async adoptAudioPodcastFile(
+    attemptId: string,
+    run: ReturnType<typeof runRow>,
+    parameters: AudioPodcastParameters,
+  ): Promise<ExecutionObservation> {
+    const outFormat: "mp3" | "wav" = parameters.format ?? "mp3";
+    const outMime: "audio/mpeg" | "audio/wav" = outFormat === "wav" ? "audio/wav" : "audio/mpeg";
+    const sampleRate: 44100 | 48000 = parameters.sampleRate ?? 44100;
+    const finalFile = path.join(this.options.workRoot, attemptId, outFormat === "wav" ? "output.wav" : "output.mp3");
+    let verified: AudioOutputFacts;
+    try {
+      verified = await probeAudioOutputFile(finalFile);
+    } catch (error) {
+      if (error instanceof InvalidAudioOutput) {
+        return this.stableUnknown(attemptId, "本地执行没有退出证据；保留本地执行占用，不会重新渲染或重新提交。");
+      }
+      throw error;
+    }
+    if (verified.mimeType !== outMime || verified.sampleRate !== sampleRate) {
+      return this.terminal(attemptId, "failed", "恢复的播客输出规格与冻结声明不符。");
+    }
+    const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, finalFile, outMime, verified.durationMs);
+    this.db.transaction(() =>
+      recordAttemptOutput(this.db, this.clock(), attemptId, {
+        blobId: blob.id,
+        digest: blob.digest,
+        exitKind: "completed",
+      }),
+    )();
+    return this.succeeded(attemptId, blob.id, blob.digest, outMime);
+  }
+
   // code_project 成品窗口恢复：确定性位置按声明重新验收并补齐收据；不可读沿用稳定 unknown。
   private async adoptCodeProjectFile(attemptId: string, run: ReturnType<typeof runRow>, parameters: CodeProjectParameters): Promise<ExecutionObservation> {
+    if (parameters.expectedMediaKind === "image_set") {
+      const expectedMime: "image/png" | "image/jpeg" = parameters.format === "png" ? "image/png" : "image/jpeg";
+      const finalFiles = codeProjectImageSetFiles(parameters).map(name => path.join(this.options.workRoot, attemptId, name));
+      try {
+        for (let index = 0; index < finalFiles.length; index++) {
+          const facts = await probeImageFile(finalFiles[index]!);
+          if (facts.mimeType !== expectedMime || facts.width !== parameters.width || facts.height !== parameters.height) {
+            throw new Error(`第 ${index + 1} 张套图输出规格与冻结声明不符。`);
+          }
+        }
+      } catch (error) {
+        if (error instanceof InvalidImageFile) {
+          return this.stableUnknown(attemptId, "本地执行没有退出证据；保留本地执行占用，不会重新渲染或重新提交。");
+        }
+        throw error;
+      }
+      const persisted: Array<{ id: string; digest: string }> = [];
+      for (const file of finalFiles) {
+        const blob = await this.blobs.persistFromFileAsync(run.owner_id, run.conversation_id, file, expectedMime, null);
+        persisted.push({ id: blob.id, digest: blob.digest });
+      }
+      const detail = serializeImageSetAttemptReceipt(persisted, expectedMime);
+      const primary = persisted[0]!;
+      this.db.transaction(() =>
+        recordAttemptOutput(this.db, this.clock(), attemptId, {
+          blobId: primary.id,
+          digest: primary.digest,
+          exitKind: "completed",
+          detail,
+        }),
+      )();
+      return this.imageSetSucceeded(attemptId, persisted, expectedMime, parameters);
+    }
     const finalFile = path.join(this.options.workRoot, attemptId, codeProjectOutputFile(parameters));
     let verified: { mimeType: MediaContent["mimeType"]; durationMs: number | null };
     try { verified = await this.verifyCodeProjectOutput(parameters, finalFile); }

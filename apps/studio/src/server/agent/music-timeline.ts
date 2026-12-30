@@ -71,9 +71,12 @@ export function validateMusicTiming(music: MixedConcatMusic, duration: number) {
       throw new AgentError("INVALID_INPUT", "循环配乐的播放总长不能超过 120 秒成片边界。");
     }
   } else {
-    const maxPlayMs = MAX_WINDOW_SOURCE_MS;
+    const maxPlayMs = music.windows ? MAX_WINDOW_SOURCE_MS : MAX_MIXED_TIMELINE_DURATION_MS;
     if (music.playDurationMs > maxPlayMs) {
-      throw new AgentError("INVALID_INPUT", music.windows ? "配乐来源窗口定位超出 20 分钟安全上限。" : "音乐播放超出 20 分钟安全上限。");
+      throw new AgentError(
+        "INVALID_INPUT",
+        music.windows ? "配乐来源窗口定位超出 20 分钟安全上限。" : "音乐播放超出 30 分钟安全上限。",
+      );
     }
   }
   if (music.fadeInMs + music.fadeOutMs > music.playDurationMs)
@@ -175,8 +178,12 @@ export function musicFilters(plan: MixedConcatMusic, index: number, targetSecond
   if (plan.repeat && (plan.sourceDurationMs > MAX_REPEAT_SOURCE_MS || plan.playDurationMs > MAX_TIMELINE_MUSIC_MS)) {
     throw new AgentError("INVALID_INPUT", "循环配乐超出 120 秒安全缓存上限，已阻止生成 aloop 滤镜。");
   }
-  if (!plan.repeat && plan.playDurationMs > MAX_WINDOW_SOURCE_MS) {
-    throw new AgentError("INVALID_INPUT", "配乐来源定位超出 20 分钟安全上限。");
+  const maxPlayMs = plan.windows ? MAX_WINDOW_SOURCE_MS : MAX_MIXED_TIMELINE_DURATION_MS;
+  if (!plan.repeat && plan.playDurationMs > maxPlayMs) {
+    throw new AgentError(
+      "INVALID_INPUT",
+      plan.windows ? "配乐来源定位超出 20 分钟安全上限。" : "音乐播放超出 30 分钟安全上限。",
+    );
   }
   const filters: string[] = [];
   const effects = [

@@ -62,9 +62,10 @@ export class ImageGenerationPort implements MediaExecutionPort {
     // 输入已经过能力校验（恰好一份文字输入）；这里直接读取正文，不重复整份执行对象校验。
     const ref = input.operation.inputs[0] as Extract<InputRef, { kind: "text" | "artifact_revision" }>;
     const prompt = ref.kind === "text" ? ref.text : markdownFullText(JSON.parse(getRevisionRow(this.db, ref.artifactId, ref.revisionId)!.content_json) as MarkdownContent);
+    const requestedResolution = input.operation.parameters.resolution || resolved.profile.image.resolution;
     let encoded: string;
     try {
-      const response=await this.requestImage(resolved.apiKey,prompt,resolved.profile,signal);
+      const response = await this.requestImage(resolved.apiKey, prompt, resolved.profile, requestedResolution, signal);
       encoded = this.parseSingleImage(response);
       const reported=(response as {usage?:{input_tokens?:number;output_tokens?:number}}).usage;
       if(reported){
@@ -91,7 +92,8 @@ export class ImageGenerationPort implements MediaExecutionPort {
       return this.unstableUnknown(input.attemptId,
         `图片创建请求结果未核实（${error instanceof IncompleteResponse ? error.message : signal?.aborted ? "请求已发出后本地停止" : "网络请求未完成"}）；保留原身份核对，不会重新提交。`);
     }
-    return withAttemptFiles(this.db, this.options.workRoot, input.attemptId, () => this.settleBytes(input.attemptId, resolved.profile.image, encoded));
+    return withAttemptFiles(this.db, this.options.workRoot, input.attemptId, () =>
+      this.settleBytes(input.attemptId, requestedResolution, resolved.profile.image.format, encoded));
   }
 
   // 同步接口没有可外查的任务身份：恢复只读本地证据，不要求当前 Key 可用。
@@ -128,14 +130,19 @@ export class ImageGenerationPort implements MediaExecutionPort {
   // —— 内部 ——
 
   /** 临时写入→探测→按冻结规格核对→原子移入完成位置；不可用如实 failed，工具暂不可用保留文件 unknown。 */
-  private async settleBytes(attemptId: string, image: ImageProfile["image"], encoded: string): Promise<ExecutionObservation> {
+  private async settleBytes(
+    attemptId: string,
+    resolution: string,
+    format: ImageProfile["image"]["format"],
+    encoded: string,
+  ): Promise<ExecutionObservation> {
     const attemptDir = path.join(this.options.workRoot, attemptId);
     const temporary = path.join(attemptDir, "image.part");
     await mkdir(attemptDir, { recursive: true, mode: 0o700 });
     await writeFile(temporary, decodedMediaChunks(encoded, "base64"), { mode: 0o600, flush: true });
     try {
-      this.verifyImage(await probeImageFile(temporary), image.resolution, image.format);
-      await rename(temporary, path.join(attemptDir, `image.${image.format}`));
+      this.verifyImage(await probeImageFile(temporary), resolution, format);
+      await rename(temporary, path.join(attemptDir, `image.${format}`));
     } catch (error) {
       if (error instanceof InvalidImageFile || error instanceof BadImageOutput) {
         await rm(temporary, { force: true });
@@ -144,7 +151,7 @@ export class ImageGenerationPort implements MediaExecutionPort {
       return this.unstableUnknown(attemptId,
         `图片文件已取得，本地校验暂不可用（${error instanceof Error ? error.message : String(error)}）；保留文件继续核对，不重新提交。`);
     }
-    return this.publish(attemptId, image.format);
+    return this.publish(attemptId, format);
   }
 
   /** 完成文件已就位但收据缺失（落盘与登记之间中断）：按冻结参数重验后补收据，只发布一次。 */
@@ -185,7 +192,13 @@ export class ImageGenerationPort implements MediaExecutionPort {
     }
   }
 
-  private async requestImage(apiKey: string, prompt: string, profile: ImageProfile, signal?: AbortSignal): Promise<unknown> {
+  private async requestImage(
+    apiKey: string,
+    prompt: string,
+    profile: ImageProfile,
+    resolution: string,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
     const onStop = () => controller.abort();
@@ -195,14 +208,14 @@ export class ImageGenerationPort implements MediaExecutionPort {
       const targetUrl = new URL(`${profile.baseUrl}/images/generations`);
       const pinned = await openPinnedPublicDispatcher(targetUrl, this.fetchImpl, { resolveHost: this.options.resolveHost });
       closePinned = pinned.close;
-      // 两家都返回一张 base64 图片，方舟和 OpenAI 各自使用其原生参数。
+      // 两家都返回一张 base64 图片，方舟和 OpenAI 各自使用其原生参数，尺寸按冻结请求参数发送。
       const init: RequestInit = {
         method: "POST", redirect: "error", signal: controller.signal,
         headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify({
           model: profile.modelId,
           prompt,
-          size: profile.image.resolution,
+          size: resolution,
           ...(profile.providerId === "ark"
             ? { response_format: "b64_json", watermark: true, ...(profile.modelId === "doubao-seedream-4-0-20260415"
                 ? { sequential_image_generation: "disabled" } : { output_format: "jpeg" }) }

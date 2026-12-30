@@ -1,4 +1,5 @@
-import { accessSync, constants } from "node:fs";
+import { accessSync, closeSync, constants, openSync, readSync } from "node:fs";
+import { sniffImageDimensions } from "./article-export.js";
 import { FLOW_EXTEND_MAX_OUTPUT_MS, hasFlowSourceVideo, videoImageSlots } from "./video-image-inputs.js";
 import { renderedCues } from "./subtitle-service.js";
 import { cutClock } from "./cut-clock.js";
@@ -20,12 +21,13 @@ import type { RequestRow } from "./conversation-store.js";
 import { canonicalJson, digestOf, newAgentId } from "./util.js";
 import type {
   AcceptanceBlocker, ArtifactHead, ArtifactRevision, AudioSummary, ContentSource, ContentSourceInput, CreationBinding, CreationPurpose,
-  CreativeProjectContent, CodeProjectParameters, DeliveryItem, DeliveryReceipt, ExternalMembershipQuote, FeedbackNote, LegacyProductionSpec, LocalCreationSpec, MarkdownContent, MediaContent, MediaProvenance,
+  CreativeProjectContent, CodeProjectParameters, DeliveryItem, DeliveryReceipt, ExternalMembershipQuote, FeedbackNote, ImageMime, ImageSetContent, ImageSetCreateInput, ImageSetItem, ImageSetItemSource, ImageSetReviseInput, LegacyProductionSpec, LocalCreationSpec, MarkdownContent, MarkdownEmbeddedMediaItem, MediaContent, MediaProvenance,
   ModelBinding, OperationRequest, OperationSpec, ProductionIntent, ProductionSpec, Proposal, ProposalAutoEditState, RequestSource, ReviewGroupDelivery, ReviewInput, ReviewInputInput, RenderParameters,
   Target, ToolDelivery, ToolProductionIntent, VideoParameters, RevisionRef, ProposalRef, InputRef,
 } from "../../shared/agent/generated/contracts.js";
 import { readProposalAutoEditDetail, type ProposalAutoEditProjection } from "./director/continuation.js";
-import { buildFlowQuotePayload, expectedUnitForChannel, flowQuoteInputDigest, reboundFlowVideoParameters } from "./flow-browser-media.js";
+import { buildFlowQuotePayload, expectedUnitForChannel, flowQuoteInputDigest, parseAttemptAdditionalOutputs, reboundFlowVideoParameters } from "./flow-browser-media.js";
+import { defaultImageResolutionForProvider } from "./media-config.js";
 import { isSingleShotCandidatePlan } from "./flow-video-plan.js";
 import { blobSources, mergeSources, resolveMediaReference, readAdoptedAudioSource } from "./material-store.js";
 import { assertCreativeFileFits, CODE_PROJECT_INPUT_EXTENSIONS, codeProjectInputPath, MEDIA_INPUT_EXTENSION } from "./creative-runner.js";
@@ -76,12 +78,38 @@ export function rowToArtifactHead(row: ArtifactRow): ArtifactHead {
   };
 }
 
+export interface AuxiliaryCreationBinding {
+  workId?: string;
+  runId?: string;
+  purpose?: CreationBinding["purpose"];
+  inputSources: ContentSource[];
+}
+
+function isReviewSlotCreationBinding(
+  binding: CreationBinding | AuxiliaryCreationBinding | null | undefined,
+): binding is CreationBinding {
+  return Boolean(
+    binding
+    && "groupId" in binding
+    && typeof binding.groupId === "string"
+    && "itemId" in binding
+    && typeof binding.itemId === "string",
+  );
+}
+
 export function rowToArtifactRevision(row: ArtifactRevisionRow): ArtifactRevision {
+  let creationBinding: CreationBinding | undefined;
+  if (row.creation_binding_json) {
+    const parsed = JSON.parse(row.creation_binding_json) as Record<string, unknown>;
+    if (typeof parsed.groupId === "string" && typeof parsed.itemId === "string") {
+      creationBinding = parsed as unknown as CreationBinding;
+    }
+  }
   return {
     artifactId: row.artifact_id, revisionId: row.id, revisionNumber: row.revision_number,
     baseRevisionId: row.base_revision_id, requestId: row.request_id, runId: row.run_id,
     digest: row.digest, content: JSON.parse(row.content_json) as ArtifactRevision["content"],
-    ...(row.creation_binding_json ? { creationBinding: JSON.parse(row.creation_binding_json) as CreationBinding } : {}),
+    ...(creationBinding ? { creationBinding } : {}),
     createdAt: row.created_at,
   };
 }
@@ -336,15 +364,16 @@ function unapprovedVideoImage(
 
 // —— 必要认可推导（§11.5：实际输入与认可依据闭合） ——
 
-// render 不必然是视频：code_project 的产出类型按冻结的 expectedMediaKind 判定；
-// 媒体拼接组装仍只有视频。prepare/受理门/投影共用这一个口径。
+// render 不必然是视频：code_project 按 expectedMediaKind 判定，audio_podcast 产出音频；其余拼接组装为视频。
 export function finalOutputIsVideo(final: Pick<OperationRequest, "kind" | "parameters"> | undefined): boolean {
   if (!final) return false;
   if (final.kind === "video") return true;
   if (final.kind !== "render") return false;
   const { parameters } = final;
   if (!("assembly" in parameters)) return true;
-  return parameters.assembly === "code_project" ? parameters.expectedMediaKind === "video" : true;
+  if (parameters.assembly === "code_project") return parameters.expectedMediaKind === "video";
+  if (parameters.assembly === "audio_podcast") return false;
+  return true;
 }
 
 // 正式视频实际依赖的必选创作依据必须各有真实确认行（§11.5.2）。依赖集从操作真实
@@ -416,14 +445,20 @@ export function missingRequiredApprovals(
     seenRevisions.add(key);
     const revision = getRevisionRow(db, entry.artifactId, entry.revisionId);
     if (!revision) continue;
-    const binding = revision.creation_binding_json ? JSON.parse(revision.creation_binding_json) as CreationBinding | null : null;
-    if (!binding) {
-      // 无直接绑定的修订只有恰好是本作品必选事项的当前稿时才算依据：这是准确归属事实，不做来源猜测。
+    const binding = revision.creation_binding_json
+      ? (JSON.parse(revision.creation_binding_json) as CreationBinding | AuxiliaryCreationBinding | null)
+      : null;
+    if (!binding || !isReviewSlotCreationBinding(binding)) {
+      // 无审阅槽位绑定的修订（含仅记录 inputSources 的最小溯源绑定）：若恰好是必选事项当前稿则核对，并继续沿 inputSources 向上追溯。
       for (const group of state.groups) for (const item of group.items) {
         if (item.required && item.role !== "video" && item.draft?.kind === "artifact_revision"
           && item.draft.artifactId === entry.artifactId && item.draft.revisionId === entry.revisionId) {
           owe(group.id, item.id, entry.artifactId, entry.revisionId, item.label);
         }
+      }
+      if (!binding) continue;
+      for (const source of binding.inputSources ?? []) {
+        if (source.kind === "artifact_revision") queue.push({ kind: "revision", artifactId: source.artifactId, revisionId: source.revisionId, history: entry.history });
       }
       continue;
     }
@@ -622,6 +657,575 @@ function writePlanState(db: AgentDatabase, now: string, plan: ReviewDeliveryPlan
   });
 }
 
+const ALLOWED_EMBEDDED_IMAGE_MIMES = new Set<string>(["image/png", "image/jpeg", "image/webp"]);
+const EMBEDDED_SLOT_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function sniffBlobImageHeaderDimensions(
+  blobs: ProductionBlobs | undefined,
+  digest: string,
+  mimeType: string,
+): { width: number; height: number } | null {
+  if (!blobs) return null;
+  try {
+    const fd = openSync(blobs.filePath(digest), "r");
+    try {
+      const buf = Buffer.alloc(65_536);
+      const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+      if (bytesRead <= 0) return null;
+      return sniffImageDimensions(buf.subarray(0, bytesRead), mimeType);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 校验并规范化 MarkdownContent.embeddedMedia：
+ * 1) 同一修订内 slotKey 唯一且符合命名规则；
+ * 2) 每项 (artifactId, revisionId, blobId) 真实归属当前 ownerId 与当前会话且为未清理的 PNG/JPEG/WEBP 图片（严防跨账号越权引用他人 blobId）；
+ * 3) 以权威 blob 记录覆写 mimeType，并在可读取物理头时自动补齐真实像素 width / height。
+ */
+export function resolveEmbeddedMarkdownMedia(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  items: readonly MarkdownEmbeddedMediaItem[],
+  blobs?: ProductionBlobs,
+): MarkdownEmbeddedMediaItem[] {
+  if (items.length === 0) return [];
+  if (items.length > 64) {
+    throw new AgentError("INVALID_INPUT", "单篇文稿最多绑定 64 张会话内嵌图片。");
+  }
+  const seenSlots = new Set<string>();
+  const selectBlob = db.prepare(
+    `SELECT b.id, b.digest, b.mime_type
+       FROM production_blobs b
+      WHERE b.id = ?
+        AND b.owner_id = ?
+        AND b.purged_at IS NULL
+        AND (
+          b.conversation_id = ?
+          OR EXISTS (SELECT 1 FROM revision_blob_links l WHERE l.revision_id = ? AND l.blob_id = b.id)
+        )`,
+  );
+  const normalized: MarkdownEmbeddedMediaItem[] = [];
+  for (const entry of items) {
+    if (!EMBEDDED_SLOT_KEY_RE.test(entry.slotKey)) {
+      throw new AgentError("INVALID_INPUT", `内嵌配图 slotKey "${entry.slotKey}" 格式无效。`);
+    }
+    if (seenSlots.has(entry.slotKey)) {
+      throw new AgentError("INVALID_INPUT", `同一篇文稿的内嵌配图 slotKey "${entry.slotKey}" 不能重复。`);
+    }
+    seenSlots.add(entry.slotKey);
+
+    const artifact = getArtifactRow(db, scope.ownerId, entry.artifactId);
+    const revision = artifact ? getRevisionRow(db, artifact.id, entry.revisionId) : undefined;
+    if (!artifact || artifact.conversation_id !== scope.conversationId || !revision) {
+      throw new AgentError("TARGET_SCOPE_MISMATCH", `内嵌配图 "${entry.slotKey}" 引用的图片修订不存在或不属于当前会话。`);
+    }
+    const revContent = JSON.parse(revision.content_json) as ArtifactRevision["content"];
+    if (revContent.format !== "media") {
+      throw new AgentError("INVALID_INPUT", `内嵌配图 "${entry.slotKey}" 引用的修订不是媒体产物。`);
+    }
+    if (revContent.blobId !== entry.blobId) {
+      throw new AgentError("TARGET_SCOPE_MISMATCH", `内嵌配图 "${entry.slotKey}" 的 blobId 与所绑定图片修订不一致。`);
+    }
+    const blob = selectBlob.get(entry.blobId, scope.ownerId, scope.conversationId, revision.id) as
+      | { id: string; digest: string; mime_type: string }
+      | undefined;
+    if (!blob) {
+      throw new AgentError("TARGET_SCOPE_MISMATCH", `内嵌配图 "${entry.slotKey}" 引用的图片文件不存在、已清理或无访问权限。`);
+    }
+    if (!ALLOWED_EMBEDDED_IMAGE_MIMES.has(blob.mime_type)) {
+      throw new AgentError("INVALID_INPUT", `内嵌配图 "${entry.slotKey}" 仅支持 PNG/JPEG/WEBP 图片，当前为 ${blob.mime_type}。`);
+    }
+    const sniffed = sniffBlobImageHeaderDimensions(blobs, blob.digest, blob.mime_type);
+    const width = sniffed?.width ?? (typeof entry.width === "number" && Number.isInteger(entry.width) && entry.width >= 1 ? entry.width : undefined);
+    const height = sniffed?.height ?? (typeof entry.height === "number" && Number.isInteger(entry.height) && entry.height >= 1 ? entry.height : undefined);
+    normalized.push({
+      slotKey: entry.slotKey,
+      artifactId: artifact.id,
+      revisionId: revision.id,
+      blobId: blob.id,
+      mimeType: blob.mime_type as ImageMime,
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      ...(entry.caption !== undefined ? { caption: entry.caption } : {}),
+    });
+  }
+  return normalized;
+}
+
+interface ResolvedImageSetSource {
+  blobId: string;
+  mimeType: ImageMime;
+  width: number;
+  height: number;
+  sourceRevision: RevisionRef | null;
+}
+
+function assertLiveDeliverableBlob(
+  db: AgentDatabase,
+  ownerId: string,
+  blobId: string,
+  blobs?: ProductionBlobs,
+): {
+  id: string;
+  owner_id: string;
+  conversation_id: string;
+  digest: string;
+  mime_type: string;
+  size_bytes: number;
+  duration_ms: number | null;
+  purged_at: string | null;
+} {
+  const blob = db.prepare(
+    "SELECT id, owner_id, conversation_id, digest, mime_type, size_bytes, duration_ms, purged_at FROM production_blobs WHERE id = ? AND owner_id = ?",
+  ).get(blobId, ownerId) as {
+    id: string;
+    owner_id: string;
+    conversation_id: string;
+    digest: string;
+    mime_type: string;
+    size_bytes: number;
+    duration_ms: number | null;
+    purged_at: string | null;
+  } | undefined;
+  if (!blob) {
+    throw new AgentError("INVALID_INPUT", "引用的媒体文件不存在。");
+  }
+  if (blob.purged_at !== null) {
+    throw new AgentError("MEDIA_ARCHIVED", "引用的历史媒体素材已归档清理，不能作为正式产物交付。");
+  }
+  if (blobs) {
+    try {
+      blobs.verify(blob);
+    } catch {
+      throw new AgentError("MEDIA_ARCHIVED", "引用的媒体素材物理文件已清理或不可用，不能作为正式产物交付。");
+    }
+  }
+  return blob;
+}
+
+function minimalSourceProvenanceBinding(
+  db: AgentDatabase,
+  source: RevisionRef,
+  existing?: AuxiliaryCreationBinding | null,
+): AuxiliaryCreationBinding | null {
+  const srcRev = getRevisionRow(db, source.artifactId, source.revisionId);
+  if (!srcRev) return existing ?? null;
+  const nextSource: ContentSource = {
+    kind: "artifact_revision",
+    artifactId: source.artifactId,
+    revisionId: source.revisionId,
+    digest: srcRev.digest,
+  };
+  const priorSources = existing?.inputSources ?? [];
+  const mergedSources = priorSources.some(
+    entry => entry.kind === "artifact_revision" && entry.artifactId === nextSource.artifactId && entry.revisionId === nextSource.revisionId,
+  )
+    ? priorSources
+    : [...priorSources, nextSource];
+  return {
+    ...(existing?.workId ? { workId: existing.workId } : {}),
+    ...(existing?.runId ? { runId: existing.runId } : {}),
+    ...(existing?.purpose ? { purpose: existing.purpose } : {}),
+    inputSources: mergedSources,
+  };
+}
+
+function resolveImageSetItemSource(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  source: ImageSetItemSource,
+  blobs?: ProductionBlobs,
+): ResolvedImageSetSource {
+  if ("format" in source) {
+    if (source.format === "media_reference") {
+      const resolved = resolveMediaReference(db, scope, source.blobId, "image");
+      if (!resolved) {
+        throw new AgentError("TARGET_SCOPE_MISMATCH", "套图引用的媒体不是本会话已采用的图片素材。");
+      }
+      const blob = assertLiveDeliverableBlob(db, scope.ownerId, resolved.blobId, blobs);
+      if (!ALLOWED_EMBEDDED_IMAGE_MIMES.has(blob.mime_type)) {
+        throw new AgentError("INVALID_INPUT", "套图引用的素材文件不存在或不是 PNG/JPEG/WEBP 图片。");
+      }
+      const dims = sniffBlobImageHeaderDimensions(blobs, blob.digest, blob.mime_type);
+      if (!dims || dims.width < 1 || dims.height < 1) {
+        throw new AgentError("INVALID_INPUT", "无法读取套图引用图片的像素尺寸。");
+      }
+      return {
+        blobId: blob.id,
+        mimeType: blob.mime_type as ImageMime,
+        width: dims.width,
+        height: dims.height,
+        sourceRevision: null,
+      };
+    }
+    return resolveImageSetItemSource(db, scope, source.source, blobs);
+  }
+
+  if ("kind" in source && source.kind === "blob") {
+    const blob = db.prepare(
+      `SELECT b.id, b.digest, b.mime_type
+         FROM production_blobs b
+        WHERE b.id = ?
+          AND b.owner_id = ?
+          AND b.purged_at IS NULL
+          AND (
+            b.conversation_id = ?
+            OR EXISTS (
+              SELECT 1
+                FROM revision_blob_links l
+                JOIN artifact_revisions r ON r.id = l.revision_id
+                JOIN artifacts a ON a.id = r.artifact_id
+               WHERE l.blob_id = b.id
+                 AND a.owner_id = ?
+                 AND a.conversation_id = ?
+            )
+          )`,
+    ).get(source.blobId, scope.ownerId, scope.conversationId, scope.ownerId, scope.conversationId) as
+      | { id: string; digest: string; mime_type: string }
+      | undefined;
+    if (!blob) {
+      throw new AgentError("TARGET_SCOPE_MISMATCH", "套图引用的图片文件不存在、不属于当前会话或无访问权限。");
+    }
+    if (!ALLOWED_EMBEDDED_IMAGE_MIMES.has(blob.mime_type)) {
+      throw new AgentError("INVALID_INPUT", `套图仅支持 PNG/JPEG/WEBP 图片，当前为 ${blob.mime_type}。`);
+    }
+    const dims = sniffBlobImageHeaderDimensions(blobs, blob.digest, blob.mime_type);
+    if (!dims || dims.width < 1 || dims.height < 1) {
+      throw new AgentError("INVALID_INPUT", "无法读取套图引用图片的像素尺寸。");
+    }
+    return {
+      blobId: blob.id,
+      mimeType: blob.mime_type as ImageMime,
+      width: dims.width,
+      height: dims.height,
+      sourceRevision: null,
+    };
+  }
+
+  if ("kind" in source && source.kind === "run_output") {
+    const run = db.prepare("SELECT conversation_id FROM production_runs WHERE id = ? AND owner_id = ?")
+      .get(source.runId, scope.ownerId) as { conversation_id: string } | undefined;
+    const operation = run
+      ? db.prepare("SELECT output_blob_id, output_revision_id, spec_json FROM production_operations WHERE run_id = ? AND id = ?")
+          .get(source.runId, source.operationId) as { output_blob_id: string | null; output_revision_id: string | null; spec_json: string } | undefined
+      : undefined;
+    if (!run || run.conversation_id !== scope.conversationId || !operation?.output_blob_id) {
+      throw new AgentError("INVALID_INPUT", "套图引用的运行输出尚未登记落盘或不属于当前会话。");
+    }
+    if ((JSON.parse(operation.spec_json) as OperationSpec).outputSlot !== source.outputSlot) {
+      throw new AgentError("INVALID_INPUT", "套图引用的输出槽位与运行冻结记录不一致。");
+    }
+    const outRevision = operationOutputRevision(db, source.runId, source.operationId);
+    const outContent = outRevision ? (JSON.parse(outRevision.content_json) as ArtifactRevision["content"]) : null;
+    const outIdx = source.outputIndex ?? 0;
+    if (!Number.isInteger(outIdx) || outIdx < 0) {
+      throw new AgentError("INVALID_INPUT", "套图引用的运行输出下标无效。");
+    }
+    let blobId: string | undefined;
+    let fallbackDims: { width: number; height: number } | null = null;
+    let sourceRevision: RevisionRef | null = outRevision ? { artifactId: outRevision.artifact_id, revisionId: outRevision.id } : null;
+    if (outContent?.format === "image_set") {
+      if (outIdx >= outContent.items.length) {
+        throw new AgentError("INVALID_INPUT", `套图引用的运行输出下标 ${outIdx} 超出范围（共 ${outContent.items.length} 张）。`);
+      }
+      const picked = outContent.items[outIdx]!;
+      blobId = picked.blobId;
+      fallbackDims = { width: picked.width, height: picked.height };
+      if (picked.sourceRevision) sourceRevision = picked.sourceRevision;
+    } else if (outIdx === 0) {
+      blobId = operation.output_blob_id;
+    } else {
+      const attemptRow = db.prepare(
+        `SELECT ao.detail
+           FROM production_attempt_outputs ao
+           JOIN production_attempts a ON a.id = ao.attempt_id
+          WHERE a.run_id = ? AND a.operation_id = ? AND ao.detail IS NOT NULL
+          ORDER BY a.ordinal DESC, a.rowid DESC
+          LIMIT 1`,
+      ).get(source.runId, source.operationId) as { detail: string } | undefined;
+      let resolvedOrdinalBlobId: string | undefined;
+      if (attemptRow?.detail) {
+        try {
+          const parsedDetail = JSON.parse(attemptRow.detail) as { imageSetOutputs?: Array<{ ordinal?: unknown; blobId?: unknown }> };
+          const cardEntry = Array.isArray(parsedDetail?.imageSetOutputs)
+            ? parsedDetail.imageSetOutputs.find(item => item?.ordinal === outIdx + 1 && typeof item.blobId === "string")
+            : undefined;
+          if (cardEntry && typeof cardEntry.blobId === "string") {
+            resolvedOrdinalBlobId = cardEntry.blobId;
+          }
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+        }
+      }
+      const extra = resolvedOrdinalBlobId
+        ? { blobId: resolvedOrdinalBlobId }
+        : parseAttemptAdditionalOutputs(attemptRow?.detail).find(item => item.ordinal === outIdx + 1);
+      if (!extra) {
+        throw new AgentError("INVALID_INPUT", `套图引用的运行输出下标 ${outIdx} 不存在。`);
+      }
+      blobId = extra.blobId;
+    }
+    const blob = db.prepare(
+      "SELECT id, owner_id, conversation_id, digest, mime_type, size_bytes, duration_ms, purged_at FROM production_blobs WHERE id = ? AND owner_id = ? AND conversation_id = ?",
+    ).get(blobId, scope.ownerId, scope.conversationId) as {
+      id: string;
+      owner_id: string;
+      conversation_id: string;
+      digest: string;
+      mime_type: string;
+      size_bytes: number;
+      duration_ms: number | null;
+      purged_at: string | null;
+    } | undefined;
+    if (!blob) {
+      throw new AgentError("INVALID_INPUT", "套图引用的运行输出媒体不存在或已清理。");
+    }
+    if (blob.purged_at !== null) {
+      throw new AgentError("MEDIA_ARCHIVED", "套图引用的运行输出媒体已归档清理，不能再次交付。");
+    }
+    if (blobs) {
+      try {
+        blobs.verify(blob);
+      } catch {
+        throw new AgentError("MEDIA_ARCHIVED", "套图引用的运行输出媒体物理文件已清理或不可用。");
+      }
+    }
+    if (!ALLOWED_EMBEDDED_IMAGE_MIMES.has(blob.mime_type)) {
+      throw new AgentError("INVALID_INPUT", `套图仅支持 PNG/JPEG/WEBP 图片，当前运行输出为 ${blob.mime_type}。`);
+    }
+    const dims = sniffBlobImageHeaderDimensions(blobs, blob.digest, blob.mime_type) ?? fallbackDims;
+    if (!dims || dims.width < 1 || dims.height < 1) {
+      throw new AgentError("INVALID_INPUT", "无法读取运行输出图片的像素尺寸。");
+    }
+    return {
+      blobId: blob.id,
+      mimeType: blob.mime_type as ImageMime,
+      width: dims.width,
+      height: dims.height,
+      sourceRevision,
+    };
+  }
+
+  // artifact_revision 或 RevisionRef 简写
+  const artifact = getArtifactRow(db, scope.ownerId, source.artifactId);
+  const revision = artifact ? getRevisionRow(db, artifact.id, source.revisionId) : undefined;
+  if (!artifact || artifact.conversation_id !== scope.conversationId || !revision) {
+    throw new AgentError("TARGET_SCOPE_MISMATCH", "套图引用的图片修订不存在或不属于当前会话。");
+  }
+  const revContent = JSON.parse(revision.content_json) as ArtifactRevision["content"];
+  const itemIdx = "itemIndex" in source && source.itemIndex !== undefined ? source.itemIndex : 0;
+  if (!Number.isInteger(itemIdx) || itemIdx < 0) {
+    throw new AgentError("INVALID_INPUT", "套图引用的卡片下标无效。");
+  }
+  let blobId: string;
+  let fallbackDims: { width: number; height: number } | null = null;
+  let sourceRevision: RevisionRef = { artifactId: artifact.id, revisionId: revision.id };
+  if (revContent.format === "media") {
+    if (itemIdx !== 0) {
+      throw new AgentError("INVALID_INPUT", "单图修订仅包含 1 张图片（itemIndex 只能为 0）。");
+    }
+    blobId = revContent.blobId;
+  } else if (revContent.format === "image_set") {
+    if (itemIdx >= revContent.items.length) {
+      throw new AgentError("INVALID_INPUT", `引用的套图卡片下标 ${itemIdx} 超出范围（共 ${revContent.items.length} 张）。`);
+    }
+    const picked = revContent.items[itemIdx]!;
+    blobId = picked.blobId;
+    fallbackDims = { width: picked.width, height: picked.height };
+    if (picked.sourceRevision) sourceRevision = picked.sourceRevision;
+  } else {
+    throw new AgentError("INVALID_INPUT", "套图引用的修订不是图片或套图产物。");
+  }
+  const blob = db.prepare(
+    `SELECT b.id, b.digest, b.mime_type
+       FROM production_blobs b
+       JOIN revision_blob_links l ON l.blob_id = b.id
+      WHERE b.id = ? AND b.owner_id = ? AND b.purged_at IS NULL AND l.revision_id = ?`,
+  ).get(blobId, scope.ownerId, revision.id) as { id: string; digest: string; mime_type: string } | undefined;
+  if (!blob) {
+    throw new AgentError("TARGET_SCOPE_MISMATCH", "套图引用的图片文件不存在、已清理或无访问权限。");
+  }
+  if (!ALLOWED_EMBEDDED_IMAGE_MIMES.has(blob.mime_type)) {
+    throw new AgentError("INVALID_INPUT", `套图仅支持 PNG/JPEG/WEBP 图片，当前修订为 ${blob.mime_type}。`);
+  }
+  const dims = sniffBlobImageHeaderDimensions(blobs, blob.digest, blob.mime_type) ?? fallbackDims;
+  if (!dims || dims.width < 1 || dims.height < 1) {
+    throw new AgentError("INVALID_INPUT", "无法读取套图引用图片的像素尺寸。");
+  }
+  return {
+    blobId: blob.id,
+    mimeType: blob.mime_type as ImageMime,
+    width: dims.width,
+    height: dims.height,
+    sourceRevision,
+  };
+}
+
+function resolveImageSetCreate(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  input: ImageSetCreateInput,
+  blobs?: ProductionBlobs,
+): ImageSetContent {
+  if (input.items.length < 1 || input.items.length > 35) {
+    throw new AgentError("INVALID_INPUT", "套图张数须在 1 至 35 张之间。");
+  }
+  const seenItemIds = new Set<string>();
+  const resolvedItems: ImageSetItem[] = [];
+  for (let idx = 0; idx < input.items.length; idx++) {
+    const entry = input.items[idx]!;
+    const rawId = entry.itemId?.trim();
+    const itemId = rawId && rawId.length > 0 ? rawId : `card-${idx + 1}`;
+    if (!EMBEDDED_SLOT_KEY_RE.test(itemId)) {
+      throw new AgentError("INVALID_INPUT", `套图卡片 itemId "${itemId}" 格式无效。`);
+    }
+    if (seenItemIds.has(itemId)) {
+      throw new AgentError("INVALID_INPUT", `同一套图的卡片 itemId "${itemId}" 不能重复。`);
+    }
+    seenItemIds.add(itemId);
+    const resolved = resolveImageSetItemSource(db, scope, entry.source, blobs);
+    resolvedItems.push({
+      itemId,
+      blobId: resolved.blobId,
+      mimeType: resolved.mimeType,
+      width: resolved.width,
+      height: resolved.height,
+      ...(entry.caption !== undefined && entry.caption !== null ? { caption: entry.caption } : {}),
+      ...(resolved.sourceRevision ? { sourceRevision: resolved.sourceRevision } : {}),
+    });
+  }
+  return {
+    format: "image_set",
+    ...(input.aspectRatio ? { aspectRatio: input.aspectRatio } : {}),
+    items: resolvedItems as [ImageSetItem, ...ImageSetItem[]],
+  };
+}
+
+function resolveImageSetPartialReplace(
+  db: AgentDatabase,
+  scope: { ownerId: string; conversationId: string },
+  artifactId: string,
+  baseRevisionId: string,
+  input: Extract<ImageSetReviseInput, { replaceItems: unknown }>,
+  blobs?: ProductionBlobs,
+): ImageSetContent {
+  const artifact = getArtifactRow(db, scope.ownerId, artifactId);
+  if (!artifact || artifact.conversation_id !== scope.conversationId) {
+    throw new AgentError("TARGET_SCOPE_MISMATCH", "修改对象不存在或不属于当前会话。");
+  }
+  if (artifact.kind !== "image") {
+    throw new AgentError("TARGET_SCOPE_MISMATCH", "套图局部替换仅支持图片（kind=\"image\"）产物。");
+  }
+  if (artifact.head_revision_id !== baseRevisionId) {
+    throw new AgentError("STALE_REVISION", "产物已更新，请基于当前最新版本重新发起修改。", {
+      currentRevisionId: artifact.head_revision_id,
+    });
+  }
+  const baseRev = getRevisionRow(db, artifact.id, baseRevisionId);
+  if (!baseRev) {
+    throw new AgentError("NOT_FOUND", "修改基准版本不存在。");
+  }
+  const baseContent = JSON.parse(baseRev.content_json) as ArtifactRevision["content"];
+  let nextItems: ImageSetItem[];
+  let baseAspectRatio: ImageSetContent["aspectRatio"] | undefined;
+  if (baseContent.format === "image_set") {
+    nextItems = baseContent.items.map(card => ({ ...card }));
+    baseAspectRatio = baseContent.aspectRatio;
+  } else if (baseContent.format === "media" && ALLOWED_EMBEDDED_IMAGE_MIMES.has(baseContent.mimeType)) {
+    const baseBlob = db.prepare(
+      `SELECT b.id, b.digest, b.mime_type
+         FROM production_blobs b
+         JOIN revision_blob_links l ON l.blob_id = b.id
+        WHERE b.id = ? AND b.owner_id = ? AND b.purged_at IS NULL AND l.revision_id = ?`,
+    ).get(baseContent.blobId, scope.ownerId, baseRev.id) as { id: string; digest: string; mime_type: string } | undefined;
+    if (!baseBlob) {
+      throw new AgentError("INVALID_INPUT", "基准图片文件不存在或已清理，无法执行局部替换。");
+    }
+    const dims = sniffBlobImageHeaderDimensions(blobs, baseBlob.digest, baseBlob.mime_type);
+    if (!dims || dims.width < 1 || dims.height < 1) {
+      throw new AgentError("INVALID_INPUT", "无法读取基准图片的像素尺寸。");
+    }
+    nextItems = [{
+      itemId: "card-1",
+      blobId: baseBlob.id,
+      mimeType: baseBlob.mime_type as ImageMime,
+      width: dims.width,
+      height: dims.height,
+      sourceRevision: { artifactId: artifact.id, revisionId: baseRev.id },
+    }];
+  } else {
+    throw new AgentError("INVALID_INPUT", "基准修订不是套图或图片产物，无法执行 replaceItems 局部替换。");
+  }
+
+  const seenIndices = new Set<number>();
+  for (const rep of input.replaceItems) {
+    if (!Number.isInteger(rep.index) || rep.index < 0 || rep.index >= nextItems.length) {
+      throw new AgentError(
+        "INVALID_INPUT",
+        `套图局部替换下标 ${rep.index} 超出基准套图范围（0..${nextItems.length - 1}，共 ${nextItems.length} 张）。`,
+      );
+    }
+    if (seenIndices.has(rep.index)) {
+      throw new AgentError("INVALID_INPUT", `同一次局部替换不能重复指定下标 ${rep.index}。`);
+    }
+    seenIndices.add(rep.index);
+    const prev = nextItems[rep.index]!;
+    const rawId = rep.itemId?.trim();
+    const itemId = rawId && rawId.length > 0 ? rawId : prev.itemId;
+    if (!EMBEDDED_SLOT_KEY_RE.test(itemId)) {
+      throw new AgentError("INVALID_INPUT", `套图卡片 itemId "${itemId}" 格式无效。`);
+    }
+    const nextCaption = rep.caption === null
+      ? undefined
+      : rep.caption !== undefined
+        ? rep.caption
+        : prev.caption;
+    const resolved = resolveImageSetItemSource(db, scope, rep.source, blobs);
+    nextItems[rep.index] = {
+      itemId,
+      blobId: resolved.blobId,
+      mimeType: resolved.mimeType,
+      width: resolved.width,
+      height: resolved.height,
+      ...(nextCaption !== undefined ? { caption: nextCaption } : {}),
+      ...(resolved.sourceRevision ? { sourceRevision: resolved.sourceRevision } : {}),
+    };
+  }
+
+  // 校验未被替换的卡片原 blobId 在当前 owner 下仍有效且未清理（零拷贝复用原 blobId）
+  const checkLiveBaseBlob = db.prepare(
+    `SELECT 1
+       FROM production_blobs b
+       JOIN revision_blob_links l ON l.blob_id = b.id
+      WHERE b.id = ? AND b.owner_id = ? AND b.purged_at IS NULL AND l.revision_id = ?`,
+  );
+  const seenItemIds = new Set<string>();
+  for (let idx = 0; idx < nextItems.length; idx++) {
+    const card = nextItems[idx]!;
+    if (seenItemIds.has(card.itemId)) {
+      throw new AgentError("INVALID_INPUT", `替换后套图卡片 itemId "${card.itemId}" 发生重复冲突。`);
+    }
+    seenItemIds.add(card.itemId);
+    if (!seenIndices.has(idx)) {
+      if (!checkLiveBaseBlob.get(card.blobId, scope.ownerId, baseRev.id)) {
+        throw new AgentError("INVALID_INPUT", `基准套图第 ${idx + 1} 张原图片已清理或不可用，请重新组装套图。`);
+      }
+    }
+  }
+
+  const finalAspect = input.aspectRatio ?? baseAspectRatio;
+  return {
+    format: "image_set",
+    ...(finalAspect ? { aspectRatio: finalAspect } : {}),
+    items: nextItems as [ImageSetItem, ...ImageSetItem[]],
+  };
+}
+
 // 单事务：作用域/CAS 校验 → 修订落库 → 头推进 → 审阅组登记 → 交付关闭 → 回执 → 提案失效 → 事件。
 // 任何一步失败整体回滚；重放按规范化批次摘要比对，不只看 toolCallId。
 export function applyDelivery(
@@ -629,6 +1233,7 @@ export function applyDelivery(
   now: string,
   ctx: DeliveryContext,
   input: ToolDelivery,
+  options?: { blobs?: ProductionBlobs },
 ): { receipt: DeliveryReceipt; replayed: boolean } {
   const { request } = ctx;
   const items = input.items;
@@ -699,22 +1304,48 @@ export function applyDelivery(
   // 素材 create 分支先把受控 media_reference / local_output 解析为真实 MediaContent：
   // 前者必须来自同会话已采用的素材，后者必须指向已登记落盘的执行输出或冻结工程修订；
   // 再交给同一 insertRevision；模型不能上交任意媒体或 URL 冒充生成。
-  const resolvedContents = new Map<number, MarkdownContent | MediaContent>();
+  const resolvedContents = new Map<number, MarkdownContent | MediaContent | ImageSetContent>();
   const resolvedSources = new Map<number, RevisionRef>();
   for (let index = 0; index < items.length; index++) {
     const item = items[index]!;
     const content = item.content;
     if (content.format === "markdown") {
-      resolvedContents.set(index, content);
+      if (content.embeddedMedia !== undefined) {
+        const normalizedEmbedded = resolveEmbeddedMarkdownMedia(db, scope, content.embeddedMedia, options?.blobs);
+        resolvedContents.set(index, {
+          ...content,
+          embeddedMedia: normalizedEmbedded,
+        });
+      } else {
+        resolvedContents.set(index, content);
+      }
+      continue;
+    }
+    if (content.format === "image_set") {
+      if (item.kind !== "image") {
+        throw new AgentError("INVALID_INPUT", "套图内容（format=\"image_set\"）仅支持交付到图片（kind=\"image\"）产物。");
+      }
+      if ("replaceItems" in content) {
+        if (item.mode !== "revise") {
+          throw new AgentError("INVALID_INPUT", "新建套图必须提供完整 items 列表，不能使用 replaceItems。");
+        }
+        resolvedContents.set(
+          index,
+          resolveImageSetPartialReplace(db, scope, item.artifactId, item.baseRevisionId, content, options?.blobs),
+        );
+      } else {
+        resolvedContents.set(index, resolveImageSetCreate(db, scope, content, options?.blobs));
+      }
       continue;
     }
     if (content.format === "media_reference") {
       const resolved = resolveMediaReference(db, scope, content.blobId, item.kind as "image" | "video");
       if (!resolved) throw new AgentError("TARGET_SCOPE_MISMATCH", "引用的媒体不是本会话已采用的素材，不能作为产物交付。");
+      assertLiveDeliverableBlob(db, scope.ownerId, resolved.blobId, options?.blobs);
       resolvedContents.set(index, resolved);
       continue;
     }
-    const resolved = resolveLocalOutput(db, scope, item.kind as "image" | "video" | "audio", content.source);
+    const resolved = resolveLocalOutput(db, scope, item.kind as "image" | "video" | "audio", content.source, options?.blobs);
     resolvedContents.set(index, resolved.content);
     if (resolved.sourceRevision) resolvedSources.set(index, resolved.sourceRevision);
   }
@@ -734,9 +1365,11 @@ export function applyDelivery(
       ).run(artifactId, request.conversation_id, request.owner_id, item.title, item.kind, seq, now, now);
       const artifact = getArtifactRow(db, request.owner_id, artifactId)!;
       const source = resolvedSources.get(index);
-      const binding = bound ? source ? adoptedCreationBinding(db, source, bound.binding) : bound.binding : null;
+      const binding: CreationBinding | AuxiliaryCreationBinding | null = bound
+        ? (source ? adoptedCreationBinding(db, source, bound.binding) : bound.binding)
+        : (source ? minimalSourceProvenanceBinding(db, source) : null);
       const revision = insertRevision(db, now, artifact, null, { title: item.title, kind: item.kind, content: resolvedContents.get(index)! }, request.id, "delivered", binding);
-      if (binding) db.prepare("UPDATE artifacts SET work_id = ? WHERE id = ?").run(binding.workId, artifactId);
+      if (binding?.workId) db.prepare("UPDATE artifacts SET work_id = ? WHERE id = ?").run(binding.workId, artifactId);
       newRevisions[index] = revision;
       continue;
     }
@@ -749,11 +1382,19 @@ export function applyDelivery(
       throw new AgentError("STALE_REVISION", "产物已更新，请基于当前最新版本重新发起修改。", { currentRevisionId: artifact.head_revision_id });
     }
     const previous = getRevisionRow(db, artifact.id, item.baseRevisionId);
-    const previousBinding = revisionCreationBinding<CreationBinding>(db, artifact.id, item.baseRevisionId);
-    const legacyBinding = previousBinding ? null : legacyRevisionStageBinding(db, artifact.id, item.baseRevisionId);
-    // 显式审阅目标按修订绑定或真实当前引用核对归属；没有目标时继承真实归属。
+    const previousRawBinding = revisionCreationBinding<CreationBinding | AuxiliaryCreationBinding>(db, artifact.id, item.baseRevisionId);
+    const previousBinding =
+      previousRawBinding && "groupId" in previousRawBinding && typeof previousRawBinding.groupId === "string" && typeof previousRawBinding.itemId === "string"
+        ? previousRawBinding
+        : null;
+    const previousAuxBinding = !previousBinding && previousRawBinding ? previousRawBinding : null;
+    const legacyBinding = previousRawBinding ? null : legacyRevisionStageBinding(db, artifact.id, item.baseRevisionId);
+    // 显式审阅目标按修订绑定或真实当前引用核对归属；没有目标时继承真实归属（仅含 workId 的辅助衍生修订不隐式抢占审阅槽位）。
     const explicit = bound ? { workId: bound.workId, groupId: bound.groupId, itemId: bound.itemId } : undefined;
     if (explicit) {
+      if (previousAuxBinding?.workId && previousAuxBinding.workId !== explicit.workId) {
+        throw new AgentError("INVALID_INPUT", "不能把已有主稿改挂到其他视频或审阅事项。");
+      }
       const attributed = previousBinding ? { workId: previousBinding.workId, groupId: previousBinding.groupId, itemId: previousBinding.itemId }
         : legacyBinding ? { workId: legacyBinding.workId, groupId: legacyBinding.stage, itemId: legacyBinding.stage } : null;
       const ownership = attributed ?? artifactWorkOwnership(db, artifact, explicit);
@@ -770,11 +1411,15 @@ export function applyDelivery(
       plans.set(previousBinding.workId, plan);
       implicitDrafts.push({ workId: previousBinding.workId, groupId: previousBinding.groupId, itemId: previousBinding.itemId, itemIndex: index });
     }
-    const targetBinding = bound ? bound.binding
+    const targetBinding: CreationBinding | AuxiliaryCreationBinding | null = bound ? bound.binding
       : previousBinding ? previousBinding
+      : previousAuxBinding ? previousAuxBinding
       : inheritedBinding(db, artifact, scope);
     const source = resolvedSources.get(index);
-    const binding = targetBinding && source ? adoptedCreationBinding(db, source, targetBinding) : targetBinding;
+    const binding: CreationBinding | AuxiliaryCreationBinding | null =
+      isReviewSlotCreationBinding(targetBinding)
+        ? (source ? adoptedCreationBinding(db, source, targetBinding) : targetBinding)
+        : (source ? minimalSourceProvenanceBinding(db, source, targetBinding) : targetBinding);
     const revision = insertRevision(db, now, artifact, item.baseRevisionId, { title: item.title, kind: item.kind, content: resolvedContents.get(index)! }, request.id, "delivered", binding);
     newRevisions[index] = revision;
   }
@@ -827,6 +1472,7 @@ export function resolveLocalOutput(
   scope: { ownerId: string; conversationId: string },
   kind: "image" | "video" | "audio",
   source: { kind: "run_output"; runId: string; operationId: string; outputSlot: string } | { kind: "artifact_revision"; artifactId: string; revisionId: string },
+  blobs?: ProductionBlobs,
 ): { content: MediaContent; sourceRevision: RevisionRef | null } {
   let blobId: string;
   let sourceMedia: MediaContent | undefined;
@@ -858,16 +1504,36 @@ export function resolveLocalOutput(
     }
     blobId = operation.output_blob_id;
   }
-  // 库选材在当前会话建立准确修订与 blob 关联，字节仍登记在原会话；只沿已校验修订共享同 owner 媒体。
+  // 库选材在当前会话建立准确修订与 blob 关联，字节仍登记在原会话；只沿已校验修订共享同 owner 媒体，并严拒已归档/物理缺失 Blob。
   const blob = (source.kind === "artifact_revision"
-    ? db.prepare(`SELECT b.mime_type, b.duration_ms FROM production_blobs b
+    ? db.prepare(`SELECT b.id, b.owner_id, b.conversation_id, b.digest, b.mime_type, b.size_bytes, b.duration_ms, b.purged_at
+        FROM production_blobs b
         JOIN revision_blob_links l ON l.blob_id = b.id
         WHERE b.id = ? AND b.owner_id = ? AND l.revision_id = ?`)
       .get(blobId, scope.ownerId, source.revisionId)
-    : db.prepare("SELECT mime_type, duration_ms FROM production_blobs WHERE id = ? AND owner_id = ? AND conversation_id = ?")
-      .get(blobId, scope.ownerId, scope.conversationId)) as { mime_type: string; duration_ms: number | null } | undefined;
+    : db.prepare("SELECT id, owner_id, conversation_id, digest, mime_type, size_bytes, duration_ms, purged_at FROM production_blobs WHERE id = ? AND owner_id = ? AND conversation_id = ?")
+      .get(blobId, scope.ownerId, scope.conversationId)) as {
+    id: string;
+    owner_id: string;
+    conversation_id: string;
+    digest: string;
+    mime_type: string;
+    size_bytes: number;
+    duration_ms: number | null;
+    purged_at: string | null;
+  } | undefined;
   if (!blob) throw new AgentError("INVALID_INPUT", "引用的输出媒体不存在。");
-  const expected = kind === "video" ? ["video/mp4", "video/webm", "video/quicktime"] : kind === "audio" ? ["audio/mpeg", "audio/wav"] : ["image/png", "image/jpeg", "image/webp"];
+  if (blob.purged_at !== null) {
+    throw new AgentError("MEDIA_ARCHIVED", "引用的历史输出媒体已归档清理，不能作为正式产物交付。");
+  }
+  if (blobs) {
+    try {
+      blobs.verify(blob);
+    } catch {
+      throw new AgentError("MEDIA_ARCHIVED", "引用的输出媒体物理文件已清理或不可用，不能作为正式产物交付。");
+    }
+  }
+  const expected = kind === "video" ? ["video/mp4", "video/webm", "video/quicktime"] : kind === "audio" ? ["audio/mpeg", "audio/wav", "audio/mp4"] : ["image/png", "image/jpeg", "image/webp"];
   if (!expected.includes(blob.mime_type)) {
     throw new AgentError("INVALID_INPUT", `输出媒体类型 ${blob.mime_type} 与交付类型不一致。`);
   }
@@ -891,7 +1557,7 @@ export function adoptedCreationBinding(
   return {
     ...binding, workId: target.workId, groupId: target.groupId, itemId: target.itemId, purpose: target.purpose,
     inputSources: binding?.inputSources ?? [],
-    reviewInputs: binding?.workId === target.workId ? binding.reviewInputs : [],
+    reviewInputs: binding?.workId === target.workId && Array.isArray(binding.reviewInputs) ? binding.reviewInputs : [],
     ...(revision.run_id ? { runId: revision.run_id } : {}),
     adoptedFrom: { artifactId: source.artifactId, revisionId: source.revisionId },
   };
@@ -916,7 +1582,7 @@ export function insertRevision(
   db: AgentDatabase, now: string, artifact: ArtifactRow, baseRevisionId: string | null,
   item: { title: string; kind: string; content: ArtifactRevision["content"] }, requestId: string | null,
   origin: "delivered" | "library_import" | "tool_auxiliary" | "production_output" | "user_upload",
-  binding: CreationBinding | null = null, runId: string | null = null,
+  binding: CreationBinding | AuxiliaryCreationBinding | null = null, runId: string | null = null,
 ): ArtifactRevisionRow {
   const revisionId = newAgentId("rev");
   const maxRow = db.prepare(
@@ -929,9 +1595,29 @@ export function insertRevision(
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(revisionId, artifact.id, revisionNumber, baseRevisionId, requestId, runId, origin, digestOf(content), canonicalJson(content),
     binding ? canonicalJson(binding) : null, now);
-  // 媒体修订与作品库文件卡修订共享 blob、不复制字节；blob 关联同事务写入，文本修订没有 blob。
+  // 媒体修订与作品库文件卡修订共享 blob、不复制字节；Markdown 内嵌多图通过复合主键批量关联到 revision_blob_links。
   if (content.format === "media" || content.format === "file") {
     db.prepare("INSERT INTO revision_blob_links(revision_id,blob_id) VALUES(?,?)").run(revisionId, content.blobId);
+  } else if (content.format === "markdown" && content.embeddedMedia?.length) {
+    const seenSlotKeys = new Set<string>();
+    const linkStmt = db.prepare("INSERT OR IGNORE INTO revision_blob_links(revision_id, blob_id) VALUES (?, ?)");
+    for (const embedded of content.embeddedMedia) {
+      if (seenSlotKeys.has(embedded.slotKey)) {
+        throw new AgentError("INVALID_INPUT", `同一篇文稿的内嵌配图 slotKey "${embedded.slotKey}" 不能重复。`);
+      }
+      seenSlotKeys.add(embedded.slotKey);
+      linkStmt.run(revisionId, embedded.blobId);
+    }
+  } else if (content.format === "image_set") {
+    const seenItemIds = new Set<string>();
+    const linkStmt = db.prepare("INSERT OR IGNORE INTO revision_blob_links(revision_id, blob_id) VALUES (?, ?)");
+    for (const card of content.items) {
+      if (seenItemIds.has(card.itemId)) {
+        throw new AgentError("INVALID_INPUT", `同一套图的卡片 itemId "${card.itemId}" 不能重复。`);
+      }
+      seenItemIds.add(card.itemId);
+      linkStmt.run(revisionId, card.blobId);
+    }
   }
   db.prepare("UPDATE artifacts SET title = ?, work_id = COALESCE(?, work_id), head_revision_id = ?, head_revision_number = ?, updated_at = ? WHERE id = ?")
     .run(item.title, binding?.workId ?? null, revisionId, revisionNumber, now, artifact.id);
@@ -1253,7 +1939,12 @@ export function proposalPlanSource(
   if (!revision || revision.digest !== source.digest) return null;
   const legacy = legacyRevisionStageBinding(db, source.artifactId, source.revisionId);
   const modern = revisionCreationBinding<CreationBinding>(db, source.artifactId, source.revisionId);
-  const binding = modern ? { workId: modern.workId, groupId: modern.groupId, itemId: modern.itemId } : legacy ? { workId: legacy.workId, groupId: legacy.stage, itemId: legacy.stage } : null;
+  const binding =
+    modern && typeof modern.groupId === "string" && typeof modern.itemId === "string"
+      ? { workId: modern.workId, groupId: modern.groupId, itemId: modern.itemId }
+      : legacy
+        ? { workId: legacy.workId, groupId: legacy.stage, itemId: legacy.stage }
+        : null;
   return binding ? { source, binding, proposalDigest: row.digest } : null;
 }
 
@@ -1271,7 +1962,7 @@ export type TrustedOperationInput =
 // 付费前对已有渲染输入文件的探测结果（按 blobId 索引）；T6 起按槽位角色区分视频/音频事实。
 export type RenderFileProbe =
   | { ok: true; kind: "video"; width: number; height: number; displayWidth?: number; displayHeight?: number; durationMs: number; videoDurationMs: number; hasAudio: boolean; mimeType?: "video/mp4" | "video/webm" | "video/quicktime"; sizeBytes?: number }
-  | { ok: true; kind: "audio"; durationMs: number; mimeType?: "audio/mpeg" | "audio/wav" }
+  | { ok: true; kind: "audio"; durationMs: number; mimeType?: "audio/mpeg" | "audio/wav" | "audio/mp4" }
   | { ok: true; kind: "image"; width: number; height: number; sizeBytes?: number }
   | { ok: false; reason: string };
 
@@ -1292,6 +1983,8 @@ export const RENDER_CATALOG_KEY = "render:ordered_concat";
 export const NARRATED_CATALOG_KEY = "render:narrated_concat";
 export const TIMED_NARRATED_CATALOG_KEY = "render:timed_narrated_concat";
 export const MIXED_CATALOG_KEY = "render:mixed_concat";
+export const AUDIO_PODCAST_CATALOG_KEY = "render:audio_podcast";
+export const MAX_AUDIO_PODCAST_DURATION_MS = 3_600_000;
 
 export interface QuoteCatalogEntry {
   /** 本地 render 能力为 null；供应商模型为具体绑定，参与受理时的配置一致性比较。 */
@@ -1563,7 +2256,8 @@ export function productionAudioFacts(db: AgentDatabase, spec: AudioFactsSpec, ru
       if (!revision) return unknown;
       const content = JSON.parse(revision.content_json) as ArtifactRevision["content"];
       if (content.format === "markdown") return { ...empty, texts: [speechText(content)] };
-      // 工程修订的声音事实由代码运行时决定，静态不可追溯。
+      // 工程修订的声音事实由代码运行时决定，静态不可追溯；套图无音频。
+      if (content.format === "image_set") return empty;
       if (content.format === "project" || content.format === "subtitles") return unknown;
       blobId = content.blobId;
       sourceRunId = revision.run_id;
@@ -1626,6 +2320,22 @@ export function productionAudioFacts(db: AgentDatabase, spec: AudioFactsSpec, ru
     }
     // code_project 的输出由冻结工程运行决定，静态声音事实未知。
     if (parameters.assembly === "code_project") return { ...unknown, hasSpeech: false, hasMusic: false };
+    if (parameters.assembly === "audio_podcast") {
+      const segParts = parameters.segments.map(seg => readInput(operation.inputs[seg.inputSlot]!, source, beforeRun));
+      const musicGain = parameters.music ? (parameters.music.gain ?? 0.18) : 0;
+      const bedEvidence = parameters.music && musicGain > 0
+        ? readInput(operation.inputs[parameters.music.inputSlot]!, source, beforeRun)
+        : null;
+      if (bedEvidence?.hasSpeech) speechInMusic = true;
+      if (segParts.some(p => p.hasMusic) && bedEvidence !== null) stackedMusic = true;
+      return {
+        texts: segParts.flatMap(p => p.texts),
+        unknown: segParts.some(p => p.unknown),
+        speech: segParts.length === 1 ? segParts[0]!.speech : null,
+        hasSpeech: segParts.some(p => p.hasSpeech),
+        hasMusic: bedEvidence !== null || segParts.some(p => p.hasMusic),
+      };
+    }
     let originalHasMusic = false;
     let originalHasSpeech = false;
     const originals = parameters.segments.map((segment, index): AudioSummary["original"][number] => {
@@ -1752,22 +2462,39 @@ export function requirePaidProduction(intent: ProductionIntent | ToolProductionI
 }
 
 // S3：code_project 受理边界的一次性核对（付费/本地共用）。entrypoint 以冻结工程为权威，
-// 请求里的副本必须完全一致；outputPath 是本次执行将产生的未来文件，不必预先存在，
-// 但不得与封存文件或本操作输入的落位路径同名——否则恢复出的旧文件可以冒充本次产物。
+// 请求里的副本若给出必须完全一致（image_set 允许缺省直接沿用冻结工程入口）；
+// outputPath / outputPaths 是本次执行将产生的未来文件，不必预先存在，
+// 但不得重复、不得与封存文件或本操作输入的落位路径同名——否则恢复出的旧文件可以冒充本次产物。
 export function validateCodeProjectExecution(parameters: CodeProjectParameters, content: CreativeProjectContent, inputs: readonly InputRef[]): void {
-  if (canonicalJson(parameters.entrypoint) !== canonicalJson(content.entrypoint)) {
+  if (parameters.entrypoint !== undefined && canonicalJson(parameters.entrypoint) !== canonicalJson(content.entrypoint)) {
     throw new AgentError("INVALID_INPUT", "渲染入口与冻结工程不一致；请以工程当前的 entrypoint 重新发起。");
   }
-  if (content.files.some(file => file.relativePath === parameters.outputPath)) {
-    throw new AgentError("INVALID_INPUT", "工程输出路径与封存文件同名；输出由本次执行产生，请给输出独立路径。");
+  const declaredOutputs = parameters.expectedMediaKind === "image_set"
+    ? parameters.outputPaths
+    : [parameters.outputPath];
+  if (parameters.expectedMediaKind === "image_set") {
+    if (declaredOutputs.length < 1 || declaredOutputs.length > 35) {
+      throw new AgentError("INVALID_INPUT", "套图工程输出路径 outputPaths 数量须在 1 至 35 张之间。");
+    }
+    if (new Set(declaredOutputs).size !== declaredOutputs.length) {
+      throw new AgentError("INVALID_INPUT", "套图工程输出路径 outputPaths 不能包含重复路径。");
+    }
+    if (parameters.captions !== undefined && parameters.captions.length > declaredOutputs.length) {
+      throw new AgentError("INVALID_INPUT", "套图卡片说明 captions 数量不能超过 outputPaths 张数。");
+    }
   }
-  for (const [slot, input] of inputs.entries()) {
-    if (input.kind === "text" || input.kind === "project_revision") continue;
-    // 媒体输入按槽位物化为 inputs/<slot>.<扩展名>；operation_output 的最终 MIME 受理时
-    // 未知，按全部合法扩展核对分离。
-    for (const extension of CODE_PROJECT_INPUT_EXTENSIONS) {
-      if (parameters.outputPath === `inputs/${slot}${extension}`) {
-        throw new AgentError("INVALID_INPUT", "工程输出路径与输入文件落位同名；需要已有片段作输入时用输入槽位，请给输出独立路径。");
+  for (const outPath of declaredOutputs) {
+    if (content.files.some(file => file.relativePath === outPath)) {
+      throw new AgentError("INVALID_INPUT", "工程输出路径与封存文件同名；输出由本次执行产生，请给输出独立路径。");
+    }
+    for (const [slot, input] of inputs.entries()) {
+      if (input.kind === "text" || input.kind === "project_revision") continue;
+      // 媒体输入按槽位物化为 inputs/<slot>.<扩展名>；operation_output 的最终 MIME 受理时
+      // 未知，按全部合法扩展核对分离。
+      for (const extension of CODE_PROJECT_INPUT_EXTENSIONS) {
+        if (outPath === `inputs/${slot}${extension}`) {
+          throw new AgentError("INVALID_INPUT", "工程输出路径与输入文件落位同名；需要已有片段作输入时用输入槽位，请给输出独立路径。");
+        }
       }
     }
   }
@@ -1792,12 +2519,13 @@ export function normalizeOperationInputs(
   durationVerified: Map<string, boolean>;
   hasUnusedRevisions: boolean;
 } {
-  // 旁白 WAV 由上传或其他已登记源的实际解码事实准入。音乐槽沿用现有的程序音轨契约。
+  // 旁白/播客/音乐音频槽准入：支持 MP3、WAV 与纯音频 M4A（audio/mp4）。
   const acceptsAudio = (mimeType: string, blobId: string, music: boolean) => {
-    if (mimeType !== "audio/wav") return mimeType === "audio/mpeg";
-    if (music) return true;
-    const probe = probes?.get(blobId);
-    return probe?.ok && probe.kind === "audio" && probe.mimeType === "audio/wav";
+    if (mimeType === "audio/mpeg") return true;
+    if (mimeType !== "audio/wav" && mimeType !== "audio/mp4") return false;
+    if (music || !probes) return true;
+    const probe = probes.get(blobId);
+    return probe?.ok === true && probe.kind === "audio" && (probe.mimeType === "audio/wav" || probe.mimeType === "audio/mp4");
   };
   const revisions = new Map<string, string>();
   for (const source of inputSources) {
@@ -1845,6 +2573,8 @@ export function normalizeOperationInputs(
     const imageSlots = new Set<number>();
     let timedTargetMs = 0;
     const codeParameters = parameters?.assembly === "code_project" ? parameters : null;
+    const podcastParameters = parameters?.assembly === "audio_podcast" ? parameters : null;
+    let podcastBoundMs = 0;
     const checkLocalCodeInput = (slot: number, blob: { mime_type: string; size_bytes: number }) => {
       const mimeType = blob.mime_type as MediaContent["mimeType"];
       if (Object.hasOwn(MEDIA_INPUT_EXTENSION, mimeType)) {
@@ -1858,6 +2588,9 @@ export function normalizeOperationInputs(
       if (!project || project.conversation_id !== scope.conversationId || project.kind !== "project" || !revision) {
         throw new AgentError("INVALID_INPUT", "渲染工程必须引用本会话真实的冻结工程修订。");
       }
+      if (workId !== undefined && project.work_id !== null && project.work_id !== workId) {
+        throw new AgentError("TARGET_SCOPE_MISMATCH", "不能把其他作品的专属工程混入当前作品渲染。");
+      }
       const content = JSON.parse(revision.content_json) as CreativeProjectContent;
       validateCodeProjectExecution(codeParameters, content, op.inputs);
       if (localWriteBlobs) for (const file of content.files) {
@@ -1865,13 +2598,52 @@ export function normalizeOperationInputs(
         assertCreativeFileFits(file.relativePath, blob.size_bytes, `操作「${op.operationId}」冻结文件「${file.relativePath}」`);
       }
     }
-    if (parameters && parameters.assembly !== "code_project" && parameters.segmentIds) {
+    if (parameters && parameters.assembly !== "code_project" && parameters.assembly !== "audio_podcast" && parameters.segmentIds) {
       // 长度一致性在准备边界核对一次，随后随快照冻结（B2.3）。
       const visualCount = timelineParameters ? timelineParameters.segments.length
         : narratedParameters ? narratedParameters.videoInputSlots.length
         : op.inputs.length;
       if (parameters.segmentIds.length !== visualCount) {
         throw new AgentError("INVALID_INPUT", "片段 ID 数量与 render 的画面时间线不一致。");
+      }
+    }
+    if (podcastParameters) {
+      if (podcastParameters.segments.length < 1 || podcastParameters.segments.length > 48) {
+        throw new AgentError("INVALID_INPUT", "播客拼接片段数须在 1 至 48 段之间。");
+      }
+      const segSlots = new Set<number>();
+      for (const [segIdx, seg] of podcastParameters.segments.entries()) {
+        if (!Number.isInteger(seg.inputSlot) || seg.inputSlot < 0 || seg.inputSlot >= op.inputs.length) {
+          throw new AgentError("INVALID_INPUT", `第 ${segIdx + 1} 段播客音频引用的输入槽位无效。`);
+        }
+        if (seg.startMs !== undefined && (!Number.isInteger(seg.startMs) || seg.startMs < 0)) {
+          throw new AgentError("INVALID_INPUT", `第 ${segIdx + 1} 段播客音频 startMs 须为非负整数。`);
+        }
+        if (seg.durationMs !== undefined && (!Number.isInteger(seg.durationMs) || seg.durationMs < 50)) {
+          throw new AgentError("INVALID_INPUT", `第 ${segIdx + 1} 段播客音频 durationMs 须不少于 50 毫秒。`);
+        }
+        if (seg.pauseAfterMs !== undefined && (!Number.isInteger(seg.pauseAfterMs) || seg.pauseAfterMs < 0 || seg.pauseAfterMs > 10_000)) {
+          throw new AgentError("INVALID_INPUT", `第 ${segIdx + 1} 段播客气口停顿 pauseAfterMs 须在 0–10000 毫秒之间。`);
+        }
+        segSlots.add(seg.inputSlot);
+        audioSlots.add(seg.inputSlot);
+      }
+      if (podcastParameters.music) {
+        const mSlot = podcastParameters.music.inputSlot;
+        if (!Number.isInteger(mSlot) || mSlot < 0 || mSlot >= op.inputs.length) {
+          throw new AgentError("INVALID_INPUT", "播客背景音乐引用的输入槽位无效。");
+        }
+        if (segSlots.has(mSlot)) {
+          throw new AgentError("INVALID_INPUT", "播客背景音乐槽位与人声片段槽位不能互相重叠。");
+        }
+        audioSlots.add(mSlot);
+        musicSlots.add(mSlot);
+      }
+      if (audioSlots.size !== op.inputs.length) {
+        throw new AgentError("INVALID_INPUT", "播客拼接槽位必须完整覆盖全部输入且不留悬空槽位。");
+      }
+      if (podcastParameters.targetLufs !== undefined && (podcastParameters.targetLufs < -24 || podcastParameters.targetLufs > -12)) {
+        throw new AgentError("INVALID_INPUT", "播客目标响度 targetLufs 须在 -24 至 -12 LUFS 之间。");
       }
     }
     if (narratedParameters) {
@@ -1982,11 +2754,17 @@ export function normalizeOperationInputs(
         continue;
       }
       if (input.kind === "project_revision") {
-        // 工程修订作为数据输入：核对真实冻结修订；声音事实与时长静态未知。
+        if (op.kind === "render" && podcastParameters) {
+          throw new AgentError("INVALID_INPUT", "播客音频拼接槽位只接受真实音频输入，不支持 project_revision。");
+        }
+        // 工程修订作为数据输入：核对真实冻结修订且不跨作品越界；声音事实与时长静态未知。
         const artifact = getArtifactRow(db, scope.ownerId, input.projectRevision.artifactId);
         const revision = artifact ? getRevisionRow(db, artifact.id, input.projectRevision.revisionId) : undefined;
         if (!artifact || artifact.conversation_id !== scope.conversationId || artifact.kind !== "project" || !revision || revision.digest !== input.digest) {
           throw new AgentError("INVALID_INPUT", "工程输入必须引用本会话真实的冻结工程修订。");
+        }
+        if (workId !== undefined && artifact.work_id !== null && artifact.work_id !== workId) {
+          throw new AgentError("TARGET_SCOPE_MISMATCH", "不能把其他作品的专属工程混入当前作品渲染。");
         }
         facts.push({ kind: "project_revision" });
         if (op.kind === "render" && !codeParameters) { sources.push([]); durations.push(0); slotVerified.push(false); }
@@ -2047,7 +2825,9 @@ export function normalizeOperationInputs(
         const producer = operations.get(input.producerOperationId);
         if (!producer || producer.outputSlot !== input.outputSlot) throw new AgentError("INVALID_INPUT", "操作输出引用不存在。");
         if (op.kind === "render" && !codeParameters) {
-          const accepted = music ? producer.kind === "music" : audio ? producer.kind === "speech" : image ? producer.kind === "image" : producer.kind === "video" || producer.kind === "render";
+          const accepted = music ? (producer.kind === "music" || producer.kind === "speech")
+            : audio ? (producer.kind === "speech" || (podcastParameters !== null && producer.kind === "music"))
+            : image ? producer.kind === "image" : finalOutputIsVideo(producer);
           if (!accepted) {
             throw new AgentError("INVALID_INPUT", music ? "音乐槽只接受音乐生成输出或音频文件。" : audio ? "旁白槽只接受配音输出。" : image ? "图片片段只接受图片生成输出。" : narrated ? "视频画面槽不能引用图片或配音输出。" : "有序拼接不能把图片或配音当作视频片段。");
           }
@@ -2062,12 +2842,36 @@ export function normalizeOperationInputs(
         }
       }
     }
-    const frozenParameters: RenderParameters | null = !parameters || parameters.assembly === "code_project" ? parameters
-      : { ...parameters, ...resolveRenderCanvas(parameters, op.inputs, facts, operations, renderParameters, probes) };
+    const frozenParameters: RenderParameters | null =
+      !parameters || parameters.assembly === "code_project" || parameters.assembly === "audio_podcast"
+        ? parameters
+        : { ...parameters, ...resolveRenderCanvas(parameters, op.inputs, facts, operations, renderParameters, probes) };
     const frozenClock = frozenParameters?.assembly === "timed_narrated_concat" || frozenParameters?.assembly === "mixed_concat"
       ? cutClock(frozenParameters.segments, frozenParameters.fps)
       : null;
     const timelineErrors: string[] = [];
+    if (podcastParameters) {
+      const seconds = (ms: number) => `${(ms / 1000).toFixed(ms % 100 === 0 ? 1 : 3)}s`;
+      for (const [segIdx, seg] of podcastParameters.segments.entries()) {
+        const startMs = seg.startMs ?? 0;
+        const available = durations[seg.inputSlot] ?? 0;
+        if (slotVerified[seg.inputSlot] === true) {
+          if (startMs >= available) {
+            timelineErrors.push(`第 ${segIdx + 1} 段播客音频起点 ${seconds(startMs)} 超出源音频时长 ${seconds(available)}。`);
+            continue;
+          }
+          if (seg.durationMs !== undefined && startMs + seg.durationMs > available) {
+            timelineErrors.push(`第 ${segIdx + 1} 段播客音频从 ${seconds(startMs)} 起取 ${seconds(seg.durationMs)}，超出源音频可用时长 ${seconds(available)}。`);
+            continue;
+          }
+        }
+        const segDur = seg.durationMs ?? Math.max(0, available - startMs);
+        podcastBoundMs += segDur + (seg.pauseAfterMs ?? 0);
+      }
+      if (podcastBoundMs > MAX_AUDIO_PODCAST_DURATION_MS) {
+        timelineErrors.push(`播客整集预计总长约 ${(podcastBoundMs / 1000).toFixed(0)}s，超过单集 60 分钟（3600s）上限。`);
+      }
+    }
     if (timelineParameters) {
       // 视频裁切必须落在源文件真实时长内；图片只接受实际可解码的图片。
       // 同一既有时点内收集本操作全部确定的时间线问题，单错保原样，多错一次汇总交还 Pi。
@@ -2125,6 +2929,7 @@ export function normalizeOperationInputs(
           validateVisualPatches(frozenParameters.visualPatches, frozenParameters.width, frozenParameters.height, timedTargetMs, {
             availableImageSlots: imageSlots,
             fps: frozenParameters.fps,
+            maxInputSlot: 35,
           });
         } catch (error) {
           if (error instanceof AgentError) timelineErrors.push(error.message);
@@ -2239,6 +3044,12 @@ export function normalizeOperationInputs(
           ...(isAudibleMixedMusic(normalizedMixed.music) ? [sources[normalizedMixed.music!.inputSlot]!] : []),
           ...[...collectVisualPatchSlots(normalizedMixed.visualPatches)].map(slot => sources[slot]!),
         ]));
+      } else if (podcastParameters) {
+        const podcastMusicAudible = Boolean(podcastParameters.music && (podcastParameters.music.gain ?? 0.18) > 0);
+        operationSources.set(id, mergeSources([
+          ...podcastParameters.segments.map(seg => sources[seg.inputSlot]!),
+          ...(podcastMusicAudible && podcastParameters.music ? [sources[podcastParameters.music.inputSlot]!] : []),
+        ]));
       } else {
         operationSources.set(id, mergeSources(timelineParameters
           ? [...timelineParameters.segments.filter(segment => segment.durationMs > 0).map(segment => sources[segment.inputSlot]!),
@@ -2265,6 +3076,9 @@ export function normalizeOperationInputs(
       // code_project 输出时长由冻结工程运行决定：无静态上界，也不进预计成片披露。
       durationBounds.set(id, 0);
       durationVerified.set(id, false);
+    } else if (podcastParameters) {
+      durationBounds.set(id, podcastBoundMs);
+      durationVerified.set(id, podcastParameters.segments.every(seg => slotVerified[seg.inputSlot] === true));
     } else if (op.kind === "render") {
       const allSlotsVerified = slotVerified.length > 0 && slotVerified.every(Boolean);
       const bound = timelineParameters
@@ -2814,9 +3628,12 @@ export function applyRebindProposal(
     }
     if (change.voiceId !== undefined) throw new AgentError("INVALID_INPUT", "图片操作不接受音色参数。");
     let imageResolution = mediaOp.parameters.resolution;
-    if (mediaOp.parameters.aspectRatio === "16:9") {
-      if (change.model.providerId === "openai") imageResolution = "1536x864";
-      else if (change.model.providerId === "ark") imageResolution = "2560x1440";
+    if (change.model.providerId === "openai" || change.model.providerId === "ark") {
+      imageResolution = defaultImageResolutionForProvider(
+        change.model.providerId,
+        mediaOp.parameters.aspectRatio,
+        mediaOp.parameters.resolution,
+      );
     }
     return {
       ...mediaOp,

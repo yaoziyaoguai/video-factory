@@ -178,7 +178,7 @@ export function validateClientUploadFile(file: File, options?: { forRecovery?: b
     }
     return null;
   }
-  if (ext === ".mp3" || ext === ".wav") {
+  if (ext === ".mp3" || ext === ".wav" || ext === ".m4a") {
     if (file.size > 100 * 1024 * 1024) {
       return options?.forRecovery ? "单个音频不能超过 100 MiB，请选择原文件。" : "单个音频不能超过 100 MiB，请缩小文件后再上传。";
     }
@@ -190,7 +190,7 @@ export function validateClientUploadFile(file: File, options?: { forRecovery?: b
     }
     return null;
   }
-  return "请上传单个 JPG、PNG、WebP、MP4、MOV、WebM、MP3 或 WAV 文件，并保留对应扩展名。";
+  return "请上传单个 JPG、PNG、WebP、MP4、MOV、WebM、MP3 或 WAV / M4A 文件，并保留对应扩展名。";
 }
 
 export function AgentWorkbench({ onLogout, storageOwner }: {
@@ -3489,9 +3489,9 @@ export function AgentWorkbench({ onLogout, storageOwner }: {
                 }} placeholder="输入创作想法，或键入 / 快速指定 Skill…" aria-label="消息输入" aria-describedby="agent-composer-hint" />
                 <div className="agent-composer-tools"><label className="agent-skill-selector"><Sparkles /><select aria-label="指定 Skill" disabled={!!transition || !!currentDraft.proposalId || Boolean(skillMutation)} value={skillId ?? ""} onChange={event => { setSkillId(event.target.value || null); setSkillNotice(""); }}><option value="">Skill · 自动选择</option>{bootstrap?.skills.map(skill => <option key={skill.id} value={skill.id}>{skill.name}</option>)}</select></label>
                   <div className="agent-composer-pickers"><button type="button" className="agent-library-picker-trigger" aria-label="从作品库选择" title="从作品库选择素材或制作文件" disabled={!!transition || Boolean(skillMutation)} ref={libraryPickerTrigger} onPointerEnter={preloadWorkLibrary} onFocus={preloadWorkLibrary} onTouchStart={preloadWorkLibrary} onClick={() => { setSkillNotice(""); setLibraryPickerOpen(true); }}><Film aria-hidden="true" />作品库</button>
-                  <input key={`choose-${composerToken}-${routeToken}`} type="file" ref={filePicker} hidden multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav" aria-label="选择本地素材"
+                  <input key={`choose-${composerToken}-${routeToken}`} type="file" ref={filePicker} hidden multiple accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav,.m4a,audio/mp4" aria-label="选择本地素材"
                     onChange={event => { if (event.target.files) attachFiles(Array.from(event.target.files)); event.target.value = ""; }} />
-                  <input key={`recover-${composerToken}-${routeToken}`} type="file" ref={recoveryFilePicker} hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav" aria-label="选择原文件继续上传"
+                  <input key={`recover-${composerToken}-${routeToken}`} type="file" ref={recoveryFilePicker} hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov,.webm,.mp3,.wav,.m4a,audio/mp4" aria-label="选择原文件继续上传"
                     onChange={event => { const file = event.target.files?.[0]; if (file) void resumeWithFile(file); event.target.value = ""; }} />
                   <button type="button" className="agent-library-picker-trigger" aria-label="上传素材" title="上传素材，也可拖入文件或粘贴截图"
                     disabled={!!transition || sendingNow} onClick={() => filePicker.current?.click()}><Paperclip aria-hidden="true" />上传素材</button>

@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, Captions, Check, Columns2, Download, Ellipsis, FolderOpen, History, ListChecks, Pencil, Scissors, Sparkles, Volume2, X } from "lucide-react";
 import { motion } from "motion/react";
 import { LastReviewFeedback } from "./LastReviewFeedback.js";
@@ -1189,6 +1189,35 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
   const prevPlaybackKeyRef = useRef("");
   const [playbackUiSec, setPlaybackUiSec] = useState<number | null>(null);
   const [measuredMedia, setMeasuredMedia] = useState<{ revisionId: string; width: number; height: number; durationSec: number | null } | null>(null);
+  const updateMeasuredMedia = useCallback(
+    (targetRevisionId: string | undefined, dims: { width: number; height: number; durationSec: number | null }) => {
+      if (!targetRevisionId) return;
+      setMeasuredMedia(prev =>
+        prev
+        && prev.revisionId === targetRevisionId
+        && prev.width === dims.width
+        && prev.height === dims.height
+        && prev.durationSec === dims.durationSec
+          ? prev
+          : { revisionId: targetRevisionId, width: dims.width, height: dims.height, durationSec: dims.durationSec },
+      );
+    },
+    [],
+  );
+  const previousRevisionIdForDims = previous.revision?.revisionId;
+  const currentRevisionIdForDims = revision?.revisionId;
+  const handlePreviousDimensionsChange = useCallback(
+    (dims: { width: number; height: number; durationSec: number | null }) => {
+      updateMeasuredMedia(previousRevisionIdForDims, dims);
+    },
+    [previousRevisionIdForDims, updateMeasuredMedia],
+  );
+  const handleCurrentDimensionsChange = useCallback(
+    (dims: { width: number; height: number; durationSec: number | null }) => {
+      updateMeasuredMedia(currentRevisionIdForDims, dims);
+    },
+    [currentRevisionIdForDims, updateMeasuredMedia],
+  );
   const [restoreBusy, setRestoreBusy] = useState(false);
   const [restoreError, setRestoreError] = useState("");
   const [, setSubtitleBufferTick] = useState(0);
@@ -2262,13 +2291,13 @@ function ReviewItemCard({ conversationId, storageOwner, work, group, item, workS
         <RevisionBody title={work.title} key={previous.revision.revisionId} revision={previous.revision} simulated={simulated} hideDirectDownload={canTopDirectDownload} initialTime={playbackTime.current}
           preload={comparePreload.previous} eagerMedia={hearingPrevious}
           onPlaybackChange={state => { if (hearingPrevious) reportPlayback(previous.revision, state); }}
-          onDimensionsChange={dims => { if (previous.revision) setMeasuredMedia({ revisionId: previous.revision.revisionId, ...dims }); }} />
+          onDimensionsChange={handlePreviousDimensionsChange} />
       </div> : null}
       {displayedSource?.kind === "artifact_revision"
         ? displayRevision ? <div className="agent-stage-body" data-cut="current" hidden={hearingPrevious}><RevisionBody title={work.title} key={displayRevision.revisionId} revision={displayRevision} subtitleEditor={active && !viewingOld && !hearingPrevious ? { buffers, onSaved: onViewingRevision, onBufferChange: () => setSubtitleBufferTick(v => v + 1), autoEdit: Boolean(autoEditSubtitleRevisionId && autoEditSubtitleRevisionId === displayRevision.revisionId) } : undefined} simulated={simulated} hideDirectDownload={canTopDirectDownload} initialTime={playbackPositions.get(playbackKey)}
           preload={comparePreload.current} eagerMedia={!hearingPrevious && comparePreload.current === "metadata"}
           onPlaybackChange={state => { if (!hearingPrevious) reportPlayback(revision, state); }}
-          onDimensionsChange={dims => { if (revision) setMeasuredMedia({ revisionId: revision.revisionId, ...dims }); }}
+          onDimensionsChange={handleCurrentDimensionsChange}
           onTimeUpdate={time => {
             if (!hearingPrevious) {
               playbackTime.current = time;

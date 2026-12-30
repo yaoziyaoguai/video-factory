@@ -23,9 +23,11 @@ import type {
   SkillPackagesView, InstallSkillPackage, RemoveSkillPackage, UploadForm, UploadReceipt,
   CreateSubtitleTrack, SaveSubtitleRevision, SubtitleReceipt, RemixTimeline, RemixCommand, LocalCreationReceipt,
   StudioAccounts, CreateStudioAccount, UpdateStudioAccount, SaveBudgetPolicy, BudgetPolicies, BudgetPolicy, BudgetSummary,
-  DomesticVideoPlatform, SocialPublishMode, SocialPublishPlatformCopy, SocialPublishDraft,
+  DomesticVideoPlatform, SocialPublishChannel, SocialPublishModality, SocialPublishMode, SocialPublishPlatformCopy, SocialPublishDraft,
+  SocialPublishAudioReleaseConfig, SocialPublishMusicMetadata, PodcastShowView, SavePodcastShowInput,
   SocialPublishDispatchTargetStatus, SocialPublishDispatchTarget, SocialPublishDispatch,
   SocialPublishView, SaveSocialPublishDraftInput, CreateSocialPublishDispatchInput, UpdateSocialPublishReceiptInput,
+  WechatMpConnectionView, SaveWechatMpConnectionInput, DeleteWechatMpConnectionInput,
 } from "../../shared/agent/generated/contracts.js";
 
 // /api/agent/v1 的浏览器客户端：类型全部来自生成契约，不手写第二份 DTO。
@@ -1332,7 +1334,7 @@ function uploadFile(
 // 多处预览共用同一条在途读取；成功内容仍由工作台按准确修订保存，失败后可重新请求。
 const revisionReads = new Map<string, Promise<ArtifactRevision>>();
 function readRevision(artifactId: string, revisionId: string): Promise<ArtifactRevision> {
-  const key = `${artifactId}:${revisionId}`;
+  const key = `${getAuthGeneration()}:${artifactId}:${revisionId}`;
   const existing = revisionReads.get(key);
   if (existing) return existing;
   const pending = requestJson<ArtifactRevision>("GET", `/api/agent/v1/artifacts/${encodeURIComponent(artifactId)}/revisions/${encodeURIComponent(revisionId)}`)
@@ -1346,11 +1348,12 @@ const bootstrapReads = new Map<string, Promise<Bootstrap>>();
 function readBootstrap(): Promise<Bootstrap> {
   const initial = takeInitialBootstrap();
   if (initial) return Promise.resolve(initial);
-  const existing = bootstrapReads.get("current");
+  const key = `${getAuthGeneration()}:current`;
+  const existing = bootstrapReads.get(key);
   if (existing) return existing;
   const pending = requestJson<Bootstrap>("GET", "/api/agent/v1/bootstrap")
-    .finally(() => { bootstrapReads.delete("current"); });
-  bootstrapReads.set("current", pending);
+    .finally(() => { bootstrapReads.delete(key); });
+  bootstrapReads.set(key, pending);
   return pending;
 }
 
@@ -1359,21 +1362,23 @@ function listConversations(cursor?: string): Promise<ConversationPage> {
   if (cursor) {
     return requestJson<ConversationPage>("GET", `/api/agent/v1/conversations?cursor=${encodeURIComponent(cursor)}`);
   }
-  const existing = conversationFirstPageReads.get("first");
+  const key = `${getAuthGeneration()}:first`;
+  const existing = conversationFirstPageReads.get(key);
   if (existing) return existing;
   const pending = requestJson<ConversationPage>("GET", "/api/agent/v1/conversations")
-    .finally(() => { conversationFirstPageReads.delete("first"); });
-  conversationFirstPageReads.set("first", pending);
+    .finally(() => { conversationFirstPageReads.delete(key); });
+  conversationFirstPageReads.set(key, pending);
   return pending;
 }
 
 const snapshotReads = new Map<string, Promise<Snapshot>>();
 function readSnapshot(conversationId: string): Promise<Snapshot> {
-  const existing = snapshotReads.get(conversationId);
+  const key = `${getAuthGeneration()}:${conversationId}`;
+  const existing = snapshotReads.get(key);
   if (existing) return existing;
   const pending = requestJson<Snapshot>("GET", `/api/agent/v1/conversations/${encodeURIComponent(conversationId)}/snapshot`)
-    .finally(() => { snapshotReads.delete(conversationId); });
-  snapshotReads.set(conversationId, pending);
+    .finally(() => { snapshotReads.delete(key); });
+  snapshotReads.set(key, pending);
   return pending;
 }
 
@@ -1591,10 +1596,17 @@ export const agentApi = {
     return requestJson<LibraryAssetPage>("GET", `/api/agent/v1/library/assets${suffix}`, undefined, "no-store", signal);
   },
 
-  getSocialPublishView: (artifactId: string, revisionId: string, signal?: AbortSignal): Promise<SocialPublishView> =>
+  getSocialPublishView: (
+    artifactId: string,
+    revisionId: string,
+    signal?: AbortSignal,
+    modality?: SocialPublishModality,
+  ): Promise<SocialPublishView> =>
     requestJson<SocialPublishView>(
       "GET",
-      `/api/agent/v1/artifacts/${encodeURIComponent(artifactId)}/revisions/${encodeURIComponent(revisionId)}/social-publish`,
+      `/api/agent/v1/artifacts/${encodeURIComponent(artifactId)}/revisions/${encodeURIComponent(revisionId)}/social-publish${
+        modality ? `?modality=${encodeURIComponent(modality)}` : ""
+      }`,
       undefined,
       "no-store",
       signal,
@@ -1618,6 +1630,45 @@ export const agentApi = {
     requestJson<SocialPublishDispatch>(
       "POST",
       `/api/agent/v1/social-publish/dispatches/${encodeURIComponent(dispatchId)}/receipts`,
+      input,
+    ),
+
+  getWechatMpConnection: (signal?: AbortSignal): Promise<WechatMpConnectionView> =>
+    requestJson<WechatMpConnectionView>(
+      "GET",
+      "/api/agent/v1/social-publish/connections/wechat-mp",
+      undefined,
+      "no-store",
+      signal,
+    ),
+
+  saveWechatMpConnection: (input: SaveWechatMpConnectionInput): Promise<WechatMpConnectionView> =>
+    requestJson<WechatMpConnectionView>(
+      "PUT",
+      "/api/agent/v1/social-publish/connections/wechat-mp",
+      input,
+    ),
+
+  deleteWechatMpConnection: (input: DeleteWechatMpConnectionInput): Promise<WechatMpConnectionView> =>
+    requestJson<WechatMpConnectionView>(
+      "DELETE",
+      "/api/agent/v1/social-publish/connections/wechat-mp",
+      input,
+    ),
+
+  getPodcastShow: (signal?: AbortSignal): Promise<PodcastShowView> =>
+    requestJson<PodcastShowView>(
+      "GET",
+      "/api/agent/v1/podcasts/show",
+      undefined,
+      "no-store",
+      signal,
+    ),
+
+  savePodcastShow: (input: SavePodcastShowInput): Promise<PodcastShowView> =>
+    requestJson<PodcastShowView>(
+      "PUT",
+      "/api/agent/v1/podcasts/show",
       input,
     ),
 };
@@ -1750,4 +1801,4 @@ export function subscribeEvents(
   return { close };
 }
 
-export type { ArtifactHead, ArtifactRevision, Bootstrap, Conversation, Message, Proposal, Snapshot, Target, UserProfile, SaveUserProfile, PexelsSettings, NewsNowSettings, KeyedMaterialSettings, KeylessMaterialSettings, EdgeTtsSettings, SavePexelsSettings, SaveNewsNowSettings, SaveKeylessServiceSettings, SaveEdgeTtsSettings, SaveFreeServiceSettingsReceipt, Work, MaterialBatch, LibraryVideo, LibraryAsset, LibraryAssetMediaKind, LibraryAssetSourceCategory, LibraryAssetRef, LibraryAssetVersion, DomesticVideoPlatform, SocialPublishMode, SocialPublishPlatformCopy, SocialPublishDraft, SocialPublishDispatchTargetStatus, SocialPublishDispatchTarget, SocialPublishDispatch, SocialPublishView, SaveSocialPublishDraftInput, CreateSocialPublishDispatchInput, UpdateSocialPublishReceiptInput };
+export type { ArtifactHead, ArtifactRevision, Bootstrap, Conversation, Message, Proposal, Snapshot, Target, UserProfile, SaveUserProfile, PexelsSettings, NewsNowSettings, KeyedMaterialSettings, KeylessMaterialSettings, EdgeTtsSettings, SavePexelsSettings, SaveNewsNowSettings, SaveKeylessServiceSettings, SaveEdgeTtsSettings, SaveFreeServiceSettingsReceipt, Work, MaterialBatch, LibraryVideo, LibraryAsset, LibraryAssetMediaKind, LibraryAssetSourceCategory, LibraryAssetRef, LibraryAssetVersion, DomesticVideoPlatform, SocialPublishChannel, SocialPublishModality, SocialPublishMode, SocialPublishPlatformCopy, SocialPublishAudioReleaseConfig, SocialPublishMusicMetadata, PodcastShowView, SavePodcastShowInput, SocialPublishDraft, SocialPublishDispatchTargetStatus, SocialPublishDispatchTarget, SocialPublishDispatch, SocialPublishView, SaveSocialPublishDraftInput, CreateSocialPublishDispatchInput, UpdateSocialPublishReceiptInput, WechatMpConnectionView, SaveWechatMpConnectionInput, DeleteWechatMpConnectionInput };

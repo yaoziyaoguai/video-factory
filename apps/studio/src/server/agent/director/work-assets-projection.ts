@@ -469,7 +469,8 @@ export function projectLatestWorkCut(
         pictureBlobId = picInfo.blobId;
         recordUsed(picInfo);
       }
-      if (segments.length < 24) {
+      const maxProjectedSegments = params.assembly === "mixed_concat" ? 36 : 24;
+      if (segments.length < maxProjectedSegments) {
         segments.push({
           shotIndex: i + 1,
           segmentId: `seg-${i + 1}`,

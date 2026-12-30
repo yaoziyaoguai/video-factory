@@ -272,11 +272,43 @@ button.frame-social-badge:hover {
   gap: 6px;
 }
 
-/* —— 五大平台勾选胶囊 —— */
+/* —— 12 平台双层勾选矩阵（主力平台 5 + 扩展矩阵 7） —— */
+.frame-social-platform-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.frame-social-platform-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.frame-social-tier-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.frame-social-tier-label {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--frame-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.frame-social-tier-hint {
+  font-size: 11px;
+  color: var(--frame-muted);
+}
+
 .frame-social-platform-pills {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 7px;
 }
 
 .frame-social-platform-pill {
@@ -548,6 +580,199 @@ button.frame-social-badge:hover {
   line-height: 1.5;
 }
 
+/* —— 微信公众号草稿箱连接配置卡 —— */
+.frame-social-wechat-card {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-shelf);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.frame-social-wechat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+/* —— Stage 5 11 台长文投递通道图例、A/B 候选标题编辑器与 GEO 合规净化设置卡 —— */
+.frame-social-article-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-surface);
+  font-size: 11.5px;
+  color: var(--frame-muted);
+}
+
+.frame-social-alt-titles-box,
+.frame-social-geo-card {
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-shelf);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.frame-social-alt-title-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.frame-social-alt-title-row {
+  display: grid;
+  grid-template-columns: 52px 1fr auto auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.frame-social-geo-rule-note {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--frame-line-strong);
+  background: var(--frame-surface);
+  color: var(--frame-ink);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.frame-social-geo-rule-note strong {
+  font-weight: 650;
+  color: var(--frame-ink);
+}
+
+/* —— Stage 3 有序套图总览条、平台可视化选图器与逐图图注编辑区 —— */
+.frame-social-gallery-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.frame-social-gallery-thumb {
+  position: relative;
+  flex: 0 0 58px;
+  aspect-ratio: 3 / 4;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-plinth);
+  overflow: hidden;
+}
+
+.frame-social-gallery-thumb img,
+.frame-social-picker-card img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.frame-social-gallery-index {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--frame-paper);
+  border: 1px solid var(--frame-line);
+  color: var(--frame-ink);
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.frame-social-picker-box {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-shelf);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.frame-social-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(66px, 1fr));
+  gap: 8px;
+}
+
+.frame-social-picker-card {
+  position: relative;
+  padding: 0;
+  aspect-ratio: 3 / 4;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-plinth);
+  overflow: hidden;
+  cursor: pointer;
+  opacity: 0.48;
+  transition: opacity 120ms ease, border-color 120ms ease;
+}
+
+.frame-social-picker-card[aria-pressed="true"] {
+  opacity: 1;
+  border: 2px solid var(--frame-ink);
+}
+
+.frame-social-picker-card:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.frame-social-picker-order {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--frame-cta-bg);
+  color: var(--frame-cta-ink);
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.frame-social-captions-box {
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-shelf);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.frame-social-caption-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.frame-social-caption-row {
+  display: grid;
+  grid-template-columns: 40px 1fr auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.frame-social-caption-idx {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--frame-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 /* —— 话题标签芯片区 —— */
 .frame-social-tags-wrap {
   display: flex;
@@ -642,11 +867,136 @@ button.frame-social-badge:hover {
   width: 76px;
   aspect-ratio: 3 / 4;
 }
+.frame-social-poster-preview[data-ratio="1:1"] {
+  width: 84px;
+  aspect-ratio: 1 / 1;
+}
 .frame-social-poster-preview img {
   display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+/* —— Stage 4 双音频模态切换器、自托管 Podcast RSS 专辑卡与商业音乐发行四槽位区 —— */
+.frame-social-audio-switch {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.frame-social-audio-switch-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-surface);
+  color: var(--frame-muted);
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.frame-social-audio-switch-btn:hover:not(:disabled) {
+  background: var(--frame-soft);
+  color: var(--frame-ink);
+}
+.frame-social-audio-switch-btn[aria-pressed="true"] {
+  background: var(--frame-active);
+  border-color: var(--frame-line-strong);
+  color: var(--frame-ink);
+}
+.frame-social-audio-switch-btn strong {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--frame-ink);
+}
+.frame-social-audio-switch-btn small {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--frame-muted);
+}
+
+.frame-social-podcast-card,
+.frame-social-music-card {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-shelf);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.frame-social-rss-url-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--frame-line-strong);
+  background: var(--frame-surface);
+}
+
+.frame-social-rss-url-code {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--frame-ink);
+  overflow-wrap: anywhere;
+}
+
+.frame-social-rss-guide-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 6px 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-surface);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--frame-muted);
+}
+.frame-social-rss-guide-grid strong {
+  color: var(--frame-ink);
+  font-weight: 650;
+}
+
+.frame-social-slot-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 9px;
+}
+
+.frame-social-slot-item {
+  padding: 9px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--frame-line);
+  background: var(--frame-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.frame-social-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--frame-ink);
+}
+
+.frame-social-credits-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
 }
 
 .frame-social-editor-footer {

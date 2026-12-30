@@ -3,7 +3,7 @@ import type { Bootstrap, ModelBinding } from "../../shared/agent/generated/contr
 import type { AgentDatabase } from "./db.js";
 import {
   arkVideoCatalogEntry, arkVideoModelEntry, arkVideoUnavailableReason, DEFAULT_ARK_VIDEO_PROFILE,
-  mediaBinding, parseAgentMediaConfig, narratedRenderCatalogEntry, renderCatalogEntry, timedNarratedRenderCatalogEntry, mixedRenderCatalogEntry,
+  mediaBinding, parseAgentMediaConfig, narratedRenderCatalogEntry, renderCatalogEntry, timedNarratedRenderCatalogEntry, mixedRenderCatalogEntry, audioPodcastRenderCatalogEntry,
   type AgentMediaConfig, type ArkVideoProfile, type LocalRenderFacts,
 } from "./media-config.js";
 import { NARRATED_CATALOG_KEY, RENDER_CATALOG_KEY, TIMED_NARRATED_CATALOG_KEY, type QuoteCatalog } from "./artifact-store.js";
@@ -116,6 +116,7 @@ export function arkVideoCatalog(current: ArkVideoCurrent | null, render: LocalRe
   if (render.available && render.aacAvailable) catalog[NARRATED_CATALOG_KEY] = narratedRenderCatalogEntry();
   if (render.available && render.aacAvailable) catalog[TIMED_NARRATED_CATALOG_KEY] = timedNarratedRenderCatalogEntry();
   if (render.available && render.aacAvailable) catalog["render:mixed_concat"] = mixedRenderCatalogEntry();
+  if (render.available && render.probeAvailable) catalog["render:audio_podcast"] = audioPodcastRenderCatalogEntry();
   return catalog;
 }
 

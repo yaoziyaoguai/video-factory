@@ -113,9 +113,14 @@ export function verifyRenderScopeAndMediaRefs(
     if (src.kind === "artifact_revision") checkArtifactRef(src.artifactId, src.revisionId);
   }
   for (const op of project.operations) {
+    if (op.parameters.assembly === "code_project") {
+      checkArtifactRef(op.parameters.projectRevision.artifactId, op.parameters.projectRevision.revisionId);
+    }
     for (const inp of op.inputs) {
       if (inp.kind === "artifact_revision") {
         checkArtifactRef(inp.artifactId, inp.revisionId);
+      } else if (inp.kind === "project_revision") {
+        checkArtifactRef(inp.projectRevision.artifactId, inp.projectRevision.revisionId);
       } else if (inp.kind === "blob") {
         const key = blobKey(inp.blobId);
         if (!blobIdByRefKey.has(key)) blobIdByRefKey.set(key, inp.blobId);

@@ -87,19 +87,51 @@ import {
   freeServiceIdOf, readFreeServiceSettings, readFreeServiceSettingsDirectory, saveKeyedServiceSettings, saveKeylessServiceSettings,
   saveNewsNowServiceSettings, saveEdgeTtsServiceSettings,
 } from "./free-service-settings.js";
-import type { CleanupStorage, FrameHealth, SaveEdgeTtsSettings, SaveKeylessServiceSettings, SaveNewsNowSettings, SavePexelsSettings, SocialPublishDispatch, SocialPublishTicketDispatchResponse, SocialPublishView } from "../../shared/agent/generated/contracts.js";
+import type {
+  CleanupStorage,
+  FrameHealth,
+  PodcastShowView,
+  SaveEdgeTtsSettings,
+  SaveKeylessServiceSettings,
+  SaveNewsNowSettings,
+  SavePexelsSettings,
+  SocialPublishDispatch,
+  SocialPublishModality,
+  SocialPublishTicketDispatchResponse,
+  SocialPublishView,
+  WechatMpConnectionView,
+} from "../../shared/agent/generated/contracts.js";
+import {
+  getPodcastShowView as readPodcastShow,
+  renderPublicPodcastFeedXml as buildPublicPodcastFeedXml,
+  resolvePublicPodcastEpisodeAudio as readPublicPodcastEpisodeAudio,
+  resolvePublicPodcastEpisodeCover as readPublicPodcastEpisodeCover,
+  resolvePublicPodcastShowCover as readPublicPodcastShowCover,
+  savePodcastShow as upsertPodcastShow,
+  type RenderedPodcastFeedXml,
+  type ResolvedPodcastMediaStream,
+} from "./podcast-rss.js";
 import {
   createSocialPublishDispatch as createSocialDispatch,
+  downloadArticleDocument as exportArticleDocument,
+  downloadImageSetZip as exportImageSetZip,
   getSocialPublishView as readSocialView,
   readSocialPublishTicketDispatch as readSocialTicketDispatch,
   readSocialPublishTicketPoster as readSocialTicketPoster,
   recordSocialPublishReceipt as writeSocialReceipt,
   recordSocialPublishTicketReceipt as writeSocialTicketReceipt,
+  resolveSocialPublishTicketAsset as resolveSocialTicketAsset,
   resolveSocialPublishTicketVideo as resolveSocialTicketVideo,
   saveSocialPublishDraft as writeSocialDraft,
   sweepExpiredSocialPublishTickets,
+  type DownloadedArticleDocument,
   type ResolvedTicketVideo,
 } from "./social-publish.js";
+import {
+  deleteWechatMpConnection as removeWechatConnection,
+  getWechatMpConnectionView as readWechatConnection,
+  saveWechatMpConnection as upsertWechatConnection,
+} from "./wechat-mp-client.js";
 import { batchToRuns, runRow, runSegments, type RunRow } from "./production-store.js";
 import { getScopedRunRow } from "./production-index.js";
 import { retainedVideoMaterials } from "./library-materials.js";
@@ -151,6 +183,9 @@ export interface AgentServiceOptions {
   flowClient?: FlowBrowserClient;
   retention?: MediaRetention;
   stockFetch?: typeof fetch;
+  wechatFetch?: typeof fetch;
+  egressIpHint?: string | null;
+  publicOrigin?: string;
   refreshMediaModels?: () => void;
   runnerReachable?: () => Promise<boolean>;
   skills: () => Bootstrap["skills"];
@@ -1429,6 +1464,7 @@ export class AgentService {
     if (!artifact || !revision) throw new AgentError("NOT_FOUND", "没有找到这个产物修订。");
     const view = rowToArtifactRevision(revision);
     const ids = view.content.format === "project" ? view.content.files.map(file => file.blobId)
+      : view.content.format === "image_set" ? view.content.items.map(item => item.blobId)
       : (view.content.format === "markdown" || view.content.format === "subtitles") ? [] : [view.content.blobId];
     if (ids.length) {
       const archived = stmt(this.options.db, "SELECT max(purged_at) FROM production_blobs WHERE owner_id=? AND id IN (SELECT value FROM json_each(?))")
@@ -1671,17 +1707,30 @@ export class AgentService {
       FROM artifact_revisions r JOIN artifacts a ON a.id=r.artifact_id LEFT JOIN works w ON w.id=a.work_id
       WHERE a.owner_id=? AND r.id=?`).get(ownerId, revisionId) as {title:string; revisionNumber:number; revisionId:string} | undefined;
     if (!row) return fallback;
-    const name = encodeURIComponent(revisionFileName(row.title, row, format)).replace(/['()*]/gu, c => "%" + c.charCodeAt(0).toString(16));
+    const fileName = format === "lrc"
+      ? revisionFileName(row.title, row, "srt").replace(/\.srt$/u, ".lrc")
+      : revisionFileName(row.title, row, format);
+    const name = encodeURIComponent(fileName).replace(/['()*]/gu, c => "%" + c.charCodeAt(0).toString(16));
     return fallback + "; filename*=UTF-8''" + name;
   }
 
   downloadSubtitles(ownerId:string,artifactId:string,revisionId:string,format:string){
-    if(format!=="srt" && format!=="vtt") throw new AgentError("INVALID_INPUT","请选择 SRT 或 WebVTT。");
+    if(format!=="srt" && format!=="vtt" && format!=="lrc") throw new AgentError("INVALID_INPUT","请选择 SRT、WebVTT 或 LRC。");
     const {db}=this.options, revision=this.readRevision(ownerId,artifactId,revisionId);
     if(revision.content.format==="subtitles") return subtitleText(revision.content.cues,format);
     const row=getRevisionRow(db,artifactId,revisionId)!;
-    if(revision.content.format!=="media" || !revision.content.subtitles || !row.run_id) throw new AgentError("NOT_FOUND","这一版没有字幕轨。");
-    return subtitleText(frozenSubtitleCues(db,this.mediaService().blobs,ownerId,row.run_id,revisionId),format);
+    if(revision.content.format!=="media" || !revision.content.subtitles) throw new AgentError("NOT_FOUND","这一版没有字幕轨。");
+    if (row.run_id) {
+      try {
+        return subtitleText(frozenSubtitleCues(db,this.mediaService().blobs,ownerId,row.run_id,revisionId),format);
+      } catch (error) {
+        if (!revision.content.mimeType.startsWith("audio/")) throw error;
+      }
+    }
+    const trackRef = revision.content.subtitles.track;
+    const trackRev = this.readRevision(ownerId, trackRef.artifactId, trackRef.revisionId);
+    if (trackRev.content.format !== "subtitles") throw new AgentError("NOT_FOUND", "这一版没有字幕轨。");
+    return subtitleText(trackRev.content.cues, format);
   }
 
   get edits() {
@@ -1898,27 +1947,138 @@ export class AgentService {
     this.options.host.dispose();
   }
 
-  // —— 国内五平台分发 ——
+  // —— 国内多平台分发与微信公众号草稿连接 ——
 
-  private socialPublishContext() {
+  private wechatFetchOverride: typeof fetch | undefined;
+  private egressIpHintOverride: string | null | undefined;
+
+  setWechatMpTransportForTests(options?: {
+    fetchImpl?: typeof fetch | undefined;
+    egressIpHint?: string | null | undefined;
+  }): void {
+    this.wechatFetchOverride = options?.fetchImpl;
+    this.egressIpHintOverride = options?.egressIpHint;
+  }
+
+  private socialPublishContext(publicOrigin?: string) {
     return {
       db: this.options.db,
       blobs: this.options.blobs ?? this.options.production?.blobs,
       clock: this.options.clock,
       posterCache: this.socialTicketPosterCache,
+      wechatFetchImpl: this.wechatFetchOverride ?? this.options.wechatFetch,
+      egressIpHint: this.egressIpHintOverride !== undefined ? this.egressIpHintOverride : this.options.egressIpHint,
+      publicOrigin: publicOrigin ?? this.options.publicOrigin ?? "http://127.0.0.1:4173",
     };
   }
 
-  getSocialPublishView(ownerId: string, artifactId: string, revisionId: string): SocialPublishView {
-    return readSocialView(this.socialPublishContext(), ownerId, artifactId, revisionId);
+  private podcastRssContext(publicOrigin?: string) {
+    return {
+      db: this.options.db,
+      blobs: this.options.blobs ?? this.options.production?.blobs,
+      clock: this.options.clock,
+      publicOrigin: publicOrigin ?? this.options.publicOrigin ?? "http://127.0.0.1:4173",
+    };
   }
 
-  saveSocialPublishDraft(ownerId: string, artifactId: string, revisionId: string, rawBody: unknown): SocialPublishView {
-    return writeSocialDraft(this.socialPublishContext(), ownerId, artifactId, revisionId, rawBody);
+  getPodcastShow(ownerId: string, publicOrigin?: string): PodcastShowView {
+    return readPodcastShow(this.podcastRssContext(publicOrigin), ownerId);
   }
 
-  createSocialPublishDispatch(ownerId: string, artifactId: string, revisionId: string, rawBody: unknown): SocialPublishDispatch {
-    return createSocialDispatch(this.socialPublishContext(), ownerId, artifactId, revisionId, rawBody);
+  savePodcastShow(ownerId: string, rawBody: unknown, publicOrigin?: string): PodcastShowView {
+    return upsertPodcastShow(this.podcastRssContext(publicOrigin), ownerId, rawBody);
+  }
+
+  renderPublicPodcastFeedXml(feedToken: string, publicOrigin?: string): RenderedPodcastFeedXml {
+    return buildPublicPodcastFeedXml(this.podcastRssContext(publicOrigin), feedToken);
+  }
+
+  resolvePublicPodcastShowCover(feedToken: string, publicOrigin?: string): ResolvedPodcastMediaStream {
+    return readPublicPodcastShowCover(this.podcastRssContext(publicOrigin), feedToken);
+  }
+
+  resolvePublicPodcastEpisodeAudio(
+    feedToken: string,
+    episodeId: string,
+    publicOrigin?: string,
+  ): ResolvedPodcastMediaStream {
+    return readPublicPodcastEpisodeAudio(this.podcastRssContext(publicOrigin), feedToken, episodeId);
+  }
+
+  resolvePublicPodcastEpisodeCover(
+    feedToken: string,
+    episodeId: string,
+    publicOrigin?: string,
+  ): ResolvedPodcastMediaStream {
+    return readPublicPodcastEpisodeCover(this.podcastRssContext(publicOrigin), feedToken, episodeId);
+  }
+
+  private wechatConnectionContext() {
+    return {
+      db: this.options.db,
+      clock: this.options.clock,
+      fetchImpl: this.wechatFetchOverride ?? this.options.wechatFetch,
+      egressIpHint: this.egressIpHintOverride !== undefined ? this.egressIpHintOverride : this.options.egressIpHint,
+    };
+  }
+
+  getWechatMpConnection(ownerId: string): WechatMpConnectionView {
+    return readWechatConnection(this.wechatConnectionContext(), ownerId);
+  }
+
+  saveWechatMpConnection(ownerId: string, rawBody: unknown): WechatMpConnectionView {
+    return upsertWechatConnection(this.wechatConnectionContext(), ownerId, rawBody);
+  }
+
+  deleteWechatMpConnection(ownerId: string, rawBody: unknown): WechatMpConnectionView {
+    return removeWechatConnection(this.wechatConnectionContext(), ownerId, rawBody);
+  }
+
+  downloadArticleDocument(
+    ownerId: string,
+    artifactId: string,
+    revisionId: string,
+    rawFormat: unknown,
+  ): DownloadedArticleDocument {
+    return exportArticleDocument(this.socialPublishContext(), ownerId, artifactId, revisionId, rawFormat);
+  }
+
+  downloadImageSetZip(
+    ownerId: string,
+    artifactId: string,
+    revisionId: string,
+  ): DownloadedArticleDocument {
+    return exportImageSetZip(this.socialPublishContext(), ownerId, artifactId, revisionId);
+  }
+
+  getSocialPublishView(
+    ownerId: string,
+    artifactId: string,
+    revisionId: string,
+    requestedModality?: SocialPublishModality,
+    publicOrigin?: string,
+  ): SocialPublishView {
+    return readSocialView(this.socialPublishContext(publicOrigin), ownerId, artifactId, revisionId, requestedModality);
+  }
+
+  saveSocialPublishDraft(
+    ownerId: string,
+    artifactId: string,
+    revisionId: string,
+    rawBody: unknown,
+    publicOrigin?: string,
+  ): SocialPublishView {
+    return writeSocialDraft(this.socialPublishContext(publicOrigin), ownerId, artifactId, revisionId, rawBody);
+  }
+
+  async createSocialPublishDispatch(
+    ownerId: string,
+    artifactId: string,
+    revisionId: string,
+    rawBody: unknown,
+    publicOrigin?: string,
+  ): Promise<SocialPublishDispatch> {
+    return createSocialDispatch(this.socialPublishContext(publicOrigin), ownerId, artifactId, revisionId, rawBody);
   }
 
   recordSocialPublishReceipt(ownerId: string, dispatchId: string, rawBody: unknown): SocialPublishDispatch {
@@ -1935,6 +2095,10 @@ export class AgentService {
 
   resolveSocialPublishTicketVideo(ticket: string): ResolvedTicketVideo {
     return resolveSocialTicketVideo(this.socialPublishContext(), ticket);
+  }
+
+  resolveSocialPublishTicketAsset(ticket: string): ResolvedTicketVideo {
+    return resolveSocialTicketAsset(this.socialPublishContext(), ticket);
   }
 
   readSocialPublishTicketPoster(ticket: string): Promise<{ bytes: Buffer; etag: string }> {

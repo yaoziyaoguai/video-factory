@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Frame Agent first increment",
-    "version": "0.1.72",
+    "version": "0.1.77",
     "description": "Frame Agent HTTP contract; payloads derive from one local JSON Schema authority."
   },
   "servers": [
@@ -3944,7 +3944,8 @@
               "type": "string",
               "enum": [
                 "srt",
-                "vtt"
+                "vtt",
+                "lrc"
               ]
             }
           }
@@ -5393,7 +5394,7 @@
       "get": {
         "operationId": "getSocialPublishView",
         "x-internal": true,
-        "description": "读取当前所有者指定视频修订的国内五平台分发草稿与最近投递记录；首次读取由服务端按视频标题、文稿与字幕合成各平台合规初始草稿。",
+        "description": "读取当前所有者指定视频修订的国内多平台（最多 12 个视频平台）分发草稿与最近投递记录；首次读取由服务端按视频标题、文稿与字幕合成各平台合规初始草稿。",
         "parameters": [
           {
             "name": "artifactId",
@@ -5409,6 +5410,14 @@
             "required": true,
             "schema": {
               "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "modality",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/SocialPublishModality"
             }
           }
         ],
@@ -5439,7 +5448,7 @@
       "post": {
         "operationId": "saveSocialPublishDraft",
         "x-internal": true,
-        "description": "保存或重置指定视频修订的国内五平台差异化文案、封面时刻、发布模式与定时发布设置。",
+        "description": "保存或重置指定视频修订的国内多平台差异化文案、封面时刻、发布模式与定时发布设置。",
         "parameters": [
           {
             "name": "artifactId",
@@ -5518,7 +5527,7 @@
       "post": {
         "operationId": "createSocialPublishDispatch",
         "x-internal": true,
-        "description": "经用户显式确认外发后，保存五平台草稿并为已勾选平台创建一次投递记录，签发 15 分钟短效签名只读媒体与封面票据。",
+        "description": "经用户显式确认外发后，保存多平台草稿并为已勾选平台创建一次投递记录，签发短效签名只读媒体、封面与通用资产票据。",
         "parameters": [
           {
             "name": "artifactId",
@@ -5828,6 +5837,146 @@
         }
       }
     },
+    "/social-publish/tickets/{ticket}/asset": {
+      "get": {
+        "operationId": "readSocialPublishTicketAsset",
+        "x-internal": true,
+        "security": [],
+        "description": "凭未过期的短效只读资产票据（kind=asset 或兼容 kind=video）流式读取多模态分发资产字节（支持单段字节 Range、ETag 与受控创作者后台/浏览器扩展跨域读取）。",
+        "parameters": [
+          {
+            "name": "ticket",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/SocialPublishTicket"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "完整资产字节流",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "video/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "audio/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "text/markdown": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "分片资产字节流",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "video/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "audio/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "text/markdown": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "资产未变更"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "416": {
+            "description": "请求的字节范围不可满足",
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
     "/social-publish/tickets/{ticket}/receipts": {
       "post": {
         "operationId": "recordSocialPublishTicketReceipt",
@@ -5898,6 +6047,584 @@
           },
           "410": {
             "$ref": "#/components/responses/Error410"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/artifacts/{artifactId}/revisions/{revisionId}/document": {
+      "get": {
+        "operationId": "downloadArtifactDocument",
+        "x-internal": true,
+        "summary": "导出并下载 Markdown 文稿修订的指定排版格式附件（.docx / 公众号内联 HTML / .md）",
+        "parameters": [
+          {
+            "name": "artifactId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "revisionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "docx",
+                "wechat_html",
+                "md"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "生成的文档附件字节",
+            "content": {
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/markdown": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/artifacts/{artifactId}/revisions/{revisionId}/images.zip": {
+      "get": {
+        "operationId": "downloadArtifactImagesZip",
+        "x-internal": true,
+        "summary": "无损打包下载有序套图（image_set）或单图修订的全部图片与图注清单（.zip）",
+        "parameters": [
+          {
+            "name": "artifactId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          },
+          {
+            "name": "revisionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "包含有序卡片图片与图注清单的 ZIP 归档字节",
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "410": {
+            "$ref": "#/components/responses/Error410"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/social-publish/connections/wechat-mp": {
+      "get": {
+        "operationId": "getWechatMpConnection",
+        "x-internal": true,
+        "summary": "读取当前账号的微信公众号草稿箱连接状态（不含 AppSecret）",
+        "responses": {
+          "200": {
+            "description": "微信公众号连接只读视图",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/WechatMpConnectionView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      },
+      "put": {
+        "operationId": "saveWechatMpConnection",
+        "x-internal": true,
+        "summary": "保存或更新当前账号的微信公众号连接凭据（AppSecret 加密存储不回读）",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/SaveWechatMpConnectionInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新后的微信公众号连接视图",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/WechatMpConnectionView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteWechatMpConnection",
+        "x-internal": true,
+        "summary": "断开并清除当前账号已保存的微信公众号凭据与素材缓存",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/DeleteWechatMpConnectionInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已清除的微信公众号连接视图",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/WechatMpConnectionView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/podcasts/show": {
+      "get": {
+        "operationId": "getPodcastShow",
+        "x-internal": true,
+        "summary": "读取当前账号的自托管 Podcast RSS 2.0 播客专辑配置（仅向当前所有者返回完整 feedUrl）",
+        "responses": {
+          "200": {
+            "description": "播客专辑只读视图",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/PodcastShowView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      },
+      "put": {
+        "operationId": "savePodcastShow",
+        "x-internal": true,
+        "summary": "创建或更新当前账号的自托管 Podcast RSS 2.0 播客专辑配置（支持轮换高熵 feedToken）",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-video-factory-request",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "studio"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "./contracts.schema.json#/$defs/SavePodcastShowInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新后的播客专辑配置视图",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "./contracts.schema.json#/$defs/PodcastShowView"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/podcasts/feeds/{feedToken}/rss.xml": {
+      "get": {
+        "operationId": "getPublicPodcastFeedXml",
+        "x-internal": true,
+        "security": [],
+        "summary": "免 Cookie 公开读取 Apple Podcasts / iTunes Podcast 2.0 标准 RSS XML（供小宇宙/喜马拉雅/小红书/微博轮询）",
+        "parameters": [
+          {
+            "name": "feedToken",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 256
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Podcast RSS 2.0 XML",
+            "content": {
+              "application/rss+xml": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "ETag 未变更"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/podcasts/feeds/{feedToken}/cover": {
+      "get": {
+        "operationId": "getPublicPodcastShowCover",
+        "x-internal": true,
+        "security": [],
+        "summary": "免 Cookie 公开流式读取播客专辑封面图（支持 HEAD 与 206 Range）",
+        "parameters": [
+          {
+            "name": "feedToken",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 256
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "播客专辑封面图片字节流",
+            "content": {
+              "image/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "Range 分段字节流"
+          },
+          "304": {
+            "description": "ETag 未变更"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "416": {
+            "description": "请求字节区间无效"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/podcasts/feeds/{feedToken}/episodes/{episodeId}/audio": {
+      "get": {
+        "operationId": "getPublicPodcastEpisodeAudio",
+        "x-internal": true,
+        "security": [],
+        "summary": "免 Cookie 公开流式读取播客单集音频（支持 HEAD 精确 Content-Length 与 206 Range 断点续传）",
+        "parameters": [
+          {
+            "name": "feedToken",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 256
+            }
+          },
+          {
+            "name": "episodeId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "播客单集音频字节流",
+            "content": {
+              "audio/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "Range 分段音频字节流"
+          },
+          "304": {
+            "description": "ETag 未变更"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "416": {
+            "description": "请求字节区间无效"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        }
+      }
+    },
+    "/podcasts/feeds/{feedToken}/episodes/{episodeId}/cover": {
+      "get": {
+        "operationId": "getPublicPodcastEpisodeCover",
+        "x-internal": true,
+        "security": [],
+        "summary": "免 Cookie 公开流式读取播客单集封面图片（支持 HEAD 与 206 Range）",
+        "parameters": [
+          {
+            "name": "feedToken",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 256
+            }
+          },
+          {
+            "name": "episodeId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "./contracts.schema.json#/$defs/Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "播客单集封面图片字节流",
+            "content": {
+              "image/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "Range 分段字节流"
+          },
+          "304": {
+            "description": "ETag 未变更"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "416": {
+            "description": "请求字节区间无效"
           },
           "503": {
             "$ref": "#/components/responses/Error503"

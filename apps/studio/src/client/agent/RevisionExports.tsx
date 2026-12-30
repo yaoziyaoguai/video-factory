@@ -20,7 +20,23 @@ export function RevisionExports({ title, revision, mainProject, projects = [], f
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const { content, creationBinding, runId } = revision;
   const media = content.format === "media" ? content : null;
-  const canSocialPublish = Boolean(media && media.mimeType.startsWith("video/") && !revision.archivedAt);
+  const isMarkdown = content.format === "markdown";
+  const isImageSet = content.format === "image_set";
+  const canSocialPublish = Boolean(
+    !revision.archivedAt
+    && (
+      (media && (media.mimeType.startsWith("video/") || media.mimeType.startsWith("image/") || media.mimeType.startsWith("audio/")))
+      || isMarkdown
+      || isImageSet
+    ),
+  );
+  const documentBaseUrl = isMarkdown
+    ? `/api/agent/v1/artifacts/${encodeURIComponent(revision.artifactId)}/revisions/${encodeURIComponent(revision.revisionId)}/document`
+    : null;
+  const imageSetZipUrl = isImageSet
+    ? `/api/agent/v1/artifacts/${encodeURIComponent(revision.artifactId)}/revisions/${encodeURIComponent(revision.revisionId)}/images.zip`
+    : null;
+  const hasDocumentExports = Boolean(isMarkdown && !hideDirectDownload);
   const filename = media && revisionFileName(media.upload?.fileName ?? title ?? "Frame", revision, media.mimeType);
   const primary = content.format === "project" ? revision : creationBinding?.projectRevision ?? mainProject;
   const all = new Map<string, RevisionRef>();
@@ -58,7 +74,12 @@ export function RevisionExports({ title, revision, mainProject, projects = [], f
       ) : null}
     </>
   ) : null;
-  if (media && !finalized && (!media.mimeType.startsWith("video/") || (!media.subtitles && !runId && !all.size))) {
+  const hasMediaSecondaryMenu = Boolean(
+    media?.subtitles
+    || (media?.mimeType.startsWith("video/") && runId)
+    || all.size > 0,
+  );
+  if (media && !finalized && !hasMediaSecondaryMenu) {
     if (hideDirectDownload && !canSocialPublish) return null;
     const directLink = !hideDirectDownload ? (
       <a className="frame-direct-download" href={`${blobUrl(media.blobId)}?download=1`} download={filename ?? undefined}>
@@ -74,15 +95,18 @@ export function RevisionExports({ title, revision, mainProject, projects = [], f
       </span>
     );
   }
+  const hasDirectDownload = Boolean(!hideDirectDownload && (media || isImageSet));
   const hasSecondaryExports = Boolean(
-    media?.subtitles
+    hasDocumentExports
+    || media?.subtitles
     || (media?.mimeType.startsWith("video/") && runId)
     || all.size > 0
-    || (finalized && !runId),
+    || (media && finalized && !runId),
   );
-  if (hideDirectDownload && !hasSecondaryExports && !canSocialPublish) return null;
+  if (!hasDirectDownload && !hasSecondaryExports && !canSocialPublish) return null;
   return <span className="frame-export-bar">
     {media && !hideDirectDownload ? <a className="frame-direct-download" download={filename ?? undefined} href={`${blobUrl(media.blobId)}?download=1`}><Download aria-hidden="true" />{media.mimeType === "video/mp4" ? "下载 MP4 成片" : "下载原始文件"}</a> : null}
+    {isImageSet && imageSetZipUrl && !hideDirectDownload ? <a className="frame-direct-download" download href={imageSetZipUrl}><Download aria-hidden="true" />打包下载套图 (.zip)</a> : null}
     {hasSecondaryExports ? <details className="frame-export-menu" onToggle={event => {
       if (event.currentTarget.open) event.currentTarget.querySelector(".frame-export-links")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }} onKeyDown={event => {
@@ -90,8 +114,9 @@ export function RevisionExports({ title, revision, mainProject, projects = [], f
     }}>
       <summary><Download aria-hidden="true" />导出</summary>
       <div className="frame-export-links" aria-label="当前版本的导出文件">
-        {/* 工程包与字幕的服务器响应携带 attachment，用原生 download 触发直下，避免空新标签页残留。 */}
-        {media?.subtitles ? <><a download href={subtitleDownloadUrl(revision,"srt")}>下载 SRT</a><a download href={subtitleDownloadUrl(revision,"vtt")}>下载 VTT</a></> : null}
+        {/* 工程包、文稿与字幕的服务器响应携带 attachment，用原生 download 触发直下，避免空新标签页残留。 */}
+        {hasDocumentExports && documentBaseUrl ? <><a download href={`${documentBaseUrl}?format=docx`}>下载 Word (.docx)</a><a download href={`${documentBaseUrl}?format=wechat_html`}>下载公众号 HTML</a><a download href={`${documentBaseUrl}?format=md`}>下载 Markdown (.md)</a></> : null}
+        {media?.subtitles ? <><a download href={subtitleDownloadUrl(revision,"srt")}>下载 SRT</a><a download href={subtitleDownloadUrl(revision,"vtt")}>下载 VTT</a><a download href={subtitleDownloadUrl(revision,"lrc")}>下载 LRC</a></> : null}
         {media?.mimeType.startsWith("video/") && runId ? timelines.map(([format, label]) => <a key={format} download href={`/api/agent/v1/runs/${encodeURIComponent(runId)}/export?format=${format}&revisionId=${encodeURIComponent(revision.revisionId)}`}>{label} 工程包</a>) : null}
         {[...all.values()].map((ref, index) => {
           const boundRun = content.format !== "project" && primary?.revisionId === ref.revisionId ? runId : null;
@@ -99,7 +124,7 @@ export function RevisionExports({ title, revision, mainProject, projects = [], f
           const name = all.size === 1 ? "工程 ZIP（含署名）" : primary?.revisionId === ref.revisionId ? "主工程 ZIP（含署名）" : `来源工程 ${primary ? index : index + 1} ZIP（含署名）`;
           return <a download key={ref.revisionId} href={link + (boundRun ? "?runId=" + encodeURIComponent(boundRun) : "")}>{name}</a>;
         })}
-        {finalized && !runId ? <small>未记录这版成片的制作来源，无法导出剪辑时间线。</small> : null}
+        {media && finalized && !runId ? <small>未记录这版成片的制作来源，无法导出剪辑时间线。</small> : null}
       </div>
     </details> : null}
     {publishTrigger}

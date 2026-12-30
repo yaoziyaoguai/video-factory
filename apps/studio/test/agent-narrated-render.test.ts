@@ -971,7 +971,7 @@ it("T6-09：已知 70s+70s 组合在旁白付费前拒绝，重复引用逐次�
     const within = structuredClone(over);
     within.operations[1]!.inputs = [within.operations[1]!.inputs[0]!, within.operations[1]!.inputs[2]!];
     if (within.operations[1]!.kind === "render" && within.operations[1]!.parameters.assembly === "narrated_concat") {
-      within.operations[1]!.parameters = { ...within.operations[1]!.parameters, videoInputSlots: [0], narrationInputSlot: 1 };
+      within.operations[1]!.parameters = { ...within.operations[1]!.parameters, videoInputSlots: [0] as [number], narrationInputSlot: 1 };
     }
     const { proposal } = await prepareIntent(runtime, conversation.id, within);
     assert.equal(proposal.state, "ready", "重复引用按次数计时：一次引用不超限");

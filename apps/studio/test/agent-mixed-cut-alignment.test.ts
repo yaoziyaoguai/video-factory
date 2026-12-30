@@ -539,8 +539,8 @@ test("异材质混剪规划、真实渲染、幂等防重复修剪、误剪保�
           ...plan.recommendedParameters,
           segmentIds: plan.recommendedParameters.segmentIds as [string, ...string[]],
           visualPatches: [
-            { kind: "text_patch", startMs: 0, endMs: 10800, text: "AI生成示意", keyframes: [{ timeMs: 0, x: 0.78, y: 0.04, width: 0.18, height: 0.06 }] },
-          ],
+            { kind: "text_patch" as const, startMs: 0, endMs: 10800, text: "AI生成示意", keyframes: [{ timeMs: 0, x: 0.78, y: 0.04, width: 0.18, height: 0.06 }] as [{ timeMs: number; x: number; y: number; width: number; height: number }] },
+          ] as [import("../src/shared/agent/generated/contracts.js").MixedConcatVisualPatch],
         },
         target: {
           group: { mode: "create", key: "g-planned", title: "成片", nextIntent: null },

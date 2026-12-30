@@ -1,7 +1,7 @@
-import { lazy, memo, Suspense, useEffect, useState, type CSSProperties } from "react";
+import { lazy, memo, Suspense, useEffect, useRef, useState, type CSSProperties } from "react";
 import type {
   ArtifactHead, ArtifactRevision, AudioSummary, Bootstrap, ContentSource, CreativeProjectContent,
-  FileContent, FlowExecutionEvidence, FlowVideoDownloadOption, InputRef, MediaContent, ModelBinding,
+  FileContent, FlowExecutionEvidence, FlowVideoDownloadOption, ImageSetContent, InputRef, MediaContent, ModelBinding,
   OperationSpec, Proposal, ProposalModelLabel, ProviderUsage, RebindProposal, RenderFitMode, RenderParameters, Run, Work,
 } from "../../shared/agent/generated/contracts.js";
 import { projectFileMime } from "../../shared/agent/project-files.js";
@@ -101,7 +101,7 @@ function revisionLabel(ref: { artifactId: string; revisionId: string }, artifact
 // code_project 从冻结工程解析，不走输入槽；音乐/配音不计作画面；同一源文件两次引用仍是两个时间线片段。
 function finalVisualInputs(spec: Proposal["spec"]): InputRef[] {
   const final = spec.operations.find(op => op.operationId === spec.finalOutput.operationId);
-  if (final?.kind !== "render" || final.parameters.assembly === "code_project") return [];
+  if (final?.kind !== "render" || final.parameters.assembly === "code_project" || final.parameters.assembly === "audio_podcast") return [];
   const parameters = final.parameters;
   const slots = parameters.assembly === "narrated_concat" ? parameters.videoInputSlots
     : parameters.assembly === "timed_narrated_concat" || parameters.assembly === "mixed_concat" ? parameters.segments.map(segment => segment.inputSlot)
@@ -131,7 +131,7 @@ function inputLabel(ref: InputRef, spec: Proposal["spec"], artifacts: ArtifactHe
 function renderNarrationInput(op: Extract<OperationSpec, { kind: "render" }>): InputRef | undefined {
   const parameters = op.parameters;
   const slot = parameters.assembly === "mixed_concat" ? parameters.narration?.inputSlot
-    : parameters.assembly === "ordered_concat" || parameters.assembly === "code_project" ? undefined : parameters.narrationInputSlot;
+    : parameters.assembly === "ordered_concat" || parameters.assembly === "code_project" || parameters.assembly === "audio_podcast" ? undefined : parameters.narrationInputSlot;
   return slot === undefined ? undefined : op.inputs[slot];
 }
 
@@ -269,7 +269,11 @@ function renderSummary(parameters: RenderParameters): string {
   if (parameters.assembly === "code_project") return `工程渲染 · ${parameters.expectedMediaKind === "video"
     ? `${parameters.width}×${parameters.height} · ${parameters.fps} fps · MP4`
     : parameters.expectedMediaKind === "image" ? `${parameters.width}×${parameters.height} · ${parameters.format.toUpperCase()}`
+    : parameters.expectedMediaKind === "image_set" ? `${parameters.outputPaths.length} 张套图 · ${parameters.width}×${parameters.height} · ${parameters.format.toUpperCase()}`
     : `${parameters.sampleRate} Hz · ${parameters.channels} 声道 · ${parameters.format.toUpperCase()}`}`;
+  if (parameters.assembly === "audio_podcast") {
+    return `播客音频合成 · ${parameters.segments.length} 段 · ${parameters.targetLufs ?? -16} LUFS · ${parameters.sampleRate ?? 44100} Hz · ${(parameters.format ?? "mp3").toUpperCase()}`;
+  }
   return `${parameters.width}×${parameters.height} · ${parameters.fps} fps · MP4 · ${
     parameters.assembly === "ordered_concat"
       ? `顺序拼接 · ${parameters.audioMode === "preserve" ? "保留镜头原声" : "全片静音"}`
@@ -333,7 +337,7 @@ function operationSummary(op: OperationSpec): string {
   return `${op.parameters.voiceId} · ${op.parameters.format}`;
 }
 
-function canvasLabel(parameters: Exclude<RenderParameters, { assembly: "code_project" }>): string {
+function canvasLabel(parameters: Exclude<RenderParameters, { assembly: "code_project" | "audio_podcast" }>): string {
   let a = parameters.width, b = parameters.height;
   while (b) [a, b] = [b, a % b];
   return `${parameters.width / a}:${parameters.height / a} · ${parameters.width}×${parameters.height} · ${parameters.fps} fps · ${FIT_LABEL[parameters.fitMode ?? "contain_pad"]}`;
@@ -390,7 +394,11 @@ function VideoAnchors({ spec, works, artifacts, revisions, onOpen }: {
           const item = candidates?.length === 1 ? candidates[0] : undefined;
           const roleLabel = label === "参考图" && item?.role === "character" ? "角色参考" : label === "参考图" && item?.role === "scene" ? "场景参考" : label;
           const content = revision?.content;
-          const thumb = isImage && content?.format === "media" && content.mimeType.startsWith("image/") ? blobUrl(content.blobId) : null;
+          const thumb = isImage && content?.format === "media" && content.mimeType.startsWith("image/")
+            ? blobUrl(content.blobId)
+            : isImage && content?.format === "image_set" && content.items[0]
+              ? blobUrl(content.items[0].blobId)
+              : null;
           const caption = `${roleLabel}：${item?.label ?? head?.title ?? (isImage ? "图片" : "视频")} · ${version === null ? "绑定修订待读取" : `v${version}`}`;
           return <button type="button" key={key} disabled={!onOpen} onClick={() => onOpen?.(source.artifactId, source.revisionId)}>
             {thumb ? <img src={thumb} alt="" loading="lazy" /> : null}<span>{caption}</span>
@@ -712,12 +720,13 @@ function ProposalScope({
     {!originals && !candidatePlan ? <p className="agent-proposal-final">最终产出：{final?.kind === "render"
       ? final.parameters.assembly === "code_project" ? `工程产出${reuses ? " · 重新渲染" : ""}`
       : `视频成片${reuses ? " · 重新合成" : ""}` : final ? KINDS[final.kind] : "作品"}</p> : null}
-    {final?.kind === "render" && final.parameters.assembly !== "code_project" ? <p className="agent-operation-order">{canvasLabel(final.parameters)}</p> : null}
+    {final?.kind === "render" && final.parameters.assembly !== "code_project" && final.parameters.assembly !== "audio_podcast" ? <p className="agent-operation-order">{canvasLabel(final.parameters)}</p> : null}
     {!originals && !candidatePlan && targetLine ? <p className="agent-operation-order">交付到：{targetLine}</p> : null}
     <VideoAnchors spec={spec} works={works} artifacts={artifacts} revisions={revisions} onOpen={onOpen} />
     {keptLine ? <p className="agent-operation-order">{keptLine}</p> : null}
     {audioSummary ? <AudioSummaryView summary={audioSummary} />
       : final?.kind === "render" && final.parameters.assembly === "code_project" ? null
+      : final?.kind === "render" && final.parameters.assembly === "audio_podcast" ? <p className="agent-operation-order">声音：{final.parameters.segments.length} 段播客音频拼接 · {final.parameters.targetLufs ?? -16} LUFS 响度标准化{final.parameters.music ? " · 含背景配乐" : ""}</p>
       : final?.kind === "render" && final.parameters.assembly === "mixed_concat" ? <p className="agent-model-note">本次声音摘要暂不可读。</p>
       : final?.kind === "render" ? <p className="agent-operation-order">声音：{final.parameters.assembly === "ordered_concat"
         ? final.parameters.audioMode === "preserve" ? "保留镜头原声，无音轨片段补等长静音" : "全片静音，不保留镜头原声"
@@ -725,7 +734,8 @@ function ProposalScope({
         : "旁白替换原声；保留完整内容，必要时停留尾帧或补静音"}</p>
       : final?.kind === "video" && !originals && !candidatePlan ? <p className="agent-operation-order">声音：{final.parameters.audioMode === "native" ? "原生音频" : "全片静音"}</p> : null}
     {spec.operations.filter(op => op.kind === "render").map(op => <p className="agent-operation-order" key={op.operationId}>
-      {op.parameters.assembly === "code_project" ? <>工程渲染：输出 {op.parameters.outputPath} · {op.parameters.expectedMediaKind === "video" ? "视频" : op.parameters.expectedMediaKind === "image" ? "图片" : "音频"}</>
+      {op.parameters.assembly === "code_project" ? <>工程渲染：输出 {op.parameters.expectedMediaKind === "image_set" ? `${op.parameters.outputPaths.length} 张套图（${op.parameters.outputPaths[0]}${op.parameters.outputPaths.length > 1 ? " 等" : ""}）` : op.parameters.outputPath} · {op.parameters.expectedMediaKind === "video" ? "视频" : op.parameters.expectedMediaKind === "image" ? "图片" : op.parameters.expectedMediaKind === "image_set" ? "套图" : "音频"}</>
+        : op.parameters.assembly === "audio_podcast" ? <>播客拼接：{op.parameters.segments.map(seg => `${seg.speaker ? `${seg.speaker}：` : ""}${inputLabel(op.inputs[seg.inputSlot]!, spec, artifacts, revisions)}`).join(" → ")}{op.parameters.music ? ` · 配乐：${inputLabel(op.inputs[op.parameters.music.inputSlot]!, spec, artifacts, revisions)}` : null}</>
         : op.parameters.assembly === "mixed_concat" || op.parameters.assembly === "timed_narrated_concat"
         ? <>镜头顺序：{op.parameters.segments.map(segment =>
           `${renderSegmentLabel(segment)}（${inputLabel(op.inputs[segment.inputSlot]!, spec, artifacts, revisions)}）`).join(" → ")}{op.parameters.assembly === "timed_narrated_concat" ? ` · 旁白：${inputLabel(op.inputs[op.parameters.narrationInputSlot]!, spec, artifacts, revisions)}` : null}</>
@@ -2093,6 +2103,364 @@ export function ProjectPreview({ content, revision }: { content: CreativeProject
   </div>;
 }
 
+export function ImageSetPreview({
+  title,
+  revision,
+  content,
+  simulated = false,
+  hideDirectDownload = false,
+  onDimensionsChange,
+}: {
+  title?: string | undefined;
+  revision?: ArtifactRevision | undefined;
+  content: ImageSetContent;
+  simulated?: boolean | undefined;
+  hideDirectDownload?: boolean | undefined;
+  onDimensionsChange?: ((dims: { width: number; height: number; durationSec: number | null }) => void) | undefined;
+}) {
+  const items = content.items;
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [viewMode, setViewMode] = useState<"slide" | "grid">("slide");
+  const safeIndex = items.length === 0 ? 0 : Math.min(activeIndex, items.length - 1);
+  const activeItem = items[safeIndex] ?? items[0]!;
+  const padOrdinal = (n: number) => String(n).padStart(2, "0");
+
+  const onDimensionsChangeRef = useRef(onDimensionsChange);
+  onDimensionsChangeRef.current = onDimensionsChange;
+  const lastReportedDimsKeyRef = useRef("");
+  const revisionIdKey = revision?.revisionId ?? "";
+  const activeWidth = activeItem?.width ?? 0;
+  const activeHeight = activeItem?.height ?? 0;
+
+  useEffect(() => {
+    if (activeWidth > 0 && activeHeight > 0) {
+      const nextKey = `${revisionIdKey}:${activeWidth}x${activeHeight}`;
+      if (lastReportedDimsKeyRef.current !== nextKey) {
+        lastReportedDimsKeyRef.current = nextKey;
+        onDimensionsChangeRef.current?.({ width: activeWidth, height: activeHeight, durationSec: null });
+      }
+    }
+  }, [revisionIdKey, activeWidth, activeHeight]);
+
+  return (
+    <div
+      className="agent-preview-media agent-preview-image-set"
+      aria-label={`套图预览（共 ${items.length} 张）`}
+      onKeyDown={event => {
+        if (viewMode !== "slide" || items.length <= 1) return;
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          setActiveIndex(idx => Math.max(0, Math.min(idx, items.length - 1) - 1));
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          setActiveIndex(idx => Math.min(items.length - 1, idx + 1));
+        }
+      }}
+      style={{ display: "flex", flexDirection: "column", gap: "12px" }}
+    >
+      <div
+        className="agent-image-set-toolbar"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "12px",
+          flexWrap: "wrap",
+          padding: "6px 10px",
+          border: "1px solid var(--frame-line)",
+          background: "var(--frame-surface)",
+          borderRadius: "8px",
+          fontVariantNumeric: "tabular-nums",
+        }}
+      >
+        <span className="agent-stage-muted" style={{ fontSize: "13px" }}>
+          套图 · 共 {items.length} 张
+          {content.aspectRatio ? ` · ${content.aspectRatio}` : ""}
+          {activeItem ? ` · ${activeItem.width}×${activeItem.height}` : ""}
+        </span>
+        {items.length > 1 ? (
+          <div role="group" aria-label="套图视图模式" style={{ display: "inline-flex", gap: "6px" }}>
+            <button
+              type="button"
+              aria-pressed={viewMode === "slide"}
+              onClick={() => setViewMode("slide")}
+              style={{
+                padding: "3px 10px",
+                borderRadius: "999px",
+                fontSize: "12px",
+                border: "1px solid var(--frame-line-strong)",
+                background: viewMode === "slide" ? "var(--frame-active)" : "transparent",
+                color: "var(--frame-ink)",
+                cursor: "pointer",
+              }}
+            >
+              单张翻页
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === "grid"}
+              onClick={() => setViewMode("grid")}
+              style={{
+                padding: "3px 10px",
+                borderRadius: "999px",
+                fontSize: "12px",
+                border: "1px solid var(--frame-line-strong)",
+                background: viewMode === "grid" ? "var(--frame-active)" : "transparent",
+                color: "var(--frame-ink)",
+                cursor: "pointer",
+              }}
+            >
+              网格总览
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      {viewMode === "slide" ? (
+        <>
+          <div
+            className="agent-image-set-stage"
+            style={{
+              position: "relative",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: "10px",
+              padding: "12px",
+              background: "var(--frame-plinth)",
+              border: "1px solid var(--frame-line)",
+              borderRadius: "10px",
+            }}
+          >
+            <img
+              key={activeItem.blobId}
+              src={blobUrl(activeItem.blobId)}
+              alt={activeItem.caption || `套图第 ${safeIndex + 1} 张`}
+              style={{
+                maxWidth: "100%",
+                maxHeight: "68vh",
+                width: "auto",
+                height: "auto",
+                objectFit: "contain",
+                borderRadius: "4px",
+              }}
+            />
+            <div
+              className="agent-image-set-nav"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                width: "100%",
+                gap: "12px",
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              <button
+                type="button"
+                aria-label="上一张卡片"
+                disabled={safeIndex === 0}
+                onClick={() => setActiveIndex(Math.max(0, safeIndex - 1))}
+                style={{
+                  padding: "4px 12px",
+                  borderRadius: "999px",
+                  fontSize: "12px",
+                  border: "1px solid var(--frame-line-strong)",
+                  background: "var(--frame-surface)",
+                  color: "var(--frame-ink)",
+                  cursor: safeIndex === 0 ? "not-allowed" : "pointer",
+                  opacity: safeIndex === 0 ? 0.38 : 1,
+                }}
+              >
+                上一张
+              </button>
+              <span
+                className="agent-image-set-page-indicator"
+                aria-live="polite"
+                style={{ fontSize: "13px", color: "var(--frame-ink)", letterSpacing: "0.04em" }}
+              >
+                {padOrdinal(safeIndex + 1)} / {padOrdinal(items.length)}
+              </span>
+              <button
+                type="button"
+                aria-label="下一张卡片"
+                disabled={safeIndex >= items.length - 1}
+                onClick={() => setActiveIndex(Math.min(items.length - 1, safeIndex + 1))}
+                style={{
+                  padding: "4px 12px",
+                  borderRadius: "999px",
+                  fontSize: "12px",
+                  border: "1px solid var(--frame-line-strong)",
+                  background: "var(--frame-surface)",
+                  color: "var(--frame-ink)",
+                  cursor: safeIndex >= items.length - 1 ? "not-allowed" : "pointer",
+                  opacity: safeIndex >= items.length - 1 ? 0.38 : 1,
+                }}
+              >
+                下一张
+              </button>
+            </div>
+          </div>
+
+          {activeItem.caption ? (
+            <p
+              className="agent-image-set-caption"
+              style={{
+                margin: 0,
+                padding: "8px 12px",
+                fontSize: "13px",
+                lineHeight: 1.55,
+                borderLeft: "2px solid var(--frame-line-strong)",
+                color: "var(--frame-ink)",
+              }}
+            >
+              {activeItem.caption}
+            </p>
+          ) : null}
+
+          {items.length > 1 ? (
+            <div
+              className="agent-image-set-filmstrip"
+              role="list"
+              aria-label="套图缩略图导航"
+              style={{
+                display: "flex",
+                gap: "8px",
+                overflowX: "auto",
+                paddingBottom: "4px",
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              {items.map((card, idx) => {
+                const selected = idx === safeIndex;
+                return (
+                  <button
+                    key={`${card.itemId}-${idx}`}
+                    type="button"
+                    role="listitem"
+                    aria-label={`查看第 ${idx + 1} 张卡片${card.caption ? `：${card.caption}` : ""}`}
+                    aria-current={selected ? "true" : undefined}
+                    onClick={() => setActiveIndex(idx)}
+                    style={{
+                      flex: "0 0 auto",
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: "center",
+                      gap: "4px",
+                      padding: "4px",
+                      background: selected ? "var(--frame-soft)" : "transparent",
+                      border: selected ? "1.5px solid var(--frame-ink)" : "1px solid var(--frame-line)",
+                      borderRadius: "6px",
+                      color: "var(--frame-ink)",
+                      cursor: "pointer",
+                      opacity: selected ? 1 : 0.72,
+                    }}
+                  >
+                    <img
+                      src={blobUrl(card.blobId)}
+                      alt=""
+                      loading="lazy"
+                      style={{
+                        width: "48px",
+                        height: "64px",
+                        objectFit: "cover",
+                        borderRadius: "3px",
+                        background: "var(--frame-plinth)",
+                      }}
+                    />
+                    <small style={{ fontSize: "11px" }}>{padOrdinal(idx + 1)}</small>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <div
+          className="agent-image-set-grid"
+          role="list"
+          aria-label="套图网格总览"
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fill, minmax(148px, 1fr))",
+            gap: "12px",
+            fontVariantNumeric: "tabular-nums",
+          }}
+        >
+          {items.map((card, idx) => (
+            <button
+              key={`${card.itemId}-${idx}`}
+              type="button"
+              role="listitem"
+              aria-label={`放大查看第 ${idx + 1} 张卡片${card.caption ? `：${card.caption}` : ""}`}
+              onClick={() => {
+                setActiveIndex(idx);
+                setViewMode("slide");
+              }}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "stretch",
+                gap: "6px",
+                padding: "8px",
+                background: "var(--frame-surface)",
+                border: idx === safeIndex ? "1.5px solid var(--frame-ink)" : "1px solid var(--frame-line)",
+                borderRadius: "8px",
+                color: "var(--frame-ink)",
+                textAlign: "left",
+                cursor: "pointer",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px", color: "var(--frame-muted)" }}>
+                <span>#{padOrdinal(idx + 1)}</span>
+                <span>{card.width}×{card.height}</span>
+              </div>
+              <img
+                src={blobUrl(card.blobId)}
+                alt={card.caption || `第 ${idx + 1} 张卡片`}
+                loading="lazy"
+                style={{
+                  width: "100%",
+                  aspectRatio: `${card.width} / ${card.height}`,
+                  objectFit: "cover",
+                  borderRadius: "4px",
+                  background: "var(--frame-plinth)",
+                }}
+              />
+              {card.caption ? (
+                <span
+                  style={{
+                    fontSize: "12px",
+                    lineHeight: 1.4,
+                    display: "-webkit-box",
+                    WebkitLineClamp: 2,
+                    WebkitBoxOrient: "vertical",
+                    overflow: "hidden",
+                  }}
+                >
+                  {card.caption}
+                </span>
+              ) : null}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="agent-stage-plinth">
+        {simulated ? <small className="agent-stage-muted">模拟媒体连接</small> : null}
+        {revision ? (
+          <RevisionExports
+            title={title}
+            key={revision.revisionId}
+            revision={revision}
+            hideDirectDownload={hideDirectDownload}
+          />
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 // 修订正文按 format 判别渲染；调用方只提供准确修订，不预读内容。
 export function RevisionBody({ title, revision, simulated, onTimeUpdate, onPlaybackChange, onDimensionsChange, initialTime, subtitleEditor, hideDirectDownload = false, preload, eagerMedia }: { title?: string; revision: ArtifactRevision; simulated: boolean;
   onTimeUpdate?: ((seconds: number) => void) | undefined;
@@ -2106,7 +2474,11 @@ export function RevisionBody({ title, revision, simulated, onTimeUpdate, onPlayb
   const { content, archivedAt } = revision;
   if (archivedAt) return <p className="agent-stage-muted" role="status">这份历史草稿的媒体已超过保留期，现已归档。定稿和已认可版本仍可查看。</p>;
   if (content.format === "subtitles") return <Suspense fallback={<p>正在读取字幕…</p>}><SubtitleTrackPanel key={revision.revisionId} track={content} revision={revision} editor={subtitleEditor} /></Suspense>;
-  if (content.format === "markdown") return <MarkdownBody content={content} />;
+  if (content.format === "markdown") return <>
+    <MarkdownBody content={content} />
+    <RevisionExports title={title} key={revision.revisionId} revision={revision} hideDirectDownload={hideDirectDownload} />
+  </>;
+  if (content.format === "image_set") return <ImageSetPreview title={title} revision={revision} content={content} simulated={simulated} hideDirectDownload={hideDirectDownload} onDimensionsChange={onDimensionsChange} />;
   if (content.format === "media") return <MediaPreview title={title} revision={revision} content={content} simulated={simulated} onTimeUpdate={onTimeUpdate} onPlaybackChange={onPlaybackChange} onDimensionsChange={onDimensionsChange} initialTime={initialTime} hideDirectDownload={hideDirectDownload} preload={preload} eagerMedia={eagerMedia} />;
   if (content.format === "file") return <FilePreview content={content} />;
   return <ProjectPreview content={content} revision={revision} />;

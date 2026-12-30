@@ -53,7 +53,8 @@ export type FinalCutQcIssueCode =
   | "ALL_SILENT_AUDIO"
   | "LONG_SILENCE_GAP"
   | "AUDIO_STREAM_COPY_FALLBACK"
-  | "SUBTITLE_NUMBER_MISMATCH";
+  | "SUBTITLE_NUMBER_MISMATCH"
+  | "LOSSLESS_ALAC_AUDIO";
 
 export type FinishingAudioMode = "reencoded" | "stream_copy" | "reencoded_fallback";
 
@@ -76,6 +77,8 @@ export interface FinalCutExpectation {
   expectAudibleAudio?: boolean;
   expectedAudioSampleRate?: number;
   expectedAudioChannels?: number;
+  /** 显式允许的音轨编码集合（默认仅放行移动通用 AAC；显式包含 "alac" 时豁免无损 ALAC 音轨的移动编码阻断）。 */
+  allowedAudioCodecs?: readonly ("aac" | "alac")[];
   /** true 时表示本轮采用原音轨码流复制（-c:a copy），音频时长允许容器 AAC 帧级容差。 */
   audioStreamCopied?: boolean;
   /** 本次渲染实际采用的音轨模式及回退披露。 */
@@ -257,11 +260,21 @@ export async function inspectFinalCut(
       `成片帧率 ${facts.frameRate?.toFixed(2) ?? "未知"} fps 与要求 ${expectation.fps} fps 不符。`,
     );
   }
-  if (facts.mimeType !== "video/mp4" || !facts.h264Preview || (facts.hasAudio && !facts.aacPreview)) {
+  const allowedAudioCodecs = expectation.allowedAudioCodecs ?? ["aac"];
+  const audioCodecAllowed = !facts.hasAudio
+    || (allowedAudioCodecs.includes("aac") && Boolean(facts.aacPreview))
+    || (allowedAudioCodecs.includes("alac") && facts.audioCodec === "alac");
+  if (facts.mimeType !== "video/mp4" || !facts.h264Preview || !audioCodecAllowed) {
     pushIssue(
       "CODEC_MOBILE_INCOMPATIBLE",
       "blocking",
       `成片编解码不满足手机通用播放要求（容器=${facts.mimeType}，视频=${facts.videoCodec ?? "未知"}，yuv420p=${Boolean(facts.h264Preview)}，音频=${facts.audioCodec ?? "无"}）。`,
+    );
+  } else if (facts.hasAudio && facts.audioCodec === "alac" && allowedAudioCodecs.includes("alac")) {
+    pushIssue(
+      "LOSSLESS_ALAC_AUDIO",
+      "warning",
+      "成片采用 48kHz 无损 ALAC（Hi-Res）音轨，适合 B站音乐区投稿与桌面高保真播放；如需全移动端浏览器通用直播可改用 320k AAC。",
     );
   }
 

@@ -101,7 +101,7 @@ import {
   bindReviewedVideoImages, applyDelivery, applyPrepareProposal, commitInvocationResult, deliveryDigest, getArtifactRow, getInvocation, getRevisionRow,
   insertRevision, registerInvocation, rowToArtifactHead, rowToArtifactRevision, rowToProposal, hasProductionLock, requirePaidProduction, lookupCatalogEntry,
   selectArtifactHeadRevision,
-  MIXED_CATALOG_KEY, NARRATED_CATALOG_KEY, RENDER_CATALOG_KEY, TIMED_NARRATED_CATALOG_KEY,
+  AUDIO_PODCAST_CATALOG_KEY, MIXED_CATALOG_KEY, NARRATED_CATALOG_KEY, RENDER_CATALOG_KEY, TIMED_NARRATED_CATALOG_KEY,
   type ArtifactRow, type ProposalRow, type QuoteCatalog, type RenderFileProbe,
 } from "./artifact-store.js";
 import { extractVideoFrames, InvalidAudioFile, probeAudioFile, probeRenderInputs, probeVideoFile } from "./media-probe.js";
@@ -1342,14 +1342,99 @@ export class BusinessTools implements PiBusinessTools {
     }, { executionEpoch: context.executionEpoch }, input.candidateId, signal, input.usage, onProgress);
   }
 
+  prepareDeliverArtifactsArguments(context: ActiveRequestContext | null, rawArgs: unknown): unknown {
+    if (!context || !rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return rawArgs;
+    const record = rawArgs as Record<string, unknown>;
+    if (!Array.isArray(record.items)) return rawArgs;
+    const allowedEmbeddedKeys = new Set(["slotKey", "artifactId", "revisionId", "blobId", "mimeType", "width", "height", "caption"]);
+    const allowedImageMimes = new Set(["image/png", "image/jpeg", "image/webp"]);
+    let itemsChanged = false;
+    const nextItems = record.items.map(rawItem => {
+      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) return rawItem;
+      const itemObj = rawItem as Record<string, unknown>;
+      const contentObj = itemObj.content;
+      if (!contentObj || typeof contentObj !== "object" || Array.isArray(contentObj)) return rawItem;
+      const contentRec = contentObj as Record<string, unknown>;
+      if (contentRec.format !== "markdown" || !Array.isArray(contentRec.embeddedMedia)) return rawItem;
+      let mediaChanged = false;
+      const nextEmbedded = contentRec.embeddedMedia.map(rawEntry => {
+        if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return rawEntry;
+        const entry = rawEntry as Record<string, unknown>;
+        if (entry.blobId !== undefined && entry.mimeType !== undefined) return rawEntry;
+        if (
+          typeof entry.slotKey !== "string"
+          || typeof entry.artifactId !== "string"
+          || typeof entry.revisionId !== "string"
+          || !Object.keys(entry).every(k => allowedEmbeddedKeys.has(k))
+        ) {
+          return rawEntry;
+        }
+        const art = getArtifactRow(this.db, context.actorId, entry.artifactId);
+        const rev = art && art.conversation_id === context.conversationId
+          ? getRevisionRow(this.db, art.id, entry.revisionId)
+          : undefined;
+        if (!rev) return rawEntry;
+        let parsed: ArtifactRevision["content"];
+        try {
+          parsed = JSON.parse(rev.content_json) as ArtifactRevision["content"];
+        } catch {
+          return rawEntry;
+        }
+        if (parsed.format !== "media" || !allowedImageMimes.has(parsed.mimeType)) return rawEntry;
+        mediaChanged = true;
+        return {
+          ...entry,
+          ...(entry.blobId === undefined ? { blobId: parsed.blobId } : {}),
+          ...(entry.mimeType === undefined ? { mimeType: parsed.mimeType } : {}),
+        };
+      });
+      if (!mediaChanged) return rawItem;
+      itemsChanged = true;
+      return {
+        ...itemObj,
+        content: {
+          ...contentRec,
+          embeddedMedia: nextEmbedded,
+        },
+      };
+    });
+    return itemsChanged ? { ...record, items: nextItems } : rawArgs;
+  }
+
   async deliverArtifacts(context: RequestContext, input: ToolDelivery): Promise<DeliveryReceipt> {
     const reqBefore = this.requireRequest(context);
+    const collectImageSetSourceRefs = (source: import("../../shared/agent/generated/contracts.js").ImageSetItemSource): { artifactId: string; revisionId: string }[] => {
+      if ("format" in source) {
+        if (source.format === "local_output" && source.source.kind === "artifact_revision") {
+          return [{ artifactId: source.source.artifactId, revisionId: source.source.revisionId }];
+        }
+        return [];
+      }
+      if ("kind" in source) {
+        if (source.kind === "artifact_revision") {
+          return [{ artifactId: source.artifactId, revisionId: source.revisionId }];
+        }
+        return [];
+      }
+      return [{ artifactId: source.artifactId, revisionId: source.revisionId }];
+    };
     const deliveryRefs = {
       revisions: input.items.flatMap(item => {
         const refs: { artifactId: string; revisionId: string }[] = [];
         if (item.mode === "revise") refs.push({ artifactId: item.artifactId, revisionId: item.baseRevisionId });
         if (item.content.format === "local_output" && item.content.source.kind === "artifact_revision") {
           refs.push({ artifactId: item.content.source.artifactId, revisionId: item.content.source.revisionId });
+        }
+        if (item.content.format === "markdown" && item.content.embeddedMedia) {
+          for (const em of item.content.embeddedMedia) {
+            refs.push({ artifactId: em.artifactId, revisionId: em.revisionId });
+          }
+        }
+        if (item.content.format === "image_set") {
+          const entries = "replaceItems" in item.content ? item.content.replaceItems : item.content.items;
+          for (const entry of entries) {
+            refs.push(...collectImageSetSourceRefs(entry.source));
+          }
         }
         return refs;
       }),
@@ -1358,10 +1443,16 @@ export class BusinessTools implements PiBusinessTools {
     };
     this.assertBoundContinueSourceActive(reqBefore, context, deliveryRefs);
     const activeContinuation = assertContinuationToolAllowed(this.db, context.requestId, "deliver_artifacts");
-    // 同 toolCallId 已提交过：直接回放原回执，不第二次交付（F7 幂等窗口先于停手校验）。
+    // 同 toolCallId 已提交过：先校验工具名与参数摘要一致再回放原回执，同键异参当场抛出冲突错误（F7 幂等窗口先于停手校验）。
+    const inputArgsDigest = digestOf(input);
     const existingInvocation = getInvocation(this.db, context.actorId, context.requestId, context.toolCallId);
-    if (existingInvocation?.state === "committed") {
-      return { ...JSON.parse(existingInvocation.result_json!) as DeliveryReceipt, replayed: true };
+    if (existingInvocation) {
+      if (existingInvocation.tool_name !== "deliver_artifacts" || existingInvocation.args_digest !== inputArgsDigest) {
+        throw new AgentError("IDEMPOTENCY_CONFLICT", "同一工具调用 ID 已绑定不同参数。");
+      }
+      if (existingInvocation.state === "committed") {
+        return { ...JSON.parse(existingInvocation.result_json!) as DeliveryReceipt, replayed: true };
+      }
     }
     if (!activeContinuation) {
       this.assertTurnNotExplicitlyStopped(reqBefore, context, "正式交付产物");
@@ -1396,7 +1487,13 @@ export class BusinessTools implements PiBusinessTools {
       if (!runningCont) {
         this.assertTurnNotExplicitlyStopped(running, context, "正式交付产物");
       }
-      const { receipt } = applyDelivery(this.db, this.clock(), { request, epoch: context.executionEpoch }, input);
+      const { receipt } = applyDelivery(
+        this.db,
+        this.clock(),
+        { request, epoch: context.executionEpoch },
+        input,
+        this.blobs ? { blobs: this.blobs } : undefined,
+      );
       commitInvocationResult(this.db, this.clock(), {
         ownerId: context.actorId, requestId: context.requestId, toolCallId: context.toolCallId,
       }, receipt);
@@ -1504,8 +1601,14 @@ export class BusinessTools implements PiBusinessTools {
     );
     const enabledFreeKinds = [...new Set(this.stockClient().enabledServices().flatMap(service => service.kinds))];
     const directorGuard = assertPostBindDirectorGuards(this.db, scope, context.actionSourceMessageId, intent, enabledFreeKinds);
-    if (!probes && (intent.operations.some(op => op.kind === "video" && (videoImageSlots(op.parameters).length > 0 || hasFlowSourceVideo(op.parameters))) || catalog[RENDER_CATALOG_KEY]?.probeRenderInputs || catalog[NARRATED_CATALOG_KEY]?.probeRenderInputs
-      || catalog[TIMED_NARRATED_CATALOG_KEY]?.probeRenderInputs || catalog[MIXED_CATALOG_KEY]?.probeRenderInputs)) {
+    if (!probes && (intent.operations.some(op =>
+      (op.kind === "video" && (videoImageSlots(op.parameters).length > 0 || hasFlowSourceVideo(op.parameters)))
+      || (op.kind === "render" && op.parameters.assembly === "audio_podcast"))
+      || catalog[RENDER_CATALOG_KEY]?.probeRenderInputs
+      || catalog[NARRATED_CATALOG_KEY]?.probeRenderInputs
+      || catalog[TIMED_NARRATED_CATALOG_KEY]?.probeRenderInputs
+      || catalog[MIXED_CATALOG_KEY]?.probeRenderInputs
+      || catalog[AUDIO_PODCAST_CATALOG_KEY]?.probeRenderInputs)) {
       if (!this.blobs) throw new AgentToolError("CAPABILITY_UNAVAILABLE", "本地渲染能力未正确装配，不能准备这份提案。");
       probes = await probeRenderInputs(this.db, this.blobs, scope, intent);
     }
@@ -4060,6 +4163,8 @@ export function buildAgentTools(
     label: "交付本轮草稿",
     description: "交付草稿或修订（revise 先读 read_artifact），视频用 reviewGroups 绑定；采用原文走 confirm_review，勿用本工具替代校对字幕。",
     parameters: schemaOf("ToolDelivery"),
+    prepareArguments: rawArgs =>
+      tools instanceof BusinessTools ? tools.prepareDeliverArtifactsArguments(holder.current, rawArgs) : rawArgs,
     async execute(toolCallId, args) {
       const context = requireContext(holder, toolCallId);
       const receipt = await tools.deliverArtifacts(context, args as ToolDelivery);
@@ -4930,7 +5035,7 @@ export function buildAgentTools(
               digest: Type.String({ minLength: 1, maxLength: 64 }),
             }, { additionalProperties: false }),
           ]),
-          { minItems: 1, maxItems: 24 },
+          { minItems: 1, maxItems: 36 },
         ),
         cutawayInputs: Type.Optional(Type.Array(
           Type.Union([
@@ -4952,13 +5057,13 @@ export function buildAgentTools(
           Type.Union([
             Type.Object({
               kind: stringEnum(["video"]),
-              inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
+              inputSlot: Type.Integer({ minimum: 0, maximum: 35 }),
               startMs: Type.Integer({ minimum: 0, maximum: 86_400_000 }),
               durationMs: Type.Integer({ minimum: 1, maximum: 1_800_000 }),
               originalGain: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
               fitMode: Type.Optional(stringEnum(["cover_crop", "contain_pad", "blur_backdrop"])),
               pictureSource: Type.Optional(Type.Object({
-                inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
+                inputSlot: Type.Integer({ minimum: 0, maximum: 35 }),
                 startMs: Type.Integer({ minimum: 0, maximum: 86_400_000 }),
               }, { additionalProperties: false })),
               framing: Type.Optional(stringEnum(["tight_upper", "tight_center", "tight_left", "tight_right"])),
@@ -4971,7 +5076,7 @@ export function buildAgentTools(
             }, { additionalProperties: false }),
             Type.Object({
               kind: stringEnum(["image"]),
-              inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
+              inputSlot: Type.Integer({ minimum: 0, maximum: 35 }),
               durationMs: Type.Integer({ minimum: 1, maximum: 1_800_000 }),
               fitMode: Type.Optional(stringEnum(["cover_crop", "contain_pad", "blur_backdrop"])),
               kenBurns: Type.Optional(stringEnum(["none", "zoom_in", "zoom_out", "pan"])),
@@ -4979,13 +5084,13 @@ export function buildAgentTools(
               lockCut: Type.Optional(Type.Boolean()),
             }, { additionalProperties: false }),
           ]),
-          { minItems: 1, maxItems: 24 },
+          { minItems: 1, maxItems: 36 },
         ),
-        segmentIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { minItems: 1, maxItems: 24 })),
+        segmentIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { minItems: 1, maxItems: 36 })),
         music: Type.Optional(schemaOf("MixedConcatMusic")),
         audioMix: Type.Optional(schemaOf("MixedConcatAudioMix")),
         narration: Type.Optional(Type.Object({
-          inputSlot: Type.Integer({ minimum: 0, maximum: 23 }),
+          inputSlot: Type.Integer({ minimum: 0, maximum: 35 }),
           timelineStartMs: Type.Integer({ minimum: 0, maximum: 1_800_000 }),
           gain: Type.Number({ minimum: 0, maximum: 1 }),
         }, { additionalProperties: false })),
@@ -5001,7 +5106,7 @@ export function buildAgentTools(
         height: Type.Optional(Type.Integer({ minimum: 64, maximum: 3840 })),
         fitMode: Type.Optional(stringEnum(["cover_crop", "contain_pad", "blur_backdrop"])),
         shotSelections: Type.Optional(Type.Array(Type.Object({
-          segmentIndex: Type.Integer({ minimum: 0, maximum: 23 }),
+          segmentIndex: Type.Integer({ minimum: 0, maximum: 35 }),
           receiptId: Type.Optional(Type.String({ minLength: 1, maxLength: 96 })),
           checkedTimesMs: Type.Optional(Type.Array(Type.Integer({ minimum: 0, maximum: 86_400_000 }), { maxItems: 16 })),
           reason: Type.Optional(Type.String({ minLength: 1, maxLength: 300 })),
@@ -5014,7 +5119,7 @@ export function buildAgentTools(
             "framing",
             "cut_point",
           ]), { maxItems: 6 })),
-        }, { additionalProperties: false }), { minItems: 1, maxItems: 24 })),
+        }, { additionalProperties: false }), { minItems: 1, maxItems: 36 })),
       }, { additionalProperties: false }), false),
       prepareArguments: preparePlanMixedCutArguments,
       async execute(toolCallId, args, signal) {

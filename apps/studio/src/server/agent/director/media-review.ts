@@ -150,7 +150,7 @@ export function resolveTurnMediaOutboundGate(
 
 const runExec = promisify(execFile);
 export const ALLOWED_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
-export const ALLOWED_AUDIO_MIMES = new Set(["audio/mpeg", "audio/wav"]);
+export const ALLOWED_AUDIO_MIMES = new Set(["audio/mpeg", "audio/wav", "audio/mp4"]);
 const SIGNAL_BOUNDARY_PAD_MS = 1000;
 const AUDIO_BUCKET_MS = 250;
 const AUDIO_BUCKET_SAMPLES = 2000; // 8 kHz × 250 ms

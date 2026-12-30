@@ -129,7 +129,7 @@ const SAME_CAMERA_JUMP_DELTA_MAX = 22;
 const MIN_JUMP_GAP_MS = 120;
 const MIN_REMAINING_AFTER_BRIDGE_MS = 1200;
 const DEFAULT_BRIDGE_MS = 1500;
-const MAX_MIXED_SEGMENTS = 24;
+const MAX_MIXED_SEGMENTS = 36;
 
 // 无意义短尾镜阈值：仅在多镜旁白成片（>= 4.5s）末段为无声无叠加视频且 < 1000ms 时介入
 const SHORT_TAIL_MAX_MS = 1000;

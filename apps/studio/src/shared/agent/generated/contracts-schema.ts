@@ -2,7 +2,7 @@
 export const contractsSchema: Record<string, unknown> = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://frame.invalid/contracts/v1/payloads",
-  "title": "Frame contract payloads 0.1.72",
+  "title": "Frame contract payloads 0.1.77",
   "$defs": {
     "FreeServiceSettings": {
       "oneOf": [
@@ -1911,6 +1911,157 @@ export const contractsSchema: Record<string, unknown> = {
       ],
       "additionalProperties": false
     },
+    "ImageMime": {
+      "type": "string",
+      "enum": [
+        "image/png",
+        "image/jpeg",
+        "image/webp"
+      ]
+    },
+    "ImageAspectRatio": {
+      "type": "string",
+      "enum": [
+        "16:9",
+        "9:16",
+        "1:1",
+        "3:4",
+        "4:3"
+      ]
+    },
+    "ImageSetItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "itemId",
+        "blobId",
+        "mimeType",
+        "width",
+        "height"
+      ],
+      "properties": {
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "blobId": {
+          "$ref": "#/$defs/Id"
+        },
+        "mimeType": {
+          "$ref": "#/$defs/ImageMime"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8192
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8192
+        },
+        "caption": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 300
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ImageSetContent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "items"
+      ],
+      "properties": {
+        "format": {
+          "type": "string",
+          "const": "image_set"
+        },
+        "aspectRatio": {
+          "$ref": "#/$defs/ImageAspectRatio"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 35,
+          "items": {
+            "$ref": "#/$defs/ImageSetItem"
+          }
+        }
+      }
+    },
+    "MarkdownEmbeddedMediaItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "slotKey",
+        "artifactId",
+        "revisionId",
+        "blobId",
+        "mimeType"
+      ],
+      "properties": {
+        "slotKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "artifactId": {
+          "$ref": "#/$defs/Id"
+        },
+        "revisionId": {
+          "$ref": "#/$defs/Id"
+        },
+        "blobId": {
+          "$ref": "#/$defs/Id"
+        },
+        "mimeType": {
+          "$ref": "#/$defs/ImageMime"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "caption": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 300
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
     "MarkdownContent": {
       "type": "object",
       "properties": {
@@ -1938,6 +2089,14 @@ export const contractsSchema: Record<string, unknown> = {
           "minItems": 1,
           "maxItems": 24,
           "description": "可选有序段落；段 id 在同一稿件后续修订保留、重排只改顺序。段 id 唯一性及 sourceSectionIds 对应性在交付边界核对一次。"
+        },
+        "embeddedMedia": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MarkdownEmbeddedMediaItem"
+          },
+          "maxItems": 64,
+          "description": "可选会话配图绑定列表；正文中通过 ![图注](frame-media://<slotKey>) 引用本会话图片修订及 blob。"
         }
       },
       "required": [
@@ -2112,6 +2271,9 @@ export const contractsSchema: Record<string, unknown> = {
             },
             {
               "$ref": "#/$defs/MediaContent"
+            },
+            {
+              "$ref": "#/$defs/ImageSetContent"
             },
             {
               "$ref": "#/$defs/CreativeProjectContent"
@@ -2411,7 +2573,7 @@ export const contractsSchema: Record<string, unknown> = {
             "resolutions": {
               "type": "array",
               "minItems": 1,
-              "maxItems": 8,
+              "maxItems": 24,
               "items": {
                 "type": "string",
                 "minLength": 1,
@@ -2421,14 +2583,9 @@ export const contractsSchema: Record<string, unknown> = {
             "aspectRatios": {
               "type": "array",
               "minItems": 1,
-              "maxItems": 4,
+              "maxItems": 8,
               "items": {
-                "type": "string",
-                "enum": [
-                  "16:9",
-                  "9:16",
-                  "1:1"
-                ]
+                "$ref": "#/$defs/ImageAspectRatio"
               }
             },
             "requiresFirstFrame": {
@@ -3299,12 +3456,7 @@ export const contractsSchema: Record<string, unknown> = {
       "type": "object",
       "properties": {
         "aspectRatio": {
-          "type": "string",
-          "enum": [
-            "16:9",
-            "9:16",
-            "1:1"
-          ]
+          "$ref": "#/$defs/ImageAspectRatio"
         },
         "resolution": {
           "type": "string",
@@ -3513,7 +3665,7 @@ export const contractsSchema: Record<string, unknown> = {
               "$ref": "#/$defs/MixedConcatSegments"
             },
             "segmentIds": {
-              "$ref": "#/$defs/TimedNarratedConcatSegmentIds"
+              "$ref": "#/$defs/MixedConcatSegmentIds"
             },
             "music": {
               "$ref": "#/$defs/MixedConcatMusic"
@@ -3553,10 +3705,13 @@ export const contractsSchema: Record<string, unknown> = {
             "segmentIds"
           ],
           "additionalProperties": false,
-          "description": "三路声音按冻结参数混音：视觉时长≤120s、所有输入合计≤24；原声逐段0–1，音乐最多一路且绑定本会话已采用候选，配音完整使用。prepare核对槽位/范围/fade/来源并展开缺省原声增益；没有有声独立配音时duck冻结false。48kHz立体声AAC，不延长画面或截配音。"
+          "description": "三路声音按冻结参数混音：视觉时长≤1800s、所有输入合计≤36；原声逐段0–1，音乐最多一路且绑定本会话已采用候选，配音完整使用。prepare核对槽位/范围/fade/来源并展开缺省原声增益；没有有声独立配音时duck冻结false。48kHz立体声AAC（或无损ALAC），不延长画面或截配音。"
         },
         {
           "$ref": "#/$defs/CodeProjectParameters"
+        },
+        {
+          "$ref": "#/$defs/AudioPodcastParameters"
         }
       ]
     },
@@ -3748,7 +3903,7 @@ export const contractsSchema: Record<string, unknown> = {
                 "$ref": "#/$defs/InputRef"
               },
               "minItems": 0,
-              "maxItems": 24
+              "maxItems": 48
             },
             "maxCreateAttempts": {
               "type": "integer",
@@ -3889,7 +4044,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/OperationSpec"
           },
           "minItems": 1,
-          "maxItems": 24
+          "maxItems": 48
         },
         "finalOutput": {
           "type": "object",
@@ -3968,7 +4123,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/OperationSelectionSource"
           },
           "minItems": 0,
-          "maxItems": 24
+          "maxItems": 48
         },
         "afterRun": {
           "type": "string",
@@ -4307,7 +4462,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/RebindOperationChange"
           },
           "minItems": 1,
-          "maxItems": 24
+          "maxItems": 48
         }
       },
       "required": [
@@ -4608,7 +4763,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/RevisionRef"
           },
           "minItems": 0,
-          "maxItems": 24
+          "maxItems": 96
         },
         "operations": {
           "type": "array",
@@ -4616,7 +4771,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/RunOperation"
           },
           "minItems": 0,
-          "maxItems": 24,
+          "maxItems": 48,
           "description": "按冻结规格顺序排列的操作步骤及其真实状态；与 HTTP、SSE 投影和 read_run 共用同一事实。"
         },
         "colabTiming": {
@@ -4650,7 +4805,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/RunSegment"
           },
           "minItems": 0,
-          "maxItems": 24,
+          "maxItems": 36,
           "description": "按 finalOutput render 视觉顺序排列的片段事实；render 未带 segmentIds 或无方案来源时为空数组。单项原生视频照常呈现整片。"
         },
         "createdAt": {
@@ -5348,6 +5503,226 @@ export const contractsSchema: Record<string, unknown> = {
         }
       ]
     },
+    "ImageSetItemSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "artifactId",
+            "revisionId"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "artifact_revision"
+            },
+            "artifactId": {
+              "$ref": "#/$defs/Id"
+            },
+            "revisionId": {
+              "$ref": "#/$defs/Id"
+            },
+            "itemIndex": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 34
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "runId",
+            "operationId",
+            "outputSlot"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "run_output"
+            },
+            "runId": {
+              "$ref": "#/$defs/Id"
+            },
+            "operationId": {
+              "$ref": "#/$defs/Id"
+            },
+            "outputSlot": {
+              "$ref": "#/$defs/Id"
+            },
+            "outputIndex": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 34
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "blobId"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "blob"
+            },
+            "blobId": {
+              "$ref": "#/$defs/Id"
+            }
+          }
+        },
+        {
+          "$ref": "#/$defs/MediaReferenceContent"
+        },
+        {
+          "$ref": "#/$defs/LocalOutputInput"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "artifactId",
+            "revisionId"
+          ],
+          "properties": {
+            "artifactId": {
+              "$ref": "#/$defs/Id"
+            },
+            "revisionId": {
+              "$ref": "#/$defs/Id"
+            }
+          }
+        }
+      ]
+    },
+    "ImageSetDeliveryItemInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source"
+      ],
+      "properties": {
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "source": {
+          "$ref": "#/$defs/ImageSetItemSource"
+        },
+        "caption": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 300
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ImageSetReplaceItemInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "source"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 34
+        },
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "source": {
+          "$ref": "#/$defs/ImageSetItemSource"
+        },
+        "caption": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 300
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ImageSetCreateInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "items"
+      ],
+      "properties": {
+        "format": {
+          "type": "string",
+          "const": "image_set"
+        },
+        "aspectRatio": {
+          "$ref": "#/$defs/ImageAspectRatio"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 35,
+          "items": {
+            "$ref": "#/$defs/ImageSetDeliveryItemInput"
+          }
+        }
+      }
+    },
+    "ImageSetReviseInput": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ImageSetCreateInput"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "format",
+            "replaceItems"
+          ],
+          "properties": {
+            "format": {
+              "type": "string",
+              "const": "image_set"
+            },
+            "aspectRatio": {
+              "$ref": "#/$defs/ImageAspectRatio"
+            },
+            "replaceItems": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 35,
+              "items": {
+                "$ref": "#/$defs/ImageSetReplaceItemInput"
+              }
+            }
+          }
+        }
+      ]
+    },
     "DeliveryItem": {
       "oneOf": [
         {
@@ -5421,6 +5796,35 @@ export const contractsSchema: Record<string, unknown> = {
           ],
           "additionalProperties": false,
           "description": "已采用素材可跨请求按同会话blob交付为媒体草稿；服务端核对类型和采用事实，不自动定稿。"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "create",
+              "type": "string"
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "kind": {
+              "const": "image",
+              "type": "string"
+            },
+            "content": {
+              "$ref": "#/$defs/ImageSetCreateInput"
+            }
+          },
+          "required": [
+            "mode",
+            "title",
+            "kind",
+            "content"
+          ],
+          "additionalProperties": false,
+          "description": "将 1..35 张本会话已落盘图片修订、执行输出或上传图片组装为有序套图（image_set）草稿。"
         },
         {
           "type": "object",
@@ -5509,6 +5913,43 @@ export const contractsSchema: Record<string, unknown> = {
           ],
           "additionalProperties": false,
           "description": "已采用素材可跨请求按同会话blob交付为媒体草稿；服务端核对类型和采用事实，不自动定稿。"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "revise"
+            },
+            "artifactId": {
+              "$ref": "#/$defs/Id"
+            },
+            "baseRevisionId": {
+              "$ref": "#/$defs/Id"
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "kind": {
+              "type": "string",
+              "const": "image"
+            },
+            "content": {
+              "$ref": "#/$defs/ImageSetReviseInput"
+            }
+          },
+          "required": [
+            "mode",
+            "artifactId",
+            "baseRevisionId",
+            "title",
+            "kind",
+            "content"
+          ],
+          "additionalProperties": false,
+          "description": "对有序套图做全量重组或基于 baseRevisionId 的局部单张/多张替换（未替换页零拷贝沿用原 blobId）。"
         }
       ]
     },
@@ -5795,7 +6236,7 @@ export const contractsSchema: Record<string, unknown> = {
               "slot": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 30
+                "maximum": 47
               },
               "blobId": {
                 "$ref": "#/$defs/Id"
@@ -5812,7 +6253,7 @@ export const contractsSchema: Record<string, unknown> = {
             "additionalProperties": false
           },
           "minItems": 0,
-          "maxItems": 31
+          "maxItems": 48
         },
         "resolvedProject": {
           "type": "object",
@@ -6068,6 +6509,55 @@ export const contractsSchema: Record<string, unknown> = {
             "download_pending"
           ],
           "description": "可选：Flow 视频在途阶段信号；generating_bound 表示已绑定真实页面任务卡且仍在远端生成，download_pending 表示正在详情页导出/等待下载（须独占查询）。缺省沿用原串行语义。"
+        },
+        "blobs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 35,
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/Id"
+              },
+              "digest": {
+                "$ref": "#/$defs/Digest"
+              },
+              "mimeType": {
+                "$ref": "#/$defs/ImageMime"
+              },
+              "width": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8192
+              },
+              "height": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8192
+              },
+              "caption": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "digest",
+              "mimeType",
+              "width",
+              "height"
+            ],
+            "additionalProperties": false
+          },
+          "description": "可选：当 code_project expectedMediaKind 为 image_set 时，按 outputPaths 顺序返回全部 1..35 张图片 blob 元数据。"
         }
       },
       "required": [
@@ -6257,7 +6747,7 @@ export const contractsSchema: Record<string, unknown> = {
                 "$ref": "#/$defs/InputRef"
               },
               "minItems": 0,
-              "maxItems": 24
+              "maxItems": 48
             },
             "maxCreateAttempts": {
               "type": "integer",
@@ -6362,7 +6852,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/OperationRequest"
           },
           "minItems": 1,
-          "maxItems": 24
+          "maxItems": 48
         },
         "finalOutput": {
           "type": "object",
@@ -6447,7 +6937,7 @@ export const contractsSchema: Record<string, unknown> = {
           "items": {
             "$ref": "#/$defs/RevisionRef"
           },
-          "maxItems": 24
+          "maxItems": 96
         },
         "proposalIds": {
           "type": "array",
@@ -8214,7 +8704,7 @@ export const contractsSchema: Record<string, unknown> = {
                 "$ref": "#/$defs/InputRef"
               },
               "minItems": 0,
-              "maxItems": 24
+              "maxItems": 48
             },
             "kind": {
               "const": "render",
@@ -8308,7 +8798,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/ToolOperationRequest"
           },
           "minItems": 1,
-          "maxItems": 24
+          "maxItems": 48
         },
         "finalOutput": {
           "type": "object",
@@ -8675,7 +9165,7 @@ export const contractsSchema: Record<string, unknown> = {
       "properties": {
         "original": {
           "type": "array",
-          "maxItems": 24,
+          "maxItems": 36,
           "items": {
             "type": "object",
             "properties": {
@@ -8745,7 +9235,7 @@ export const contractsSchema: Record<string, unknown> = {
                 "playDurationMs": {
                   "type": "integer",
                   "minimum": 1,
-                  "maximum": 1200000
+                  "maximum": 1800000
                 },
                 "repeat": {
                   "type": "boolean"
@@ -8776,7 +9266,7 @@ export const contractsSchema: Record<string, unknown> = {
                       "offsetMs": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 1199999
+                        "maximum": 1799999
                       },
                       "durationMs": {
                         "type": "integer",
@@ -9247,7 +9737,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/OperationSpec"
           },
           "minItems": 1,
-          "maxItems": 24
+          "maxItems": 48
         },
         "finalOutput": {
           "type": "object",
@@ -9312,7 +9802,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/OperationRequest"
           },
           "minItems": 1,
-          "maxItems": 24
+          "maxItems": 48
         },
         "finalOutput": {
           "type": "object",
@@ -9377,7 +9867,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/ToolOperationRequest"
           },
           "minItems": 1,
-          "maxItems": 24
+          "maxItems": 48
         },
         "finalOutput": {
           "type": "object",
@@ -10767,9 +11257,81 @@ export const contractsSchema: Record<string, unknown> = {
             "fps"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "assembly": {
+              "type": "string",
+              "const": "code_project"
+            },
+            "projectRevision": {
+              "$ref": "#/$defs/RevisionRef"
+            },
+            "entrypoint": {
+              "$ref": "#/$defs/ProjectEntrypoint"
+            },
+            "expectedMediaKind": {
+              "type": "string",
+              "const": "image_set"
+            },
+            "outputPaths": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 35,
+              "items": {
+                "$ref": "#/$defs/RelativeProjectPath"
+              }
+            },
+            "format": {
+              "type": "string",
+              "enum": [
+                "png",
+                "jpeg"
+              ]
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 64,
+              "maximum": 8192
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 64,
+              "maximum": 8192
+            },
+            "aspectRatio": {
+              "$ref": "#/$defs/ImageAspectRatio"
+            },
+            "captions": {
+              "type": "array",
+              "maxItems": 35,
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "required": [
+            "assembly",
+            "projectRevision",
+            "expectedMediaKind",
+            "outputPaths",
+            "format",
+            "width",
+            "height"
+          ],
+          "additionalProperties": false
         }
       ],
-      "description": "复用 kind=render；每个操作一个主要输出。图片/声音不接受 fps；代码、运行入口和输出路径均从冻结工程解析。"
+      "description": "复用 kind=render；每个操作一个主要输出（image_set 可按序输出 1..35 张套图）。图片/套图/声音不接受 fps；代码、运行入口和输出路径均从冻结工程解析。"
     },
     "RequestSource": {
       "type": "object",
@@ -10815,7 +11377,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/InputRef"
           },
           "minItems": 0,
-          "maxItems": 24
+          "maxItems": 48
         },
         "kind": {
           "type": "string",
@@ -10989,7 +11551,7 @@ export const contractsSchema: Record<string, unknown> = {
             "$ref": "#/$defs/InputRef"
           },
           "minItems": 0,
-          "maxItems": 24
+          "maxItems": 48
         },
         "parameters": {
           "$ref": "#/$defs/RenderInputParameters"
@@ -11147,7 +11709,7 @@ export const contractsSchema: Record<string, unknown> = {
     },
     "LibraryRunInputSource": {
       "type": "object",
-      "description": "指向成片实际消费的准确冻结 operation.inputs 位置；inputIndex 为零起始索引，上限随现有每操作最多 24 个输入。blobId 必须匹配该位置；坐标不单独授予 blob 访问权。",
+      "description": "指向成片实际消费的准确冻结 operation.inputs 位置；inputIndex 为零起始索引，上限随现有每操作最多 48 个输入。blobId 必须匹配该位置；坐标不单独授予 blob 访问权。",
       "properties": {
         "kind": {
           "type": "string",
@@ -11162,7 +11724,7 @@ export const contractsSchema: Record<string, unknown> = {
         "inputIndex": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 23
+          "maximum": 47
         },
         "blobId": {
           "$ref": "#/$defs/Id"
@@ -12618,7 +13180,7 @@ export const contractsSchema: Record<string, unknown> = {
               "$ref": "#/$defs/MixedConcatSegments"
             },
             "segmentIds": {
-              "$ref": "#/$defs/TimedNarratedConcatSegmentIds"
+              "$ref": "#/$defs/MixedConcatSegmentIds"
             },
             "music": {
               "$ref": "#/$defs/MixedConcatMusic"
@@ -12663,8 +13225,132 @@ export const contractsSchema: Record<string, unknown> = {
         },
         {
           "$ref": "#/$defs/CodeProjectParameters"
+        },
+        {
+          "$ref": "#/$defs/AudioPodcastParameters"
         }
       ]
+    },
+    "AudioPodcastSegment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "inputSlot"
+      ],
+      "properties": {
+        "inputSlot": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 47
+        },
+        "startMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 86400000
+        },
+        "pauseAfterMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "speaker": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "chapterTitle": {
+          "type": "string",
+          "maxLength": 120
+        }
+      }
+    },
+    "AudioPodcastMusic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "inputSlot"
+      ],
+      "properties": {
+        "inputSlot": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 47
+        },
+        "gain": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "fadeInMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30000
+        },
+        "fadeOutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30000
+        },
+        "duckUnderSpeech": {
+          "type": "boolean"
+        }
+      }
+    },
+    "AudioPodcastParameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "assembly",
+        "segments"
+      ],
+      "properties": {
+        "assembly": {
+          "type": "string",
+          "const": "audio_podcast"
+        },
+        "segments": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 48,
+          "items": {
+            "$ref": "#/$defs/AudioPodcastSegment"
+          }
+        },
+        "music": {
+          "$ref": "#/$defs/AudioPodcastMusic"
+        },
+        "targetLufs": {
+          "type": "number",
+          "minimum": -24,
+          "maximum": -12
+        },
+        "sampleRate": {
+          "type": "integer",
+          "enum": [
+            44100,
+            48000
+          ]
+        },
+        "bitrateKbps": {
+          "type": "integer",
+          "enum": [
+            128,
+            192,
+            256
+          ]
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "mp3",
+            "wav"
+          ]
+        }
+      }
     },
     "LegacyMixedConcatLipSync": {
       "oneOf": [
@@ -12855,10 +13541,20 @@ export const contractsSchema: Record<string, unknown> = {
       "uniqueItems": true,
       "description": "可选：与 segments 顺序一一对应，每项指向本方案一个 section id；长度一致性与引用对应在准备提案边界核对一次后冻结。"
     },
+    "MixedConcatSegmentIds": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Id"
+      },
+      "minItems": 1,
+      "maxItems": 36,
+      "uniqueItems": true,
+      "description": "与 mixed_concat segments 顺序一一对应，每项指向本方案一个 section id；长度一致性与引用对应在准备提案或本地渲染边界核对一次后冻结。"
+    },
     "MixedConcatSegments": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 24,
+      "maxItems": 36,
       "items": {
         "oneOf": [
           {
@@ -12871,7 +13567,7 @@ export const contractsSchema: Record<string, unknown> = {
               "inputSlot": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 23
+                "maximum": 35
               },
               "startMs": {
                 "type": "integer",
@@ -12897,7 +13593,7 @@ export const contractsSchema: Record<string, unknown> = {
                   "inputSlot": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 23
+                    "maximum": 35
                   },
                   "startMs": {
                     "type": "integer",
@@ -12940,7 +13636,7 @@ export const contractsSchema: Record<string, unknown> = {
               "inputSlot": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 23
+                "maximum": 35
               },
               "durationMs": {
                 "type": "integer",
@@ -12973,7 +13669,7 @@ export const contractsSchema: Record<string, unknown> = {
         "inputSlot": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 23
+          "maximum": 35
         },
         "candidateId": {
           "$ref": "#/$defs/Id",
@@ -12997,7 +13693,7 @@ export const contractsSchema: Record<string, unknown> = {
         "playDurationMs": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 1200000
+          "maximum": 1800000
         },
         "repeat": {
           "type": "boolean"
@@ -13028,7 +13724,7 @@ export const contractsSchema: Record<string, unknown> = {
               "offsetMs": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 1199999
+                "maximum": 1799999
               },
               "durationMs": {
                 "type": "integer",
@@ -13072,7 +13768,7 @@ export const contractsSchema: Record<string, unknown> = {
         "inputSlot": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 23
+          "maximum": 35
         },
         "timelineStartMs": {
           "type": "integer",
@@ -13125,6 +13821,21 @@ export const contractsSchema: Record<string, unknown> = {
           "type": "number",
           "minimum": -24,
           "maximum": -12
+        },
+        "audioBitrateKbps": {
+          "type": "integer",
+          "enum": [
+            192,
+            256,
+            320
+          ]
+        },
+        "audioCodec": {
+          "type": "string",
+          "enum": [
+            "aac",
+            "alac"
+          ]
         }
       },
       "additionalProperties": false
@@ -13475,7 +14186,8 @@ export const contractsSchema: Record<string, unknown> = {
         "image/jpeg",
         "image/webp",
         "audio/mpeg",
-        "audio/wav"
+        "audio/wav",
+        "audio/mp4"
       ]
     },
     "UploadRights": {
@@ -17688,7 +18400,7 @@ export const contractsSchema: Record<string, unknown> = {
         "inputSlot": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 23
+          "maximum": 35
         },
         "sourceCrop": {
           "$ref": "#/$defs/NormalizedCropBox"
@@ -18136,8 +18848,117 @@ export const contractsSchema: Record<string, unknown> = {
         "weixin_channels",
         "xiaohongshu",
         "bilibili",
-        "kuaishou"
+        "kuaishou",
+        "toutiao",
+        "ixigua",
+        "baijiahao",
+        "penguin",
+        "dayu",
+        "taobao_guanghe",
+        "alipay_life",
+        "wechat_mp",
+        "zhihu",
+        "baidu_wenku",
+        "weibo",
+        "xiaoyuzhou",
+        "ximalaya",
+        "tme_podcast",
+        "tomato_audio",
+        "tencent_musician",
+        "netease_creator",
+        "douyin_musician"
       ]
+    },
+    "SocialPublishChannel": {
+      "type": "string",
+      "enum": [
+        "browser_extension",
+        "server_api",
+        "podcast_rss"
+      ]
+    },
+    "SocialPublishModality": {
+      "type": "string",
+      "enum": [
+        "video",
+        "image_set",
+        "article",
+        "music_release",
+        "podcast_episode"
+      ]
+    },
+    "SocialPublishAssetRole": {
+      "type": "string",
+      "enum": [
+        "video",
+        "poster",
+        "image_item",
+        "doc_file",
+        "audio_master",
+        "audio_inst",
+        "lyrics_lrc",
+        "inline_image"
+      ]
+    },
+    "SocialPublishAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "assetKey",
+        "role",
+        "ordinal",
+        "url",
+        "fileName",
+        "mimeType",
+        "sizeBytes"
+      ],
+      "properties": {
+        "assetKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9:_-]+$"
+        },
+        "role": {
+          "$ref": "#/$defs/SocialPublishAssetRole"
+        },
+        "ordinal": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483648
+        },
+        "caption": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 500
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
     },
     "SocialPublishMode": {
       "type": "string",
@@ -18173,12 +18994,12 @@ export const contractsSchema: Record<string, unknown> = {
         "title": {
           "type": "string",
           "minLength": 0,
-          "maxLength": 80
+          "maxLength": 120
         },
         "description": {
           "type": "string",
           "minLength": 0,
-          "maxLength": 2000
+          "maxLength": 10000
         },
         "tags": {
           "type": "array",
@@ -18216,6 +19037,37 @@ export const contractsSchema: Record<string, unknown> = {
               "type": "null"
             }
           ]
+        },
+        "selectedImageIndices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 35,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 34
+          }
+        },
+        "imageCaptions": {
+          "type": "array",
+          "maxItems": 35,
+          "items": {
+            "type": "string",
+            "maxLength": 300
+          }
+        },
+        "alternateTitles": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "^[^\\r\\n]+$"
+          }
+        },
+        "geoSummaryLead": {
+          "type": "boolean"
         }
       }
     },
@@ -18257,11 +19109,38 @@ export const contractsSchema: Record<string, unknown> = {
           "maxLength": 200
         },
         "blobId": {
-          "$ref": "#/$defs/Id"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "mimeType": {
-          "type": "string",
-          "pattern": "^video/[a-z0-9.+-]+$"
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^video/[a-z0-9.+-]+$"
+            },
+            {
+              "type": "string",
+              "pattern": "^image/[a-z0-9.+-]+$"
+            },
+            {
+              "type": "string",
+              "pattern": "^audio/[a-z0-9.+-]+$"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "text/markdown",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/pdf"
+              ]
+            }
+          ]
         },
         "sizeBytes": {
           "type": "integer",
@@ -18322,11 +19201,25 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "platforms": {
           "type": "array",
-          "minItems": 5,
-          "maxItems": 5,
+          "minItems": 1,
+          "maxItems": 25,
           "items": {
             "$ref": "#/$defs/SocialPublishPlatformCopy"
           }
+        },
+        "modality": {
+          "$ref": "#/$defs/SocialPublishModality"
+        },
+        "imageItems": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 35,
+          "items": {
+            "$ref": "#/$defs/ImageSetItem"
+          }
+        },
+        "audioRelease": {
+          "$ref": "#/$defs/SocialPublishAudioReleaseConfig"
         },
         "updatedAt": {
           "$ref": "#/$defs/Time"
@@ -18372,12 +19265,12 @@ export const contractsSchema: Record<string, unknown> = {
         "title": {
           "type": "string",
           "minLength": 0,
-          "maxLength": 80
+          "maxLength": 120
         },
         "description": {
           "type": "string",
           "minLength": 0,
-          "maxLength": 2000
+          "maxLength": 10000
         },
         "tags": {
           "type": "array",
@@ -18406,7 +19299,7 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "posterUrl": {
           "type": "string",
-          "minLength": 1,
+          "minLength": 0,
           "maxLength": 1024
         },
         "status": {
@@ -18429,6 +19322,73 @@ export const contractsSchema: Record<string, unknown> = {
         "customPoster": {
           "type": "boolean",
           "description": "是否显式指定了自定义封面关键帧时刻（posterAtMs !== null）；false 时扩展优先保留平台原生智能默认封面。"
+        },
+        "channel": {
+          "$ref": "#/$defs/SocialPublishChannel"
+        },
+        "externalDraftId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "articleMarkdown": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 200000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "doubleHashTag": {
+          "type": "boolean"
+        },
+        "targetAssetKeys": {
+          "type": "array",
+          "maxItems": 80,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9:_-]+$"
+          }
+        },
+        "alternateTitles": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "^[^\\r\\n]+$"
+          }
+        },
+        "articleRich": {
+          "$ref": "#/$defs/SocialPublishArticleRichPayload"
+        },
+        "rssFeedUrl": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "musicMetadata": {
+          "$ref": "#/$defs/SocialPublishMusicMetadata"
         }
       }
     },
@@ -18474,7 +19434,7 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "videoUrl": {
           "type": "string",
-          "minLength": 1,
+          "minLength": 0,
           "maxLength": 1024
         },
         "videoFileName": {
@@ -18483,8 +19443,28 @@ export const contractsSchema: Record<string, unknown> = {
           "maxLength": 200
         },
         "mimeType": {
-          "type": "string",
-          "pattern": "^video/[a-z0-9.+-]+$"
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^video/[a-z0-9.+-]+$"
+            },
+            {
+              "type": "string",
+              "pattern": "^image/[a-z0-9.+-]+$"
+            },
+            {
+              "type": "string",
+              "pattern": "^audio/[a-z0-9.+-]+$"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "text/markdown",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/pdf"
+              ]
+            }
+          ]
         },
         "sizeBytes": {
           "type": "integer",
@@ -18497,9 +19477,29 @@ export const contractsSchema: Record<string, unknown> = {
         "targets": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 5,
+          "maxItems": 25,
           "items": {
             "$ref": "#/$defs/SocialPublishDispatchTarget"
+          }
+        },
+        "modality": {
+          "$ref": "#/$defs/SocialPublishModality"
+        },
+        "dispatchTicketUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "receiptsTicketUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "assets": {
+          "type": "array",
+          "maxItems": 80,
+          "items": {
+            "$ref": "#/$defs/SocialPublishAsset"
           }
         },
         "createdAt": {
@@ -18567,14 +19567,20 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "platforms": {
           "type": "array",
-          "minItems": 5,
-          "maxItems": 5,
+          "minItems": 1,
+          "maxItems": 25,
           "items": {
             "$ref": "#/$defs/SocialPublishPlatformCopy"
           }
         },
         "resetToGenerated": {
           "type": "boolean"
+        },
+        "modality": {
+          "$ref": "#/$defs/SocialPublishModality"
+        },
+        "audioRelease": {
+          "$ref": "#/$defs/SocialPublishAudioReleaseConfig"
         }
       }
     },
@@ -18611,11 +19617,17 @@ export const contractsSchema: Record<string, unknown> = {
         },
         "platforms": {
           "type": "array",
-          "minItems": 5,
-          "maxItems": 5,
+          "minItems": 1,
+          "maxItems": 25,
           "items": {
             "$ref": "#/$defs/SocialPublishPlatformCopy"
           }
+        },
+        "modality": {
+          "$ref": "#/$defs/SocialPublishModality"
+        },
+        "audioRelease": {
+          "$ref": "#/$defs/SocialPublishAudioReleaseConfig"
         }
       }
     },
@@ -18648,6 +19660,679 @@ export const contractsSchema: Record<string, unknown> = {
               "type": "null"
             }
           ]
+        }
+      }
+    },
+    "WechatMpConnectionView": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "configured",
+        "appId",
+        "defaultAuthor",
+        "egressIpHint",
+        "updatedAt"
+      ],
+      "properties": {
+        "configured": {
+          "type": "boolean"
+        },
+        "appId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "defaultAuthor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 16
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "egressIpHint": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updatedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SaveWechatMpConnectionInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commandId",
+        "appId"
+      ],
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/Id"
+        },
+        "appId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]{4,64}$"
+        },
+        "appSecret": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "defaultAuthor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 16
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "DeleteWechatMpConnectionInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commandId"
+      ],
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/Id"
+        }
+      }
+    },
+    "SocialPublishAudioReleaseConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "coverArtifactId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "coverRevisionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "instrumentalArtifactId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "instrumentalRevisionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lyricsArtifactId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lyricsRevisionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lyricsText": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 20000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lyricist": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "composer": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "arranger": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "singer": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "genre": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 40
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "isInstrumental": {
+          "type": "boolean"
+        },
+        "isAiGenerated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SocialPublishMusicMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lyricist": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "composer": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "arranger": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "singer": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "genre": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 40
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "isInstrumental": {
+          "type": "boolean"
+        },
+        "isAiGenerated": {
+          "type": "boolean"
+        },
+        "lyricsText": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 20000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "PodcastShowView": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "configured",
+        "showId",
+        "title",
+        "subtitle",
+        "description",
+        "authorName",
+        "ownerEmail",
+        "category",
+        "language",
+        "coverArtifactId",
+        "coverRevisionId",
+        "feedUrl",
+        "episodeCount",
+        "updatedAt"
+      ],
+      "properties": {
+        "configured": {
+          "type": "boolean"
+        },
+        "showId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "authorName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "ownerEmail": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "coverArtifactId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "coverRevisionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "feedUrl": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "episodeCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "updatedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SavePodcastShowInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commandId",
+        "title",
+        "description",
+        "authorName"
+      ],
+      "properties": {
+        "commandId": {
+          "$ref": "#/$defs/Id"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "subtitle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "ownerEmail": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "language": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16
+        },
+        "coverArtifactId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "coverRevisionId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rotateFeedToken": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SocialPublishArticleSanitizedCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "externalLinks",
+        "bareUrls",
+        "leadGenPhrases"
+      ],
+      "properties": {
+        "externalLinks": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "bareUrls": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "leadGenPhrases": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        }
+      }
+    },
+    "SocialPublishArticleSegment": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "html"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "html"
+            },
+            "html": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200000
+            },
+            "plainText": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 200000
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "slotKey",
+            "assetKey",
+            "ordinal",
+            "caption"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "image"
+            },
+            "slotKey": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            },
+            "assetKey": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9:_-]+$"
+            },
+            "ordinal": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 63
+            },
+            "caption": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 0,
+                  "maxLength": 500
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "alt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 0,
+                  "maxLength": 300
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "SocialPublishArticleRichPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fullHtml",
+        "plainText",
+        "summaryLead",
+        "segments",
+        "sanitizedCounts"
+      ],
+      "properties": {
+        "fullHtml": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300000
+        },
+        "plainText": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200000
+        },
+        "summaryLead": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 1000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "segments": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 160,
+          "items": {
+            "$ref": "#/$defs/SocialPublishArticleSegment"
+          }
+        },
+        "sanitizedCounts": {
+          "$ref": "#/$defs/SocialPublishArticleSanitizedCounts"
         }
       }
     }

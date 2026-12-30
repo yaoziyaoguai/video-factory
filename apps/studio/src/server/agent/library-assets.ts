@@ -35,6 +35,7 @@ const REUSABLE_MEDIA_MIMES = new Set<MediaContent["mimeType"]>([
   "image/webp",
   "audio/mpeg",
   "audio/wav",
+  "audio/mp4",
 ]);
 
 const MEDIA_EXT_BY_MIME: Readonly<Record<string, string>> = {

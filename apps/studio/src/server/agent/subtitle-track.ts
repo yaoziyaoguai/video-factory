@@ -551,10 +551,42 @@ function timestamp(ms: number, sep: string) {
   return `${pad(Math.floor(ms / 3600000))}:${pad(Math.floor(ms / 60000) % 60)}:${pad(Math.floor(ms / 1000) % 60)}${sep}${pad(ms % 1000, 3)}`;
 }
 
+function lrcTimestamp(ms: number): string {
+  const clamped = Math.max(0, Math.floor(ms));
+  const minutes = Math.floor(clamped / 60_000);
+  const seconds = Math.floor((clamped % 60_000) / 1000);
+  const centiseconds = Math.floor((clamped % 1000) / 10);
+  return `[${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(centiseconds).padStart(2, "0")}]`;
+}
+
+function sanitizeLrcTagValue(raw: string): string {
+  return raw.replace(/[\r\n\]]+/g, " ").replace(/\s{2,}/g, " ").trim();
+}
+
+export interface SubtitleTextMetadata {
+  title?: string;
+  artist?: string;
+}
+
 export function subtitleText(
   cues: SubtitleCue[],
-  format: "srt" | "vtt",
+  format: "srt" | "vtt" | "lrc",
+  metadata?: SubtitleTextMetadata,
 ): string {
+  if (format === "lrc") {
+    const lines: string[] = [];
+    const cleanTitle = metadata?.title ? sanitizeLrcTagValue(metadata.title) : "";
+    const cleanArtist = metadata?.artist ? sanitizeLrcTagValue(metadata.artist) : "";
+    if (cleanTitle) lines.push(`[ti:${cleanTitle}]`);
+    if (cleanArtist) lines.push(`[ar:${cleanArtist}]`);
+    for (const cue of cues) {
+      const body = cue.speaker ? `${cue.speaker}：${cue.text}` : cue.text;
+      const flat = body.replace(/\s*\r?\n\s*/g, " ").replace(/\s{2,}/g, " ").trim();
+      if (!flat) continue;
+      lines.push(`${lrcTimestamp(cue.startMs)}${flat}`);
+    }
+    return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+  }
   const vtt = format === "vtt",
     sep = vtt ? "." : ",";
   const text = (s: string) =>
@@ -573,6 +605,116 @@ export function subtitleText(
       )
       .join("\n")
   );
+}
+
+export interface PodcastChapterInput {
+  offsetMs: number;
+  title: string;
+  speaker?: string | null;
+}
+
+export interface PodcastShownotesInput {
+  summary?: string | null;
+  chapters: readonly PodcastChapterInput[];
+  highlights?: readonly string[];
+}
+
+export interface PodcastShownotesOutput {
+  markdown: string;
+  html: string;
+}
+
+function escapePodcastHtml(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+export function formatPodcastChapterTimestamp(offsetMs: number): string {
+  const totalSec = Math.floor(Math.max(0, Number.isFinite(offsetMs) ? offsetMs : 0) / 1000);
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  if (totalSec >= 3600) {
+    const hours = Math.floor(totalSec / 3600);
+    const minutes = Math.floor((totalSec % 3600) / 60);
+    const seconds = totalSec % 60;
+    return `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
+  }
+  const minutes = Math.floor(totalSec / 60);
+  const seconds = totalSec % 60;
+  return `${pad2(minutes)}:${pad2(seconds)}`;
+}
+
+/**
+ * 生成小宇宙 / 喜马拉雅 / Apple Podcasts 100% 自动识别点击跳转的零漂移章节时间轴 Shownotes：
+ * - `< 1 小时` 使用 `MM:SS 标题`，`>= 1 小时` 使用 `HH:MM:SS 标题`，首章固定 `00:00` 起步以激活各客户端章节跳转解析器；
+ * - 同时产出干净 Markdown（供抽屉编辑与闭环播客 Web 后台预填）与转义安全的语义化 HTML（供 Podcast RSS `<content:encoded>` 直出）。
+ */
+export function buildPodcastShownotes(input: PodcastShownotesInput): PodcastShownotesOutput {
+  const normalizedChapters = input.chapters
+    .map((ch, index) => ({
+      offsetMs: Math.max(0, Number.isFinite(ch.offsetMs) ? Math.floor(ch.offsetMs) : 0),
+      title: ch.title.replace(/\s+/g, " ").trim(),
+      speaker: ch.speaker ? ch.speaker.replace(/\s+/g, " ").trim() : "",
+      index,
+    }))
+    .filter(ch => ch.title.length > 0)
+    .sort((a, b) => a.offsetMs - b.offsetMs || a.index - b.index);
+
+  if (normalizedChapters.length > 0 && Math.floor(normalizedChapters[0]!.offsetMs / 1000) > 0) {
+    normalizedChapters.unshift({
+      offsetMs: 0,
+      title: "开场导览",
+      speaker: "",
+      index: -1,
+    });
+  }
+
+  const chapterLines = normalizedChapters.map(ch => {
+    const timeLabel = formatPodcastChapterTimestamp(ch.offsetMs);
+    const label = ch.speaker ? `${ch.title}（${ch.speaker}）` : ch.title;
+    return `${timeLabel} ${label}`;
+  });
+
+  const cleanSummary = (input.summary ?? "").replace(/\r\n?/g, "\n").trim();
+  const cleanHighlights = (input.highlights ?? [])
+    .map(item => item.replace(/\s+/g, " ").trim())
+    .filter(item => item.length > 0);
+
+  const mdBlocks: string[] = [];
+  const htmlBlocks: string[] = [];
+
+  if (cleanSummary) {
+    mdBlocks.push(cleanSummary);
+    const paragraphs = cleanSummary
+      .split(/\n{2,}/)
+      .map(p => p.trim())
+      .filter(Boolean)
+      .map(p => `<p>${escapePodcastHtml(p).replaceAll("\n", "<br />")}</p>`)
+      .join("\n");
+    if (paragraphs) htmlBlocks.push(paragraphs);
+  }
+
+  if (cleanHighlights.length > 0) {
+    mdBlocks.push(["### 本期要点", ...cleanHighlights.map(item => `- ${item}`)].join("\n"));
+    htmlBlocks.push(
+      `<h3>本期要点</h3>\n<ul>\n${cleanHighlights.map(item => `  <li>${escapePodcastHtml(item)}</li>`).join("\n")}\n</ul>`,
+    );
+  }
+
+  if (chapterLines.length > 0) {
+    mdBlocks.push(["### 章节时间轴", ...chapterLines].join("\n"));
+    htmlBlocks.push(
+      `<h3>章节时间轴</h3>\n<ul>\n${chapterLines.map(line => `  <li>${escapePodcastHtml(line)}</li>`).join("\n")}\n</ul>`,
+    );
+  }
+
+  return {
+    markdown: mdBlocks.join("\n\n"),
+    html: htmlBlocks.join("\n"),
+  };
 }
 
 export interface SubtitleSafeBox {

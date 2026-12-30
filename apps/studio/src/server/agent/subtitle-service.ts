@@ -1737,7 +1737,16 @@ export function registerSubtitle(
         const rev = art ? getRevisionRow(db, item.draft.artifactId, item.draft.revisionId) : undefined;
         if (!art || !rev) return false;
         const parsed = rowToArtifactRevision(rev).content;
-        return parsed.format === "subtitles" && sameSubtitleTrack(parsed, source, track);
+        if (parsed.format !== "subtitles") return false;
+        // 手改字幕仅在源媒体修订精确一致时保护复用，防止拼接了片头或多段的新播客整集错误复用单段配音未平移的旧字幕轨。
+        if (
+          isManualSubtitleRevision(db, rev) &&
+          (parsed.source.artifactId !== source.artifactId ||
+            parsed.source.revisionId !== source.revisionId)
+        ) {
+          return false;
+        }
+        return sameSubtitleTrack(parsed, source, track);
       });
       if (candidateItem) {
         matchedGroup = candidateGroup;
@@ -2204,6 +2213,9 @@ export async function createSubtitle(
   };
   current();
   const media = subtitleMedia(db, scope, input.source);
+  if (media.artifact.work_id !== null && media.artifact.work_id !== workId) {
+    throw new AgentError("TARGET_SCOPE_MISMATCH", "源媒体归属于其他作品，不能跨作品生成或挂载字幕。");
+  }
   const blob = blobs.get(ownerId, media.content.blobId);
   blobs.verify(blob);
   const inheritedTts =

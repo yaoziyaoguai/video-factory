@@ -32,8 +32,18 @@
     MAX_POSTER_STREAM_BYTES,
     LOGIN_REQUIRED_NOTE,
     DUPLICATE_SUBMIT_GUARD_NOTE,
+    PRIMARY_DOMESTIC_PLATFORMS,
+    EXTENDED_DOMESTIC_PLATFORMS,
+    DOMESTIC_PLATFORM_ORDER,
+    OPTIONAL_CREATOR_PLATFORMS,
+    PODCAST_RSS_PLATFORMS,
+    SERVER_API_PLATFORMS,
+    STATIC_CREATOR_ORIGINS,
+    PLATFORM_LABELS,
     CREATOR_ORIGINS_BY_PLATFORM,
+    CREATOR_ORIGIN_LIST_BY_PLATFORM,
     ALLOWED_CREATOR_ORIGINS,
+    resolveEffectiveTargetChannel,
     countChars,
     sliceChars,
     formatScheduledDateTime,
@@ -51,14 +61,38 @@
   const SESSION_RUNTIME_KEY = "frameCnPublisherRuntimeSession";
   const RUNTIME_LOCAL_STORAGE_KEY = "frameCnPublisherRuntimeState";
   const AUTHORIZED_ORIGINS_STORAGE_KEY = "authorizedOrigins";
+  const AUTHORIZED_CREATOR_ORIGINS_STORAGE_KEY = "authorizedCreatorOrigins";
 
   const BRIDGE_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
   const VIDEO_TICKET_PATH_RE = /^\/api\/agent\/v1\/social-publish\/tickets\/([A-Za-z0-9_-]{32,256})\/video$/;
   const POSTER_TICKET_PATH_RE = /^\/api\/agent\/v1\/social-publish\/tickets\/([A-Za-z0-9_-]{32,256})\/poster$/;
+  const ASSET_TICKET_PATH_RE = /^\/api\/agent\/v1\/social-publish\/tickets\/([A-Za-z0-9_-]{32,256})\/asset$/;
+  const DISPATCH_TICKET_PATH_RE = /^\/api\/agent\/v1\/social-publish\/tickets\/([A-Za-z0-9_-]{32,256})\/dispatch$/;
+  const RECEIPTS_TICKET_PATH_RE = /^\/api\/agent\/v1\/social-publish\/tickets\/([A-Za-z0-9_-]{32,256})\/receipts$/;
   const VIDEO_CONTENT_TYPE_RE = /^video\/[a-z0-9.+-]+$/i;
+  const AUDIO_CONTENT_TYPE_RE = /^audio\/[a-z0-9.+-]+$/i;
   const IMAGE_CONTENT_TYPE_RE = /^image\/[a-z0-9.+-]+$/i;
+  const GENERIC_MIME_TYPE_RE = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i;
+  const DOC_AND_TEXT_CONTENT_TYPES = Object.freeze(
+    new Set([
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/pdf",
+      "text/markdown",
+      "text/plain",
+      "text/lrc",
+      "text/x-lrc",
+      "application/lrc",
+      "application/x-lrc",
+    ]),
+  );
 
   const MAX_RECENT_DISPATCHES = 10;
+  const MAX_DISPATCH_TARGETS = 25;
+  const MAX_DISPATCH_ASSETS = 80;
+  const MAX_ASSET_ORDINAL = 128;
+  const MAX_TARGET_ASSET_KEYS = 80;
+  const MAX_ALTERNATE_TITLES = 5;
+  const MAX_ARTICLE_RICH_SEGMENTS = 160;
   const MAX_DISPATCH_TTL_MS = 20 * 60 * 1000;
   const MAX_LARGE_DISPATCH_TTL_MS = 65 * 60 * 1000;
   const MAX_CACHED_VIDEO_BYTES = 128 * 1024 * 1024;
@@ -72,6 +106,21 @@
   const MAX_PROGRESS_NOTE_CHARS = 480;
 
   const TERMINAL_TARGET_STATUSES = Object.freeze(new Set(["prefilled", "submitted", "failed"]));
+  const VALID_ASSET_ROLES = Object.freeze(
+    new Set([
+      "video",
+      "poster",
+      "cover_image",
+      "image_item",
+      "doc_file",
+      "audio_master",
+      "audio_inst",
+      "audio_instrumental",
+      "lyrics_lrc",
+      "inline_image",
+    ]),
+  );
+  const OPTIONAL_PLATFORM_SET = Object.freeze(new Set(OPTIONAL_CREATOR_PLATFORMS));
 
   const CAPABILITIES = Object.freeze([
     "douyin",
@@ -79,23 +128,47 @@
     "xiaohongshu",
     "bilibili",
     "kuaishou",
+    "toutiao",
+    "ixigua",
+    "baijiahao",
+    "penguin",
+    "dayu",
+    "taobao_guanghe",
+    "alipay_life",
+    "weibo",
+    "zhihu",
+    "baidu_wenku",
+    "tme_podcast",
+    "tomato_audio",
+    "wechat_mp_podcast_audio",
+    "tencent_musician",
+    "netease_creator",
+    "douyin_musician",
+    "modality_video",
+    "modality_article",
+    "modality_image_set",
+    "modality_podcast_episode",
+    "modality_music_release",
+    "docx_file_import",
+    "markdown_article_prefill",
+    "rich_text_article_l2_l1",
+    "article_shadow_image_tray",
+    "alternate_titles_ab",
+    "ordered_image_set_prefill",
+    "target_asset_subset_fanout",
+    "podcast_closed_web_prefill",
+    "musician_four_slot_prefill",
     "prefill_review",
     "auto_submit",
     "chunked_media_stream_4mib",
     "sliding_window_backpressure",
     "dynamic_self_hosted_origin",
+    "optional_creator_permissions",
+    "generic_asset_tickets",
     "bridge_token",
     "server_authoritative_dispatch",
     "extension_auto_submit_confirm",
   ]);
-
-  const PLATFORM_LABELS = Object.freeze({
-    douyin: "抖音",
-    weixin_channels: "微信视频号",
-    xiaohongshu: "小红书",
-    bilibili: "哔哩哔哩",
-    kuaishou: "快手",
-  });
 
   function isPlainObject(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -146,14 +219,46 @@
     };
   }
 
-  function scriptIdForOrigin(origin) {
-    // 使用完整 origin 的 UTF-16 定长十六进制编码，确保 https://a-b.example 与 https://a.b.example 绝不碰撞
+  function encodeOriginHex(origin) {
     const str = String(origin || "");
     let hex = "";
     for (let i = 0; i < str.length; i++) {
       hex += str.charCodeAt(i).toString(16).padStart(4, "0");
     }
-    return `frame-cn-bridge-${hex}`;
+    return hex;
+  }
+
+  function scriptIdForOrigin(origin) {
+    // 使用完整 origin 的 UTF-16 定长十六进制编码，确保 https://a-b.example 与 https://a.b.example 绝不碰撞
+    return `frame-cn-bridge-${encodeOriginHex(origin)}`;
+  }
+
+  function creatorScriptIdForOrigin(origin) {
+    // 独立创作者后台动态脚本命名空间，严禁与工作台 content-frame.js 混用
+    return `frame-cn-creator-${encodeOriginHex(origin)}`;
+  }
+
+  function getOptionalCreatorOriginsForPlatforms(platforms) {
+    const list = Array.isArray(platforms) && platforms.length > 0
+      ? platforms
+      : OPTIONAL_CREATOR_PLATFORMS;
+    const origins = [];
+    const seen = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      if (SERVER_API_PLATFORMS.has(p)) continue;
+      const pOrigins = CREATOR_ORIGIN_LIST_BY_PLATFORM[p];
+      if (!Array.isArray(pOrigins)) continue;
+      for (let j = 0; j < pOrigins.length; j++) {
+        const origin = pOrigins[j];
+        if (STATIC_CREATOR_ORIGINS.includes(origin)) continue;
+        if (!seen.has(origin)) {
+          seen.add(origin);
+          origins.push(origin);
+        }
+      }
+    }
+    return origins;
   }
 
   async function computeTicketDigest(ticket) {
@@ -273,7 +378,7 @@
   }
 
   /**
-   * 严格票据路径校验：仅允许 /api/agent/v1/social-publish/tickets/<32..256位票据>/(video|poster)。
+   * 严格票据路径校验：仅允许 /api/agent/v1/social-publish/tickets/<32..256位票据>/(video|poster|asset|dispatch|receipts)。
    */
   function resolveTicketMediaUrl(rawUrl, expectedOrigin, kind, options) {
     const allowEmpty = Boolean(options && options.allowEmpty);
@@ -285,8 +390,24 @@
     if (sameOrigin.search || sameOrigin.hash) {
       return { ok: false, error: "媒体票据路径不允许附加查询参数或片段。" };
     }
-    const re = kind === "poster" ? POSTER_TICKET_PATH_RE : VIDEO_TICKET_PATH_RE;
-    const match = sameOrigin.pathname.match(re);
+    let regexes;
+    if (kind === "dispatch") {
+      regexes = [DISPATCH_TICKET_PATH_RE];
+    } else if (kind === "receipts") {
+      regexes = [RECEIPTS_TICKET_PATH_RE];
+    } else if (kind === "poster") {
+      regexes = [POSTER_TICKET_PATH_RE, ASSET_TICKET_PATH_RE];
+    } else if (kind === "asset") {
+      regexes = [ASSET_TICKET_PATH_RE, VIDEO_TICKET_PATH_RE, POSTER_TICKET_PATH_RE];
+    } else {
+      regexes = [VIDEO_TICKET_PATH_RE, ASSET_TICKET_PATH_RE];
+    }
+
+    let match = null;
+    for (let i = 0; i < regexes.length; i++) {
+      match = sameOrigin.pathname.match(regexes[i]);
+      if (match) break;
+    }
     if (!match) {
       return {
         ok: false,
@@ -302,11 +423,11 @@
   }
 
   /**
-   * 严格校验创作者上传地址：必须为 HTTPS 且精确匹配对应平台的官方创作者后台域名白名单。
+   * 严格校验创作者上传地址：必须为 HTTPS 且精确匹配对应平台的官方创作者后台多子域白名单。
    */
   function validateCreatorUploadUrl(platform, rawCreatorUrl) {
-    const expectedOrigin = CREATOR_ORIGINS_BY_PLATFORM[platform];
-    if (!expectedOrigin) {
+    const allowedOrigins = CREATOR_ORIGIN_LIST_BY_PLATFORM[platform];
+    if (!Array.isArray(allowedOrigins) || allowedOrigins.length === 0) {
       return { ok: false, error: `不支持的目标平台标识：${String(platform)}` };
     }
     if (typeof rawCreatorUrl !== "string" || rawCreatorUrl.trim().length === 0) {
@@ -324,17 +445,17 @@
     if (parsed.username !== "" || parsed.password !== "") {
       return { ok: false, error: "拒绝包含凭据字段的创作者地址。" };
     }
-    if (!ALLOWED_CREATOR_ORIGINS.includes(parsed.origin) || parsed.origin !== expectedOrigin) {
+    if (!ALLOWED_CREATOR_ORIGINS.includes(parsed.origin) || !allowedOrigins.includes(parsed.origin)) {
       return {
         ok: false,
-        error: `拒绝非官方白名单创作者地址：${parsed.origin}（期望 ${expectedOrigin}）。`,
+        error: `拒绝非官方白名单创作者地址：${parsed.origin}（期望 ${allowedOrigins.join(" / ")}）。`,
       };
     }
-    return { ok: true, href: parsed.href };
+    return { ok: true, href: parsed.href, origin: parsed.origin };
   }
 
   /**
-   * 校验来自页面的初始分发信封（仅提取 dispatchId、bridgeToken 与票据 videoUrl，不信任页面附带的模式/文案/目标）。
+   * 校验来自页面的初始分发信封（提取 dispatchId、bridgeToken、dispatchTicketUrl / videoUrl，不信任页面附带的模式/文案/目标）。
    */
   function validatePageDispatchEnvelope(message, sender) {
     if (!isPlainObject(sender) || !isPlainObject(sender.tab) || typeof sender.tab.id !== "number") {
@@ -365,7 +486,23 @@
       return { ok: false, error: "缺少有效的 dispatchId。" };
     }
 
-    const videoCheck = resolveTicketMediaUrl(payload.videoUrl, senderOrigin, "video", { allowEmpty: false });
+    const dispatchTicketCheck = resolveTicketMediaUrl(payload.dispatchTicketUrl, senderOrigin, "dispatch", {
+      allowEmpty: true,
+    });
+    if (!dispatchTicketCheck.ok) {
+      return { ok: false, error: `dispatchTicketUrl 校验失败：${dispatchTicketCheck.error}` };
+    }
+
+    const receiptsTicketCheck = resolveTicketMediaUrl(payload.receiptsTicketUrl, senderOrigin, "receipts", {
+      allowEmpty: true,
+    });
+    if (!receiptsTicketCheck.ok) {
+      return { ok: false, error: `receiptsTicketUrl 校验失败：${receiptsTicketCheck.error}` };
+    }
+
+    const videoCheck = resolveTicketMediaUrl(payload.videoUrl, senderOrigin, "video", {
+      allowEmpty: Boolean(dispatchTicketCheck.href),
+    });
     if (!videoCheck.ok) {
       return { ok: false, error: `videoUrl 校验失败：${videoCheck.error}` };
     }
@@ -379,6 +516,9 @@
         frameOrigin: senderOrigin,
         videoUrl: videoCheck.href,
         videoTicket: videoCheck.ticket,
+        dispatchTicketUrl: dispatchTicketCheck.href,
+        dispatchTicket: dispatchTicketCheck.ticket || videoCheck.ticket,
+        receiptsTicketUrl: receiptsTicketCheck.href,
       },
     };
   }
@@ -392,6 +532,10 @@
       options && typeof options.maxVideoBytes === "number" && options.maxVideoBytes > 0
         ? Math.floor(options.maxVideoBytes)
         : MAX_VIDEO_STREAM_BYTES;
+    const maxPosterBytes =
+      options && typeof options.maxPosterBytes === "number" && options.maxPosterBytes > 0
+        ? Math.floor(options.maxPosterBytes)
+        : MAX_POSTER_STREAM_BYTES;
     const nowMs = options && typeof options.nowMs === "number" ? options.nowMs : Date.now();
 
     if (!isPlainObject(serverDispatch)) {
@@ -401,14 +545,67 @@
       return { ok: false, error: "服务端分发单 dispatchId 与页面请求不一致，已拒绝执行。" };
     }
 
+    const modality =
+      serverDispatch.modality === undefined || serverDispatch.modality === null
+        ? "video"
+        : serverDispatch.modality;
+    if (
+      modality !== "video"
+      && modality !== "article"
+      && modality !== "image_set"
+      && modality !== "podcast_episode"
+      && modality !== "music_release"
+    ) {
+      return { ok: false, error: `服务端返回了当前扩展版本尚未支持的内容体裁：${String(modality)}` };
+    }
+    const isArticleModality = modality === "article";
+    const isImageSetModality = modality === "image_set";
+    const isPodcastModality = modality === "podcast_episode";
+    const isMusicModality = modality === "music_release";
+    const isAudioModality = isPodcastModality || isMusicModality;
+    const isNonVideoModality = isArticleModality || isImageSetModality || isAudioModality;
+
+    const serverDispatchTicketCheck = resolveTicketMediaUrl(
+      serverDispatch.dispatchTicketUrl,
+      envelope.frameOrigin,
+      "dispatch",
+      { allowEmpty: true },
+    );
+    if (!serverDispatchTicketCheck.ok) {
+      return { ok: false, error: `服务端 dispatchTicketUrl 校验失败：${serverDispatchTicketCheck.error}` };
+    }
+    if (
+      envelope.dispatchTicketUrl
+      && serverDispatchTicketCheck.href
+      && serverDispatchTicketCheck.href !== envelope.dispatchTicketUrl
+    ) {
+      return { ok: false, error: "服务端 dispatchTicketUrl 与页面请求不一致，已拒绝执行。" };
+    }
+
+    const serverReceiptsTicketCheck = resolveTicketMediaUrl(
+      serverDispatch.receiptsTicketUrl,
+      envelope.frameOrigin,
+      "receipts",
+      { allowEmpty: true },
+    );
+    if (!serverReceiptsTicketCheck.ok) {
+      return { ok: false, error: `服务端 receiptsTicketUrl 校验失败：${serverReceiptsTicketCheck.error}` };
+    }
+
     const serverVideoCheck = resolveTicketMediaUrl(serverDispatch.videoUrl, envelope.frameOrigin, "video", {
-      allowEmpty: false,
+      allowEmpty: isNonVideoModality,
     });
     if (!serverVideoCheck.ok) {
       return { ok: false, error: `服务端 videoUrl 校验失败：${serverVideoCheck.error}` };
     }
-    if (serverVideoCheck.href !== envelope.videoUrl || serverVideoCheck.ticket !== envelope.videoTicket) {
+    if (
+      envelope.videoUrl
+      && (serverVideoCheck.href !== envelope.videoUrl || serverVideoCheck.ticket !== envelope.videoTicket)
+    ) {
       return { ok: false, error: "服务端 videoUrl 与页面票据地址不一致，已拒绝执行。" };
+    }
+    if (isNonVideoModality && !serverVideoCheck.href && !serverDispatchTicketCheck.href && !envelope.dispatchTicketUrl) {
+      return { ok: false, error: `${modality} 体裁分发单缺少有效的 dispatchTicketUrl。` };
     }
 
     if (serverDispatch.mode !== "prefill_review" && serverDispatch.mode !== "auto_submit") {
@@ -427,13 +624,32 @@
 
     const videoFileName = typeof serverDispatch.videoFileName === "string" && serverDispatch.videoFileName.trim()
       ? serverDispatch.videoFileName.trim()
-      : "frame-export.mp4";
-    const mimeType =
-      typeof serverDispatch.mimeType === "string" && VIDEO_CONTENT_TYPE_RE.test(serverDispatch.mimeType.trim())
-        ? serverDispatch.mimeType.trim()
-        : null;
+      : (isArticleModality
+        ? "frame-article.docx"
+        : (isImageSetModality
+          ? "frame-image-set.png"
+          : (isPodcastModality ? "frame-podcast.mp3" : (isMusicModality ? "frame-master.wav" : "frame-export.mp4"))));
+    const rawDispatchMime = typeof serverDispatch.mimeType === "string" ? serverDispatch.mimeType.trim() : "";
+    const lowerDispatchMime = rawDispatchMime.toLowerCase();
+    const mimeValid = isArticleModality
+      ? (DOC_AND_TEXT_CONTENT_TYPES.has(lowerDispatchMime) || VIDEO_CONTENT_TYPE_RE.test(rawDispatchMime))
+      : (isImageSetModality
+        ? IMAGE_CONTENT_TYPE_RE.test(rawDispatchMime)
+        : (isAudioModality
+          ? AUDIO_CONTENT_TYPE_RE.test(rawDispatchMime)
+          : VIDEO_CONTENT_TYPE_RE.test(rawDispatchMime)));
+    const mimeType = mimeValid ? rawDispatchMime : null;
     if (!mimeType) {
-      return { ok: false, error: "服务端成片 mimeType 无效（必须为 video/*）。" };
+      return {
+        ok: false,
+        error: isArticleModality
+          ? "服务端长文 mimeType 无效（仅允许 .docx / .pdf / text/markdown / text/plain）。"
+          : (isImageSetModality
+            ? "服务端套图 mimeType 无效（必须为 image/*）。"
+            : (isAudioModality
+              ? "服务端音频/母带 mimeType 无效（必须为 audio/*）。"
+              : "服务端成片 mimeType 无效（必须为 video/*）。")),
+      };
     }
 
     const sizeBytes =
@@ -463,8 +679,94 @@
       return { ok: false, error: "该分发单票据已过期，请重新生成分发单。" };
     }
 
-    if (!Array.isArray(serverDispatch.targets) || serverDispatch.targets.length === 0 || serverDispatch.targets.length > 5) {
-      return { ok: false, error: "服务端目标平台列表 targets 必须包含 1–5 个平台。" };
+    const normalizedAssets = [];
+    if (serverDispatch.assets !== undefined) {
+      if (!Array.isArray(serverDispatch.assets) || serverDispatch.assets.length > MAX_DISPATCH_ASSETS) {
+        return { ok: false, error: `服务端 assets 列表格式无效或超出 ${MAX_DISPATCH_ASSETS} 项上限。` };
+      }
+      const seenAssetKeys = new Set();
+      for (let i = 0; i < serverDispatch.assets.length; i++) {
+        const asset = serverDispatch.assets[i];
+        if (!isPlainObject(asset)) {
+          return { ok: false, error: `服务端 assets[${i}] 格式无效。` };
+        }
+        const assetKey = typeof asset.assetKey === "string" ? asset.assetKey.trim() : "";
+        if (!assetKey || seenAssetKeys.has(assetKey)) {
+          return { ok: false, error: `服务端 assets[${i}].assetKey 缺失或重复。` };
+        }
+        seenAssetKeys.add(assetKey);
+
+        const role = typeof asset.role === "string" ? asset.role.trim() : "";
+        if (!VALID_ASSET_ROLES.has(role)) {
+          return { ok: false, error: `服务端 assets[${i}].role 不受支持：${String(asset.role)}` };
+        }
+        const ordinal =
+          typeof asset.ordinal === "number"
+          && Number.isSafeInteger(asset.ordinal)
+          && asset.ordinal >= 0
+          && asset.ordinal <= MAX_ASSET_ORDINAL
+            ? asset.ordinal
+            : -1;
+        if (ordinal < 0) {
+          return { ok: false, error: `服务端 assets[${i}].ordinal 无效。` };
+        }
+        const assetUrlCheck = resolveTicketMediaUrl(asset.url, envelope.frameOrigin, "asset", { allowEmpty: false });
+        if (!assetUrlCheck.ok) {
+          return { ok: false, error: `服务端 assets[${i}].url 校验失败：${assetUrlCheck.error}` };
+        }
+        const assetFileName = typeof asset.fileName === "string" && asset.fileName.trim()
+          ? asset.fileName.trim()
+          : `${assetKey.replace(/[^A-Za-z0-9_.-]/g, "_")}`;
+        const assetMime = typeof asset.mimeType === "string" ? asset.mimeType.trim() : "";
+        if (!GENERIC_MIME_TYPE_RE.test(assetMime)) {
+          return { ok: false, error: `服务端 assets[${i}].mimeType 无效。` };
+        }
+        if (role === "video" && !VIDEO_CONTENT_TYPE_RE.test(assetMime)) {
+          return { ok: false, error: `服务端视频资产 assets[${i}].mimeType 必须为 video/*。` };
+        }
+        const isAudioRole = role === "audio_master" || role === "audio_inst" || role === "audio_instrumental";
+        if (isAudioRole && !AUDIO_CONTENT_TYPE_RE.test(assetMime)) {
+          return { ok: false, error: `服务端音频资产 assets[${i}].mimeType 必须为 audio/*。` };
+        }
+        const isImageRole = role === "poster" || role === "cover_image" || role === "image_item" || role === "inline_image";
+        if (isImageRole && !IMAGE_CONTENT_TYPE_RE.test(assetMime)) {
+          return { ok: false, error: `服务端图片资产 assets[${i}].mimeType 必须为 image/*。` };
+        }
+        if ((role === "doc_file" || role === "lyrics_lrc") && !DOC_AND_TEXT_CONTENT_TYPES.has(assetMime.toLowerCase())) {
+          return {
+            ok: false,
+            error: `服务端文档/文本资产 assets[${i}].mimeType 不在安全白名单内：${assetMime}`,
+          };
+        }
+        const assetSize =
+          typeof asset.sizeBytes === "number" && Number.isFinite(asset.sizeBytes) && asset.sizeBytes > 0
+            ? Math.floor(asset.sizeBytes)
+            : 0;
+        const capBytes = isImageRole ? maxPosterBytes : maxVideoBytes;
+        if (assetSize <= 0 || assetSize > capBytes) {
+          return { ok: false, error: `服务端 assets[${i}].sizeBytes 超出安全范围。` };
+        }
+
+        normalizedAssets.push({
+          assetKey,
+          role,
+          ordinal,
+          url: assetUrlCheck.href,
+          ticket: assetUrlCheck.ticket,
+          fileName: assetFileName,
+          mimeType: assetMime,
+          sizeBytes: assetSize,
+          caption: typeof asset.caption === "string" ? asset.caption : null,
+        });
+      }
+    }
+
+    if (
+      !Array.isArray(serverDispatch.targets)
+      || serverDispatch.targets.length === 0
+      || serverDispatch.targets.length > MAX_DISPATCH_TARGETS
+    ) {
+      return { ok: false, error: `服务端目标平台列表 targets 必须包含 1–${MAX_DISPATCH_TARGETS} 个平台。` };
     }
 
     const seenPlatforms = new Set();
@@ -475,10 +777,21 @@
         return { ok: false, error: `服务端 targets[${i}] 格式无效。` };
       }
       const platform = item.platform;
+      if (typeof platform !== "string" || !Object.prototype.hasOwnProperty.call(CREATOR_ORIGIN_LIST_BY_PLATFORM, platform)) {
+        return { ok: false, error: `不支持的目标平台标识：${String(platform)}` };
+      }
       if (seenPlatforms.has(platform)) {
         return { ok: false, error: `服务端目标平台 ${String(platform)} 重复出现。` };
       }
       seenPlatforms.add(platform);
+
+      // Stage 2–4 渠道严格隔离：仅处理 channel === "browser_extension" 的目标！
+      // 对 channel === "server_api"（如公众号长文/小绿书）及 channel === "podcast_rss"（如小宇宙/喜马拉雅/小红书播客/微博播客 RSS 同步）严格跳过，
+      // 绝不打开标签页，也绝不请求其 optional_host_permissions！
+      const effectiveChannel = resolveEffectiveTargetChannel(platform, modality, item.channel);
+      if (effectiveChannel !== "browser_extension") {
+        continue;
+      }
 
       const creatorCheck = validateCreatorUploadUrl(platform, item.creatorUploadUrl);
       if (!creatorCheck.ok) {
@@ -502,8 +815,156 @@
           ? item.status
           : "pending";
 
+      const resolvedArticleMarkdown =
+        typeof item.articleMarkdown === "string"
+          ? item.articleMarkdown
+          : (isPlainObject(item.extra) && typeof item.extra.articleMarkdown === "string"
+            ? item.extra.articleMarkdown
+            : null);
+
+      let normalizedTargetAssetKeys = undefined;
+      if (item.targetAssetKeys !== undefined) {
+        if (
+          !Array.isArray(item.targetAssetKeys)
+          || (!isArticleModality && item.targetAssetKeys.length === 0)
+          || item.targetAssetKeys.length > MAX_TARGET_ASSET_KEYS
+        ) {
+          return {
+            ok: false,
+            error: `服务端 targets[${i}].targetAssetKeys 必须为 ${isArticleModality ? "0" : "1"}–${MAX_TARGET_ASSET_KEYS} 项资产键数组。`,
+          };
+        }
+        const knownKeys = new Set(normalizedAssets.map((a) => a.assetKey));
+        const seenTargetKeys = new Set();
+        normalizedTargetAssetKeys = [];
+        for (let k = 0; k < item.targetAssetKeys.length; k++) {
+          const rawKey = item.targetAssetKeys[k];
+          const cleanKey = typeof rawKey === "string" ? rawKey.trim() : "";
+          if (!cleanKey || seenTargetKeys.has(cleanKey)) {
+            return { ok: false, error: `服务端 targets[${i}].targetAssetKeys[${k}] 缺失或重复。` };
+          }
+          if (knownKeys.size > 0 && !knownKeys.has(cleanKey)) {
+            return { ok: false, error: `服务端 targets[${i}].targetAssetKeys 引用了未知资产键：${cleanKey}` };
+          }
+          seenTargetKeys.add(cleanKey);
+          normalizedTargetAssetKeys.push(cleanKey);
+        }
+      }
+
+      let normalizedAlternateTitles = undefined;
+      if (item.alternateTitles !== undefined) {
+        if (!Array.isArray(item.alternateTitles) || item.alternateTitles.length > MAX_ALTERNATE_TITLES) {
+          return { ok: false, error: `服务端 targets[${i}].alternateTitles 超出 ${MAX_ALTERNATE_TITLES} 条上限。` };
+        }
+        normalizedAlternateTitles = [];
+        for (let aIdx = 0; aIdx < item.alternateTitles.length; aIdx++) {
+          const rawAlt = item.alternateTitles[aIdx];
+          if (typeof rawAlt !== "string" || /[\r\n]/.test(rawAlt)) {
+            return { ok: false, error: `服务端 targets[${i}].alternateTitles[${aIdx}] 格式无效或含换行符。` };
+          }
+          const cleanAlt = sliceChars(rawAlt.trim(), 120);
+          if (cleanAlt) {
+            normalizedAlternateTitles.push(cleanAlt);
+          }
+        }
+      }
+
+      let normalizedArticleRich = undefined;
+      if (item.articleRich !== undefined && item.articleRich !== null) {
+        if (!isPlainObject(item.articleRich)) {
+          return { ok: false, error: `服务端 targets[${i}].articleRich 格式无效。` };
+        }
+        const ar = item.articleRich;
+        if (typeof ar.fullHtml !== "string" || ar.fullHtml.length === 0 || ar.fullHtml.length > 300000) {
+          return { ok: false, error: `服务端 targets[${i}].articleRich.fullHtml 无效或超出长度上限。` };
+        }
+        if (typeof ar.plainText !== "string" || ar.plainText.length > 200000) {
+          return { ok: false, error: `服务端 targets[${i}].articleRich.plainText 无效或超出长度上限。` };
+        }
+        if (
+          ar.summaryLead !== null
+          && ar.summaryLead !== undefined
+          && (typeof ar.summaryLead !== "string" || ar.summaryLead.length > 1000)
+        ) {
+          return { ok: false, error: `服务端 targets[${i}].articleRich.summaryLead 无效。` };
+        }
+        if (
+          !Array.isArray(ar.segments)
+          || ar.segments.length === 0
+          || ar.segments.length > MAX_ARTICLE_RICH_SEGMENTS
+        ) {
+          return { ok: false, error: `服务端 targets[${i}].articleRich.segments 必须为 1–${MAX_ARTICLE_RICH_SEGMENTS} 项切片数组。` };
+        }
+        const normSegments = [];
+        for (let sIdx = 0; sIdx < ar.segments.length; sIdx++) {
+          const seg = ar.segments[sIdx];
+          if (!isPlainObject(seg)) {
+            return { ok: false, error: `服务端 targets[${i}].articleRich.segments[${sIdx}] 格式无效。` };
+          }
+          if (seg.kind === "html") {
+            if (typeof seg.html !== "string" || seg.html.length === 0 || seg.html.length > 200000) {
+              return { ok: false, error: `服务端 targets[${i}].articleRich.segments[${sIdx}].html 无效。` };
+            }
+            normSegments.push({
+              kind: "html",
+              html: seg.html,
+              plainText: typeof seg.plainText === "string" ? sliceChars(seg.plainText, 200000) : "",
+            });
+          } else if (seg.kind === "image") {
+            const slotKey = typeof seg.slotKey === "string" ? seg.slotKey.trim() : "";
+            const segAssetKey = typeof seg.assetKey === "string" ? seg.assetKey.trim() : "";
+            const segOrd = typeof seg.ordinal === "number" && Number.isSafeInteger(seg.ordinal) && seg.ordinal >= 0 ? seg.ordinal : -1;
+            if (!slotKey || !segAssetKey || segOrd < 0) {
+              return { ok: false, error: `服务端 targets[${i}].articleRich.segments[${sIdx}] 图片切片字段无效。` };
+            }
+            normSegments.push({
+              kind: "image",
+              slotKey,
+              assetKey: segAssetKey,
+              ordinal: segOrd,
+              caption: typeof seg.caption === "string" ? sliceChars(seg.caption, 500) : null,
+              alt: typeof seg.alt === "string" ? sliceChars(seg.alt, 300) : null,
+            });
+          } else {
+            return { ok: false, error: `服务端 targets[${i}].articleRich.segments[${sIdx}].kind 不受支持。` };
+          }
+        }
+        const sc = isPlainObject(ar.sanitizedCounts) ? ar.sanitizedCounts : {};
+        normalizedArticleRich = {
+          fullHtml: ar.fullHtml,
+          plainText: ar.plainText,
+          summaryLead: typeof ar.summaryLead === "string" ? ar.summaryLead : null,
+          segments: normSegments,
+          sanitizedCounts: {
+            externalLinks: Math.max(0, Math.floor(Number(sc.externalLinks) || 0)),
+            bareUrls: Math.max(0, Math.floor(Number(sc.bareUrls) || 0)),
+            leadGenPhrases: Math.max(0, Math.floor(Number(sc.leadGenPhrases) || 0)),
+          },
+        };
+      }
+
+      const normalizedImageCaptions = Array.isArray(item.imageCaptions)
+        ? item.imageCaptions.slice(0, MAX_TARGET_ASSET_KEYS).map((cap) => (typeof cap === "string" ? cap : ""))
+        : undefined;
+
+      let normalizedMusicMetadata = undefined;
+      if (isPlainObject(item.musicMetadata)) {
+        const mm = item.musicMetadata;
+        normalizedMusicMetadata = {
+          ...(typeof mm.lyricist === "string" ? { lyricist: sliceChars(mm.lyricist.trim(), 80) } : {}),
+          ...(typeof mm.composer === "string" ? { composer: sliceChars(mm.composer.trim(), 80) } : {}),
+          ...(typeof mm.arranger === "string" ? { arranger: sliceChars(mm.arranger.trim(), 80) } : {}),
+          ...(typeof mm.singer === "string" ? { singer: sliceChars(mm.singer.trim(), 80) } : {}),
+          ...(typeof mm.genre === "string" ? { genre: sliceChars(mm.genre.trim(), 40) } : {}),
+          ...(typeof mm.isInstrumental === "boolean" ? { isInstrumental: mm.isInstrumental } : {}),
+          ...(typeof mm.isAiGenerated === "boolean" ? { isAiGenerated: mm.isAiGenerated } : {}),
+          ...(typeof mm.lyricsText === "string" ? { lyricsText: sliceChars(mm.lyricsText, 20000) } : {}),
+        };
+      }
+
       normalizedTargets.push({
         platform,
+        channel: "browser_extension",
         creatorUploadUrl: creatorCheck.href,
         title: typeof item.title === "string" ? item.title : "",
         description: typeof item.description === "string" ? item.description : "",
@@ -512,6 +973,15 @@
         bilibiliTid: typeof item.bilibiliTid === "number" ? item.bilibiliTid : null,
         posterUrl: posterCheck.href,
         ...(typeof item.customPoster === "boolean" ? { customPoster: item.customPoster } : {}),
+        ...(typeof item.videoWidth === "number" && item.videoWidth > 0 ? { videoWidth: item.videoWidth } : {}),
+        ...(typeof item.videoHeight === "number" && item.videoHeight > 0 ? { videoHeight: item.videoHeight } : {}),
+        ...(typeof resolvedArticleMarkdown === "string" ? { articleMarkdown: resolvedArticleMarkdown } : {}),
+        ...(typeof item.doubleHashTag === "boolean" ? { doubleHashTag: item.doubleHashTag } : {}),
+        ...(normalizedTargetAssetKeys !== undefined ? { targetAssetKeys: normalizedTargetAssetKeys } : {}),
+        ...(normalizedAlternateTitles !== undefined ? { alternateTitles: normalizedAlternateTitles } : {}),
+        ...(normalizedArticleRich !== undefined ? { articleRich: normalizedArticleRich } : {}),
+        ...(normalizedImageCaptions ? { imageCaptions: normalizedImageCaptions } : {}),
+        ...(normalizedMusicMetadata ? { musicMetadata: normalizedMusicMetadata } : {}),
         status: serverTargetStatus,
         note: typeof item.note === "string" ? sanitizeProgressNote(item.note) : null,
         tabId: null,
@@ -520,6 +990,19 @@
       });
     }
 
+    if (
+      isImageSetModality
+      && normalizedTargets.some((t) => !TERMINAL_TARGET_STATUSES.has(t.status))
+      && !normalizedAssets.some((a) => a.role === "image_item")
+    ) {
+      return { ok: false, error: "image_set 体裁分发单缺少有效的 image_item 套图资产列表。" };
+    }
+
+    const resolvedDispatchTicketUrl = serverDispatchTicketCheck.href || envelope.dispatchTicketUrl || "";
+    const resolvedDispatchTicket =
+      serverDispatchTicketCheck.ticket || envelope.dispatchTicket || serverVideoCheck.ticket || envelope.videoTicket;
+    const resolvedReceiptsTicketUrl = serverReceiptsTicketCheck.href || envelope.receiptsTicketUrl || "";
+
     return {
       ok: true,
       normalized: {
@@ -527,20 +1010,30 @@
         bridgeToken: envelope.bridgeToken,
         frameTabId: envelope.frameTabId,
         frameOrigin: envelope.frameOrigin,
+        modality,
         mode: serverDispatch.mode,
         scheduledPublishAt: serverDispatch.scheduledPublishAt,
         videoUrl: serverVideoCheck.href,
-        videoTicket: envelope.videoTicket,
+        videoTicket: serverVideoCheck.ticket || envelope.videoTicket,
+        dispatchTicketUrl: resolvedDispatchTicketUrl,
+        dispatchTicket: resolvedDispatchTicket,
+        receiptsTicketUrl: resolvedReceiptsTicketUrl,
         videoTicketDigest: "",
         videoFileName,
         mimeType,
         sizeBytes,
+        assets: normalizedAssets,
         createdAt: new Date(nowMs).toISOString(),
         expiresAt: new Date(expiresAtMs).toISOString(),
         expiresAtMs,
         expired: false,
         hiddenFromPopup: false,
         confirmationState: serverDispatch.mode === "auto_submit" ? "pending" : "not_required",
+        confirmReason: serverDispatch.mode === "auto_submit" ? "auto_submit_only" : null,
+        requiredOrigins: [],
+        requiredOriginPatterns: [],
+        missingPlatforms: [],
+        optionalPlatforms: [],
         targets: normalizedTargets,
       },
     };
@@ -714,13 +1207,206 @@
     const dispatchOrder = [];
     const tabAssignments = new Map();
     const pendingConfirmations = new Map();
-    // 多平台同批分发（<=128 MiB）共享单次拉取缓存，避免 5 个创作者标签页重复下载同一成片。
+    // 多平台同批分发（<=128 MiB）共享单次拉取缓存，避免多个创作者标签页重复下载同一成片或同一组套图卡片。
     const dispatchVideoCache = new Map();
+    const dispatchAssetCache = new Map();
     // F06：单一共享 hydrationPromise，确保所有并发冷启动事件等待同一次存储恢复
     let hydrationPromise = null;
     // F03：单调递增快照版本与串行写入链，防止旧快照覆盖新防重锁
     let stateVersion = 0;
     let persistChain = Promise.resolve();
+    let disposed = false;
+    const deferredTimers = new Set();
+
+    function scheduleDeferredTimer(fn, delayMs) {
+      if (disposed) return null;
+      const timerId = setTimeout(() => {
+        deferredTimers.delete(timerId);
+        if (disposed) return;
+        fn();
+      }, delayMs);
+      deferredTimers.add(timerId);
+      return timerId;
+    }
+
+    function isSharedCacheEntryEvictable(candidate) {
+      return Boolean(
+        candidate
+        && candidate.settled === true
+        && (!candidate.waiters || candidate.waiters.size === 0),
+      );
+    }
+
+    function evictSettledEntriesFromCacheMap(cacheMap, maxEntries) {
+      if (typeof maxEntries !== "number" || maxEntries <= 0 || cacheMap.size < maxEntries) {
+        return;
+      }
+      // R2-20：仅淘汰已结算且无活跃等待消费者（waiters.size === 0 && settled === true）的条目；
+      // 若全部条目均有在途活跃下载消费者，绝不淘汰或 abort() 活跃下载任务！
+      for (const [candidateKey, candidateEntry] of [...cacheMap.entries()]) {
+        if (cacheMap.size < maxEntries) break;
+        if (isSharedCacheEntryEvictable(candidateEntry)) {
+          cacheMap.delete(candidateKey);
+        }
+      }
+    }
+
+    function ensurePerDispatchAssetCacheMap(dispatchId) {
+      let perDispatchMap = dispatchAssetCache.get(dispatchId);
+      if (perDispatchMap) return perDispatchMap;
+
+      const maxDispatches = MAX_CACHED_DISPATCH_VIDEOS + 2;
+      if (dispatchAssetCache.size >= maxDispatches) {
+        for (const [candidateDispatchId, candidateMap] of [...dispatchAssetCache.entries()]) {
+          if (dispatchAssetCache.size < maxDispatches) break;
+          if (!candidateMap || typeof candidateMap.values !== "function") {
+            dispatchAssetCache.delete(candidateDispatchId);
+            continue;
+          }
+          let allSettledAndIdle = true;
+          for (const assetEntry of candidateMap.values()) {
+            if (!isSharedCacheEntryEvictable(assetEntry)) {
+              allSettledAndIdle = false;
+              break;
+            }
+          }
+          if (allSettledAndIdle) {
+            dispatchAssetCache.delete(candidateDispatchId);
+          }
+        }
+      }
+
+      perDispatchMap = new Map();
+      dispatchAssetCache.set(dispatchId, perDispatchMap);
+      return perDispatchMap;
+    }
+
+    /**
+     * F-31 + R2-20：多标签页并发共享缓存下载与独立消费者取消协调器。
+     * - 每个等待中的标签页消费者绑定自身 port 的 AbortSignal：若某标签页中途关闭/断联，立即退出等待并在 finally 归还其 streamSemaphore 槽位，绝不阻塞排队中的后续标签页；
+     * - 若仍有其他活跃标签页在等待同一共享资产，底层共享 fetch 继续完成；
+     * - 当所有等待该共享资产的消费者全部离开后，立即联动 abort 底层共享 fetch AbortController，释放网络连接与内存缓冲；
+     * - 容量淘汰严格跳过在途或仍有活跃等待消费者的条目，绝不误杀活跃下载。
+     */
+    function acquireSharedCacheResource(cacheMap, cacheKey, maxEntries, loaderWithSharedSignal, consumerSignal, isConsumerAbortedFn) {
+      if (disposed || (typeof isConsumerAbortedFn === "function" && isConsumerAbortedFn()) || (consumerSignal && consumerSignal.aborted)) {
+        return Promise.reject(new Error("媒体分块传输已中止。"));
+      }
+
+      let entry = cacheMap.get(cacheKey);
+      if (!entry) {
+        evictSettledEntriesFromCacheMap(cacheMap, maxEntries);
+
+        const sharedAbortController = typeof AbortController === "function" ? new AbortController() : null;
+        const sharedSignal = sharedAbortController ? sharedAbortController.signal : undefined;
+        const newEntry = {
+          settled: false,
+          failed: false,
+          resolvedValue: null,
+          waiters: new Set(),
+          sharedAbortController,
+          promise: null,
+        };
+        const loadPromise = Promise.resolve()
+          .then(() => loaderWithSharedSignal(sharedSignal))
+          .then(
+            (val) => {
+              newEntry.settled = true;
+              newEntry.resolvedValue = val;
+              newEntry.sharedAbortController = null;
+              return val;
+            },
+            (err) => {
+              newEntry.settled = true;
+              newEntry.failed = true;
+              newEntry.sharedAbortController = null;
+              if (cacheMap.get(cacheKey) === newEntry) {
+                cacheMap.delete(cacheKey);
+              }
+              throw err;
+            },
+          );
+        newEntry.promise = loadPromise;
+        // 挂载静默收口监听，避免所有消费者离开触发 abort 后产生 unhandledRejection
+        loadPromise.catch(() => null);
+        cacheMap.set(cacheKey, newEntry);
+        entry = newEntry;
+      }
+
+      if (entry.settled && !entry.failed && entry.resolvedValue !== null) {
+        return Promise.resolve(entry.resolvedValue);
+      }
+
+      return new Promise((resolve, reject) => {
+        if (disposed || (typeof isConsumerAbortedFn === "function" && isConsumerAbortedFn()) || (consumerSignal && consumerSignal.aborted)) {
+          if (!entry.settled && entry.waiters.size === 0) {
+            if (cacheMap.get(cacheKey) === entry) cacheMap.delete(cacheKey);
+            if (entry.sharedAbortController) {
+              try {
+                entry.sharedAbortController.abort();
+              } catch (_abortErr) {
+                // 忽略重复中止异常
+              }
+            }
+          }
+          reject(new Error("媒体分块传输已中止。"));
+          return;
+        }
+
+        const waiterToken = {};
+        entry.waiters.add(waiterToken);
+        let finished = false;
+
+        const cleanupWaiter = (consumerCancelled) => {
+          entry.waiters.delete(waiterToken);
+          if (consumerSignal && typeof consumerSignal.removeEventListener === "function") {
+            consumerSignal.removeEventListener("abort", onConsumerAbort);
+          }
+          if (consumerCancelled && !entry.settled && entry.waiters.size === 0) {
+            if (cacheMap.get(cacheKey) === entry) {
+              cacheMap.delete(cacheKey);
+            }
+            if (entry.sharedAbortController) {
+              try {
+                entry.sharedAbortController.abort();
+              } catch (_abortErr) {
+                // 全部消费者断开联动中止底层共享拉流时忽略重复 abort
+              }
+            }
+          }
+        };
+
+        function onConsumerAbort() {
+          if (finished) return;
+          finished = true;
+          cleanupWaiter(true);
+          reject(new Error("媒体分块传输已中止。"));
+        }
+
+        if (consumerSignal && typeof consumerSignal.addEventListener === "function") {
+          consumerSignal.addEventListener("abort", onConsumerAbort, { once: true });
+        }
+
+        entry.promise.then(
+          (val) => {
+            if (finished) return;
+            finished = true;
+            cleanupWaiter(false);
+            if (disposed || (typeof isConsumerAbortedFn === "function" && isConsumerAbortedFn())) {
+              reject(new Error("媒体分块传输已中止。"));
+              return;
+            }
+            resolve(val);
+          },
+          (err) => {
+            if (finished) return;
+            finished = true;
+            cleanupWaiter(false);
+            reject(err);
+          },
+        );
+      });
+    }
 
     function isRecordTerminal(record) {
       if (!record) return true;
@@ -732,15 +1418,60 @@
     /**
      * P2：当某批次所有目标到达终态（或取消/过期）时，从持久化存储清除 videoUrl / posterUrl / bridgeToken。
      */
+    function resolveFallbackReceiptTarget(record) {
+      if (!record) return "";
+      if (typeof record.receiptsTicketUrl === "string" && record.receiptsTicketUrl.length > 0) {
+        return record.receiptsTicketUrl;
+      }
+      if (typeof record.dispatchTicket === "string" && record.dispatchTicket.length > 0) {
+        return record.dispatchTicket;
+      }
+      if (typeof record.videoTicket === "string" && record.videoTicket.length > 0) {
+        return record.videoTicket;
+      }
+      return "";
+    }
+
+    /**
+     * P2：当某批次所有目标到达终态（或取消/过期）时，从持久化存储清除所有票据 URL 与 bridgeToken。
+     */
     function scrubSensitiveFieldsIfTerminal(record) {
       if (!record || !isRecordTerminal(record)) return false;
       dispatchVideoCache.delete(record.dispatchId);
+      dispatchAssetCache.delete(record.dispatchId);
       record.videoUrl = "";
       record.videoTicket = "";
+      record.dispatchTicketUrl = "";
+      record.dispatchTicket = "";
+      record.receiptsTicketUrl = "";
       record.bridgeToken = null;
       if (Array.isArray(record.targets)) {
         for (let i = 0; i < record.targets.length; i++) {
           record.targets[i].posterUrl = "";
+          if (typeof record.targets[i].articleMarkdown === "string") {
+            record.targets[i].articleMarkdown = "";
+          }
+          if (record.targets[i].articleRich !== undefined) {
+            record.targets[i].articleRich = null;
+          }
+          if (Array.isArray(record.targets[i].alternateTitles)) {
+            record.targets[i].alternateTitles = [];
+          }
+          if (Array.isArray(record.targets[i].targetAssetKeys)) {
+            record.targets[i].targetAssetKeys = [];
+          }
+          if (Array.isArray(record.targets[i].imageCaptions)) {
+            record.targets[i].imageCaptions = [];
+          }
+          if (isPlainObject(record.targets[i].musicMetadata) && typeof record.targets[i].musicMetadata.lyricsText === "string") {
+            record.targets[i].musicMetadata.lyricsText = "";
+          }
+        }
+      }
+      if (Array.isArray(record.assets)) {
+        for (let i = 0; i < record.assets.length; i++) {
+          record.assets[i].url = "";
+          record.assets[i].ticket = "";
         }
       }
       return true;
@@ -819,7 +1550,13 @@
     }
 
     function persistRuntimeState() {
+      if (disposed) {
+        return Promise.resolve({ version: stateVersion, sessionOk: false, localOk: false, localError: null });
+      }
       const task = persistChain.then(async () => {
+        if (disposed) {
+          return { version: stateVersion, sessionOk: false, localOk: false, localError: null };
+        }
         stateVersion += 1;
         const versionToWrite = stateVersion;
         const popupSnap = snapshotDispatchesForPopup();
@@ -892,12 +1629,12 @@
         clearTimeout(pendingEntry.timer);
       }
       pendingEntry.timer = setTimeout(() => {
+        if (disposed) return;
         if (pendingConfirmations.has(record.dispatchId)) {
-          cancelPendingConfirmation(
-            record,
-            "自动发布确认弹窗已超时未确认，已安全取消本次发布，未打开任何创作者页面。",
-            true,
-          );
+          const timeoutMsg = record.confirmReason === "permissions_only"
+            ? "创作者后台域名授权确认已超时，已安全取消本次分发，未打开任何创作者页面。"
+            : "自动发布确认弹窗已超时未确认，已安全取消本次发布，未打开任何创作者页面。";
+          cancelPendingConfirmation(record, timeoutMsg, true);
         }
       }, remainingMs);
     }
@@ -930,16 +1667,19 @@
       }
     }
 
-    function postTicketReceiptFallback(frameOrigin, videoTicket, dispatchId, platform, status, safeNote) {
+    function postTicketReceiptFallback(frameOrigin, ticketOrReceiptUrl, dispatchId, platform, status, safeNote) {
       if (
         !frameOrigin
-        || !videoTicket
+        || !ticketOrReceiptUrl
         || typeof fetchImpl !== "function"
         || !TERMINAL_TARGET_STATUSES.has(status)
       ) {
         return;
       }
-      const receiptUrl = `${frameOrigin}/api/agent/v1/social-publish/tickets/${encodeURIComponent(videoTicket)}/receipts`;
+      const receiptUrl =
+        ticketOrReceiptUrl.startsWith("http://") || ticketOrReceiptUrl.startsWith("https://")
+          ? ticketOrReceiptUrl
+          : `${frameOrigin}/api/agent/v1/social-publish/tickets/${encodeURIComponent(ticketOrReceiptUrl)}/receipts`;
       const payload = {
         commandId: `ext-ticket-rcpt-${dispatchId}-${platform}-${status}`,
         platform,
@@ -966,6 +1706,7 @@
     }
 
     function sendTargetProgressMessage(dispatchRecord, platform, status, note, tokenOverride) {
+      if (disposed) return Promise.resolve(false);
       const safeNote = sanitizeProgressNote(note);
       const bridgeToken =
         typeof tokenOverride === "string" && tokenOverride.length > 0
@@ -1026,9 +1767,10 @@
     }
 
     function notifyFrameProgress(dispatchRecord, platform, status, note) {
+      if (disposed) return;
       const safeNote = sanitizeProgressNote(note);
       const tokenBeforeScrub = typeof dispatchRecord.bridgeToken === "string" ? dispatchRecord.bridgeToken : "";
-      const videoTicketBeforeScrub = typeof dispatchRecord.videoTicket === "string" ? dispatchRecord.videoTicket : "";
+      const receiptTargetBeforeScrub = resolveFallbackReceiptTarget(dispatchRecord);
       const frameOrigin = dispatchRecord.frameOrigin;
       const dispatchId = dispatchRecord.dispatchId;
       const target = dispatchRecord.targets.find((item) => item.platform === platform);
@@ -1038,8 +1780,8 @@
         target.updatedAt = new Date(nowFn()).toISOString();
       }
       void sendTargetProgressMessage(dispatchRecord, platform, status, safeNote, tokenBeforeScrub).then((delivered) => {
-        if (!delivered && TERMINAL_TARGET_STATUSES.has(status) && videoTicketBeforeScrub) {
-          postTicketReceiptFallback(frameOrigin, videoTicketBeforeScrub, dispatchId, platform, status, safeNote);
+        if (!delivered && TERMINAL_TARGET_STATUSES.has(status) && receiptTargetBeforeScrub) {
+          postTicketReceiptFallback(frameOrigin, receiptTargetBeforeScrub, dispatchId, platform, status, safeNote);
         }
       });
       scrubSensitiveFieldsIfTerminal(dispatchRecord);
@@ -1054,11 +1796,10 @@
         if (typeof pending.expiresAtMs === "number" && currentMs > pending.expiresAtMs) {
           const record = dispatches.get(dispatchId);
           if (record && record.confirmationState === "pending") {
-            cancelPendingConfirmation(
-              record,
-              "自动发布确认弹窗已超时未确认，已安全取消本次发布，未打开任何创作者页面。",
-              true,
-            );
+            const timeoutMsg = record.confirmReason === "permissions_only"
+              ? "创作者后台域名授权确认已超时，已安全取消本次分发，未打开任何创作者页面。"
+              : "自动发布确认弹窗已超时未确认，已安全取消本次发布，未打开任何创作者页面。";
+            cancelPendingConfirmation(record, timeoutMsg, true);
           } else {
             clearPendingConfirmation(dispatchId, true);
           }
@@ -1075,13 +1816,14 @@
         record.expired = true;
         mutated = true;
         dispatchVideoCache.delete(record.dispatchId);
+        dispatchAssetCache.delete(record.dispatchId);
         clearPendingConfirmation(record.dispatchId, true);
         if (record.confirmationState === "pending") {
           record.confirmationState = "cancelled";
         }
 
         const tokenBeforeScrub = typeof record.bridgeToken === "string" ? record.bridgeToken : "";
-        const videoTicketBeforeScrub = typeof record.videoTicket === "string" ? record.videoTicket : "";
+        const receiptTargetBeforeScrub = resolveFallbackReceiptTarget(record);
         for (const target of record.targets) {
           if (typeof target.tabId === "number") {
             const assignment = tabAssignments.get(target.tabId);
@@ -1101,8 +1843,8 @@
             target.note = "分发任务已超过有效期，请回到 Frame 工作台重新发起分发。";
             target.updatedAt = new Date(currentMs).toISOString();
             void sendTargetProgressMessage(record, target.platform, target.status, target.note, tokenBeforeScrub).then((delivered) => {
-              if (!delivered && videoTicketBeforeScrub) {
-                postTicketReceiptFallback(record.frameOrigin, videoTicketBeforeScrub, record.dispatchId, target.platform, target.status, target.note);
+              if (!delivered && receiptTargetBeforeScrub) {
+                postTicketReceiptFallback(record.frameOrigin, receiptTargetBeforeScrub, record.dispatchId, target.platform, target.status, target.note);
               }
             });
           }
@@ -1238,9 +1980,11 @@
 
     async function getPopupState() {
       await ensureRuntimeHydrated();
+      const creatorPermissions = await getCreatorPermissionsState();
       return {
         version: FRAME_CN_PUBLISHER_VERSION,
         capabilities: CAPABILITIES,
+        creatorPermissions,
         dispatches: snapshotDispatchesForPopup(),
       };
     }
@@ -1297,11 +2041,18 @@
         ).catch(() => []);
         if (Array.isArray(existing) && existing.some((item) => item && item.id === scriptId)) {
           if (typeof chromeApi.scripting.unregisterContentScripts === "function") {
-            await callChromeAsync(
-              chromeApi,
-              chromeApi.scripting.unregisterContentScripts.bind(chromeApi.scripting),
-              { ids: [scriptId] },
-            ).catch(() => {});
+            try {
+              await callChromeAsync(
+                chromeApi,
+                chromeApi.scripting.unregisterContentScripts.bind(chromeApi.scripting),
+                { ids: [scriptId] },
+              );
+            } catch (unregErr) {
+              const msg = unregErr instanceof Error ? unregErr.message : String(unregErr || "");
+              if (!/nonexistent|not exist|not found/i.test(msg)) {
+                throw unregErr;
+              }
+            }
           }
         }
       }
@@ -1415,6 +2166,407 @@
       }
     }
 
+    // —— 独立创作者后台 optional_host_permissions 动态挂载（严禁混用 content-frame.js） ——
+
+    async function readAuthorizedCreatorOriginsFromLocal(options) {
+      const throwOnError = Boolean(options && options.throwOnError);
+      if (!chromeApi || !chromeApi.storage || !chromeApi.storage.local) return [];
+      try {
+        const stored = await callChromeAsync(
+          chromeApi,
+          chromeApi.storage.local.get.bind(chromeApi.storage.local),
+          AUTHORIZED_CREATOR_ORIGINS_STORAGE_KEY,
+        );
+        const list = stored && Array.isArray(stored[AUTHORIZED_CREATOR_ORIGINS_STORAGE_KEY])
+          ? stored[AUTHORIZED_CREATOR_ORIGINS_STORAGE_KEY]
+          : [];
+        return list.filter(
+          (item) => typeof item === "string" && ALLOWED_CREATOR_ORIGINS.includes(item) && !STATIC_CREATOR_ORIGINS.includes(item),
+        );
+      } catch (err) {
+        if (throwOnError) throw err;
+        return [];
+      }
+    }
+
+    async function writeAuthorizedCreatorOriginsToLocal(origins) {
+      if (!chromeApi || !chromeApi.storage || !chromeApi.storage.local) return;
+      const unique = [...new Set(origins)].filter(
+        (item) => typeof item === "string" && ALLOWED_CREATOR_ORIGINS.includes(item) && !STATIC_CREATOR_ORIGINS.includes(item),
+      );
+      await callChromeAsync(
+        chromeApi,
+        chromeApi.storage.local.set.bind(chromeApi.storage.local),
+        { [AUTHORIZED_CREATOR_ORIGINS_STORAGE_KEY]: unique },
+      );
+    }
+
+    async function hasCreatorOriginPermission(origin) {
+      if (!origin || typeof origin !== "string") return false;
+      if (STATIC_CREATOR_ORIGINS.includes(origin)) return true;
+      if (!chromeApi || !chromeApi.permissions || typeof chromeApi.permissions.contains !== "function") {
+        return false;
+      }
+      try {
+        const granted = await callChromeAsync(
+          chromeApi,
+          chromeApi.permissions.contains.bind(chromeApi.permissions),
+          { origins: [`${origin}/*`] },
+        );
+        return Boolean(granted);
+      } catch (_err) {
+        return false;
+      }
+    }
+
+    async function ensureCreatorContentScriptForOrigin(origin) {
+      if (!chromeApi || !chromeApi.scripting) return null;
+      if (STATIC_CREATOR_ORIGINS.includes(origin)) return null;
+      const scriptId = creatorScriptIdForOrigin(origin);
+      const matchPattern = `${origin}/*`;
+
+      if (typeof chromeApi.scripting.getRegisteredContentScripts === "function") {
+        const existing = await callChromeAsync(
+          chromeApi,
+          chromeApi.scripting.getRegisteredContentScripts.bind(chromeApi.scripting),
+          { ids: [scriptId] },
+        ).catch(() => []);
+        if (Array.isArray(existing) && existing.some((item) => item && item.id === scriptId)) {
+          if (typeof chromeApi.scripting.unregisterContentScripts === "function") {
+            try {
+              await callChromeAsync(
+                chromeApi,
+                chromeApi.scripting.unregisterContentScripts.bind(chromeApi.scripting),
+                { ids: [scriptId] },
+              );
+            } catch (unregErr) {
+              const msg = unregErr instanceof Error ? unregErr.message : String(unregErr || "");
+              if (!/nonexistent|not exist|not found/i.test(msg)) {
+                throw unregErr;
+              }
+            }
+          }
+        }
+      }
+
+      // 红队校准 #1：独立注入创作者接收脚本 adapters.js + content-creators.js，严禁注入 content-frame.js！
+      const entry = {
+        id: scriptId,
+        matches: [matchPattern],
+        js: ["adapters.js", "content-creators.js"],
+        runAt: "document_idle",
+        allFrames: true,
+        persistAcrossSessions: true,
+      };
+
+      if (typeof chromeApi.scripting.registerContentScripts === "function") {
+        await callChromeAsync(
+          chromeApi,
+          chromeApi.scripting.registerContentScripts.bind(chromeApi.scripting),
+          [entry],
+        );
+      }
+      return scriptId;
+    }
+
+    async function registerOptionalCreatorOrigins(platforms, regOptions) {
+      const regModality = regOptions && typeof regOptions.modality === "string" ? regOptions.modality : "";
+      const requireWechatMpWebAudio =
+        Boolean(regOptions && regOptions.requireWechatMpWebAudio) || regModality === "podcast_episode";
+
+      let targetPlatforms;
+      if (platforms === undefined || platforms === null) {
+        targetPlatforms = [...OPTIONAL_CREATOR_PLATFORMS];
+      } else if (Array.isArray(platforms)) {
+        for (let i = 0; i < platforms.length; i++) {
+          const p = platforms[i];
+          if (typeof p !== "string" || !Object.prototype.hasOwnProperty.call(CREATOR_ORIGIN_LIST_BY_PLATFORM, p)) {
+            return { ok: false, error: `包含未知的创作者平台标识：${String(p)}` };
+          }
+        }
+        targetPlatforms = [...new Set(platforms)];
+      } else {
+        return { ok: false, error: "platforms 必须为创作者平台标识数组。" };
+      }
+
+      const registeredOrigins = [];
+      const missingOrigins = [];
+      const missingPlatforms = new Set();
+      const scriptIds = [];
+      const seenOrigins = new Set();
+
+      for (let i = 0; i < targetPlatforms.length; i++) {
+        const platform = targetPlatforms[i];
+        // 默认 podcast_rss 平台无需挂载浏览器内容脚本（除非用户已显式授予主机权限）
+        if (PODCAST_RSS_PLATFORMS.has(platform) && regModality !== "podcast_web_fallback") {
+          continue;
+        }
+        // wechat_mp 在 article / image_set 下走 server_api（未授权时自动跳过）；在 podcast_episode 下走 PC Web 音频扩展预填！
+        if (platform === "wechat_mp" && !requireWechatMpWebAudio) {
+          const alreadyGrantedWx = await hasCreatorOriginPermission("https://mp.weixin.qq.com");
+          if (!alreadyGrantedWx) {
+            continue;
+          }
+        }
+        const origins = CREATOR_ORIGIN_LIST_BY_PLATFORM[platform] || [];
+        for (let j = 0; j < origins.length; j++) {
+          const origin = origins[j];
+          if (STATIC_CREATOR_ORIGINS.includes(origin)) continue;
+          const granted = await hasCreatorOriginPermission(origin);
+          if (!granted) {
+            if (!missingOrigins.includes(origin)) missingOrigins.push(origin);
+            missingPlatforms.add(platform);
+            continue;
+          }
+          if (seenOrigins.has(origin)) continue;
+          seenOrigins.add(origin);
+          const scriptId = await ensureCreatorContentScriptForOrigin(origin);
+          registeredOrigins.push(origin);
+          if (scriptId) scriptIds.push(scriptId);
+        }
+      }
+
+      if (registeredOrigins.length > 0) {
+        const existingStored = await readAuthorizedCreatorOriginsFromLocal();
+        const merged = [...new Set([...existingStored, ...registeredOrigins])];
+        await writeAuthorizedCreatorOriginsToLocal(merged);
+      }
+
+      if (missingOrigins.length > 0) {
+        return {
+          ok: false,
+          registeredOrigins,
+          missingOrigins,
+          missingPlatforms: [...missingPlatforms],
+          scriptIds,
+          error: `以下创作者域名尚未获得浏览器访问权限：${missingOrigins.join(", ")}`,
+        };
+      }
+
+      return {
+        ok: true,
+        registeredOrigins,
+        missingOrigins: [],
+        missingPlatforms: [],
+        scriptIds,
+      };
+    }
+
+    async function revokeOptionalCreatorOrigins(platforms) {
+      if (!Array.isArray(platforms) || platforms.length === 0) {
+        return { ok: false, error: "请指定要撤销授权的扩展创作者平台。" };
+      }
+      const originsToRevoke = [];
+      for (let i = 0; i < platforms.length; i++) {
+        const p = platforms[i];
+        const pOrigins = CREATOR_ORIGIN_LIST_BY_PLATFORM[p] || [];
+        const nonStaticOrigins = pOrigins.filter((o) => !STATIC_CREATOR_ORIGINS.includes(o));
+        if (nonStaticOrigins.length === 0) {
+          return { ok: false, error: `平台 ${String(p)} 为静态内置通道，不支持动态撤销浏览器权限。` };
+        }
+        for (let j = 0; j < nonStaticOrigins.length; j++) {
+          if (!originsToRevoke.includes(nonStaticOrigins[j])) {
+            originsToRevoke.push(nonStaticOrigins[j]);
+          }
+        }
+      }
+
+      const scriptIds = originsToRevoke.map((o) => creatorScriptIdForOrigin(o));
+      if (
+        scriptIds.length > 0
+        && chromeApi
+        && chromeApi.scripting
+        && typeof chromeApi.scripting.unregisterContentScripts === "function"
+      ) {
+        try {
+          await callChromeAsync(
+            chromeApi,
+            chromeApi.scripting.unregisterContentScripts.bind(chromeApi.scripting),
+            { ids: scriptIds },
+          );
+        } catch (unregErr) {
+          const msg = unregErr instanceof Error ? unregErr.message : String(unregErr || "");
+          if (!/nonexistent|not exist|not found/i.test(msg)) {
+            throw unregErr;
+          }
+        }
+      }
+
+      const existingStored = await readAuthorizedCreatorOriginsFromLocal({ throwOnError: true });
+      const remaining = existingStored.filter((o) => !originsToRevoke.includes(o));
+      await writeAuthorizedCreatorOriginsToLocal(remaining);
+      const verified = await readAuthorizedCreatorOriginsFromLocal({ throwOnError: true });
+      if (originsToRevoke.some((o) => verified.includes(o))) {
+        return { ok: false, error: "撤销扩展创作者授权未生效：本地记录仍保留该来源。" };
+      }
+
+      return {
+        ok: true,
+        revokedOrigins: originsToRevoke,
+        matchPatterns: originsToRevoke.map((o) => `${o}/*`),
+        scriptIds,
+      };
+    }
+
+    async function restoreAuthorizedCreatorOrigins() {
+      const candidateOrigins = [
+        ...getOptionalCreatorOriginsForPlatforms([
+          ...OPTIONAL_CREATOR_PLATFORMS,
+          "bilibili",
+        ]),
+        "https://mp.weixin.qq.com",
+      ];
+      const storedOrigins = await readAuthorizedCreatorOriginsFromLocal();
+      const allToCheck = [...new Set([...candidateOrigins, ...storedOrigins])];
+      const retained = [];
+
+      for (let i = 0; i < allToCheck.length; i++) {
+        const origin = allToCheck[i];
+        if (STATIC_CREATOR_ORIGINS.includes(origin)) continue;
+        const granted = await hasCreatorOriginPermission(origin);
+        if (!granted) {
+          const staleScriptId = creatorScriptIdForOrigin(origin);
+          if (
+            chromeApi
+            && chromeApi.scripting
+            && typeof chromeApi.scripting.unregisterContentScripts === "function"
+          ) {
+            try {
+              await callChromeAsync(
+                chromeApi,
+                chromeApi.scripting.unregisterContentScripts.bind(chromeApi.scripting),
+                { ids: [staleScriptId] },
+              );
+            } catch (unregErr) {
+              const msg = unregErr instanceof Error ? unregErr.message : String(unregErr || "");
+              if (!/nonexistent|not exist|not found/i.test(msg)) {
+                throw unregErr;
+              }
+            }
+          }
+          continue;
+        }
+        try {
+          await ensureCreatorContentScriptForOrigin(origin);
+          retained.push(origin);
+        } catch (_err) {
+          // 启动期单个脚本注册异常不阻断其余创作者域名恢复
+        }
+      }
+
+      try {
+        await writeAuthorizedCreatorOriginsToLocal(retained);
+      } catch (_storageErr) {
+        // 启动自愈阶段若本地存储暂不可写，保留已恢复的内存与脚本挂载状态
+      }
+      return retained;
+    }
+
+    async function getCreatorPermissionsState() {
+      const browserPlatforms = [...PRIMARY_DOMESTIC_PLATFORMS, ...OPTIONAL_CREATOR_PLATFORMS];
+      const items = [];
+      for (let i = 0; i < browserPlatforms.length; i++) {
+        const platform = browserPlatforms[i];
+        const isOptional = OPTIONAL_PLATFORM_SET.has(platform);
+        const origins = [...(CREATOR_ORIGIN_LIST_BY_PLATFORM[platform] || [])];
+        const optionalOrigins = isOptional
+          ? origins.filter((o) => !STATIC_CREATOR_ORIGINS.includes(o))
+          : [];
+        let granted = true;
+        if (isOptional) {
+          for (let j = 0; j < optionalOrigins.length; j++) {
+            const ok = await hasCreatorOriginPermission(optionalOrigins[j]);
+            if (!ok) {
+              granted = false;
+              break;
+            }
+          }
+        }
+        items.push({
+          platform,
+          label: PLATFORM_LABELS[platform] || platform,
+          tier: isOptional ? "extended" : "primary",
+          requiresOptionalPermission: isOptional,
+          origins: isOptional ? optionalOrigins : origins,
+          matchPatterns: (isOptional ? optionalOrigins : origins).map((o) => `${o}/*`),
+          granted,
+        });
+      }
+      return items;
+    }
+
+    async function inspectRequiredCreatorPermissions(targets, dispatchModality) {
+      const requiredPlatforms = [];
+      const requiredOrigins = [];
+      const missingOrigins = [];
+      const missingPlatforms = [];
+
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i];
+        if (!target || TERMINAL_TARGET_STATUSES.has(target.status)) continue;
+        const platform = target.platform;
+        const effectiveChannel = resolveEffectiveTargetChannel(platform, dispatchModality || "video", target.channel);
+        if (effectiveChannel !== "browser_extension") continue;
+        let platformOptionalOrigins = [];
+
+        if (OPTIONAL_PLATFORM_SET.has(platform) || (platform === "wechat_mp" && effectiveChannel === "browser_extension")) {
+          const list = CREATOR_ORIGIN_LIST_BY_PLATFORM[platform] || [];
+          platformOptionalOrigins = list.filter((o) => !STATIC_CREATOR_ORIGINS.includes(o));
+        } else {
+          const uploadOrigin = extractHttpOrigin(target.creatorUploadUrl);
+          if (uploadOrigin && !STATIC_CREATOR_ORIGINS.includes(uploadOrigin)) {
+            platformOptionalOrigins = [uploadOrigin];
+          }
+        }
+
+        if (platformOptionalOrigins.length === 0) continue;
+
+        if (!requiredPlatforms.includes(platform)) {
+          requiredPlatforms.push(platform);
+        }
+
+        const platformMissing = [];
+        for (let j = 0; j < platformOptionalOrigins.length; j++) {
+          const origin = platformOptionalOrigins[j];
+          if (!requiredOrigins.includes(origin)) {
+            requiredOrigins.push(origin);
+          }
+          const granted = await hasCreatorOriginPermission(origin);
+          if (!granted) {
+            if (!missingOrigins.includes(origin)) {
+              missingOrigins.push(origin);
+            }
+            platformMissing.push(origin);
+          }
+        }
+
+        if (platformMissing.length > 0) {
+          const displayLabel =
+            platform === "bilibili" && platformMissing.includes("https://t.bilibili.com")
+              ? "哔哩哔哩（图文动态）"
+              : (platform === "wechat_mp" && platformMissing.includes("https://mp.weixin.qq.com")
+                ? "微信公众号（独立音频）"
+                : (platform === "weibo" && platformMissing.includes("https://card.weibo.com")
+                  ? "新浪微博（含头条文章）"
+                  : (PLATFORM_LABELS[platform] || platform)));
+          missingPlatforms.push({
+            platform,
+            label: displayLabel,
+            origins: platformMissing,
+            matchPatterns: platformMissing.map((o) => `${o}/*`),
+          });
+        }
+      }
+
+      return {
+        requiredPlatforms,
+        requiredOrigins,
+        missingOrigins,
+        missingOriginPatterns: missingOrigins.map((o) => `${o}/*`),
+        missingPlatforms,
+      };
+    }
+
     // —— 投递单注册、服务端权威拉取与扩展侧 auto_submit 确认 ——
 
     function registerDispatch(record) {
@@ -1444,7 +2596,13 @@
         throw new Error("后台运行环境缺少 fetch 实现。");
       }
       const dispatchEndpoint =
-        `${envelope.frameOrigin}/api/agent/v1/social-publish/tickets/${envelope.videoTicket}/dispatch`;
+        envelope.dispatchTicketUrl
+        || (envelope.videoTicket
+          ? `${envelope.frameOrigin}/api/agent/v1/social-publish/tickets/${envelope.videoTicket}/dispatch`
+          : "");
+      if (!dispatchEndpoint) {
+        throw new Error("缺少有效的服务端权威分发单票据地址（dispatchTicketUrl）。");
+      }
       // F08：为权威分发单拉取增加 8 秒 AbortController 超时，避免迟到响应继续打开创作者页
       const abortController = typeof AbortController === "function" ? new AbortController() : null;
       let timeoutId = null;
@@ -1529,11 +2687,13 @@
     }
 
     async function openCreatorTabsForDispatch(record) {
+      if (disposed) return;
       if (record.expired || nowFn() > record.expiresAtMs) {
         purgeExpiredDispatches();
         return;
       }
       for (let i = 0; i < record.targets.length; i++) {
+        if (disposed) return;
         const target = record.targets[i];
         // F04：服务端已返回终态的目标绝不重开标签页或覆盖状态为 opened
         if (TERMINAL_TARGET_STATUSES.has(target.status)) {
@@ -1544,6 +2704,7 @@
             url: target.creatorUploadUrl,
             active: i === 0,
           });
+          if (disposed) return;
           if (!tab || typeof tab.id !== "number") {
             notifyFrameProgress(record, target.platform, "failed", "无法获取新打开的创作者标签页句柄。");
             continue;
@@ -1579,12 +2740,17 @@
       if (record.confirmationState !== "pending") return;
       record.confirmationState = "cancelled";
       const tokenBeforeScrub = typeof record.bridgeToken === "string" ? record.bridgeToken : "";
+      const receiptTargetBeforeScrub = resolveFallbackReceiptTarget(record);
       for (const target of record.targets) {
         if (!TERMINAL_TARGET_STATUSES.has(target.status)) {
           target.status = "failed";
           target.note = sanitizeProgressNote(reasonNote);
           target.updatedAt = new Date(nowFn()).toISOString();
-          sendTargetProgressMessage(record, target.platform, target.status, target.note, tokenBeforeScrub);
+          void sendTargetProgressMessage(record, target.platform, target.status, target.note, tokenBeforeScrub).then((delivered) => {
+            if (!delivered && receiptTargetBeforeScrub) {
+              postTicketReceiptFallback(record.frameOrigin, receiptTargetBeforeScrub, record.dispatchId, target.platform, target.status, target.note);
+            }
+          });
         }
       }
       scrubSensitiveFieldsIfTerminal(record);
@@ -1592,17 +2758,17 @@
     }
 
     async function openAutoSubmitConfirmationWindow(record) {
+      const isPermOnly = record.confirmReason === "permissions_only";
       if (
         !chromeApi
         || !chromeApi.windows
         || typeof chromeApi.windows.create !== "function"
       ) {
-        cancelPendingConfirmation(
-          record,
-          "当前扩展环境无法打开自动发布独立确认弹窗，已安全取消本次自动发布。",
-          false,
-        );
-        return { ok: false, error: "当前扩展环境无法打开自动发布独立确认弹窗，已安全取消本次自动发布。" };
+        const errText = isPermOnly
+          ? "当前扩展环境无法打开创作者后台域名授权确认窗口，已安全取消本次分发。"
+          : "当前扩展环境无法打开自动发布独立确认弹窗，已安全取消本次自动发布。";
+        cancelPendingConfirmation(record, errText, false);
+        return { ok: false, error: errText };
       }
 
       const confirmUrl =
@@ -1629,26 +2795,158 @@
             url: confirmUrl,
             type: "popup",
             width: 460,
-            height: 560,
+            height: 580,
             focused: true,
           },
         );
         if (!win || typeof win.id !== "number") {
-          throw new Error("创建自动发布确认窗口失败。");
+          throw new Error(isPermOnly ? "创建创作者域名授权窗口失败。" : "创建自动发布确认窗口失败。");
         }
         if (!pendingConfirmations.has(record.dispatchId)) {
-          return { ok: false, error: "自动发布确认已被取消。" };
+          return { ok: false, error: isPermOnly ? "域名授权确认已被取消。" : "自动发布确认已被取消。" };
         }
         pendingEntry.windowId = win.id;
         await persistRuntimeState();
         return { ok: true, windowId: win.id };
       } catch (err) {
         const msg = err instanceof Error
-          ? `打开自动发布确认窗口失败：${err.message}`
-          : "打开自动发布确认窗口失败，已安全取消本次发布。";
+          ? `打开扩展确认窗口失败：${err.message}`
+          : "打开扩展确认窗口失败，已安全取消本次分发。";
         cancelPendingConfirmation(record, msg, false);
         return { ok: false, error: msg };
       }
+    }
+
+    async function verifyAndRegisterDispatchPermissionsAndOpenTabs(record) {
+      const permCheck = await inspectRequiredCreatorPermissions(record.targets, record.modality);
+      if (permCheck.missingOrigins.length > 0) {
+        const msg = `缺少目标创作者后台浏览器域名授权（${permCheck.missingOrigins.join(", ")}），已安全取消本次分发。`;
+        for (const target of record.targets) {
+          if (!TERMINAL_TARGET_STATUSES.has(target.status)) {
+            notifyFrameProgress(record, target.platform, "failed", msg);
+          }
+        }
+        return { ok: false, error: msg };
+      }
+      if (permCheck.requiredPlatforms.length > 0) {
+        let reg;
+        try {
+          reg = await registerOptionalCreatorOrigins(permCheck.requiredPlatforms, { modality: record.modality });
+        } catch (err) {
+          const msg = err instanceof Error ? `注册创作者脚本失败：${err.message}` : "注册创作者脚本失败。";
+          for (const target of record.targets) {
+            if (!TERMINAL_TARGET_STATUSES.has(target.status)) {
+              notifyFrameProgress(record, target.platform, "failed", msg);
+            }
+          }
+          return { ok: false, error: msg };
+        }
+        if (!reg.ok) {
+          const msg = reg.error || "注册创作者后台内容脚本失败，已安全取消本次分发。";
+          for (const target of record.targets) {
+            if (!TERMINAL_TARGET_STATUSES.has(target.status)) {
+              notifyFrameProgress(record, target.platform, "failed", msg);
+            }
+          }
+          return { ok: false, error: msg };
+        }
+      }
+      record.requiredOrigins = [];
+      record.requiredOriginPatterns = [];
+      record.missingPlatforms = [];
+      void persistRuntimeState();
+      await openCreatorTabsForDispatch(record);
+      return { ok: true };
+    }
+
+    async function resolveDispatchConfirmationAsync(dispatchId, decision) {
+      purgeExpiredDispatches();
+      const record = dispatches.get(dispatchId);
+      const pending = pendingConfirmations.get(dispatchId);
+      if (!record || !pending || record.confirmationState !== "pending") {
+        return { ok: false, error: "该确认请求已处理或已过期。" };
+      }
+      const currentMs = nowFn();
+      if (
+        record.expired
+        || currentMs > record.expiresAtMs
+        || (typeof pending.expiresAtMs === "number" && currentMs > pending.expiresAtMs)
+      ) {
+        cancelPendingConfirmation(record, "扩展确认弹窗已超时或分发单已过期，已安全取消本次分发。", true);
+        return { ok: false, error: "该确认请求已超时或分发单已过期，已取消分发。" };
+      }
+
+      if (decision === "permission_denied") {
+        cancelPendingConfirmation(
+          record,
+          "未授予目标创作者后台浏览器域名访问权限，已安全取消本次分发，未打开任何创作者页面。",
+          true,
+        );
+        return { ok: true, decision };
+      }
+
+      if (decision === "cancel") {
+        const cancelNote = record.confirmReason === "permissions_only"
+          ? "用户已取消新创作者后台域名授权，未打开任何创作者页面。"
+          : "用户已取消自动发布确认，未打开任何创作者页面。";
+        cancelPendingConfirmation(record, cancelNote, true);
+        return { ok: true, decision };
+      }
+
+      if (decision === "approve_auto_submit" && record.confirmReason === "permissions_only") {
+        return { ok: false, error: "当前分发为仅预填模式，不允许升级为自动发布。" };
+      }
+
+      if (
+        decision !== "approve_permissions_prefill"
+        && decision !== "approve_auto_submit"
+        && decision !== "downgrade_prefill"
+      ) {
+        return { ok: false, error: "无效的确认操作类型。" };
+      }
+
+      // 在清理确认窗口前先校验主机权限已真实到位并完成创作者脚本注册（fail-closed）
+      const permCheck = await inspectRequiredCreatorPermissions(record.targets, record.modality);
+      if (permCheck.missingOrigins.length > 0) {
+        const msg = `未检测到目标创作者后台域名访问权限（${permCheck.missingOrigins.join(", ")}），已安全取消本次分发。`;
+        cancelPendingConfirmation(record, msg, true);
+        return { ok: false, error: msg };
+      }
+      if (permCheck.requiredPlatforms.length > 0) {
+        let reg;
+        try {
+          reg = await registerOptionalCreatorOrigins(permCheck.requiredPlatforms, { modality: record.modality });
+        } catch (err) {
+          const msg = err instanceof Error ? `注册创作者脚本失败：${err.message}` : "注册创作者脚本失败。";
+          cancelPendingConfirmation(record, msg, true);
+          return { ok: false, error: msg };
+        }
+        if (!reg.ok) {
+          const msg = reg.error || "注册创作者后台内容脚本失败，已安全取消本次分发。";
+          cancelPendingConfirmation(record, msg, true);
+          return { ok: false, error: msg };
+        }
+      }
+
+      clearPendingConfirmation(dispatchId, true);
+      if (decision === "approve_auto_submit") {
+        record.mode = "auto_submit";
+        record.confirmationState = "approved";
+      } else if (decision === "downgrade_prefill") {
+        record.mode = "prefill_review";
+        record.confirmationState = record.confirmReason === "permissions_only" ? "approved" : "downgraded";
+      } else {
+        record.mode = "prefill_review";
+        record.confirmationState = "approved";
+      }
+      record.requiredOrigins = [];
+      record.requiredOriginPatterns = [];
+      record.missingPlatforms = [];
+      void persistRuntimeState();
+      scheduleDeferredTimer(() => {
+        void openCreatorTabsForDispatch(record);
+      }, 0);
+      return { ok: true, decision, mode: record.mode };
     }
 
     function resolveAutoSubmitConfirmation(dispatchId, decision) {
@@ -1670,33 +2968,40 @@
       }
 
       if (decision === "approve_auto_submit") {
+        if (record.confirmReason === "permissions_only") {
+          return { ok: false, error: "当前分发为仅预填模式，不允许升级为自动发布。" };
+        }
         clearPendingConfirmation(dispatchId, true);
         record.mode = "auto_submit";
         record.confirmationState = "approved";
         void persistRuntimeState();
-        setTimeout(() => {
-          void openCreatorTabsForDispatch(record);
+        scheduleDeferredTimer(() => {
+          void verifyAndRegisterDispatchPermissionsAndOpenTabs(record);
         }, 0);
         return { ok: true, decision, mode: record.mode };
       }
 
-      if (decision === "downgrade_prefill") {
+      if (decision === "downgrade_prefill" || decision === "approve_permissions_prefill") {
         clearPendingConfirmation(dispatchId, true);
         record.mode = "prefill_review";
-        record.confirmationState = "downgraded";
+        record.confirmationState =
+          decision === "downgrade_prefill" && record.confirmReason !== "permissions_only"
+            ? "downgraded"
+            : "approved";
         void persistRuntimeState();
-        setTimeout(() => {
-          void openCreatorTabsForDispatch(record);
+        scheduleDeferredTimer(() => {
+          void verifyAndRegisterDispatchPermissionsAndOpenTabs(record);
         }, 0);
         return { ok: true, decision, mode: record.mode };
       }
 
-      if (decision === "cancel") {
-        cancelPendingConfirmation(
-          record,
-          "用户已取消自动发布确认，未打开任何创作者页面。",
-          true,
-        );
+      if (decision === "cancel" || decision === "permission_denied") {
+        const cancelNote = decision === "permission_denied"
+          ? "未授予目标创作者后台浏览器域名访问权限，已安全取消本次分发，未打开任何创作者页面。"
+          : (record.confirmReason === "permissions_only"
+            ? "用户已取消新创作者后台域名授权，未打开任何创作者页面。"
+            : "用户已取消自动发布确认，未打开任何创作者页面。");
+        cancelPendingConfirmation(record, cancelNote, true);
         return { ok: true, decision };
       }
 
@@ -1811,6 +3116,7 @@
 
         assignment.graceTimer = setTimeout(() => {
           assignment.graceTimer = null;
+          if (disposed) return;
           if (assignment.activePortId === connId && !assignment.consumed && tabAssignments.has(tabId)) {
             finalizeTabFailure(tabId, assignment, record, "创作者标签页已关闭或连接中断。");
           }
@@ -1847,13 +3153,48 @@
 
       try {
         assignment.streaming = true;
-        notifyFrameProgress(record, target.platform, "uploading", "正在分块流式传输成片与封面至创作者页面…");
+        const isArticleDispatch = record.modality === "article";
+        const isImageSetDispatch = record.modality === "image_set";
+        const isPodcastDispatch = record.modality === "podcast_episode";
+        const isMusicDispatch = record.modality === "music_release";
+        const isAudioDispatch = isPodcastDispatch || isMusicDispatch;
+        const isNonVideoDispatch = isArticleDispatch || isImageSetDispatch || isAudioDispatch;
+        notifyFrameProgress(
+          record,
+          target.platform,
+          "uploading",
+          isArticleDispatch
+            ? "正在分块流式传输长文文档与元数据至创作者页面…"
+            : (isImageSetDispatch
+              ? "正在按序分块传输套图卡片与元数据至创作者页面…"
+              : (isAudioDispatch
+                ? "正在分块流式传输母带/播客音频与伴随资产至创作者页面…"
+                : "正在分块流式传输成片与封面至创作者页面…")),
+        );
 
-        const posterRequested = target.customPoster === false ? false : Boolean(target.posterUrl);
+        const recordAssets = Array.isArray(record.assets) ? record.assets : [];
+        const hasExplicitTargetAssetSubset = Array.isArray(target.targetAssetKeys);
+        const targetRequestsPoster =
+          !hasExplicitTargetAssetSubset
+          || target.targetAssetKeys.some(
+            (k) => k === "poster" || k === "cover_image" || k === `poster:${target.platform}` || k === "poster:0",
+          );
+        const targetPosterAsset =
+          targetRequestsPoster
+            ? (recordAssets.find((a) => (a.role === "poster" || a.role === "cover_image") && a.assetKey === `poster:${target.platform}`)
+              || recordAssets.find((a) => (a.role === "poster" || a.role === "cover_image") && (a.assetKey === "poster" || a.assetKey === "poster:0" || a.assetKey === "cover_image"))
+              || null)
+            : null;
+        const effectivePosterUrl = targetRequestsPoster
+          ? ((targetPosterAsset && targetPosterAsset.url) || target.posterUrl)
+          : target.posterUrl;
+        const posterRequested = target.customPoster === false ? false : Boolean(effectivePosterUrl);
+
         // F24：将 TASK_ASSIGNED 发送纳入同一 try/finally，Port 断连抛错时也能释放并发槽位
         port.postMessage({
           type: "TASK_ASSIGNED",
           dispatchId: record.dispatchId,
+          modality: record.modality || "video",
           mode: record.mode,
           scheduledPublishAt: record.scheduledPublishAt,
           target: {
@@ -1865,235 +3206,419 @@
             declareOriginal: target.declareOriginal,
             bilibiliTid: target.bilibiliTid,
             hasPoster: posterRequested,
+            ...(typeof target.videoWidth === "number" ? { videoWidth: target.videoWidth } : {}),
+            ...(typeof target.videoHeight === "number" ? { videoHeight: target.videoHeight } : {}),
+            ...(typeof target.articleMarkdown === "string" && target.articleMarkdown.length > 0
+              ? { articleMarkdown: target.articleMarkdown }
+              : {}),
+            ...(typeof target.doubleHashTag === "boolean" ? { doubleHashTag: target.doubleHashTag } : {}),
+            ...(Array.isArray(target.targetAssetKeys)
+              ? { targetAssetKeys: [...target.targetAssetKeys] }
+              : {}),
+            ...(Array.isArray(target.alternateTitles) && target.alternateTitles.length > 0
+              ? { alternateTitles: [...target.alternateTitles] }
+              : {}),
+            ...(isPlainObject(target.articleRich)
+              ? {
+                  articleRich: {
+                    fullHtml: target.articleRich.fullHtml,
+                    plainText: target.articleRich.plainText,
+                    summaryLead: target.articleRich.summaryLead,
+                    segments: target.articleRich.segments.map((seg) => Object.assign({}, seg)),
+                    sanitizedCounts: Object.assign({}, target.articleRich.sanitizedCounts),
+                  },
+                }
+              : {}),
+            ...(Array.isArray(target.imageCaptions) && target.imageCaptions.length > 0
+              ? { imageCaptions: [...target.imageCaptions] }
+              : {}),
+            ...(isPlainObject(target.musicMetadata) ? { musicMetadata: Object.assign({}, target.musicMetadata) } : {}),
           },
         });
 
-        const shouldShareVideoCache =
-          Array.isArray(record.targets)
-          && record.targets.length >= 2
-          && typeof record.sizeBytes === "number"
-          && record.sizeBytes > 0
-          && record.sizeBytes <= MAX_CACHED_VIDEO_BYTES
-          && record.sizeBytes <= serialStreamThresholdBytes
-          && record.sizeBytes <= maxVideoBytes;
+        const streamedAssetKeys = [];
+        let primaryVideoAsset = null;
 
-        let totalVideoBytes = 0;
-        if (shouldShareVideoCache) {
-          let cacheEntry = dispatchVideoCache.get(record.dispatchId);
-          if (!cacheEntry) {
-            const loadPromise = (async () => {
-              const videoResponse = await fetchSameOriginMedia(
-                record.videoUrl,
-                record.frameOrigin,
-                undefined,
-              );
-              if (videoResponse.status !== 200) {
-                throw new Error(`读取工作台成片流失败（期望 HTTP 200，实际 HTTP ${videoResponse.status}）。`);
-              }
-              const rawVideoContentType =
-                videoResponse.headers && typeof videoResponse.headers.get === "function"
-                  ? (videoResponse.headers.get("content-type") || "").split(";")[0].trim()
-                  : "";
-              if (!VIDEO_CONTENT_TYPE_RE.test(rawVideoContentType)) {
-                throw new Error(`拒绝非视频响应 Content-Type（${rawVideoContentType || "缺失"}）。`);
-              }
-              const contentLenRaw =
-                videoResponse.headers && typeof videoResponse.headers.get === "function"
-                  ? videoResponse.headers.get("content-length")
-                  : null;
-              if (contentLenRaw !== null && contentLenRaw !== "") {
-                const declaredLen = Number(contentLenRaw);
-                if (Number.isFinite(declaredLen) && declaredLen > maxVideoBytes) {
-                  throw new Error(`媒体体积（${declaredLen} 字节）超出安全上限（${maxVideoBytes} 字节），已拒绝加载。`);
-                }
-              }
-              let bytes;
-              if (videoResponse.body && typeof videoResponse.body.getReader === "function") {
-                const reader = videoResponse.body.getReader();
-                const chunks = [];
-                let acc = 0;
-                try {
-                  while (true) {
-                    const { value, done } = await reader.read();
-                    if (done) break;
-                    if (value && value.byteLength > 0) {
-                      const u8 = value instanceof Uint8Array
-                        ? value
-                        : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-                      acc += u8.byteLength;
-                      if (acc > maxVideoBytes) {
-                        throw new Error(`媒体体积（${acc} 字节）超出安全上限（${maxVideoBytes} 字节），已拒绝加载。`);
-                      }
-                      chunks.push(u8);
-                    }
-                  }
-                } finally {
-                  if (typeof reader.releaseLock === "function") reader.releaseLock();
-                }
-                bytes = new Uint8Array(acc);
-                let offset = 0;
-                for (let i = 0; i < chunks.length; i++) {
-                  bytes.set(chunks[i], offset);
-                  offset += chunks[i].byteLength;
-                }
-              } else if (typeof videoResponse.arrayBuffer === "function") {
-                bytes = new Uint8Array(await videoResponse.arrayBuffer());
-              } else {
-                throw new Error("成片响应体不支持读取。");
-              }
-              if (bytes.byteLength <= 0) {
-                throw new Error("读取到的成片媒体流为空（0 字节）。");
-              }
-              if (bytes.byteLength > maxVideoBytes) {
-                throw new Error(`媒体体积（${bytes.byteLength} 字节）超出安全上限（${maxVideoBytes} 字节），已拒绝加载。`);
-              }
-              if (bytes.byteLength !== record.sizeBytes) {
-                throw new Error(
-                  `成片媒体流字节数与权威声明不一致（期望 ${record.sizeBytes} 字节，实际 ${bytes.byteLength} 字节）。`,
+        if (!isNonVideoDispatch) {
+          primaryVideoAsset =
+            recordAssets.find((a) => a.role === "video" && a.ordinal === 0)
+            || recordAssets.find((a) => a.role === "video")
+            || null;
+          const effectiveVideoUrl = (primaryVideoAsset && primaryVideoAsset.url) || record.videoUrl;
+          const effectiveVideoFileName = (primaryVideoAsset && primaryVideoAsset.fileName) || record.videoFileName;
+          const effectiveVideoMime = (primaryVideoAsset && primaryVideoAsset.mimeType) || record.mimeType;
+          const effectiveVideoSize =
+            primaryVideoAsset && typeof primaryVideoAsset.sizeBytes === "number" && primaryVideoAsset.sizeBytes > 0
+              ? primaryVideoAsset.sizeBytes
+              : record.sizeBytes;
+          const effectiveVideoAssetKey = (primaryVideoAsset && primaryVideoAsset.assetKey) || "video:0";
+
+          const shouldShareVideoCache =
+            Array.isArray(record.targets)
+            && record.targets.length >= 2
+            && typeof effectiveVideoSize === "number"
+            && effectiveVideoSize > 0
+            && effectiveVideoSize <= MAX_CACHED_VIDEO_BYTES
+            && effectiveVideoSize <= serialStreamThresholdBytes
+            && effectiveVideoSize <= maxVideoBytes;
+
+          let totalVideoBytes = 0;
+          if (shouldShareVideoCache) {
+            const cached = await acquireSharedCacheResource(
+              dispatchVideoCache,
+              record.dispatchId,
+              MAX_CACHED_DISPATCH_VIDEOS,
+              async (sharedSignal) => {
+                const videoResponse = await fetchSameOriginMedia(
+                  effectiveVideoUrl,
+                  record.frameOrigin,
+                  sharedSignal,
                 );
-              }
-              return { bytes, mimeType: rawVideoContentType || record.mimeType };
-            })().catch((err) => {
-              if (dispatchVideoCache.get(record.dispatchId)?.promise === loadPromise) {
-                dispatchVideoCache.delete(record.dispatchId);
-              }
-              throw err;
-            });
-            while (dispatchVideoCache.size >= MAX_CACHED_DISPATCH_VIDEOS) {
-              const oldestKey = dispatchVideoCache.keys().next().value;
-              if (oldestKey === undefined) break;
-              dispatchVideoCache.delete(oldestKey);
-            }
-            cacheEntry = { promise: loadPromise };
-            dispatchVideoCache.set(record.dispatchId, cacheEntry);
-          }
-
-          const cached = await cacheEntry.promise;
-          if (disconnected) {
-            throw new Error("媒体分块传输已中止。");
-          }
-          const cachedResponseLike = {
-            headers: {
-              get(name) {
-                const lower = String(name || "").toLowerCase();
-                if (lower === "content-type") return cached.mimeType;
-                if (lower === "content-length") return String(cached.bytes.byteLength);
-                return null;
-              },
-            },
-            body: {
-              getReader() {
-                let offset = 0;
-                return {
-                  async read() {
-                    if (offset >= cached.bytes.byteLength) {
-                      return { value: undefined, done: true };
+                if (videoResponse.status !== 200) {
+                  throw new Error(`读取工作台成片流失败（期望 HTTP 200，实际 HTTP ${videoResponse.status}）。`);
+                }
+                const rawVideoContentType =
+                  videoResponse.headers && typeof videoResponse.headers.get === "function"
+                    ? (videoResponse.headers.get("content-type") || "").split(";")[0].trim()
+                    : "";
+                if (!VIDEO_CONTENT_TYPE_RE.test(rawVideoContentType)) {
+                  throw new Error(`拒绝非视频响应 Content-Type（${rawVideoContentType || "缺失"}）。`);
+                }
+                const contentLenRaw =
+                  videoResponse.headers && typeof videoResponse.headers.get === "function"
+                    ? videoResponse.headers.get("content-length")
+                    : null;
+                if (contentLenRaw !== null && contentLenRaw !== "") {
+                  const declaredLen = Number(contentLenRaw);
+                  if (Number.isFinite(declaredLen) && declaredLen > maxVideoBytes) {
+                    throw new Error(`媒体体积（${declaredLen} 字节）超出安全上限（${maxVideoBytes} 字节），已拒绝加载。`);
+                  }
+                }
+                let bytes;
+                if (videoResponse.body && typeof videoResponse.body.getReader === "function") {
+                  const reader = videoResponse.body.getReader();
+                  const chunks = [];
+                  let acc = 0;
+                  try {
+                    while (true) {
+                      if (sharedSignal && sharedSignal.aborted) {
+                        if (typeof reader.cancel === "function") await reader.cancel();
+                        throw new Error("媒体分块传输已中止。");
+                      }
+                      const { value, done } = await reader.read();
+                      if (done) break;
+                      if (value && value.byteLength > 0) {
+                        const u8 = value instanceof Uint8Array
+                          ? value
+                          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+                        acc += u8.byteLength;
+                        if (acc > maxVideoBytes) {
+                          throw new Error(`媒体体积（${acc} 字节）超出安全上限（${maxVideoBytes} 字节），已拒绝加载。`);
+                        }
+                        chunks.push(u8);
+                      }
                     }
-                    const nextEnd = Math.min(offset + maxRawChunkBytes, cached.bytes.byteLength);
-                    const slice = cached.bytes.subarray(offset, nextEnd);
-                    offset = nextEnd;
-                    return { value: slice, done: false };
-                  },
-                  async cancel() {
-                    offset = cached.bytes.byteLength;
-                  },
-                  releaseLock() {},
-                };
+                  } finally {
+                    if (typeof reader.releaseLock === "function") reader.releaseLock();
+                  }
+                  bytes = new Uint8Array(acc);
+                  let offset = 0;
+                  for (let i = 0; i < chunks.length; i++) {
+                    bytes.set(chunks[i], offset);
+                    offset += chunks[i].byteLength;
+                  }
+                } else if (typeof videoResponse.arrayBuffer === "function") {
+                  bytes = new Uint8Array(await videoResponse.arrayBuffer());
+                } else {
+                  throw new Error("成片响应体不支持读取。");
+                }
+                if (bytes.byteLength <= 0) {
+                  throw new Error("读取到的成片媒体流为空（0 字节）。");
+                }
+                if (bytes.byteLength > maxVideoBytes) {
+                  throw new Error(`媒体体积（${bytes.byteLength} 字节）超出安全上限（${maxVideoBytes} 字节），已拒绝加载。`);
+                }
+                if (bytes.byteLength !== effectiveVideoSize) {
+                  throw new Error(
+                    `成片媒体流字节数与权威声明不一致（期望 ${effectiveVideoSize} 字节，实际 ${bytes.byteLength} 字节）。`,
+                  );
+                }
+                return { bytes, mimeType: rawVideoContentType || effectiveVideoMime };
               },
-            },
-          };
-          totalVideoBytes = await streamResponseInBase64Chunks(cachedResponseLike, {
-            kind: "video",
-            fileName: record.videoFileName,
-            mimeType: cached.mimeType,
-            maxRawChunkBytes,
-            maxTotalBytes: maxVideoBytes,
-            flowController,
-            shouldAbort: () => disconnected,
-            onMessage: (chunkMsg) => {
-              if (!disconnected) port.postMessage(chunkMsg);
-            },
-          });
-        } else {
-          const videoResponse = await fetchSameOriginMedia(
-            record.videoUrl,
-            record.frameOrigin,
-            abortController ? abortController.signal : undefined,
-          );
-          // F23：未请求 Range 时必须收到完整 HTTP 200 响应，拒绝 206 部分响应
-          if (videoResponse.status !== 200) {
-            throw new Error(`读取工作台成片流失败（期望 HTTP 200，实际 HTTP ${videoResponse.status}）。`);
-          }
+              abortController ? abortController.signal : null,
+              () => disconnected || disposed,
+            );
+            if (disconnected) {
+              throw new Error("媒体分块传输已中止。");
+            }
+            const cachedResponseLike = {
+              headers: {
+                get(name) {
+                  const lower = String(name || "").toLowerCase();
+                  if (lower === "content-type") return cached.mimeType;
+                  if (lower === "content-length") return String(cached.bytes.byteLength);
+                  return null;
+                },
+              },
+              body: {
+                getReader() {
+                  let offset = 0;
+                  return {
+                    async read() {
+                      if (offset >= cached.bytes.byteLength) {
+                        return { value: undefined, done: true };
+                      }
+                      const nextEnd = Math.min(offset + maxRawChunkBytes, cached.bytes.byteLength);
+                      const slice = cached.bytes.subarray(offset, nextEnd);
+                      offset = nextEnd;
+                      return { value: slice, done: false };
+                    },
+                    async cancel() {
+                      offset = cached.bytes.byteLength;
+                    },
+                    releaseLock() {},
+                  };
+                },
+              },
+            };
+            totalVideoBytes = await streamResponseInBase64Chunks(cachedResponseLike, {
+              kind: "video",
+              assetKey: effectiveVideoAssetKey,
+              role: "video",
+              ordinal: 0,
+              fileName: effectiveVideoFileName,
+              mimeType: cached.mimeType,
+              maxRawChunkBytes,
+              maxTotalBytes: maxVideoBytes,
+              flowController,
+              shouldAbort: () => disconnected,
+              onMessage: (chunkMsg) => {
+                if (!disconnected) port.postMessage(chunkMsg);
+              },
+            });
+          } else {
+            const videoResponse = await fetchSameOriginMedia(
+              effectiveVideoUrl,
+              record.frameOrigin,
+              abortController ? abortController.signal : undefined,
+            );
+            // F23：未请求 Range 时必须收到完整 HTTP 200 响应，拒绝 206 部分响应
+            if (videoResponse.status !== 200) {
+              throw new Error(`读取工作台成片流失败（期望 HTTP 200，实际 HTTP ${videoResponse.status}）。`);
+            }
 
-          const rawVideoContentType =
-            videoResponse.headers && typeof videoResponse.headers.get === "function"
-              ? (videoResponse.headers.get("content-type") || "").split(";")[0].trim()
-              : "";
-          if (!VIDEO_CONTENT_TYPE_RE.test(rawVideoContentType)) {
-            throw new Error(`拒绝非视频响应 Content-Type（${rawVideoContentType || "缺失"}）。`);
-          }
+            const rawVideoContentType =
+              videoResponse.headers && typeof videoResponse.headers.get === "function"
+                ? (videoResponse.headers.get("content-type") || "").split(";")[0].trim()
+                : "";
+            if (!VIDEO_CONTENT_TYPE_RE.test(rawVideoContentType)) {
+              throw new Error(`拒绝非视频响应 Content-Type（${rawVideoContentType || "缺失"}）。`);
+            }
 
-          totalVideoBytes = await streamResponseInBase64Chunks(videoResponse, {
-            kind: "video",
-            fileName: record.videoFileName,
-            mimeType: rawVideoContentType || record.mimeType,
-            maxRawChunkBytes,
-            maxTotalBytes: maxVideoBytes,
-            flowController,
-            shouldAbort: () => disconnected,
-            onMessage: (chunkMsg) => {
-              if (!disconnected) port.postMessage(chunkMsg);
-            },
-          });
-        }
-        if (totalVideoBytes <= 0) {
-          throw new Error("读取到的成片媒体流为空（0 字节）。");
-        }
-        // F23：权威 sizeBytes > 0 时严格核对实际累计字节数，截断响应绝不发送 MEDIA_STREAM_DONE
-        if (typeof record.sizeBytes === "number" && record.sizeBytes > 0 && totalVideoBytes !== record.sizeBytes) {
-          throw new Error(
-            `成片媒体流字节数与权威声明不一致（期望 ${record.sizeBytes} 字节，实际 ${totalVideoBytes} 字节）。`,
-          );
+            totalVideoBytes = await streamResponseInBase64Chunks(videoResponse, {
+              kind: "video",
+              assetKey: effectiveVideoAssetKey,
+              role: "video",
+              ordinal: 0,
+              fileName: effectiveVideoFileName,
+              mimeType: rawVideoContentType || effectiveVideoMime,
+              maxRawChunkBytes,
+              maxTotalBytes: maxVideoBytes,
+              flowController,
+              shouldAbort: () => disconnected,
+              onMessage: (chunkMsg) => {
+                if (!disconnected) port.postMessage(chunkMsg);
+              },
+            });
+          }
+          if (totalVideoBytes <= 0) {
+            throw new Error("读取到的成片媒体流为空（0 字节）。");
+          }
+          // F23：权威 sizeBytes > 0 时严格核对实际累计字节数，截断响应绝不发送 MEDIA_STREAM_DONE
+          if (typeof effectiveVideoSize === "number" && effectiveVideoSize > 0 && totalVideoBytes !== effectiveVideoSize) {
+            throw new Error(
+              `成片媒体流字节数与权威声明不一致（期望 ${effectiveVideoSize} 字节，实际 ${totalVideoBytes} 字节）。`,
+            );
+          }
+          streamedAssetKeys.push(effectiveVideoAssetKey);
         }
 
         let posterStreamed = false;
         let posterFetchWarning = null;
         if (posterRequested && !disconnected) {
           try {
-            const posterResponse = await fetchSameOriginMedia(
-              target.posterUrl,
-              record.frameOrigin,
-              abortController ? abortController.signal : undefined,
-            );
-            if (posterResponse.ok) {
-              const headerMime =
-                posterResponse.headers && typeof posterResponse.headers.get === "function"
-                  ? (posterResponse.headers.get("content-type") || "").split(";")[0].trim()
-                  : "";
-              if (!IMAGE_CONTENT_TYPE_RE.test(headerMime)) {
-                posterFetchWarning = `拒绝非图片封面 Content-Type（${headerMime || "缺失"}）`;
-              } else {
-                const ext = posterExtensionFromMime(headerMime);
-                const posterBytes = await streamResponseInBase64Chunks(posterResponse, {
-                  kind: "poster",
-                  fileName: `${target.platform}-poster.${ext}`,
-                  mimeType: headerMime,
-                  preferResponseMimeType: true,
-                  maxRawChunkBytes,
-                  maxTotalBytes: maxPosterBytes,
-                  flowController,
-                  shouldAbort: () => disconnected,
-                  onMessage: (chunkMsg) => {
-                    if (!disconnected) port.postMessage(chunkMsg);
-                  },
-                });
-                posterStreamed = posterBytes > 0;
-                if (!posterStreamed) {
-                  posterFetchWarning = "封面流为空（0 字节）";
-                }
+            const isSharedPosterAcrossTargets =
+              Array.isArray(record.targets)
+              && record.targets.length >= 2
+              && (
+                (targetPosterAsset && !String(targetPosterAsset.assetKey || "").startsWith("poster:"))
+                || record.targets.filter((t) => ((targetPosterAsset && targetPosterAsset.url) || t.posterUrl) === effectivePosterUrl).length >= 2
+              );
+
+            if (isSharedPosterAcrossTargets) {
+              const perDispatchMap = ensurePerDispatchAssetCacheMap(record.dispatchId);
+              const posterCacheKey = `poster_shared:${effectivePosterUrl}`;
+              const cachedPoster = await acquireSharedCacheResource(
+                perDispatchMap,
+                posterCacheKey,
+                0,
+                async (sharedSignal) => {
+                  const resp = await fetchSameOriginMedia(effectivePosterUrl, record.frameOrigin, sharedSignal);
+                  if (!resp.ok) {
+                    throw new Error(`封面拉取返回 HTTP ${resp.status}`);
+                  }
+                  const headerMime =
+                    resp.headers && typeof resp.headers.get === "function"
+                      ? (resp.headers.get("content-type") || "").split(";")[0].trim()
+                      : "";
+                  if (!IMAGE_CONTENT_TYPE_RE.test(headerMime)) {
+                    throw new Error(`拒绝非图片封面 Content-Type（${headerMime || "缺失"}）`);
+                  }
+                  let bytes;
+                  if (resp.body && typeof resp.body.getReader === "function") {
+                    const reader = resp.body.getReader();
+                    const chunks = [];
+                    let acc = 0;
+                    try {
+                      while (true) {
+                        if (sharedSignal && sharedSignal.aborted) {
+                          if (typeof reader.cancel === "function") await reader.cancel();
+                          throw new Error("媒体分块传输已中止。");
+                        }
+                        const { value, done } = await reader.read();
+                        if (done) break;
+                        if (value && value.byteLength > 0) {
+                          const u8 = value instanceof Uint8Array
+                            ? value
+                            : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+                          acc += u8.byteLength;
+                          if (acc > maxPosterBytes) {
+                            throw new Error(`封面体积（${acc} 字节）超出安全上限（${maxPosterBytes} 字节）`);
+                          }
+                          chunks.push(u8);
+                        }
+                      }
+                    } finally {
+                      if (typeof reader.releaseLock === "function") reader.releaseLock();
+                    }
+                    bytes = new Uint8Array(acc);
+                    let offset = 0;
+                    for (let c = 0; c < chunks.length; c++) {
+                      bytes.set(chunks[c], offset);
+                      offset += chunks[c].byteLength;
+                    }
+                  } else if (typeof resp.arrayBuffer === "function") {
+                    bytes = new Uint8Array(await resp.arrayBuffer());
+                  } else {
+                    throw new Error("封面响应体不支持读取");
+                  }
+                  if (bytes.byteLength <= 0) {
+                    throw new Error("封面流为空（0 字节）");
+                  }
+                  if (bytes.byteLength > maxPosterBytes) {
+                    throw new Error(`封面体积（${bytes.byteLength} 字节）超出安全上限（${maxPosterBytes} 字节）`);
+                  }
+                  return { bytes, mimeType: headerMime };
+                },
+                abortController ? abortController.signal : null,
+                () => disconnected || disposed,
+              );
+              if (disconnected) {
+                throw new Error("媒体分块传输已中止。");
               }
+              const ext = posterExtensionFromMime(cachedPoster.mimeType);
+              const posterFileName =
+                (targetPosterAsset && targetPosterAsset.fileName)
+                || `${target.platform}-poster.${ext}`;
+              const cachedPosterRespLike = {
+                headers: {
+                  get(name) {
+                    const lower = String(name || "").toLowerCase();
+                    if (lower === "content-type") return cachedPoster.mimeType;
+                    if (lower === "content-length") return String(cachedPoster.bytes.byteLength);
+                    return null;
+                  },
+                },
+                body: {
+                  getReader() {
+                    let offset = 0;
+                    return {
+                      async read() {
+                        if (offset >= cachedPoster.bytes.byteLength) {
+                          return { value: undefined, done: true };
+                        }
+                        const nextEnd = Math.min(offset + maxRawChunkBytes, cachedPoster.bytes.byteLength);
+                        const slice = cachedPoster.bytes.subarray(offset, nextEnd);
+                        offset = nextEnd;
+                        return { value: slice, done: false };
+                      },
+                      async cancel() {
+                        offset = cachedPoster.bytes.byteLength;
+                      },
+                      releaseLock() {},
+                    };
+                  },
+                },
+              };
+              const posterBytes = await streamResponseInBase64Chunks(cachedPosterRespLike, {
+                kind: "poster",
+                assetKey: (targetPosterAsset && targetPosterAsset.assetKey) || "poster",
+                role: (targetPosterAsset && targetPosterAsset.role) || "poster",
+                ordinal: 0,
+                fileName: posterFileName,
+                mimeType: cachedPoster.mimeType,
+                preferResponseMimeType: true,
+                maxRawChunkBytes,
+                maxTotalBytes: maxPosterBytes,
+                flowController,
+                shouldAbort: () => disconnected,
+                onMessage: (chunkMsg) => {
+                  if (!disconnected) port.postMessage(chunkMsg);
+                },
+              });
+              posterStreamed = posterBytes > 0;
             } else {
-              posterFetchWarning = `封面拉取返回 HTTP ${posterResponse.status}`;
+              const posterResponse = await fetchSameOriginMedia(
+                effectivePosterUrl,
+                record.frameOrigin,
+                abortController ? abortController.signal : undefined,
+              );
+              if (posterResponse.ok) {
+                const headerMime =
+                  posterResponse.headers && typeof posterResponse.headers.get === "function"
+                    ? (posterResponse.headers.get("content-type") || "").split(";")[0].trim()
+                    : "";
+                if (!IMAGE_CONTENT_TYPE_RE.test(headerMime)) {
+                  posterFetchWarning = `拒绝非图片封面 Content-Type（${headerMime || "缺失"}）`;
+                } else {
+                  const ext = posterExtensionFromMime(headerMime);
+                  const posterFileName =
+                    (targetPosterAsset && targetPosterAsset.fileName)
+                    || `${target.platform}-poster.${ext}`;
+                  const posterBytes = await streamResponseInBase64Chunks(posterResponse, {
+                    kind: "poster",
+                    assetKey: (targetPosterAsset && targetPosterAsset.assetKey) || "poster",
+                    role: (targetPosterAsset && targetPosterAsset.role) || "poster",
+                    ordinal: 0,
+                    fileName: posterFileName,
+                    mimeType: headerMime,
+                    preferResponseMimeType: true,
+                    maxRawChunkBytes,
+                    maxTotalBytes: maxPosterBytes,
+                    flowController,
+                    shouldAbort: () => disconnected,
+                    onMessage: (chunkMsg) => {
+                      if (!disconnected) port.postMessage(chunkMsg);
+                    },
+                  });
+                  posterStreamed = posterBytes > 0;
+                  if (!posterStreamed) {
+                    posterFetchWarning = "封面流为空（0 字节）";
+                  }
+                }
+              } else {
+                posterFetchWarning = `封面拉取返回 HTTP ${posterResponse.status}`;
+              }
             }
           } catch (posterErr) {
             if (disconnected) throw posterErr;
@@ -2101,12 +3626,258 @@
           }
         }
 
+        if (posterStreamed) {
+          streamedAssetKeys.push((targetPosterAsset && targetPosterAsset.assetKey) || "poster");
+        }
+
+        // 流式传输多模态资产（image_set / podcast_episode / music_release / article / video 附属资产 + 单次拉流多标签内存扇出）
+        const effectiveAssetPool = [...recordAssets];
+        if (
+          isAudioDispatch
+          && record.videoUrl
+          && !effectiveAssetPool.some((a) => a.role === "audio_master" || a.assetKey === "audio_master")
+        ) {
+          effectiveAssetPool.unshift({
+            assetKey: "audio_master",
+            role: "audio_master",
+            ordinal: 0,
+            url: record.videoUrl,
+            fileName: record.videoFileName || (isPodcastDispatch ? "frame-podcast.mp3" : "frame-master.wav"),
+            mimeType: record.mimeType || "audio/mpeg",
+            sizeBytes: record.sizeBytes,
+            caption: null,
+          });
+        }
+
+        let extraAssets;
+        if ((isImageSetDispatch || isAudioDispatch || isArticleDispatch) && Array.isArray(target.targetAssetKeys)) {
+          const assetByKey = new Map(effectiveAssetPool.map((a) => [a.assetKey, a]));
+          extraAssets = [];
+          for (let k = 0; k < target.targetAssetKeys.length; k++) {
+            const reqKey = target.targetAssetKeys[k];
+            const hit = assetByKey.get(reqKey);
+            if (!hit || !hit.url) {
+              throw new Error(`目标平台 ${target.platform} 选定的资产 ${reqKey} 缺失或地址无效。`);
+            }
+            if (posterStreamed && hit === targetPosterAsset) {
+              continue;
+            }
+            const overrideCap =
+              Array.isArray(target.imageCaptions) && typeof target.imageCaptions[k] === "string" && target.imageCaptions[k].trim()
+                ? target.imageCaptions[k]
+                : (hit.caption ?? null);
+            extraAssets.push(Object.assign({}, hit, { ordinal: k, caption: overrideCap }));
+          }
+        } else {
+          extraAssets = effectiveAssetPool
+            .filter((a) => {
+              if (a === primaryVideoAsset || (posterStreamed && a === targetPosterAsset)) return false;
+              if ((a.role === "poster" || a.role === "cover_image") && a.assetKey.startsWith("poster:") && a.assetKey !== `poster:${target.platform}`) {
+                return false;
+              }
+              return Boolean(a.url);
+            })
+            .sort((a, b) => a.ordinal - b.ordinal);
+        }
+
+        const totalExtraBytes = extraAssets.reduce(
+          (sum, item) => sum + (typeof item.sizeBytes === "number" && item.sizeBytes > 0 ? item.sizeBytes : 0),
+          0,
+        );
+        const shouldShareAssetCache =
+          Array.isArray(record.targets)
+          && record.targets.length >= 2
+          && totalExtraBytes > 0
+          && totalExtraBytes <= MAX_CACHED_VIDEO_BYTES;
+
+        for (let i = 0; i < extraAssets.length && !disconnected; i++) {
+          const extra = extraAssets[i];
+          const isExtraImage =
+            extra.role === "image_item" || extra.role === "inline_image" || extra.role === "poster" || extra.role === "cover_image";
+          const isExtraAudio =
+            extra.role === "audio_master" || extra.role === "audio_inst" || extra.role === "audio_instrumental";
+          const isDocOrTextRole = extra.role === "doc_file" || extra.role === "lyrics_lrc";
+          const capBytes = isExtraImage ? maxPosterBytes : maxVideoBytes;
+
+          const verifyExtraHeaderMime = (rawMime) => {
+            if (isExtraImage && !IMAGE_CONTENT_TYPE_RE.test(rawMime)) {
+              throw new Error(`拒绝非图片资产 ${extra.assetKey} Content-Type（${rawMime || "缺失"}）。`);
+            }
+            if (isExtraAudio && !AUDIO_CONTENT_TYPE_RE.test(rawMime)) {
+              throw new Error(`拒绝非音频资产 ${extra.assetKey} Content-Type（${rawMime || "缺失"}）。`);
+            }
+            if (extra.role === "video" && !VIDEO_CONTENT_TYPE_RE.test(rawMime)) {
+              throw new Error(`拒绝非视频资产 ${extra.assetKey} Content-Type（${rawMime || "缺失"}）。`);
+            }
+            if (isDocOrTextRole && !DOC_AND_TEXT_CONTENT_TYPES.has(rawMime.toLowerCase())) {
+              throw new Error(`拒绝非授权文档/文本资产 ${extra.assetKey} Content-Type（${rawMime || "缺失"}）。`);
+            }
+          };
+
+          let extraBytes = 0;
+          if (shouldShareAssetCache) {
+            const perDispatchMap = ensurePerDispatchAssetCacheMap(record.dispatchId);
+
+            const cachedAsset = await acquireSharedCacheResource(
+              perDispatchMap,
+              extra.assetKey,
+              0,
+              async (sharedSignal) => {
+                const resp = await fetchSameOriginMedia(extra.url, record.frameOrigin, sharedSignal);
+                if (resp.status !== 200) {
+                  throw new Error(`读取资产 ${extra.assetKey} 失败（期望 HTTP 200，实际 HTTP ${resp.status}）。`);
+                }
+                const headerMime =
+                  resp.headers && typeof resp.headers.get === "function"
+                    ? (resp.headers.get("content-type") || "").split(";")[0].trim()
+                    : "";
+                verifyExtraHeaderMime(headerMime);
+
+                let bytes;
+                if (resp.body && typeof resp.body.getReader === "function") {
+                  const reader = resp.body.getReader();
+                  const chunks = [];
+                  let acc = 0;
+                  try {
+                    while (true) {
+                      if (sharedSignal && sharedSignal.aborted) {
+                        if (typeof reader.cancel === "function") await reader.cancel();
+                        throw new Error("媒体分块传输已中止。");
+                      }
+                      const { value, done } = await reader.read();
+                      if (done) break;
+                      if (value && value.byteLength > 0) {
+                        const u8 = value instanceof Uint8Array
+                          ? value
+                          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+                        acc += u8.byteLength;
+                        if (acc > capBytes) {
+                          throw new Error(`资产 ${extra.assetKey} 体积（${acc} 字节）超出安全上限（${capBytes} 字节）。`);
+                        }
+                        chunks.push(u8);
+                      }
+                    }
+                  } finally {
+                    if (typeof reader.releaseLock === "function") reader.releaseLock();
+                  }
+                  bytes = new Uint8Array(acc);
+                  let offset = 0;
+                  for (let c = 0; c < chunks.length; c++) {
+                    bytes.set(chunks[c], offset);
+                    offset += chunks[c].byteLength;
+                  }
+                } else if (typeof resp.arrayBuffer === "function") {
+                  bytes = new Uint8Array(await resp.arrayBuffer());
+                } else {
+                  throw new Error(`资产 ${extra.assetKey} 响应体不支持读取。`);
+                }
+
+                if (bytes.byteLength <= 0 || bytes.byteLength > capBytes) {
+                  throw new Error(`资产 ${extra.assetKey} 体积（${bytes.byteLength} 字节）超出有效范围。`);
+                }
+                if (typeof extra.sizeBytes === "number" && extra.sizeBytes > 0 && bytes.byteLength !== extra.sizeBytes) {
+                  throw new Error(`资产 ${extra.assetKey} 实际流字节数（${bytes.byteLength}）与声明（${extra.sizeBytes}）不一致。`);
+                }
+                return { bytes, mimeType: headerMime || extra.mimeType };
+              },
+              abortController ? abortController.signal : null,
+              () => disconnected || disposed,
+            );
+            if (disconnected) {
+              throw new Error("媒体分块传输已中止。");
+            }
+            const cachedAssetResponseLike = {
+              headers: {
+                get(name) {
+                  const lower = String(name || "").toLowerCase();
+                  if (lower === "content-type") return cachedAsset.mimeType;
+                  if (lower === "content-length") return String(cachedAsset.bytes.byteLength);
+                  return null;
+                },
+              },
+              body: {
+                getReader() {
+                  let offset = 0;
+                  return {
+                    async read() {
+                      if (offset >= cachedAsset.bytes.byteLength) {
+                        return { value: undefined, done: true };
+                      }
+                      const nextEnd = Math.min(offset + maxRawChunkBytes, cachedAsset.bytes.byteLength);
+                      const slice = cachedAsset.bytes.subarray(offset, nextEnd);
+                      offset = nextEnd;
+                      return { value: slice, done: false };
+                    },
+                    async cancel() {
+                      offset = cachedAsset.bytes.byteLength;
+                    },
+                    releaseLock() {},
+                  };
+                },
+              },
+            };
+
+            extraBytes = await streamResponseInBase64Chunks(cachedAssetResponseLike, {
+              kind: extra.assetKey,
+              assetKey: extra.assetKey,
+              role: extra.role,
+              ordinal: extra.ordinal,
+              caption: extra.caption ?? null,
+              fileName: extra.fileName,
+              mimeType: cachedAsset.mimeType,
+              maxRawChunkBytes,
+              maxTotalBytes: capBytes,
+              flowController,
+              shouldAbort: () => disconnected,
+              onMessage: (chunkMsg) => {
+                if (!disconnected) port.postMessage(chunkMsg);
+              },
+            });
+          } else {
+            const extraResp = await fetchSameOriginMedia(
+              extra.url,
+              record.frameOrigin,
+              abortController ? abortController.signal : undefined,
+            );
+            if (extraResp.status !== 200) {
+              throw new Error(`读取资产 ${extra.assetKey} 失败（期望 HTTP 200，实际 HTTP ${extraResp.status}）。`);
+            }
+            const extraHeaderMime =
+              extraResp.headers && typeof extraResp.headers.get === "function"
+                ? (extraResp.headers.get("content-type") || "").split(";")[0].trim()
+                : "";
+            verifyExtraHeaderMime(extraHeaderMime);
+            extraBytes = await streamResponseInBase64Chunks(extraResp, {
+              kind: extra.assetKey,
+              assetKey: extra.assetKey,
+              role: extra.role,
+              ordinal: extra.ordinal,
+              caption: extra.caption ?? null,
+              fileName: extra.fileName,
+              mimeType: extraHeaderMime || extra.mimeType,
+              maxRawChunkBytes,
+              maxTotalBytes: capBytes,
+              flowController,
+              shouldAbort: () => disconnected,
+              onMessage: (chunkMsg) => {
+                if (!disconnected) port.postMessage(chunkMsg);
+              },
+            });
+          }
+          if (extraBytes <= 0 || (typeof extra.sizeBytes === "number" && extra.sizeBytes > 0 && extraBytes !== extra.sizeBytes)) {
+            throw new Error(`资产 ${extra.assetKey} 实际流字节数（${extraBytes}）与声明（${extra.sizeBytes}）不一致。`);
+          }
+          streamedAssetKeys.push(extra.assetKey);
+        }
+
         if (!disconnected) {
           port.postMessage({
             type: "MEDIA_STREAM_DONE",
+            modality: record.modality || "video",
             posterRequested,
             posterStreamed,
             posterFetchWarning,
+            streamedAssetKeys,
           });
         }
       } catch (err) {
@@ -2168,9 +3939,11 @@
             error: "该分发单归属来源不匹配，已拒绝访问。",
           };
         }
-        const incomingTicketDigest = await computeTicketDigest(envelope.videoTicket);
+        const canonicalEnvelopeTicket = envelope.dispatchTicket || envelope.videoTicket;
+        const incomingTicketDigest = await computeTicketDigest(canonicalEnvelopeTicket);
         const ticketMismatch =
-          (typeof existing.videoTicket === "string" && existing.videoTicket.length > 0 && existing.videoTicket !== envelope.videoTicket)
+          (typeof existing.dispatchTicket === "string" && existing.dispatchTicket.length > 0 && envelope.dispatchTicket && existing.dispatchTicket !== envelope.dispatchTicket)
+          || (typeof existing.videoTicket === "string" && existing.videoTicket.length > 0 && envelope.videoTicket && existing.videoTicket !== envelope.videoTicket)
           || (typeof existing.videoTicketDigest === "string" && existing.videoTicketDigest.length > 0 && existing.videoTicketDigest !== incomingTicketDigest);
         if (ticketMismatch) {
           return {
@@ -2195,10 +3968,10 @@
           tabId: t.tabId,
         }));
 
-        // 确保 DISPATCH_ACK（携新 bridgeToken）严格先于回放的 TARGET_PROGRESS（携新 bridgeToken）到达页面
-        setTimeout(() => {
+        // F-43：纳入受控延迟调度器，确保 dispose() 后不会触发残留回放
+        scheduleDeferredTimer(() => {
           for (const target of replayTargets) {
-            sendTargetProgressMessage(existing, target.platform, target.status, target.note, freshToken);
+            void sendTargetProgressMessage(existing, target.platform, target.status, target.note, freshToken);
           }
         }, 0);
 
@@ -2226,6 +3999,7 @@
 
       const serverValidation = validateAuthoritativeServerDispatch(serverDispatch, envelope, {
         maxVideoBytes,
+        maxPosterBytes,
         nowMs: nowFn(),
       });
       if (!serverValidation.ok) {
@@ -2238,7 +4012,7 @@
       }
 
       const record = serverValidation.normalized;
-      record.videoTicketDigest = await computeTicketDigest(envelope.videoTicket);
+      record.videoTicketDigest = await computeTicketDigest(record.dispatchTicket || record.videoTicket);
       // 如果旧记录已过期，移除后再注册新记录；否则若并发竞态期间已注册则按幂等返回
       if (dispatches.has(record.dispatchId)) {
         const current = dispatches.get(record.dispatchId);
@@ -2276,8 +4050,72 @@
         };
       }
 
+      // 红队校准 #1：检查目标平台是否包含尚未获得浏览器主机权限的扩展创作者域名（解决跨进程 IPC 丢失 User Gesture）
+      const permCheck = await inspectRequiredCreatorPermissions(record.targets, record.modality);
+      record.optionalPlatforms = permCheck.requiredPlatforms;
+
+      if (permCheck.missingOrigins.length > 0) {
+        record.confirmationState = "pending";
+        record.confirmReason = record.mode === "auto_submit" ? "permissions_and_auto_submit" : "permissions_only";
+        record.requiredOrigins = permCheck.missingOrigins;
+        record.requiredOriginPatterns = permCheck.missingOriginPatterns;
+        record.missingPlatforms = permCheck.missingPlatforms;
+        const confirmWin = await openAutoSubmitConfirmationWindow(record);
+        if (!confirmWin.ok) {
+          return {
+            ok: false,
+            dispatchId: record.dispatchId,
+            bridgeToken: envelope.bridgeToken,
+            error: confirmWin.error,
+          };
+        }
+        return {
+          ok: true,
+          dispatchId: record.dispatchId,
+          bridgeToken: record.bridgeToken,
+          awaitingConfirmation: true,
+          awaitingPermissions: true,
+        };
+      }
+
+      // 若已获授权的扩展创作者平台存在，确保打开标签页前已挂载 adapters.js + content-creators.js
+      if (permCheck.requiredPlatforms.length > 0) {
+        try {
+          const reg = await registerOptionalCreatorOrigins(permCheck.requiredPlatforms, { modality: record.modality });
+          if (!reg.ok) {
+            const msg = reg.error || "注册扩展创作者内容脚本失败，已安全取消本次分发。";
+            for (const target of record.targets) {
+              if (!TERMINAL_TARGET_STATUSES.has(target.status)) {
+                notifyFrameProgress(record, target.platform, "failed", msg);
+              }
+            }
+            return {
+              ok: false,
+              dispatchId: record.dispatchId,
+              bridgeToken: envelope.bridgeToken,
+              error: msg,
+            };
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? `注册创作者内容脚本失败：${err.message}` : "注册创作者内容脚本失败。";
+          for (const target of record.targets) {
+            if (!TERMINAL_TARGET_STATUSES.has(target.status)) {
+              notifyFrameProgress(record, target.platform, "failed", msg);
+            }
+          }
+          return {
+            ok: false,
+            dispatchId: record.dispatchId,
+            bridgeToken: envelope.bridgeToken,
+            error: msg,
+          };
+        }
+      }
+
       // P0-1：auto_submit 必须经扩展独立确认窗口人工确认，绝不直接打开创作者标签页并点击发布！
       if (record.mode === "auto_submit") {
+        record.confirmationState = "pending";
+        record.confirmReason = "auto_submit_only";
         const confirmWin = await openAutoSubmitConfirmationWindow(record);
         if (!confirmWin.ok) {
           return {
@@ -2295,7 +4133,8 @@
         };
       }
 
-      setTimeout(() => {
+      // F-43：使用受控延迟调度器，确保 dispose() 后绝不再异步创建孤儿创作者标签页
+      scheduleDeferredTimer(() => {
         void openCreatorTabsForDispatch(record);
       }, 0);
       return {
@@ -2376,8 +4215,14 @@
               confirm: {
                 dispatchId: record.dispatchId,
                 frameOrigin: record.frameOrigin,
+                modality: record.modality || "video",
                 videoFileName: record.videoFileName,
                 mode: record.mode,
+                confirmReason: record.confirmReason || (record.mode === "auto_submit" ? "auto_submit_only" : "permissions_only"),
+                requiresAutoSubmitConfirm: record.mode === "auto_submit",
+                requiredOrigins: Array.isArray(record.requiredOrigins) ? record.requiredOrigins : [],
+                requiredOriginPatterns: Array.isArray(record.requiredOriginPatterns) ? record.requiredOriginPatterns : [],
+                missingPlatforms: Array.isArray(record.missingPlatforms) ? record.missingPlatforms : [],
                 scheduledPublishAt: record.scheduledPublishAt,
                 scheduledBeijingTime: formatScheduledDateTime(record.scheduledPublishAt),
                 expiresAt: record.expiresAt,
@@ -2385,6 +4230,10 @@
                   platform: t.platform,
                   label: PLATFORM_LABELS[t.platform] || t.platform,
                   title: t.title,
+                  requiresPermission: Boolean(
+                    Array.isArray(record.missingPlatforms)
+                    && record.missingPlatforms.some((m) => m && m.platform === t.platform),
+                  ),
                 })),
               },
             });
@@ -2393,9 +4242,13 @@
         }
 
         if (message.type === "RESOLVE_AUTO_SUBMIT_CONFIRM") {
-          void ensureRuntimeHydrated().then(() => {
-            sendResponse(resolveAutoSubmitConfirmation(dispatchId, message.decision));
-          });
+          void ensureRuntimeHydrated()
+            .then(() => resolveDispatchConfirmationAsync(dispatchId, message.decision))
+            .then((res) => sendResponse(res))
+            .catch((err) => sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : "处理确认决策异常。",
+            }));
           return true;
         }
       }
@@ -2403,6 +4256,9 @@
       if (
         message.type === "REGISTER_CUSTOM_WORKBENCH_ORIGIN"
         || message.type === "REVOKE_CUSTOM_WORKBENCH_ORIGIN"
+        || message.type === "REGISTER_OPTIONAL_CREATOR_ORIGINS"
+        || message.type === "REVOKE_OPTIONAL_CREATOR_ORIGINS"
+        || message.type === "GET_CREATOR_PERMISSIONS_STATE"
         || message.type === "GET_POPUP_STATE"
         || message.type === "CLEAR_POPUP_HISTORY"
         || message.type === "FOCUS_CREATOR_TAB"
@@ -2411,6 +4267,36 @@
           sendResponse({ ok: false, error: "仅允许扩展管理界面调用该操作。" });
           return false;
         }
+      }
+
+      if (message.type === "REGISTER_OPTIONAL_CREATOR_ORIGINS") {
+        void registerOptionalCreatorOrigins(message.platforms)
+          .then((res) => sendResponse(res))
+          .catch((err) => sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "注册扩展创作者后台脚本失败。",
+          }));
+        return true;
+      }
+
+      if (message.type === "REVOKE_OPTIONAL_CREATOR_ORIGINS") {
+        void revokeOptionalCreatorOrigins(message.platforms)
+          .then((res) => sendResponse(res))
+          .catch((err) => sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "撤销扩展创作者后台脚本失败。",
+          }));
+        return true;
+      }
+
+      if (message.type === "GET_CREATOR_PERMISSIONS_STATE") {
+        void getCreatorPermissionsState()
+          .then((items) => sendResponse({ ok: true, creatorPermissions: items }))
+          .catch((err) => sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : "读取创作者权限状态失败。",
+          }));
+        return true;
       }
 
       if (message.type === "REGISTER_CUSTOM_WORKBENCH_ORIGIN") {
@@ -2572,7 +4458,8 @@
 
         if (msg.type === "CREATOR_TAB_READY") {
           void ensureRuntimeHydrated().then(() => {
-            if (tabId === null) {
+            // 子框架（allFrames: true 挂载时 frameId > 0）不得抢占或中断顶层创作者窗口的流传输任务
+            if (tabId === null || (port.sender && typeof port.sender.frameId === "number" && port.sender.frameId !== 0)) {
               port.postMessage({ type: "NO_ACTIVE_TASK" });
               return;
             }
@@ -2615,9 +4502,9 @@
               return;
             }
 
-            const expectedCreatorOrigin = CREATOR_ORIGINS_BY_PLATFORM[target.platform];
+            const allowedCreatorOrigins = CREATOR_ORIGIN_LIST_BY_PLATFORM[target.platform] || [];
             const portOrigin = resolveSenderOrigin(port.sender) || extractHttpOrigin(msg.url);
-            if (!portOrigin || portOrigin !== expectedCreatorOrigin) {
+            if (!portOrigin || !allowedCreatorOrigins.includes(portOrigin)) {
               finalizeTabFailure(tabId, assignment, record, LOGIN_REQUIRED_NOTE);
               port.postMessage({ type: "TASK_ABORTED", reason: LOGIN_REQUIRED_NOTE });
               return;
@@ -2716,11 +4603,10 @@
           if (pending.windowId === closedWindowId) {
             const record = dispatches.get(dispatchId);
             if (record) {
-              cancelPendingConfirmation(
-                record,
-                "自动发布确认窗口已关闭，已安全取消本次发布，未打开任何创作者页面。",
-                false,
-              );
+              const closeMsg = record.confirmReason === "permissions_only"
+                ? "创作者后台域名授权窗口已关闭，已安全取消本次分发，未打开任何创作者页面。"
+                : "自动发布确认窗口已关闭，已安全取消本次发布，未打开任何创作者页面。";
+              cancelPendingConfirmation(record, closeMsg, false);
             } else {
               clearPendingConfirmation(dispatchId, false);
             }
@@ -2738,17 +4624,75 @@
       void ensureRuntimeHydrated().then(() => {
         const record = dispatches.get(dispatchId);
         if (record && record.confirmationState === "pending" && pendingConfirmations.has(dispatchId)) {
-          cancelPendingConfirmation(
-            record,
-            "自动发布确认弹窗已超时未确认，已安全取消本次发布，未打开任何创作者页面。",
-            true,
-          );
+          const timeoutMsg = record.confirmReason === "permissions_only"
+            ? "创作者后台域名授权确认已超时，已安全取消本次分发，未打开任何创作者页面。"
+            : "自动发布确认弹窗已超时未确认，已安全取消本次发布，未打开任何创作者页面。";
+          cancelPendingConfirmation(record, timeoutMsg, true);
         }
       });
     }
 
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const timerId of deferredTimers) {
+        clearTimeout(timerId);
+      }
+      deferredTimers.clear();
+      for (const assignment of tabAssignments.values()) {
+        clearAssignmentGraceTimer(assignment);
+        if (typeof assignment.abortCurrentPort === "function") {
+          const abortFn = assignment.abortCurrentPort;
+          assignment.abortCurrentPort = null;
+          try {
+            abortFn();
+          } catch (_err) {
+            // 销毁休眠实例连接时忽略断开异常
+          }
+        }
+      }
+      for (const pending of pendingConfirmations.values()) {
+        if (pending && pending.timer !== null) {
+          clearTimeout(pending.timer);
+          pending.timer = null;
+        }
+      }
+      for (const videoEntry of dispatchVideoCache.values()) {
+        if (videoEntry && !videoEntry.settled && videoEntry.sharedAbortController) {
+          try {
+            videoEntry.sharedAbortController.abort();
+          } catch (_vAbortErr) {
+            // 销毁控制器时忽略重复中止异常
+          }
+        }
+      }
+      for (const perDispatchMap of dispatchAssetCache.values()) {
+        if (perDispatchMap && typeof perDispatchMap.values === "function") {
+          for (const assetEntry of perDispatchMap.values()) {
+            if (assetEntry && !assetEntry.settled && assetEntry.sharedAbortController) {
+              try {
+                assetEntry.sharedAbortController.abort();
+              } catch (_aAbortErr) {
+                // 销毁控制器时忽略重复中止异常
+              }
+            }
+          }
+        }
+      }
+      tabAssignments.clear();
+      pendingConfirmations.clear();
+      dispatches.clear();
+      dispatchOrder.length = 0;
+      dispatchVideoCache.clear();
+      dispatchAssetCache.clear();
+      hydrationPromise = null;
+    }
+
     function attach() {
       if (!chromeApi || !chromeApi.runtime) return;
+      if (typeof chromeApi.__registerControllerDisposer === "function") {
+        chromeApi.__registerControllerDisposer(dispose);
+      }
       if (chromeApi.runtime.onMessage && typeof chromeApi.runtime.onMessage.addListener === "function") {
         chromeApi.runtime.onMessage.addListener(handleRuntimeMessage);
       }
@@ -2758,11 +4702,13 @@
       if (chromeApi.runtime.onInstalled && typeof chromeApi.runtime.onInstalled.addListener === "function") {
         chromeApi.runtime.onInstalled.addListener(() => {
           void restoreAuthorizedWorkbenchOrigins();
+          void restoreAuthorizedCreatorOrigins();
         });
       }
       if (chromeApi.runtime.onStartup && typeof chromeApi.runtime.onStartup.addListener === "function") {
         chromeApi.runtime.onStartup.addListener(() => {
           void restoreAuthorizedWorkbenchOrigins();
+          void restoreAuthorizedCreatorOrigins();
         });
       }
       if (chromeApi.tabs && chromeApi.tabs.onRemoved && typeof chromeApi.tabs.onRemoved.addListener === "function") {
@@ -2781,6 +4727,7 @@
 
     return {
       attach,
+      dispose,
       handleRuntimeMessage,
       handlePortConnect,
       handleTabRemoved,
@@ -2791,6 +4738,11 @@
       registerCustomWorkbenchOrigin,
       revokeCustomWorkbenchOrigin,
       restoreAuthorizedWorkbenchOrigins,
+      registerOptionalCreatorOrigins,
+      revokeOptionalCreatorOrigins,
+      restoreAuthorizedCreatorOrigins,
+      getCreatorPermissionsState,
+      resolveDispatchConfirmationAsync,
       resolveAutoSubmitConfirmation,
       getPopupState,
       _state: {
@@ -2805,16 +4757,22 @@
   root.FrameCnPublisherBackground = {
     BUILTIN_WORKBENCH_ORIGINS,
     AUTHORIZED_ORIGINS_STORAGE_KEY,
+    AUTHORIZED_CREATOR_ORIGINS_STORAGE_KEY,
     RUNTIME_LOCAL_STORAGE_KEY,
     BRIDGE_TOKEN_RE,
     VIDEO_TICKET_PATH_RE,
     POSTER_TICKET_PATH_RE,
+    ASSET_TICKET_PATH_RE,
+    DISPATCH_TICKET_PATH_RE,
+    RECEIPTS_TICKET_PATH_RE,
     CAPABILITIES,
     PLATFORM_LABELS,
     MAX_PROGRESS_NOTE_CHARS,
     sanitizeProgressNote,
     classifyWorkbenchOrigin,
     scriptIdForOrigin,
+    creatorScriptIdForOrigin,
+    getOptionalCreatorOriginsForPlatforms,
     resolveSameOriginMediaUrl,
     resolveTicketMediaUrl,
     validateCreatorUploadUrl,

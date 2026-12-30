@@ -417,4 +417,37 @@ describe("studio authentication", () => {
     assert.equal(auth.authenticatedAccount(secondRefresh), undefined);
     assert.equal(auth.authenticatedAccount(initialCookie), undefined);
   });
+
+  it("F-01: revoking an older pre-refresh cookie keeps sliding-refreshed copies revoked past the old expiresAt", () => {
+    let now = 10_000;
+    const auth = new StudioAuthenticator({
+      username: "owner",
+      passwordHash: createPasswordHash("correct password", Buffer.from("test-salt")),
+      sessionSecret: "a-session-secret-with-at-least-32-characters",
+      secureCookie: true,
+      sessionTtlSeconds: 1_000,
+      now: () => now,
+    });
+
+    // T=10s 签发旧 Cookie（expiresAt = 1,010,000）
+    const oldCookie = auth.createSessionCookie();
+    // T=600s 滑动续签产生同 nonce 新副本（expiresAt = 1,600,000）
+    now = 600_000;
+    const refreshedCopy = auth.maybeRefreshSessionCookie(oldCookie);
+    assert.ok(refreshedCopy);
+    assert.equal(auth.authenticatedAccount(refreshedCopy)?.username, "owner");
+
+    // T=700s 某标签页持旧 Cookie 发起退出吊销（此时 revokeUntil 至少延至 700,000 + 1,000,000 = 1,700,000）
+    now = 700_000;
+    auth.revokeSession(oldCookie);
+    assert.equal(auth.authenticatedAccount(oldCookie), undefined);
+    assert.equal(auth.authenticatedAccount(refreshedCopy), undefined);
+
+    // T=1,100s（已超过旧 Cookie 的 expiresAt=1,010,000，但仍在续签副本 1,600,000 有效期内）：
+    // 触发另一条会话吊销执行 purgeRevokedSessions，续签副本绝不能复活！
+    now = 1_100_000;
+    const unrelatedSession = auth.createSessionCookie();
+    auth.revokeSession(unrelatedSession);
+    assert.equal(auth.authenticatedAccount(refreshedCopy), undefined, "已吊销会话的滑动续签副本不得在旧 expiresAt 过后复活");
+  });
 });

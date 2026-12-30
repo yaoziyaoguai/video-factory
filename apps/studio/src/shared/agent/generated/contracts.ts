@@ -56,7 +56,8 @@ export type UploadMime =
   | "image/jpeg"
   | "image/webp"
   | "audio/mpeg"
-  | "audio/wav";
+  | "audio/wav"
+  | "audio/mp4";
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "SaveFreeServiceSettings".
@@ -229,6 +230,16 @@ export type ContentSource =
  */
 export type UploadRights = "owned_or_licensed";
 /**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ImageMime".
+ */
+export type ImageMime = "image/png" | "image/jpeg" | "image/webp";
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ImageAspectRatio".
+ */
+export type ImageAspectRatio = "16:9" | "9:16" | "1:1" | "3:4" | "4:3";
+/**
  * @minItems 1
  * @maxItems 12
  *
@@ -349,7 +360,7 @@ export type RenderParameters =
       fps: RenderFrameRate;
       assembly: "mixed_concat";
       segments: MixedConcatSegments;
-      segmentIds: TimedNarratedConcatSegmentIds;
+      segmentIds: MixedConcatSegmentIds;
       music?: MixedConcatMusic;
       narration?: MixedConcatNarration;
       fitMode?: RenderFitMode;
@@ -360,7 +371,8 @@ export type RenderParameters =
       audioProtection?: MixedConcatAudioProtection;
       lipSync?: LegacyMixedConcatLipSync;
     }
-  | CodeProjectParameters;
+  | CodeProjectParameters
+  | AudioPodcastParameters;
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "RenderDimension".
@@ -489,7 +501,7 @@ export type StillMotion = "none" | "zoom_in" | "zoom_out" | "pan";
 export type TimedNarratedConcatSegmentIds = [Id, ...Id[]];
 /**
  * @minItems 1
- * @maxItems 24
+ * @maxItems 36
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "MixedConcatSegments".
@@ -570,6 +582,16 @@ export type FramingPreset = "tight_upper" | "tight_center" | "tight_left" | "tig
  */
 export type VisualTimeAnchors = [VisualTimeAnchor, VisualTimeAnchor, ...VisualTimeAnchor[]];
 /**
+ * 与 mixed_concat segments 顺序一一对应，每项指向本方案一个 section id；长度一致性与引用对应在准备提案或本地渲染边界核对一次后冻结。
+ *
+ * @minItems 1
+ * @maxItems 36
+ *
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "MixedConcatSegmentIds".
+ */
+export type MixedConcatSegmentIds = [Id, ...Id[]];
+/**
  * 外部素材候选：仅在音乐来自素材库已采用文件时给出。本地已登记音频（如冻结工程渲染的程序音乐）作为音乐输入时不带本字段，也不得伪造外部候选 ID；来源事实由所引用的音频对象自身携带。
  */
 export type Id3 = string;
@@ -643,7 +665,7 @@ export type LegacyMixedConcatLipSync =
       segmentIndices?: [number, ...number[]];
     };
 /**
- * 复用 kind=render；每个操作一个主要输出。图片/声音不接受 fps；代码、运行入口和输出路径均从冻结工程解析。
+ * 复用 kind=render；每个操作一个主要输出（image_set 可按序输出 1..35 张套图）。图片/套图/声音不接受 fps；代码、运行入口和输出路径均从冻结工程解析。
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "CodeProjectParameters".
@@ -679,6 +701,25 @@ export type CodeProjectParameters =
       width: number;
       height: number;
       fps: number;
+    }
+  | {
+      assembly: "code_project";
+      projectRevision: RevisionRef;
+      entrypoint?: ProjectEntrypoint;
+      expectedMediaKind: "image_set";
+      /**
+       * @minItems 1
+       * @maxItems 35
+       */
+      outputPaths: [RelativeProjectPath, ...RelativeProjectPath[]];
+      format: "png" | "jpeg";
+      width: number;
+      height: number;
+      aspectRatio?: ImageAspectRatio;
+      /**
+       * @maxItems 35
+       */
+      captions?: (string | null)[];
     };
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -736,7 +777,7 @@ export type OperationSpec =
       outputSlot: Id;
       /**
        * @minItems 0
-       * @maxItems 24
+       * @maxItems 48
        */
       inputs: InputRef[];
       maxCreateAttempts: 1;
@@ -870,7 +911,7 @@ export type OperationRequest =
       outputSlot: Id;
       /**
        * @minItems 0
-       * @maxItems 24
+       * @maxItems 48
        */
       inputs: InputRef[];
       maxCreateAttempts: 1;
@@ -942,7 +983,7 @@ export type RenderInputParameters =
       fps?: RenderFrameRate;
       assembly: "mixed_concat";
       segments: MixedConcatSegments;
-      segmentIds: TimedNarratedConcatSegmentIds;
+      segmentIds: MixedConcatSegmentIds;
       music?: MixedConcatMusic;
       narration?: MixedConcatNarration;
       fitMode?: RenderFitMode;
@@ -952,7 +993,8 @@ export type RenderInputParameters =
       visualPatches?: MixedConcatVisualPatches;
       audioProtection?: MixedConcatAudioProtection;
     }
-  | CodeProjectParameters;
+  | CodeProjectParameters
+  | AudioPodcastParameters;
 /**
  * 明确委托完整成片后的结构化自动剪合接续状态；无委托的普通提案省略此字段。
  *
@@ -1041,36 +1083,31 @@ export type RunOrigin =
     };
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
- * via the `definition` "DeliveryItem".
+ * via the `definition` "ImageSetItemSource".
  */
-export type DeliveryItem =
+export type ImageSetItemSource =
   | {
-      mode: "create";
-      title: string;
-      kind: "prompt" | "script" | "analysis";
-      content: MarkdownContent;
-    }
-  | {
-      mode: "create";
-      title: string;
-      kind: "image" | "video" | "audio";
-      content: MediaReferenceContent | LocalOutputInput;
-    }
-  | {
-      mode: "revise";
+      kind: "artifact_revision";
       artifactId: Id;
-      baseRevisionId: Id;
-      title: string;
-      kind: "prompt" | "script" | "analysis";
-      content: MarkdownContent;
+      revisionId: Id;
+      itemIndex?: number;
     }
   | {
-      mode: "revise";
-      title: string;
-      kind: "image" | "video" | "audio";
-      content: MediaReferenceContent | LocalOutputInput;
+      kind: "run_output";
+      runId: Id;
+      operationId: Id;
+      outputSlot: Id;
+      outputIndex?: number;
+    }
+  | {
+      kind: "blob";
+      blobId: Id;
+    }
+  | MediaReferenceContent
+  | LocalOutputInput
+  | {
       artifactId: Id;
-      baseRevisionId: Id;
+      revisionId: Id;
     };
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -1087,6 +1124,68 @@ export type LocalOutputSource =
       kind: "artifact_revision";
       artifactId: Id;
       revisionId: Id;
+    };
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ImageSetReviseInput".
+ */
+export type ImageSetReviseInput =
+  | ImageSetCreateInput
+  | {
+      format: "image_set";
+      aspectRatio?: ImageAspectRatio;
+      /**
+       * @minItems 1
+       * @maxItems 35
+       */
+      replaceItems: [ImageSetReplaceItemInput, ...ImageSetReplaceItemInput[]];
+    };
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "DeliveryItem".
+ */
+export type DeliveryItem =
+  | {
+      mode: "create";
+      title: string;
+      kind: "prompt" | "script" | "analysis";
+      content: MarkdownContent;
+    }
+  | {
+      mode: "create";
+      title: string;
+      kind: "image" | "video" | "audio";
+      content: MediaReferenceContent | LocalOutputInput;
+    }
+  | {
+      mode: "create";
+      title: string;
+      kind: "image";
+      content: ImageSetCreateInput;
+    }
+  | {
+      mode: "revise";
+      artifactId: Id;
+      baseRevisionId: Id;
+      title: string;
+      kind: "prompt" | "script" | "analysis";
+      content: MarkdownContent;
+    }
+  | {
+      mode: "revise";
+      title: string;
+      kind: "image" | "video" | "audio";
+      content: MediaReferenceContent | LocalOutputInput;
+      artifactId: Id;
+      baseRevisionId: Id;
+    }
+  | {
+      mode: "revise";
+      artifactId: Id;
+      baseRevisionId: Id;
+      title: string;
+      kind: "image";
+      content: ImageSetReviseInput;
     };
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -1137,7 +1236,7 @@ export type ToolOperationRequest =
       outputSlot: Id;
       /**
        * @minItems 0
-       * @maxItems 24
+       * @maxItems 48
        */
       inputs: InputRef[];
       kind: "render";
@@ -1732,7 +1831,46 @@ export type EditJudgments = [
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "DomesticVideoPlatform".
  */
-export type DomesticVideoPlatform = "douyin" | "weixin_channels" | "xiaohongshu" | "bilibili" | "kuaishou";
+export type DomesticVideoPlatform =
+  | "douyin"
+  | "weixin_channels"
+  | "xiaohongshu"
+  | "bilibili"
+  | "kuaishou"
+  | "toutiao"
+  | "ixigua"
+  | "baijiahao"
+  | "penguin"
+  | "dayu"
+  | "taobao_guanghe"
+  | "alipay_life"
+  | "wechat_mp"
+  | "zhihu"
+  | "baidu_wenku"
+  | "weibo"
+  | "xiaoyuzhou"
+  | "ximalaya"
+  | "tme_podcast"
+  | "tomato_audio"
+  | "tencent_musician"
+  | "netease_creator"
+  | "douyin_musician";
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishChannel".
+ */
+export type SocialPublishChannel = "browser_extension" | "server_api" | "podcast_rss";
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishModality".
+ */
+export type SocialPublishModality = "video" | "image_set" | "article" | "music_release" | "podcast_episode";
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishAssetRole".
+ */
+export type SocialPublishAssetRole =
+  "video" | "poster" | "image_item" | "doc_file" | "audio_master" | "audio_inst" | "lyrics_lrc" | "inline_image";
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "SocialPublishMode".
@@ -1749,6 +1887,24 @@ export type SocialPublishTicket = string;
  */
 export type SocialPublishDispatchTargetStatus =
   "pending" | "opened" | "uploading" | "prefilled" | "submitted" | "failed";
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishArticleSegment".
+ */
+export type SocialPublishArticleSegment =
+  | {
+      kind: "html";
+      html: string;
+      plainText?: string;
+    }
+  | {
+      kind: "image";
+      slotKey: string;
+      assetKey: string;
+      ordinal: number;
+      caption: string | null;
+      alt?: string | null;
+    };
 
 export interface ContractPayloads {
   FreeServiceSettings: FreeServiceSettings;
@@ -1791,6 +1947,11 @@ export interface ContractPayloads {
   StopRequest: StopRequest;
   ArtifactHead: ArtifactHead;
   MarkdownSection: MarkdownSection;
+  ImageMime: ImageMime;
+  ImageAspectRatio: ImageAspectRatio;
+  ImageSetItem: ImageSetItem;
+  ImageSetContent: ImageSetContent;
+  MarkdownEmbeddedMediaItem: MarkdownEmbeddedMediaItem;
   MarkdownContent: MarkdownContent;
   MediaContent: MediaContent;
   FileContent: FileContent;
@@ -1849,6 +2010,11 @@ export interface ContractPayloads {
   ArtifactDraftItem: ArtifactDraftItem;
   ResetRequired: ResetRequired;
   ContextStatus: ContextStatus;
+  ImageSetItemSource: ImageSetItemSource;
+  ImageSetDeliveryItemInput: ImageSetDeliveryItemInput;
+  ImageSetReplaceItemInput: ImageSetReplaceItemInput;
+  ImageSetCreateInput: ImageSetCreateInput;
+  ImageSetReviseInput: ImageSetReviseInput;
   DeliveryItem: DeliveryItem;
   ToolDelivery: ToolDelivery;
   DeliveryReceipt: DeliveryReceipt;
@@ -1988,6 +2154,9 @@ export interface ContractPayloads {
   RenderDimension: RenderDimension;
   RenderFrameRate: RenderFrameRate;
   RenderInputParameters: RenderInputParameters;
+  AudioPodcastSegment: AudioPodcastSegment;
+  AudioPodcastMusic: AudioPodcastMusic;
+  AudioPodcastParameters: AudioPodcastParameters;
   LegacyMixedConcatLipSync: LegacyMixedConcatLipSync;
   OrderedConcatAudioMode: OrderedConcatAudioMode;
   OrderedConcatSegmentIds: OrderedConcatSegmentIds;
@@ -1997,6 +2166,7 @@ export interface ContractPayloads {
   NarratedConcatSegmentIds: NarratedConcatSegmentIds;
   TimedNarratedConcatSegments: TimedNarratedConcatSegments;
   TimedNarratedConcatSegmentIds: TimedNarratedConcatSegmentIds;
+  MixedConcatSegmentIds: MixedConcatSegmentIds;
   MixedConcatSegments: MixedConcatSegments;
   MixedConcatMusic: MixedConcatMusic;
   MixedConcatNarration: MixedConcatNarration;
@@ -2094,6 +2264,10 @@ export interface ContractPayloads {
   TextModelCapability: TextModelCapability2;
   TextModelExecution: TextModelExecution;
   DomesticVideoPlatform: DomesticVideoPlatform;
+  SocialPublishChannel: SocialPublishChannel;
+  SocialPublishModality: SocialPublishModality;
+  SocialPublishAssetRole: SocialPublishAssetRole;
+  SocialPublishAsset: SocialPublishAsset;
   SocialPublishMode: SocialPublishMode;
   SocialPublishTicket: SocialPublishTicket;
   SocialPublishPlatformCopy: SocialPublishPlatformCopy;
@@ -2106,6 +2280,16 @@ export interface ContractPayloads {
   SaveSocialPublishDraftInput: SaveSocialPublishDraftInput;
   CreateSocialPublishDispatchInput: CreateSocialPublishDispatchInput;
   UpdateSocialPublishReceiptInput: UpdateSocialPublishReceiptInput;
+  WechatMpConnectionView: WechatMpConnectionView;
+  SaveWechatMpConnectionInput: SaveWechatMpConnectionInput;
+  DeleteWechatMpConnectionInput: DeleteWechatMpConnectionInput;
+  SocialPublishAudioReleaseConfig: SocialPublishAudioReleaseConfig;
+  SocialPublishMusicMetadata: SocialPublishMusicMetadata;
+  PodcastShowView: PodcastShowView;
+  SavePodcastShowInput: SavePodcastShowInput;
+  SocialPublishArticleSanitizedCounts: SocialPublishArticleSanitizedCounts;
+  SocialPublishArticleSegment: SocialPublishArticleSegment;
+  SocialPublishArticleRichPayload: SocialPublishArticleRichPayload;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2583,7 +2767,7 @@ export interface AdoptPreviewConfirmation {
   action: "finalize_video";
 }
 /**
- * 指向成片实际消费的准确冻结 operation.inputs 位置；inputIndex 为零起始索引，上限随现有每操作最多 24 个输入。blobId 必须匹配该位置；坐标不单独授予 blob 访问权。
+ * 指向成片实际消费的准确冻结 operation.inputs 位置；inputIndex 为零起始索引，上限随现有每操作最多 48 个输入。blobId 必须匹配该位置；坐标不单独授予 blob 访问权。
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "LibraryRunInputSource".
@@ -2639,7 +2823,7 @@ export interface MessageReferences {
   /**
    * 用户消息列出带入的准确修订。助手消息列出本轮显式交付及制作产物修订，输入克隆与工具中间产物仅保留在相应作品和工具记录中。
    *
-   * @maxItems 24
+   * @maxItems 96
    */
   artifacts: RevisionRef[];
   /**
@@ -2811,6 +2995,46 @@ export interface MarkdownSection {
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ImageSetItem".
+ */
+export interface ImageSetItem {
+  itemId: string;
+  blobId: Id;
+  mimeType: ImageMime;
+  width: number;
+  height: number;
+  caption?: string | null;
+  sourceRevision?: RevisionRef | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ImageSetContent".
+ */
+export interface ImageSetContent {
+  format: "image_set";
+  aspectRatio?: ImageAspectRatio;
+  /**
+   * @minItems 1
+   * @maxItems 35
+   */
+  items: [ImageSetItem, ...ImageSetItem[]];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "MarkdownEmbeddedMediaItem".
+ */
+export interface MarkdownEmbeddedMediaItem {
+  slotKey: string;
+  artifactId: Id;
+  revisionId: Id;
+  blobId: Id;
+  mimeType: ImageMime;
+  width?: number;
+  height?: number;
+  caption?: string | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "MarkdownContent".
  */
 export interface MarkdownContent {
@@ -2830,6 +3054,12 @@ export interface MarkdownContent {
    * @maxItems 24
    */
   sections?: [MarkdownSection, ...MarkdownSection[]];
+  /**
+   * 可选会话配图绑定列表；正文中通过 ![图注](frame-media://<slotKey>) 引用本会话图片修订及 blob。
+   *
+   * @maxItems 64
+   */
+  embeddedMedia?: MarkdownEmbeddedMediaItem[];
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -2912,7 +3142,7 @@ export interface ArtifactRevision {
   requestId: Id | null;
   runId: Id | null;
   digest: Digest;
-  content: MarkdownContent | MediaContent | CreativeProjectContent | FileContent | SubtitleTrack;
+  content: MarkdownContent | MediaContent | ImageSetContent | CreativeProjectContent | FileContent | SubtitleTrack;
   createdAt: Time;
   creationBinding?: CreationBinding | null;
   /**
@@ -3131,14 +3361,14 @@ export interface ModelEntry {
     durationSecondsMax?: number;
     /**
      * @minItems 1
-     * @maxItems 8
+     * @maxItems 24
      */
     resolutions?: [string, ...string[]];
     /**
      * @minItems 1
-     * @maxItems 4
+     * @maxItems 8
      */
-    aspectRatios?: ["16:9" | "9:16" | "1:1", ...("16:9" | "9:16" | "1:1")[]];
+    aspectRatios?: [ImageAspectRatio, ...ImageAspectRatio[]];
     requiresFirstFrame?: boolean;
     supportsReferenceImages?: boolean;
     /**
@@ -3396,7 +3626,7 @@ export interface VideoParameters {
  * via the `definition` "ImageParameters".
  */
 export interface ImageParameters {
-  aspectRatio: "16:9" | "9:16" | "1:1";
+  aspectRatio: ImageAspectRatio;
   resolution: string;
 }
 /**
@@ -3477,6 +3707,8 @@ export interface MixedConcatAudioMix {
   dialogueEnhance?: boolean;
   cutCrossfadeMs?: number;
   targetLufs?: number;
+  audioBitrateKbps?: 192 | 256 | 320;
+  audioCodec?: "aac" | "alac";
 }
 /**
  * 可选时间段数据字卡：在指定成片时间区间展示指标、结论或要点，自动避让字幕安全区，不遮挡字幕。
@@ -3549,6 +3781,46 @@ export interface NormalizedCropBox {
   height: number;
 }
 /**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "AudioPodcastParameters".
+ */
+export interface AudioPodcastParameters {
+  assembly: "audio_podcast";
+  /**
+   * @minItems 1
+   * @maxItems 48
+   */
+  segments: [AudioPodcastSegment, ...AudioPodcastSegment[]];
+  music?: AudioPodcastMusic;
+  targetLufs?: number;
+  sampleRate?: 44100 | 48000;
+  bitrateKbps?: 128 | 192 | 256;
+  format?: "mp3" | "wav";
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "AudioPodcastSegment".
+ */
+export interface AudioPodcastSegment {
+  inputSlot: number;
+  startMs?: number;
+  durationMs?: number;
+  pauseAfterMs?: number;
+  speaker?: string;
+  chapterTitle?: string;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "AudioPodcastMusic".
+ */
+export interface AudioPodcastMusic {
+  inputSlot: number;
+  gain?: number;
+  fadeInMs?: number;
+  fadeOutMs?: number;
+  duckUnderSpeech?: boolean;
+}
+/**
  * 绑定提案摘要的网页会员报价。只有未标价的单次会员音乐可将报价和上限同时置空。
  *
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -3607,7 +3879,7 @@ export interface ProductionSpec {
   title: string;
   /**
    * @minItems 1
-   * @maxItems 24
+   * @maxItems 48
    */
   operations: [OperationSpec, ...OperationSpec[]];
   finalOutput: {
@@ -3638,7 +3910,7 @@ export interface ProductionSpec {
   modelLabels?: ProposalModelLabel[];
   /**
    * @minItems 0
-   * @maxItems 24
+   * @maxItems 48
    */
   selectionSources?: OperationSelectionSource[];
   /**
@@ -3718,7 +3990,7 @@ export interface ProductionIntent {
   title: string;
   /**
    * @minItems 1
-   * @maxItems 24
+   * @maxItems 48
    */
   operations: [OperationRequest, ...OperationRequest[]];
   finalOutput: {
@@ -3795,7 +4067,7 @@ export interface LegacyProductionSpec {
   inputRevisions: RevisionRef[];
   /**
    * @minItems 1
-   * @maxItems 24
+   * @maxItems 48
    */
   operations: [OperationSpec, ...OperationSpec[]];
   finalOutput: {
@@ -3812,7 +4084,7 @@ export interface LegacyProductionSpec {
  */
 export interface AudioSummary {
   /**
-   * @maxItems 24
+   * @maxItems 36
    */
   original: {
     segmentId: Id;
@@ -3888,7 +4160,7 @@ export interface RebindProposal {
   expectedDigest: Digest;
   /**
    * @minItems 1
-   * @maxItems 24
+   * @maxItems 48
    */
   changes: [RebindOperationChange, ...RebindOperationChange[]];
 }
@@ -4100,14 +4372,14 @@ export interface Run {
   inputRevisions: RevisionRef[];
   /**
    * @minItems 0
-   * @maxItems 24
+   * @maxItems 96
    */
   outputRevisions: RevisionRef[];
   /**
    * 按冻结规格顺序排列的操作步骤及其真实状态；与 HTTP、SSE 投影和 read_run 共用同一事实。
    *
    * @minItems 0
-   * @maxItems 24
+   * @maxItems 48
    */
   operations: RunOperation[];
   /**
@@ -4122,7 +4394,7 @@ export interface Run {
    * 按 finalOutput render 视觉顺序排列的片段事实；render 未带 segmentIds 或无方案来源时为空数组。单项原生视频照常呈现整片。
    *
    * @minItems 0
-   * @maxItems 24
+   * @maxItems 36
    */
   segments: RunSegment[];
   createdAt: Time;
@@ -4443,6 +4715,38 @@ export interface LocalOutputInput {
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ImageSetDeliveryItemInput".
+ */
+export interface ImageSetDeliveryItemInput {
+  itemId?: string;
+  source: ImageSetItemSource;
+  caption?: string | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ImageSetReplaceItemInput".
+ */
+export interface ImageSetReplaceItemInput {
+  index: number;
+  itemId?: string;
+  source: ImageSetItemSource;
+  caption?: string | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "ImageSetCreateInput".
+ */
+export interface ImageSetCreateInput {
+  format: "image_set";
+  aspectRatio?: ImageAspectRatio;
+  /**
+   * @minItems 1
+   * @maxItems 35
+   */
+  items: [ImageSetDeliveryItemInput, ...ImageSetDeliveryItemInput[]];
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "ToolDelivery".
  */
 export interface ToolDelivery {
@@ -4533,7 +4837,7 @@ export interface ToolProductionIntent {
   title: string;
   /**
    * @minItems 1
-   * @maxItems 24
+   * @maxItems 48
    */
   operations: [ToolOperationRequest, ...ToolOperationRequest[]];
   finalOutput: {
@@ -4636,7 +4940,7 @@ export interface ExecutionInput {
   operation: OperationSpec | LocalRenderOperation;
   /**
    * @minItems 0
-   * @maxItems 31
+   * @maxItems 48
    */
   resolvedInputs: {
     slot: number;
@@ -4660,7 +4964,7 @@ export interface LocalRenderOperation {
   outputSlot: Id;
   /**
    * @minItems 0
-   * @maxItems 24
+   * @maxItems 48
    */
   inputs: InputRef[];
   kind: "render";
@@ -4731,6 +5035,30 @@ export interface ExecutionObservation {
    * 可选：Flow 视频在途阶段信号；generating_bound 表示已绑定真实页面任务卡且仍在远端生成，download_pending 表示正在详情页导出/等待下载（须独占查询）。缺省沿用原串行语义。
    */
   flowVideoStage?: "generating_bound" | "download_pending";
+  /**
+   * 可选：当 code_project expectedMediaKind 为 image_set 时，按 outputPaths 顺序返回全部 1..35 张图片 blob 元数据。
+   *
+   * @minItems 1
+   * @maxItems 35
+   */
+  blobs?: [
+    {
+      id: Id;
+      digest: Digest;
+      mimeType: ImageMime;
+      width: number;
+      height: number;
+      caption?: string | null;
+    },
+    ...{
+      id: Id;
+      digest: Digest;
+      mimeType: ImageMime;
+      width: number;
+      height: number;
+      caption?: string | null;
+    }[]
+  ];
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -5278,7 +5606,7 @@ export interface LegacyProductionIntent {
   inputRevisions: RevisionRef[];
   /**
    * @minItems 1
-   * @maxItems 24
+   * @maxItems 48
    */
   operations: [OperationRequest, ...OperationRequest[]];
   finalOutput: {
@@ -5303,7 +5631,7 @@ export interface LegacyToolProductionIntent {
   inputRevisions: RevisionRef[];
   /**
    * @minItems 1
-   * @maxItems 24
+   * @maxItems 48
    */
   operations: [ToolOperationRequest, ...ToolOperationRequest[]];
   finalOutput: {
@@ -5468,7 +5796,7 @@ export interface ProjectRenderRequestOperation {
   outputSlot: Id;
   /**
    * @minItems 0
-   * @maxItems 24
+   * @maxItems 48
    */
   inputs: InputRef[];
   parameters: RenderInputParameters;
@@ -6583,6 +6911,20 @@ export interface TextModelCapability2 {
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishAsset".
+ */
+export interface SocialPublishAsset {
+  assetKey: string;
+  role: SocialPublishAssetRole;
+  ordinal: number;
+  url: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  caption?: string | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
  * via the `definition` "SocialPublishPlatformCopy".
  */
 export interface SocialPublishPlatformCopy {
@@ -6597,6 +6939,20 @@ export interface SocialPublishPlatformCopy {
   declareOriginal: boolean;
   bilibiliTid: number | null;
   posterAtMs: number | null;
+  /**
+   * @minItems 1
+   * @maxItems 35
+   */
+  selectedImageIndices?: [number, ...number[]];
+  /**
+   * @maxItems 35
+   */
+  imageCaptions?: string[];
+  /**
+   * @maxItems 5
+   */
+  alternateTitles?: string[];
+  geoSummaryLead?: boolean;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -6607,8 +6963,10 @@ export interface SocialPublishDraft {
   revisionId: Id;
   revisionNumber: number;
   videoTitle: string;
-  blobId: Id;
-  mimeType: string;
+  blobId: Id | null;
+  mimeType:
+    | string
+    | ("text/markdown" | "application/vnd.openxmlformats-officedocument.wordprocessingml.document" | "application/pdf");
   sizeBytes: number;
   durationMs: number | null;
   width: number | null;
@@ -6617,18 +6975,38 @@ export interface SocialPublishDraft {
   mode: SocialPublishMode;
   scheduledPublishAt: Time | null;
   /**
-   * @minItems 5
-   * @maxItems 5
+   * @minItems 1
+   * @maxItems 25
    */
-  platforms: [
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    ...SocialPublishPlatformCopy[]
-  ];
+  platforms: [SocialPublishPlatformCopy, ...SocialPublishPlatformCopy[]];
+  modality?: SocialPublishModality;
+  /**
+   * @minItems 1
+   * @maxItems 35
+   */
+  imageItems?: [ImageSetItem, ...ImageSetItem[]];
+  audioRelease?: SocialPublishAudioReleaseConfig;
   updatedAt: Time;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishAudioReleaseConfig".
+ */
+export interface SocialPublishAudioReleaseConfig {
+  coverArtifactId?: Id | null;
+  coverRevisionId?: Id | null;
+  instrumentalArtifactId?: Id | null;
+  instrumentalRevisionId?: Id | null;
+  lyricsArtifactId?: Id | null;
+  lyricsRevisionId?: Id | null;
+  lyricsText?: string | null;
+  lyricist?: string | null;
+  composer?: string | null;
+  arranger?: string | null;
+  singer?: string | null;
+  genre?: string | null;
+  isInstrumental?: boolean;
+  isAiGenerated?: boolean;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -6653,6 +7031,59 @@ export interface SocialPublishDispatchTarget {
    * 是否显式指定了自定义封面关键帧时刻（posterAtMs !== null）；false 时扩展优先保留平台原生智能默认封面。
    */
   customPoster?: boolean;
+  channel?: SocialPublishChannel;
+  externalDraftId?: string | null;
+  articleMarkdown?: string | null;
+  doubleHashTag?: boolean;
+  /**
+   * @maxItems 80
+   */
+  targetAssetKeys?: string[];
+  /**
+   * @maxItems 5
+   */
+  alternateTitles?: string[];
+  articleRich?: SocialPublishArticleRichPayload;
+  rssFeedUrl?: string | null;
+  musicMetadata?: SocialPublishMusicMetadata;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishArticleRichPayload".
+ */
+export interface SocialPublishArticleRichPayload {
+  fullHtml: string;
+  plainText: string;
+  summaryLead: string | null;
+  /**
+   * @minItems 1
+   * @maxItems 160
+   */
+  segments: [SocialPublishArticleSegment, ...SocialPublishArticleSegment[]];
+  sanitizedCounts: SocialPublishArticleSanitizedCounts;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishArticleSanitizedCounts".
+ */
+export interface SocialPublishArticleSanitizedCounts {
+  externalLinks: number;
+  bareUrls: number;
+  leadGenPhrases: number;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SocialPublishMusicMetadata".
+ */
+export interface SocialPublishMusicMetadata {
+  lyricist?: string | null;
+  composer?: string | null;
+  arranger?: string | null;
+  singer?: string | null;
+  genre?: string | null;
+  isInstrumental?: boolean;
+  isAiGenerated?: boolean;
+  lyricsText?: string | null;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -6666,14 +7097,23 @@ export interface SocialPublishDispatch {
   scheduledPublishAt: Time | null;
   videoUrl: string;
   videoFileName: string;
-  mimeType: string;
+  mimeType:
+    | string
+    | ("text/markdown" | "application/vnd.openxmlformats-officedocument.wordprocessingml.document" | "application/pdf");
   sizeBytes: number;
   ticketExpiresAt: Time;
   /**
    * @minItems 1
-   * @maxItems 5
+   * @maxItems 25
    */
   targets: [SocialPublishDispatchTarget, ...SocialPublishDispatchTarget[]];
+  modality?: SocialPublishModality;
+  dispatchTicketUrl?: string;
+  receiptsTicketUrl?: string;
+  /**
+   * @maxItems 80
+   */
+  assets?: SocialPublishAsset[];
   createdAt: Time;
 }
 /**
@@ -6703,18 +7143,13 @@ export interface SaveSocialPublishDraftInput {
   mode: SocialPublishMode;
   scheduledPublishAt: Time | null;
   /**
-   * @minItems 5
-   * @maxItems 5
+   * @minItems 1
+   * @maxItems 25
    */
-  platforms: [
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    ...SocialPublishPlatformCopy[]
-  ];
+  platforms: [SocialPublishPlatformCopy, ...SocialPublishPlatformCopy[]];
   resetToGenerated?: boolean;
+  modality?: SocialPublishModality;
+  audioRelease?: SocialPublishAudioReleaseConfig;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -6726,17 +7161,12 @@ export interface CreateSocialPublishDispatchInput {
   mode: SocialPublishMode;
   scheduledPublishAt: Time | null;
   /**
-   * @minItems 5
-   * @maxItems 5
+   * @minItems 1
+   * @maxItems 25
    */
-  platforms: [
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    SocialPublishPlatformCopy,
-    ...SocialPublishPlatformCopy[]
-  ];
+  platforms: [SocialPublishPlatformCopy, ...SocialPublishPlatformCopy[]];
+  modality?: SocialPublishModality;
+  audioRelease?: SocialPublishAudioReleaseConfig;
 }
 /**
  * This interface was referenced by `ContractPayloads`'s JSON-Schema
@@ -6747,4 +7177,69 @@ export interface UpdateSocialPublishReceiptInput {
   platform: DomesticVideoPlatform;
   status: SocialPublishDispatchTargetStatus;
   note: string | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "WechatMpConnectionView".
+ */
+export interface WechatMpConnectionView {
+  configured: boolean;
+  appId: string | null;
+  defaultAuthor: string | null;
+  egressIpHint: string | null;
+  updatedAt: Time | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SaveWechatMpConnectionInput".
+ */
+export interface SaveWechatMpConnectionInput {
+  commandId: Id;
+  appId: string;
+  appSecret?: string | null;
+  defaultAuthor?: string | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "DeleteWechatMpConnectionInput".
+ */
+export interface DeleteWechatMpConnectionInput {
+  commandId: Id;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "PodcastShowView".
+ */
+export interface PodcastShowView {
+  configured: boolean;
+  showId: string | null;
+  title: string;
+  subtitle: string;
+  description: string;
+  authorName: string;
+  ownerEmail: string;
+  category: string;
+  language: string;
+  coverArtifactId: Id | null;
+  coverRevisionId: Id | null;
+  feedUrl: string | null;
+  episodeCount: number;
+  updatedAt: Time | null;
+}
+/**
+ * This interface was referenced by `ContractPayloads`'s JSON-Schema
+ * via the `definition` "SavePodcastShowInput".
+ */
+export interface SavePodcastShowInput {
+  commandId: Id;
+  title: string;
+  subtitle?: string;
+  description: string;
+  authorName: string;
+  ownerEmail?: string;
+  category?: string;
+  language?: string;
+  coverArtifactId?: Id | null;
+  coverRevisionId?: Id | null;
+  rotateFeedToken?: boolean;
 }

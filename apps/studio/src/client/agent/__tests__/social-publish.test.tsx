@@ -9,6 +9,8 @@ import type {
 } from "../../../shared/agent/generated/contracts.js";
 import { FRAME_CN_PUBLISHER_CHANNEL } from "../../../shared/agent/social-publish-rules.js";
 import { AgentApiError, agentApi } from "../api.js";
+import { advanceAuthGeneration, authApi, clearInitialBootstrap, getAuthGeneration } from "../../auth-api.js";
+import { AuthGate } from "../../components/AuthGate.js";
 import { RevisionExports } from "../RevisionExports.js";
 import {
   BRIDGE_TIMEOUT_UNKNOWN_MESSAGE,
@@ -286,17 +288,24 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
     expect(calls[3]!.headers.get("x-video-factory-request")).toBe("studio");
   });
 
-  it("RevisionExports 仅对未归档 video/* 修订展示「国内分发」，并用 Portal 挂载对话框且不破坏既有下载链接", async () => {
+  it("RevisionExports 对未归档 video/* 与 audio/* 修订展示「国内分发」，已归档媒体隐藏入口，并用 Portal 挂载对话框且不破坏既有下载链接", async () => {
     vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(makeSocialPublishView());
 
-    // 1. 音频与已归档视频不显示「国内分发」
+    // 1. 未归档音频修订现已支持「国内分发」（播客 RSS + 商业音乐双模态），已归档音频/视频不显示「国内分发」
     const audioRevision = makeVideoRevision({
       content: { format: "media", mimeType: "audio/wav", blobId: "blob-audio-1", durationMs: 5000 },
+    });
+    const archivedAudio = makeVideoRevision({
+      content: { format: "media", mimeType: "audio/wav", blobId: "blob-audio-1", durationMs: 5000 },
+      archivedAt: "2026-12-20T00:00:00.000Z",
     });
     const archivedVideo = makeVideoRevision({ archivedAt: "2026-12-20T00:00:00.000Z" });
 
     const { rerender } = render(<RevisionExports revision={audioRevision} />);
     expect(screen.getByRole("link", { name: "下载文件" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "国内分发" })).toBeInTheDocument();
+
+    rerender(<RevisionExports revision={archivedAudio} />);
     expect(screen.queryByRole("button", { name: "国内分发" })).toBeNull();
 
     rerender(<RevisionExports revision={archivedVideo} finalized />);
@@ -1992,5 +2001,1701 @@ describe("0.1.70 国内五平台一键分发抽屉与双模扩展桥接", () => 
     await userEvent.click(screen.getByRole("button", { name: "关闭国内分发面板" }));
     expect(screen.queryByRole("alertdialog", { name: "未保存更改确认" })).toBeNull();
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("Stage 2 图文双通道：article 体裁隐藏视频关键帧、公众号连接卡未配置门控与免扩展直推草稿箱、已发表链接跨端联动", async () => {
+    const articleView: SocialPublishView = {
+      draft: {
+        artifactId: "art-article-1",
+        revisionId: "rev-article-1",
+        revisionNumber: 1,
+        videoTitle: "个人创作者深度图文分发实录",
+        blobId: null,
+        mimeType: "text/markdown",
+        sizeBytes: 1840,
+        durationMs: null,
+        width: null,
+        height: null,
+        finalized: true,
+        modality: "article",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        platforms: [
+          {
+            platform: "wechat_mp",
+            enabled: true,
+            title: "个人创作者深度图文分发实录",
+            description: "官方草稿箱直推与多端文档流实践摘要",
+            tags: [],
+            declareOriginal: true,
+            bilibiliTid: null,
+            posterAtMs: null,
+          },
+          {
+            platform: "zhihu",
+            enabled: false,
+            title: "个人创作者深度图文分发实录",
+            description: "知乎专栏 .docx 导入导读",
+            tags: ["内容创作"],
+            declareOriginal: true,
+            bilibiliTid: null,
+            posterAtMs: null,
+          },
+          {
+            platform: "penguin",
+            enabled: false,
+            title: "个人创作者深度图文分发实录",
+            description: "企鹅号原生 Markdown 摘要",
+            tags: ["内容创作"],
+            declareOriginal: true,
+            bilibiliTid: null,
+            posterAtMs: null,
+          },
+          {
+            platform: "baidu_wenku",
+            enabled: false,
+            title: "个人创作者深度图文分发实录",
+            description: "百度文库 .docx 上传简介",
+            tags: ["内容创作"],
+            declareOriginal: true,
+            bilibiliTid: null,
+            posterAtMs: null,
+          },
+        ],
+        updatedAt: "2026-12-29T08:00:00.000Z",
+      },
+      recentDispatches: [],
+    };
+
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(articleView);
+    vi.spyOn(agentApi, "getWechatMpConnection").mockResolvedValue({
+      configured: false,
+      appId: null,
+      defaultAuthor: null,
+      egressIpHint: "47.100.66.77",
+      updatedAt: null,
+    });
+    const saveConnSpy = vi.spyOn(agentApi, "saveWechatMpConnection").mockResolvedValue({
+      configured: true,
+      appId: "wx1234567890abcdef",
+      defaultAuthor: "Jinkun",
+      egressIpHint: "47.100.66.77",
+      updatedAt: "2026-12-29T08:05:00.000Z",
+    });
+    const createDispatchSpy = vi.spyOn(agentApi, "createSocialPublishDispatch").mockResolvedValue({
+      dispatchId: "spd-wx-only-1",
+      artifactId: "art-article-1",
+      revisionId: "rev-article-1",
+      modality: "article",
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      videoUrl: "",
+      videoFileName: "个人创作者深度图文分发实录-v1.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      sizeBytes: 4096,
+      ticketExpiresAt: "2026-12-29T08:20:00.000Z",
+      targets: [
+        {
+          platform: "wechat_mp",
+          channel: "server_api",
+          creatorUploadUrl: "https://mp.weixin.qq.com/",
+          title: "个人创作者深度图文分发实录",
+          description: "官方草稿箱直推与多端文档流实践摘要",
+          tags: [],
+          declareOriginal: true,
+          bilibiliTid: null,
+          posterUrl: "",
+          customPoster: false,
+          status: "prefilled",
+          externalDraftId: "wx_media_draft_8899",
+          note: "已直推入微信公众号官方草稿箱（media_id=wx_media_draft_8899）",
+          updatedAt: "2026-12-29T08:05:02.000Z",
+        },
+      ],
+      createdAt: "2026-12-29T08:05:02.000Z",
+    });
+
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-article-1"
+        revisionId="rev-article-1"
+        revisionNumber={1}
+        onClose={() => {}}
+      />,
+    );
+
+    // 1) 渲染图文体裁：无视频关键帧控件、公众号隐藏 0 上限话题标签框、展示出口 IP 白名单提示
+    expect(await screen.findByLabelText("微信公众号标题")).toBeInTheDocument();
+    await screen.findByRole("button", { name: "重新检测" });
+    expect(screen.queryByText(/封面关键帧/)).toBeNull();
+    expect(screen.queryByLabelText("添加话题标签")).toBeNull();
+    expect(screen.getByText(/47\.100\.66\.77/)).toBeInTheDocument();
+
+    // 2) 未配置公众号连接时主按钮禁用并提示先配置连接
+    const confirmBox = screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ });
+    await userEvent.click(confirmBox);
+    expect(screen.getByRole("button", { name: "请先配置微信公众号连接" })).toBeDisabled();
+
+    // 3) 保存公众号连接后主按钮切换为「直推微信公众号草稿箱」并解锁，无需连接浏览器扩展即可一键直推并展示 media_id
+    fireEvent.change(screen.getByLabelText("微信公众号 AppID"), {
+      target: { value: "wx1234567890abcdef" },
+    });
+    fireEvent.change(screen.getByLabelText("微信公众号 AppSecret"), {
+      target: { value: "wxsecret_test_12345678" },
+    });
+    fireEvent.change(screen.getByLabelText("公众号默认作者"), {
+      target: { value: "Jinkun" },
+    });
+    await userEvent.click(screen.getByRole("button", { name: "保存公众号连接" }));
+    await waitFor(() => expect(saveConnSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/已连接 wx1234567890abcdef/)).toBeInTheDocument();
+
+    const primaryBtn = screen.getByRole("button", { name: "直推微信公众号草稿箱" });
+    expect(primaryBtn).not.toBeDisabled();
+    await userEvent.click(primaryBtn);
+    await waitFor(() => expect(createDispatchSpy).toHaveBeenCalledTimes(1));
+    expect((await screen.findAllByText(/wx_media_draft_8899/)).length).toBeGreaterThan(0);
+
+    // 4) 已发表微信公众号链接跨端联动：拦截非 mp.weixin.qq.com 链接，放行合法链接打开小红书写长文
+    const wxUrlInput = screen.getByLabelText("已发表微信公众号文章链接");
+    fireEvent.change(wxUrlInput, { target: { value: "https://example.com/fake" } });
+    await userEvent.click(screen.getByRole("button", { name: /复制链接并打开小红书「写长文」/ }));
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText(/请粘贴以 https:\/\/mp\.weixin\.qq\.com\/ 开头的已发表微信公众号文章链接/),
+    ).toBeInTheDocument();
+
+    fireEvent.change(wxUrlInput, { target: { value: "https://mp.weixin.qq.com/s/valid_article_123" } });
+    await userEvent.click(screen.getByRole("button", { name: /复制链接并打开小红书「写长文」/ }));
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://creator.xiaohongshu.com/publish/publish?source=official",
+      "_blank",
+      "noopener,noreferrer",
+    );
+  });
+
+  it("Stage 3 多图卡片（image_set）：12 张套图总览与 .zip 下载、微博 9 图可视化选图器与 #话题# 双井号、企鹅号逐图图注及公众号小绿书直推", async () => {
+    const rawItems = Array.from({ length: 12 }, (_, idx) => ({
+      itemId: `card_${String(idx + 1).padStart(2, "0")}`,
+      blobId: `blob_card_${idx + 1}`,
+      mimeType: "image/png" as const,
+      width: 1080,
+      height: 1440,
+      caption: `第 ${idx + 1} 页核心视觉要点与排版说明`,
+      sourceRevision: null,
+    }));
+    const imageItems: NonNullable<SocialPublishView["draft"]["imageItems"]> = [
+      rawItems[0]!,
+      ...rawItems.slice(1),
+    ];
+
+    const galleryPlatforms: SocialPublishView["draft"]["platforms"][number][] = [
+      {
+        platform: "xiaohongshu" as const,
+        enabled: true,
+        title: "多平台杂志卡片实测指南",
+        description: "12 张 3:4 杂志卡片一次生成全网预填。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "wechat_mp" as const,
+        enabled: true,
+        title: "多平台杂志卡片实测指南",
+        description: "官方小绿书 newspic 直推草稿箱。",
+        tags: [],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "douyin" as const,
+        enabled: false,
+        title: "多平台杂志卡片实测指南",
+        description: "抖音图文 35 图支持。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "bilibili" as const,
+        enabled: false,
+        title: "多平台杂志卡片实测指南",
+        description: "B站图文动态 18 图支持。",
+        tags: ["AI工作流"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "weixin_channels" as const,
+        enabled: false,
+        title: "多平台杂志卡片实测",
+        description: "视频号图文 9 图支持。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+        selectedImageIndices: [0, 1, 2, 3, 4, 5, 6, 7, 11],
+      },
+      {
+        platform: "weibo" as const,
+        enabled: true,
+        title: "",
+        description: "新浪微博普通 9 图博文实测。",
+        tags: ["AI工作流"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+        selectedImageIndices: [0, 1, 2, 3, 4, 5, 6, 7, 11],
+      },
+      {
+        platform: "kuaishou" as const,
+        enabled: false,
+        title: "杂志卡片实测",
+        description: "快手图文 9 图。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+        selectedImageIndices: [0, 1, 2, 3, 4, 5, 6, 7, 11],
+      },
+      {
+        platform: "toutiao" as const,
+        enabled: false,
+        title: "",
+        description: "微头条 9 图。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+        selectedImageIndices: [0, 1, 2, 3, 4, 5, 6, 7, 11],
+      },
+      {
+        platform: "zhihu" as const,
+        enabled: false,
+        title: "",
+        description: "知乎想法 9 图。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+        selectedImageIndices: [0, 1, 2, 3, 4, 5, 6, 7, 11],
+      },
+      {
+        platform: "baijiahao" as const,
+        enabled: false,
+        title: "",
+        description: "百家号动态 9 图。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+        selectedImageIndices: [0, 1, 2, 3, 4, 5, 6, 7, 11],
+      },
+      {
+        platform: "taobao_guanghe" as const,
+        enabled: false,
+        title: "杂志卡片实测",
+        description: "淘宝光合图文超过十个字的正文描述。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+        selectedImageIndices: [0, 1, 2, 3, 4, 5, 6, 7, 11],
+      },
+      {
+        platform: "alipay_life" as const,
+        enabled: false,
+        title: "杂志卡片实测",
+        description: "支付宝生活号+图集。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+        selectedImageIndices: [0, 1, 2, 3, 4, 5, 6, 7, 11],
+      },
+      {
+        platform: "dayu" as const,
+        enabled: false,
+        title: "多平台杂志卡片实测指南",
+        description: "大鱼号图集。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "penguin" as const,
+        enabled: false,
+        title: "多平台杂志卡片实测指南",
+        description: "企鹅号组图。",
+        tags: ["内容创作"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+        imageCaptions: imageItems.map(i => i.caption ?? ""),
+      },
+    ];
+
+    const galleryView: SocialPublishView = {
+      draft: {
+        artifactId: "art-deck-1",
+        revisionId: "rev-deck-1",
+        revisionNumber: 1,
+        videoTitle: "多平台杂志卡片实测指南",
+        blobId: "blob_card_1",
+        mimeType: "image/png",
+        sizeBytes: 3145728,
+        durationMs: null,
+        width: 1080,
+        height: 1440,
+        finalized: true,
+        modality: "image_set",
+        imageItems,
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        platforms: [galleryPlatforms[0]!, ...galleryPlatforms.slice(1)],
+        updatedAt: "2026-12-29T10:00:00.000Z",
+      },
+      recentDispatches: [],
+    };
+
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue(galleryView);
+    vi.spyOn(agentApi, "getWechatMpConnection").mockResolvedValue({
+      configured: true,
+      appId: "wx1234567890abcdef",
+      defaultAuthor: "Jinkun",
+      egressIpHint: null,
+      updatedAt: "2026-12-29T10:00:00.000Z",
+    });
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-deck-1"
+        revisionId="rev-deck-1"
+        revisionNumber={1}
+        onClose={() => {}}
+      />,
+    );
+
+    // 1) 套图总览条与 .zip 打包下载链接
+    expect(await screen.findByText(/套图卡片总览（共 12 张/)).toBeInTheDocument();
+    await screen.findByRole("button", { name: "重新检测" });
+    const zipLink = screen.getByRole("link", { name: "打包下载套图 (.zip)" });
+    expect(zipLink).toHaveAttribute(
+      "href",
+      "/api/agent/v1/artifacts/art-deck-1/revisions/rev-deck-1/images.zip",
+    );
+
+    // 2) 切换到新浪微博页签：纯动态模式隐藏独立标题框，展示 #AI工作流# 双井号芯片与 9/12 平台选图器
+    await userEvent.click(screen.getByRole("tab", { name: /新浪微博/ }));
+    expect(screen.queryByLabelText(/新浪微博标题/)).toBeNull();
+    expect(screen.getByText("#AI工作流#")).toBeInTheDocument();
+    expect(screen.getByText(/平台选图器（已选 9 \/ 12 张，上限 9 张）/)).toBeInTheDocument();
+
+    // 额外点选第 9 张（index=8，原未选）变成 10/12 张 -> 立即实时报错超出 9 张上限
+    await userEvent.click(screen.getByRole("button", { name: "选择第 9 张卡片" }));
+    expect(await screen.findByText(/最多支持 9 张图片（当前已选 10 张）/)).toBeInTheDocument();
+
+    // 点击「选前 9 张」一键恢复 9/12 合规状态
+    await userEvent.click(screen.getByRole("button", { name: "选前 9 张" }));
+    expect(screen.queryByText(/最多支持 9 张图片（当前已选 10 张）/)).toBeNull();
+
+    // 3) 切换到企鹅号页签：展示逐图图注编辑列表
+    await userEvent.click(screen.getByRole("tab", { name: /企鹅号/ }));
+    expect(screen.getByLabelText("第 1 张图注")).toHaveValue("第 1 页核心视觉要点与排版说明");
+
+    // 4) 切换到微信公众号页签并点击「仅选公众号」：主按钮切换为「直推微信公众号小绿书草稿箱」
+    await userEvent.click(screen.getByRole("tab", { name: /微信公众号/ }));
+    await userEvent.click(screen.getByRole("button", { name: "仅选公众号" }));
+    const confirmBox = screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ });
+    await userEvent.click(confirmBox);
+    expect(screen.getByRole("button", { name: "直推微信公众号小绿书草稿箱" })).not.toBeDisabled();
+  });
+
+  it("Stage 4 双音频分发（podcast_episode & music_release）：Podcast RSS 专辑门控与免扩展四端同步、一键切换商业音乐三件套四槽位与 AIGC 合规预填", async () => {
+    const podcastPlatforms: SocialPublishView["draft"]["platforms"] = [
+      {
+        platform: "xiaoyuzhou",
+        enabled: true,
+        title: "EP01 AI 创作者的个人多平台工作流",
+        description: "00:00 开场导览\n04:20 为什么播客要用 -16 LUFS 响度标准",
+        tags: ["AI播客"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "ximalaya",
+        enabled: true,
+        title: "EP01 AI 创作者的个人多平台工作流",
+        description: "00:00 开场导览\n04:20 为什么播客要用 -16 LUFS 响度标准",
+        tags: ["AI播客"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "xiaohongshu",
+        enabled: true,
+        title: "EP01 AI 创作者的多平台工作流",
+        description: "00:00 开场导览\n04:20 -16 LUFS 响度标准",
+        tags: ["AI播客"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "weibo",
+        enabled: true,
+        title: "EP01 AI 创作者的个人多平台工作流",
+        description: "00:00 开场导览\n04:20 -16 LUFS 响度标准",
+        tags: ["AI播客"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "tme_podcast",
+        enabled: false,
+        title: "EP01 AI 创作者的个人多平台工作流",
+        description: "TME 声播闭环预填。",
+        tags: ["AI播客"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "netease_creator",
+        enabled: false,
+        title: "EP01 AI 创作者的个人多平台工作流",
+        description: "网易云音乐播客声音预填。",
+        tags: ["AI播客"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "tomato_audio",
+        enabled: false,
+        title: "EP01 AI 创作者的个人多平台工作流",
+        description: "番茄音频预填。",
+        tags: ["AI播客"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "wechat_mp",
+        enabled: false,
+        title: "EP01 AI 创作者的个人多平台工作流",
+        description: "微信公众号独立音频发表页预填。",
+        tags: [],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+    ];
+
+    const podcastView: SocialPublishView = {
+      draft: {
+        artifactId: "art-audio-1",
+        revisionId: "rev-audio-1",
+        revisionNumber: 1,
+        videoTitle: "EP01 AI 创作者的个人多平台工作流",
+        blobId: "blob-podcast-mp3",
+        mimeType: "audio/mpeg",
+        sizeBytes: 24_000_000,
+        durationMs: 1_500_000,
+        width: null,
+        height: null,
+        finalized: true,
+        modality: "podcast_episode",
+        audioRelease: {
+          coverArtifactId: null,
+          coverRevisionId: null,
+          instrumentalArtifactId: null,
+          instrumentalRevisionId: null,
+          lyricsArtifactId: "art-lrc-1",
+          lyricsRevisionId: "rev-lrc-1",
+          lyricsText: null,
+          lyricist: null,
+          composer: null,
+          arranger: null,
+          singer: null,
+          genre: null,
+          isInstrumental: false,
+          isAiGenerated: true,
+        },
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        platforms: podcastPlatforms,
+        updatedAt: "2026-12-29T12:00:00.000Z",
+      },
+      recentDispatches: [],
+    };
+
+    const musicView: SocialPublishView = {
+      draft: {
+        artifactId: "art-audio-1",
+        revisionId: "rev-audio-1",
+        revisionNumber: 1,
+        videoTitle: "星河回响（原创单曲）",
+        blobId: "blob-podcast-mp3",
+        mimeType: "audio/wav",
+        sizeBytes: 48_000_000,
+        durationMs: 210_000,
+        width: null,
+        height: null,
+        finalized: true,
+        modality: "music_release",
+        audioRelease: {
+          coverArtifactId: "art-cover-3000",
+          coverRevisionId: "rev-cover-3000",
+          instrumentalArtifactId: "art-inst-wav",
+          instrumentalRevisionId: "rev-inst-wav",
+          lyricsArtifactId: "art-lrc-1",
+          lyricsRevisionId: "rev-lrc-1",
+          lyricsText: "[00:00.00]星河回响第一句",
+          lyricist: "Jinkun",
+          composer: "Frame Flow",
+          arranger: "Frame Studio",
+          singer: "Jinkun",
+          genre: "独立电子",
+          isInstrumental: false,
+          isAiGenerated: true,
+        },
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        platforms: [
+          {
+            platform: "tencent_musician",
+            enabled: true,
+            title: "星河回响",
+            description: "48kHz 母带与 LRC 时间轴歌词发行包。",
+            tags: ["原创音乐"],
+            declareOriginal: true,
+            bilibiliTid: null,
+            posterAtMs: null,
+          },
+          {
+            platform: "netease_creator",
+            enabled: true,
+            title: "星河回响",
+            description: "48kHz 母带与 LRC 时间轴歌词发行包。",
+            tags: ["原创音乐"],
+            declareOriginal: true,
+            bilibiliTid: null,
+            posterAtMs: null,
+          },
+          {
+            platform: "douyin_musician",
+            enabled: true,
+            title: "星河回响",
+            description: "炙热星河音乐发行预填。",
+            tags: ["原创音乐"],
+            declareOriginal: true,
+            bilibiliTid: null,
+            posterAtMs: null,
+          },
+        ],
+        updatedAt: "2026-12-29T12:05:00.000Z",
+      },
+      recentDispatches: [],
+    };
+
+    const getViewSpy = vi
+      .spyOn(agentApi, "getSocialPublishView")
+      .mockImplementation(async (_artId, _revId, _sig, modality) =>
+        modality === "music_release" ? musicView : podcastView,
+      );
+    vi.spyOn(agentApi, "getPodcastShow").mockResolvedValue({
+      configured: false,
+      showId: null,
+      title: "",
+      subtitle: "",
+      description: "",
+      authorName: "",
+      ownerEmail: "",
+      category: "Technology",
+      language: "zh-cn",
+      coverArtifactId: null,
+      coverRevisionId: null,
+      feedUrl: null,
+      episodeCount: 0,
+      updatedAt: null,
+    });
+    vi.spyOn(agentApi, "listLibraryAssets").mockResolvedValue({
+      items: [],
+      nextCursor: null,
+    });
+    const saveShowSpy = vi.spyOn(agentApi, "savePodcastShow").mockImplementation(async input => ({
+      configured: true,
+      showId: "psh_test_01",
+      title: input.title,
+      subtitle: input.subtitle ?? "",
+      description: input.description,
+      authorName: input.authorName,
+      ownerEmail: input.ownerEmail ?? "",
+      category: input.category ?? "Technology",
+      language: input.language ?? "zh-cn",
+      coverArtifactId: input.coverArtifactId ?? null,
+      coverRevisionId: input.coverRevisionId ?? null,
+      feedUrl: input.rotateFeedToken
+        ? "https://video.wangjinkun333.me/api/agent/v1/podcasts/feeds/pfd_rotated_token_9999999999999999/rss.xml"
+        : "https://video.wangjinkun333.me/api/agent/v1/podcasts/feeds/pfd_initial_token_1111111111111111/rss.xml",
+      episodeCount: 1,
+      updatedAt: "2026-12-29T12:02:00.000Z",
+    }));
+
+    let capturedExtensionDispatch: Record<string, unknown> | null = null;
+    installMockExtensionResponder(data => {
+      if (data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension") {
+        if (data.type === "PING") {
+          dispatchWindowExtensionMessage({
+            channel: FRAME_CN_PUBLISHER_CHANNEL,
+            direction: "from-extension",
+            type: "PONG",
+            requestId: data.requestId,
+            version: "1.4.0",
+            capabilities: ["prefill_review", "bridge_token"],
+          });
+        } else if (data.type === "DISPATCH") {
+          capturedExtensionDispatch = data.payload as Record<string, unknown>;
+          dispatchWindowExtensionMessage({
+            channel: FRAME_CN_PUBLISHER_CHANNEL,
+            direction: "from-extension",
+            type: "DISPATCH_ACK",
+            requestId: data.requestId,
+            bridgeToken: data.bridgeToken,
+            dispatchId: (data.payload as { dispatchId: string }).dispatchId,
+            ok: true,
+          });
+        }
+      }
+    });
+
+    const createDispatchSpy = vi
+      .spyOn(agentApi, "createSocialPublishDispatch")
+      .mockImplementation(async (_artId, _revId, input) => {
+        if (input.modality === "music_release") {
+          return {
+            dispatchId: "spd-music-01",
+            artifactId: "art-audio-1",
+            revisionId: "rev-audio-1",
+            modality: "music_release",
+            mode: "prefill_review",
+            scheduledPublishAt: null,
+            videoUrl: "",
+            videoFileName: "星河回响-v1.wav",
+            mimeType: "audio/wav",
+            sizeBytes: 48_000_000,
+            ticketExpiresAt: "2026-12-29T12:30:00.000Z",
+            dispatchTicketUrl: "/api/agent/v1/social-publish/tickets/tkt_music_dispatch_1234567890123456/dispatch",
+            receiptsTicketUrl: "/api/agent/v1/social-publish/tickets/tkt_music_dispatch_1234567890123456/receipts",
+            assets: [
+              {
+                assetKey: "audio_master",
+                role: "audio_master",
+                ordinal: 0,
+                url: "/api/agent/v1/social-publish/tickets/tkt_master_12345678901234567890/asset",
+                fileName: "星河回响.wav",
+                mimeType: "audio/wav",
+                sizeBytes: 48_000_000,
+                caption: null,
+              },
+              {
+                assetKey: "audio_instrumental",
+                role: "audio_inst",
+                ordinal: 1,
+                url: "/api/agent/v1/social-publish/tickets/tkt_inst_1234567890123456789012/asset",
+                fileName: "星河回响-伴奏.wav",
+                mimeType: "audio/wav",
+                sizeBytes: 46_000_000,
+                caption: null,
+              },
+            ],
+            targets: [
+              {
+                platform: "douyin_musician",
+                channel: "browser_extension",
+                creatorUploadUrl: "https://musician.douyin.com",
+                title: "星河回响",
+                description: "炙热星河音乐发行预填。",
+                tags: ["原创音乐"],
+                declareOriginal: true,
+                bilibiliTid: null,
+                posterUrl: "",
+                customPoster: false,
+                targetAssetKeys: ["audio_master", "audio_instrumental"],
+                musicMetadata: {
+                  lyricist: input.audioRelease?.lyricist ?? null,
+                  composer: input.audioRelease?.composer ?? null,
+                  arranger: input.audioRelease?.arranger ?? null,
+                  singer: input.audioRelease?.singer ?? null,
+                  genre: input.audioRelease?.genre ?? null,
+                  isInstrumental: false,
+                  isAiGenerated: true,
+                  lyricsText: input.audioRelease?.lyricsText ?? null,
+                },
+                status: "pending",
+                note: null,
+                updatedAt: "2026-12-29T12:10:00.000Z",
+              },
+            ],
+            createdAt: "2026-12-29T12:10:00.000Z",
+          };
+        }
+        return {
+          dispatchId: "spd-podcast-rss-01",
+          artifactId: "art-audio-1",
+          revisionId: "rev-audio-1",
+          modality: "podcast_episode",
+          mode: "prefill_review",
+          scheduledPublishAt: null,
+          videoUrl: "",
+          videoFileName: "EP01.mp3",
+          mimeType: "audio/mpeg",
+          sizeBytes: 24_000_000,
+          ticketExpiresAt: "2026-12-29T12:30:00.000Z",
+          targets: [
+            {
+              platform: "xiaoyuzhou",
+              channel: "podcast_rss",
+              creatorUploadUrl: "https://podcaster.xiaoyuzhoufm.com",
+              title: "EP01 AI 创作者的个人多平台工作流",
+              description: "00:00 开场导览",
+              tags: ["AI播客"],
+              declareOriginal: true,
+              bilibiliTid: null,
+              posterUrl: "",
+              customPoster: false,
+              rssFeedUrl:
+                "https://video.wangjinkun333.me/api/agent/v1/podcasts/feeds/pfd_initial_token_1111111111111111/rss.xml",
+              externalDraftId: "pep_01",
+              status: "submitted",
+              note: "已写入自托管 Podcast RSS 2.0 订阅源",
+              updatedAt: "2026-12-29T12:03:00.000Z",
+            },
+          ],
+          createdAt: "2026-12-29T12:03:00.000Z",
+        };
+      });
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-audio-1"
+        revisionId="rev-audio-1"
+        revisionNumber={1}
+        onClose={() => {}}
+      />,
+    );
+
+    // 1) 默认进入播客单集分发（8 台矩阵：4 RSS 主力 + 4 闭环扩展），未保存播客专辑前门控阻断同步
+    expect(await screen.findByText(/播客单集分发（RSS 四端同步 \+ 闭环预填）/)).toBeInTheDocument();
+    const confirmBox = screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ });
+    await userEvent.click(confirmBox);
+    expect(screen.getByRole("button", { name: "请先保存 Podcast RSS 专辑配置" })).toBeDisabled();
+
+    // 2) 保存播客专辑配置并支持轮换 RSS 链接，同步 RSS 时严禁发给浏览器扩展
+    fireEvent.change(screen.getByLabelText("播客专辑名称"), { target: { value: "Frame 创作者电台" } });
+    fireEvent.change(screen.getByLabelText("播客作者或主播名"), { target: { value: "Jinkun" } });
+    fireEvent.change(screen.getByLabelText("播客专辑简介"), { target: { value: "聚焦 AI 视听创作与多端分发工程。" } });
+    await userEvent.click(screen.getByRole("button", { name: "保存播客专辑配置" }));
+    await waitFor(() => expect(saveShowSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/pfd_initial_token_1111111111111111/)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "轮换 RSS 链接" }));
+    await waitFor(() => expect(saveShowSpy).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/pfd_rotated_token_9999999999999999/)).toBeInTheDocument();
+
+    const syncRssBtn = screen.getByRole("button", { name: "同步至 Podcast RSS 订阅源（4 平台）" });
+    expect(syncRssBtn).not.toBeDisabled();
+    await userEvent.click(syncRssBtn);
+    await waitFor(() => expect(createDispatchSpy).toHaveBeenCalledTimes(1));
+    expect(capturedExtensionDispatch).toBeNull();
+    expect(await screen.findByText("RSS 已同步就绪")).toBeInTheDocument();
+
+    // 3) 一键切换至「商业音乐发行（三大音乐人三件套）」，展示四槽位、AIGC 合规声明并向扩展透传 musicMetadata
+    await userEvent.click(screen.getByRole("button", { name: /商业音乐发行（三大音乐人三件套）/ }));
+    await waitFor(() =>
+      expect(getViewSpy).toHaveBeenCalledWith("art-audio-1", "rev-audio-1", expect.anything(), "music_release"),
+    );
+    expect(await screen.findByText(/商业音乐发行四件套槽位与词曲元数据/)).toBeInTheDocument();
+    expect(screen.getByText(/绝不伪造假 DAW 分轨工程/)).toBeInTheDocument();
+    expect(screen.getAllByText(/musician\.douyin\.com/).length).toBeGreaterThan(0);
+
+    fireEvent.change(screen.getByLabelText("作词"), { target: { value: "Jinkun Wang" } });
+    const musicConfirm = screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ });
+    await userEvent.click(musicConfirm);
+    await userEvent.click(screen.getByRole("button", { name: "一键推送到 3 个平台" }));
+
+    await waitFor(() => expect(createDispatchSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(capturedExtensionDispatch).not.toBeNull());
+    const extTargets = (
+      capturedExtensionDispatch as unknown as {
+        targets: Array<{ platform: string; musicMetadata?: { lyricist?: string } }>;
+      }
+    ).targets;
+    expect(extTargets[0]?.platform).toBe("douyin_musician");
+    expect(extTargets[0]?.musicMetadata?.lyricist).toBe("Jinkun Wang");
+  });
+
+  it("Stage 5：支持 11 台长文（article）抽屉、通道分类徽章、头条 6 标题与百家号双标题 A/B 编辑、GEO 摘要与合规净化提示，并向扩展完整透传 alternateTitles 与 articleRich", async () => {
+    const articlePlatforms: SocialPublishView["draft"]["platforms"] = [
+      {
+        platform: "wechat_mp",
+        enabled: true,
+        title: "个人创作者 23 平台自动化分发实战",
+        description: "面向个人创作者的本地优先多模态分发架构。",
+        tags: [],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "zhihu",
+        enabled: true,
+        title: "个人创作者 23 平台自动化分发实战指南",
+        description: "完整架构拆解与工程分级实践。",
+        tags: ["独立开发", "内容工程"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "baijiahao",
+        enabled: false,
+        title: "个人创作者 23 平台自动化分发实战",
+        alternateTitles: ["异构富文本带图预填与搜索 GEO 优化指南"],
+        geoSummaryLead: true,
+        description: "面向百度搜索与文心 AI 问答优化的结构化图文实践。",
+        tags: ["技术架构"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "toutiao",
+        enabled: false,
+        title: "个人创作者 23 平台自动化分发实战",
+        alternateTitles: [
+          "为什么个人创作者应该用扩展预填替代静默发布？",
+          "一套本地优先的 23 平台多模态分发方案拆解",
+        ],
+        description: "支持多标题 A/B 分发测试与富文本交错贴图。",
+        tags: ["独立开发"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "bilibili",
+        enabled: false,
+        title: "个人创作者 23 平台自动化分发实战",
+        description: "B站 Opus 专栏富文本带图预填。",
+        tags: ["技术专栏"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "douyin",
+        enabled: false,
+        title: "个人创作者 23 平台自动化分发实战",
+        description: "抖音 8000 字长文富文本带图预填。",
+        tags: ["独立开发"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "penguin",
+        enabled: false,
+        title: "个人创作者 23 平台自动化分发实战",
+        description: "企鹅号富文本带本地多图升级预填。",
+        tags: ["技术架构"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "dayu",
+        enabled: false,
+        title: "个人创作者 23 平台自动化分发实战",
+        description: "大鱼号图文富文本预填。",
+        tags: ["技术架构"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "alipay_life",
+        enabled: false,
+        title: "个人创作者 23 平台自动化分发实战",
+        description: "支付宝生活号+图文富文本预填。",
+        tags: ["技术架构"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "weibo",
+        enabled: false,
+        title: "个人创作者 23 平台自动化分发实战",
+        description: "新浪微博头条文章 card.weibo.com 富文本预填。",
+        tags: ["独立开发"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+      {
+        platform: "baidu_wenku",
+        enabled: false,
+        title: "个人创作者 23 平台自动化分发实战",
+        description: "百度文库 .docx 原生文档导入。",
+        tags: ["技术文档"],
+        declareOriginal: true,
+        bilibiliTid: null,
+        posterAtMs: null,
+      },
+    ];
+
+    vi.spyOn(agentApi, "getSocialPublishView").mockResolvedValue({
+      draft: {
+        artifactId: "art-md-stage5",
+        revisionId: "rev-md-stage5",
+        revisionNumber: 2,
+        videoTitle: "个人创作者 23 平台自动化分发实战",
+        blobId: null,
+        mimeType: "text/markdown",
+        sizeBytes: 6400,
+        durationMs: null,
+        width: null,
+        height: null,
+        finalized: true,
+        modality: "article",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        platforms: articlePlatforms,
+        updatedAt: "2026-12-29T14:30:00.000Z",
+      },
+      recentDispatches: [],
+    });
+    vi.spyOn(agentApi, "getWechatMpConnection").mockResolvedValue({
+      configured: true,
+      appId: "wx1234567890abcdef",
+      defaultAuthor: "Jinkun",
+      egressIpHint: null,
+      updatedAt: "2026-12-29T14:00:00.000Z",
+    });
+
+    let capturedExtensionDispatch: Record<string, unknown> | null = null;
+    installMockExtensionResponder(data => {
+      if (data.channel === FRAME_CN_PUBLISHER_CHANNEL && data.direction === "to-extension") {
+        if (data.type === "PING") {
+          dispatchWindowExtensionMessage({
+            channel: FRAME_CN_PUBLISHER_CHANNEL,
+            direction: "from-extension",
+            type: "PONG",
+            requestId: data.requestId,
+            version: "1.5.0",
+            capabilities: ["prefill_review", "bridge_token"],
+          });
+        } else if (data.type === "DISPATCH") {
+          capturedExtensionDispatch = data.payload as Record<string, unknown>;
+          dispatchWindowExtensionMessage({
+            channel: FRAME_CN_PUBLISHER_CHANNEL,
+            direction: "from-extension",
+            type: "DISPATCH_ACK",
+            requestId: data.requestId,
+            bridgeToken: data.bridgeToken,
+            dispatchId: (data.payload as { dispatchId: string }).dispatchId,
+            ok: true,
+          });
+        }
+      }
+    });
+
+    const createDispatchSpy = vi
+      .spyOn(agentApi, "createSocialPublishDispatch")
+      .mockImplementation(async (_artId, _revId, input) => {
+        const toutiaoInput = input.platforms.find(p => p.platform === "toutiao")!;
+        const bjhInput = input.platforms.find(p => p.platform === "baijiahao")!;
+        return {
+          dispatchId: "spd-stage5-art-01",
+          artifactId: "art-md-stage5",
+          revisionId: "rev-md-stage5",
+          modality: "article",
+          mode: "prefill_review",
+          scheduledPublishAt: null,
+          videoUrl: "",
+          videoFileName: "分发实战-v2.docx",
+          mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          sizeBytes: 18432,
+          ticketExpiresAt: "2026-12-29T15:00:00.000Z",
+          dispatchTicketUrl: "/api/agent/v1/social-publish/tickets/tkt_art5_dispatch_1234567890123456/dispatch",
+          receiptsTicketUrl: "/api/agent/v1/social-publish/tickets/tkt_art5_dispatch_1234567890123456/receipts",
+          assets: [
+            {
+              assetKey: "poster",
+              role: "poster",
+              ordinal: 2,
+              url: "/api/agent/v1/social-publish/tickets/tkt_art5_poster_123456789012345678/asset",
+              fileName: "cover.png",
+              mimeType: "image/png",
+              sizeBytes: 4096,
+              caption: "封面",
+            },
+            {
+              assetKey: "inline:0",
+              role: "inline_image",
+              ordinal: 10,
+              url: "/api/agent/v1/social-publish/tickets/tkt_art5_inline0_12345678901234567/asset",
+              fileName: "inline-01-fig-arch.png",
+              mimeType: "image/png",
+              sizeBytes: 4096,
+              caption: "架构图",
+            },
+          ],
+          targets: [
+            {
+              platform: "baijiahao",
+              channel: "browser_extension",
+              creatorUploadUrl: "https://baijiahao.baidu.com/builder/rc/edit?type=news",
+              title: bjhInput.title,
+              ...(bjhInput.alternateTitles ? { alternateTitles: bjhInput.alternateTitles } : {}),
+              description: bjhInput.description,
+              tags: bjhInput.tags,
+              declareOriginal: true,
+              bilibiliTid: null,
+              posterUrl: "",
+              customPoster: false,
+              targetAssetKeys: ["poster", "inline:0"],
+              articleRich: {
+                fullHtml: "<blockquote><p><strong>核心摘要：</strong>结构化摘要导读。</p></blockquote><p>正文</p>",
+                plainText: "核心摘要：结构化摘要导读。\n\n正文",
+                summaryLead: "结构化摘要导读。",
+                segments: [
+                  {
+                    kind: "html",
+                    html: "<blockquote><p><strong>核心摘要：</strong>结构化摘要导读。</p></blockquote>",
+                    plainText: "核心摘要：结构化摘要导读。",
+                  },
+                  {
+                    kind: "image",
+                    slotKey: "fig-arch",
+                    assetKey: "inline:0",
+                    ordinal: 0,
+                    caption: "架构图",
+                    alt: "架构图",
+                  },
+                ],
+                sanitizedCounts: { externalLinks: 1, bareUrls: 0, leadGenPhrases: 1 },
+              },
+              status: "pending",
+              note: "已自动净化合规风险项（1 处外部链接、1 处私域导流词），等待扩展打开后台预填。",
+              updatedAt: "2026-12-29T14:35:00.000Z",
+            },
+            {
+              platform: "toutiao",
+              channel: "browser_extension",
+              creatorUploadUrl: "https://mp.toutiao.com/profile_v4/graphic/publish",
+              title: toutiaoInput.title,
+              ...(toutiaoInput.alternateTitles ? { alternateTitles: toutiaoInput.alternateTitles } : {}),
+              description: toutiaoInput.description,
+              tags: toutiaoInput.tags,
+              declareOriginal: true,
+              bilibiliTid: null,
+              posterUrl: "",
+              customPoster: false,
+              targetAssetKeys: ["poster", "inline:0"],
+              articleRich: {
+                fullHtml: "<p>头条正文</p>",
+                plainText: "头条正文",
+                summaryLead: "头条摘要",
+                segments: [{ kind: "html", html: "<p>头条正文</p>", plainText: "头条正文" }],
+                sanitizedCounts: { externalLinks: 0, bareUrls: 0, leadGenPhrases: 0 },
+              },
+              status: "pending",
+              note: null,
+              updatedAt: "2026-12-29T14:35:00.000Z",
+            },
+          ],
+          createdAt: "2026-12-29T14:35:00.000Z",
+        };
+      });
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-md-stage5"
+        revisionId="rev-md-stage5"
+        revisionNumber={2}
+        onClose={() => {}}
+      />,
+    );
+
+    // 1) 11 台长文矩阵（主力 2 + 扩展 9）及三类长文投递通道分类徽章清晰可见
+    expect(await screen.findByText("主力平台（2）")).toBeInTheDocument();
+    expect(screen.getByText("扩展矩阵（9）")).toBeInTheDocument();
+    expect(screen.getAllByText("官方草稿 API").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("原生文档导入").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("富文本带图预填 L2+L1").length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("tab")).toHaveLength(11);
+
+    // 2) 勾选并进入百家号：展示双标题 A/B（上限 +1 已满时禁用继续添加）、外链导流净化说明与默认开启的 GEO 核心摘要导语
+    const matrixGroup = screen.getByRole("group", { name: "目标平台勾选" });
+    await userEvent.click(within(matrixGroup).getByRole("checkbox", { name: "百家号" }));
+    expect(screen.getByText(/双标题 A\/B 候选（最多 \+1 条候选标题）/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "添加候选标题" })).toBeDisabled();
+    expect(screen.getByText(/自动剥离非白名单外链与私域导流词（保护代码块）/)).toBeInTheDocument();
+    const bjhGeoCheckbox = screen.getByRole("checkbox", { name: /前置 GEO 核心摘要导语/ });
+    expect(bjhGeoCheckbox).toBeChecked();
+
+    // 3) 勾选并进入今日头条：支持最多 +5 条 A/B 候选标题增删改与 GEO 开关切换
+    await userEvent.click(within(matrixGroup).getByRole("checkbox", { name: "头条" }));
+    expect(screen.getByText(/多标题 A\/B 候选（最多 \+5 条，含主标题共 6 条）/)).toBeInTheDocument();
+    expect(screen.getByLabelText("候选标题 1")).toBeInTheDocument();
+    expect(screen.getByLabelText("候选标题 2")).toBeInTheDocument();
+
+    // 新增第 3 条候选标题并自定义修改，同时勾选前置 GEO 核心摘要导语
+    await userEvent.click(screen.getByRole("button", { name: "添加候选标题" }));
+    const thirdCandidateInput = screen.getByLabelText("候选标题 3");
+    fireEvent.change(thirdCandidateInput, {
+      target: { value: "异构富文本编辑器 L2 交错贴图实战" },
+    });
+    const toutiaoGeoCheckbox = screen.getByRole("checkbox", { name: /前置 GEO 核心摘要导语/ });
+    expect(toutiaoGeoCheckbox).not.toBeChecked();
+    await userEvent.click(toutiaoGeoCheckbox);
+    expect(toutiaoGeoCheckbox).toBeChecked();
+
+    // 取消公众号与知乎，仅投递百家号 + 今日头条至浏览器扩展
+    await userEvent.click(within(matrixGroup).getByRole("checkbox", { name: "公众号" }));
+    await userEvent.click(within(matrixGroup).getByRole("checkbox", { name: "知乎" }));
+
+    await userEvent.click(screen.getByRole("checkbox", { name: /确认将本版成片外发至所选创作者后台/ }));
+    await userEvent.click(screen.getByRole("button", { name: "一键推送到 2 个平台" }));
+
+    await waitFor(() => expect(createDispatchSpy).toHaveBeenCalledTimes(1));
+    const submittedInput = createDispatchSpy.mock.calls[0]![2];
+    const submittedToutiao = submittedInput.platforms.find(p => p.platform === "toutiao")!;
+    expect(submittedToutiao.geoSummaryLead).toBe(true);
+    expect(submittedToutiao.alternateTitles).toHaveLength(3);
+    expect(submittedToutiao.alternateTitles?.[2]).toBe("异构富文本编辑器 L2 交错贴图实战");
+
+    await waitFor(() => expect(capturedExtensionDispatch).not.toBeNull());
+    const extTargets = (
+      capturedExtensionDispatch as unknown as {
+        targets: Array<{
+          platform: string;
+          alternateTitles?: string[];
+          targetAssetKeys?: string[];
+          articleRich?: { segments: Array<{ kind: string; assetKey?: string }> };
+        }>;
+      }
+    ).targets;
+    expect(extTargets).toHaveLength(2);
+    const bjhExtTarget = extTargets.find(t => t.platform === "baijiahao")!;
+    const toutiaoExtTarget = extTargets.find(t => t.platform === "toutiao")!;
+    expect(bjhExtTarget.alternateTitles).toEqual(["异构富文本带图预填与搜索 GEO 优化指南"]);
+    expect(bjhExtTarget.targetAssetKeys).toEqual(["poster", "inline:0"]);
+    expect(bjhExtTarget.articleRich?.segments[1]?.assetKey).toBe("inline:0");
+    expect(toutiaoExtTarget.alternateTitles).toHaveLength(3);
+  });
+
+  it("Codex 审计回归 [F-08, F-09, F-33, F-34]：在途读缓存按 authGeneration 隔离、跨标签 storage 换号卸载旧工作台、MultiPost 仅限 video 体裁、音频双模态未保存确认与请求序号防乱序", async () => {
+    // —— 1) F-08: revisionReads / bootstrapReads / conversationFirstPageReads / snapshotReads 按 authGeneration 隔离 ——
+    clearInitialBootstrap();
+    const fetchResolvers: Array<(resp: Response) => void> = [];
+    const fetchUrls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(input => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      fetchUrls.push(url);
+      return new Promise<Response>(resolve => {
+        fetchResolvers.push(resolve);
+      });
+    });
+
+    const pRevA1 = agentApi.readRevision("art-iso", "rev-iso");
+    const pRevA2 = agentApi.readRevision("art-iso", "rev-iso");
+    expect(pRevA1).toBe(pRevA2);
+    const pBootA = agentApi.bootstrap();
+    const pConvA = agentApi.listConversations();
+    const pSnapA = agentApi.snapshot("conv-iso");
+    expect(fetchUrls).toHaveLength(4);
+
+    // 账号切换递增 authGeneration：即使旧会话的 4 条 GET 仍在途未决，新会话也绝不能复用旧 Promise！
+    const genBefore = getAuthGeneration();
+    advanceAuthGeneration();
+    expect(getAuthGeneration()).toBe(genBefore + 1);
+
+    const pRevB = agentApi.readRevision("art-iso", "rev-iso");
+    const pBootB = agentApi.bootstrap();
+    const pConvB = agentApi.listConversations();
+    const pSnapB = agentApi.snapshot("conv-iso");
+    expect(pRevB).not.toBe(pRevA1);
+    expect(pBootB).not.toBe(pBootA);
+    expect(pConvB).not.toBe(pConvA);
+    expect(pSnapB).not.toBe(pSnapA);
+    expect(fetchUrls).toHaveLength(8);
+
+    for (const resolve of fetchResolvers) {
+      resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }));
+    }
+    await Promise.allSettled([pRevA1, pBootA, pConvA, pSnapA, pRevB, pBootB, pConvB, pSnapB]);
+    fetchSpy.mockRestore();
+
+    // —— 2) F-09: AuthGate 监听跨标签 storage vf:last-auth-user 变化，立即递增 authGeneration 并重验会话卸载旧工作台 ——
+    let activeServerOwner: "user-alpha" | "user-beta" | null = "user-alpha";
+    const authSessionSpy = vi.spyOn(authApi, "authSession").mockImplementation(async () => {
+      if (!activeServerOwner) {
+        return { enabled: true, authenticated: false };
+      }
+      return {
+        enabled: true,
+        authenticated: true,
+        username: activeServerOwner,
+        ownerId: activeServerOwner,
+      };
+    });
+
+    const { unmount: unmountAuth } = render(
+      <AuthGate>
+        {studio => <div data-testid="active-studio-owner">{studio.ownerId ?? "anon"}</div>}
+      </AuthGate>,
+    );
+    expect(await screen.findByTestId("active-studio-owner")).toHaveTextContent("user-alpha");
+    const genWhileAlpha = getAuthGeneration();
+
+    // 另一标签页登录为 user-beta 并写入 localStorage("vf:last-auth-user", "user-beta")
+    activeServerOwner = "user-beta";
+    window.localStorage.setItem("vf:last-auth-user", "user-beta");
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "vf:last-auth-user",
+          oldValue: "user-alpha",
+          newValue: "user-beta",
+          storageArea: window.localStorage,
+        }),
+      );
+    });
+    expect(getAuthGeneration()).toBeGreaterThan(genWhileAlpha);
+    await waitFor(() => expect(screen.getByTestId("active-studio-owner")).toHaveTextContent("user-beta"));
+    expect(authSessionSpy).toHaveBeenCalledTimes(2);
+    unmountAuth();
+    cleanup();
+
+    // —— 3) F-33: MultiPost 兼容桥接降级严格仅限 modality === "video"，非视频模态绝不启用 MultiPost ——
+    installMockExtensionResponder(data => {
+      if (data.type === "request" && data.action === MULTIPOST_ACTION_CHECK_STATUS) {
+        dispatchWindowExtensionMessage({
+          type: "response",
+          traceId: data.traceId,
+          action: MULTIPOST_ACTION_CHECK_STATUS,
+          code: 0,
+          data: { status: "ok", trusted: true, version: "1.9.0" },
+        });
+      }
+    });
+
+    const videoBridge = await detectPublishBridge(80, { modality: "video" });
+    expect(videoBridge.kind).toBe("multipost");
+    const articleBridge = await detectPublishBridge(80, { modality: "article" });
+    expect(articleBridge.kind).toBe("none");
+    const imageSetBridge = await detectPublishBridge(80, { modality: "image_set" });
+    expect(imageSetBridge.kind).toBe("none");
+
+    await expect(
+      dispatchViaMultiPost({
+        dispatchId: "spd-non-video-mp",
+        artifactId: "art-1",
+        revisionId: "rev-1",
+        modality: "article",
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        videoUrl: "",
+        videoFileName: "doc.docx",
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        sizeBytes: 1024,
+        ticketExpiresAt: "2026-12-30T12:00:00.000Z",
+        targets: [
+          {
+            platform: "zhihu",
+            channel: "browser_extension",
+            creatorUploadUrl: "https://zhuanlan.zhihu.com/write",
+            title: "文章标题",
+            description: "摘要",
+            tags: [],
+            declareOriginal: true,
+            bilibiliTid: null,
+            posterUrl: "",
+            status: "pending",
+            note: null,
+            updatedAt: "2026-12-30T11:30:00.000Z",
+          },
+        ],
+        createdAt: "2026-12-30T11:30:00.000Z",
+      }),
+    ).rejects.toThrow(/仅支持视频/);
+
+    // —— 4) F-34: SocialPublishDrawer 在 isDirty 时切换音频模态先弹确认，且并发切换按请求序号防慢响应乱序覆盖 ——
+    const makeAudioView = (modality: "podcast_episode" | "music_release", titleLabel: string): SocialPublishView => ({
+      draft: {
+        artifactId: "art-aud-f34",
+        revisionId: "rev-aud-f34",
+        revisionNumber: 1,
+        videoTitle: titleLabel,
+        blobId: "blob-aud-f34",
+        mimeType: "audio/wav",
+        sizeBytes: 12_000_000,
+        durationMs: 180_000,
+        width: null,
+        height: null,
+        finalized: true,
+        modality,
+        audioRelease: {
+          coverArtifactId: null,
+          coverRevisionId: null,
+          instrumentalArtifactId: null,
+          instrumentalRevisionId: null,
+          lyricsArtifactId: null,
+          lyricsRevisionId: null,
+          lyricsText: null,
+          lyricist: null,
+          composer: null,
+          arranger: null,
+          singer: null,
+          genre: null,
+          isInstrumental: false,
+          isAiGenerated: true,
+        },
+        mode: "prefill_review",
+        scheduledPublishAt: null,
+        platforms:
+          modality === "music_release"
+            ? [
+                {
+                  platform: "tencent_musician",
+                  enabled: true,
+                  title: titleLabel,
+                  description: "音乐发行简介",
+                  tags: ["原创音乐"],
+                  declareOriginal: true,
+                  bilibiliTid: null,
+                  posterAtMs: null,
+                },
+              ]
+            : [
+                {
+                  platform: "xiaoyuzhou",
+                  enabled: true,
+                  title: titleLabel,
+                  description: "播客 Shownotes",
+                  tags: ["技术播客"],
+                  declareOriginal: true,
+                  bilibiliTid: null,
+                  posterAtMs: null,
+                },
+              ],
+        updatedAt: "2026-12-30T11:30:00.000Z",
+      },
+      recentDispatches: [],
+    });
+
+    let resolveSlowMusicReq: ((view: SocialPublishView) => void) | null = null;
+    let musicCallCount = 0;
+    const getAudioViewSpy = vi
+      .spyOn(agentApi, "getSocialPublishView")
+      .mockImplementation((_art, _rev, _sig, modality) => {
+        if (modality === "music_release") {
+          musicCallCount += 1;
+          if (musicCallCount === 1) {
+            return Promise.resolve(makeAudioView("music_release", "首次音乐发行草稿"));
+          }
+          // 第 2 次切音乐模拟慢响应，测试乱序竞争
+          return new Promise<SocialPublishView>(resolve => {
+            resolveSlowMusicReq = resolve;
+          });
+        }
+        return Promise.resolve(makeAudioView("podcast_episode", "播客单集草稿"));
+      });
+    vi.spyOn(agentApi, "getPodcastShow").mockResolvedValue({
+      configured: true,
+      showId: "psh-1",
+      title: "测试电台",
+      subtitle: "",
+      description: "简介",
+      authorName: "Jinkun",
+      ownerEmail: "",
+      category: "Technology",
+      language: "zh-cn",
+      coverArtifactId: null,
+      coverRevisionId: null,
+      feedUrl: "https://video.wangjinkun333.me/api/agent/v1/podcasts/feeds/pfd_test_token_12345678901234567890/rss.xml",
+      episodeCount: 1,
+      updatedAt: "2026-12-30T11:00:00.000Z",
+    });
+    vi.spyOn(agentApi, "listLibraryAssets").mockResolvedValue({ items: [], nextCursor: null });
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-aud-f34"
+        revisionId="rev-aud-f34"
+        revisionNumber={1}
+        onClose={() => {}}
+      />,
+    );
+
+    // 音频模态下即使宿主机响应了 MultiPost，抽屉也必须按 F-33 屏蔽 MultiPost（显示「未检测到扩展」）
+    expect(await screen.findByText(/未检测到扩展/)).toBeInTheDocument();
+    expect(screen.queryByText(/已连接 MultiPost/)).toBeNull();
+
+    // 修改当前播客标题制造 isDirty -> 点击「商业音乐发行」必须先弹未保存确认，不直接发请求
+    fireEvent.change(screen.getByLabelText("小宇宙播客标题"), {
+      target: { value: "未保存的播客新标题修改" },
+    });
+    await userEvent.click(screen.getByRole("button", { name: /商业音乐发行（三大音乐人三件套）/ }));
+    const switchDialog = screen.getByRole("alertdialog", { name: "切换音频模式未保存确认" });
+    expect(switchDialog).toBeInTheDocument();
+    expect(musicCallCount).toBe(0);
+
+    // 点击「继续编辑」保留未保存草稿
+    await userEvent.click(within(switchDialog).getByRole("button", { name: "继续编辑" }));
+    expect(screen.queryByRole("alertdialog", { name: "切换音频模式未保存确认" })).toBeNull();
+    expect(screen.getByLabelText("小宇宙播客标题")).toHaveValue("未保存的播客新标题修改");
+
+    // 再次点击切换并选择「放弃修改并切换」-> 成功切至商业音乐发行
+    await userEvent.click(screen.getByRole("button", { name: /商业音乐发行（三大音乐人三件套）/ }));
+    await userEvent.click(screen.getByRole("button", { name: "放弃修改并切换" }));
+    expect(await screen.findByLabelText("腾讯音乐人标题")).toHaveValue("首次音乐发行草稿");
+
+    // 切回播客后，连续触发「商业音乐发行（慢请求 #1）」再立刻点回「播客单集分发（快请求 #2）」：
+    // 慢返回的音乐请求 #1 绝不能覆盖较新的播客状态！
+    await userEvent.click(screen.getByRole("button", { name: /播客单集分发（RSS 四端同步 \+ 闭环预填）/ }));
+    expect(await screen.findByLabelText("小宇宙播客标题")).toHaveValue("播客单集草稿");
+
+    await userEvent.click(screen.getByRole("button", { name: /商业音乐发行（三大音乐人三件套）/ }));
+    expect(resolveSlowMusicReq).not.toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /播客单集分发（RSS 四端同步 \+ 闭环预填）/ }));
+    expect(await screen.findByLabelText("小宇宙播客标题")).toHaveValue("播客单集草稿");
+
+    await act(async () => {
+      resolveSlowMusicReq?.(makeAudioView("music_release", "过期慢响应绝不覆盖"));
+    });
+    expect(screen.getByLabelText("小宇宙播客标题")).toHaveValue("播客单集草稿");
+    expect(screen.queryByLabelText("腾讯音乐人标题")).toBeNull();
+    expect(getAudioViewSpy).toHaveBeenCalled();
+  });
+
+  it("Codex 二轮审计回归 [R2-03, R2-15]：AuthGate 刷新在途连续跨标签换号不漏监听且按 loadSeqRef 丢弃旧会话、音频模态切换在途禁用编辑/保存/重置并按 editVersionRef 防覆盖新编辑", async () => {
+    // —— 1) R2-03: AuthGate 在刷新期间（sessionRef.current 置空）再次收到跨标签 storage 事件仍继续发起最新核验，且旧慢响应被 loadSeqRef 丢弃 ——
+    clearInitialBootstrap();
+    const pendingSessionResolvers: Array<(s: Awaited<ReturnType<typeof authApi.authSession>>) => void> = [];
+    let authCallIndex = 0;
+    vi.spyOn(authApi, "authSession").mockImplementation(() => {
+      authCallIndex += 1;
+      if (authCallIndex === 1) {
+        return Promise.resolve({
+          enabled: true,
+          authenticated: true,
+          username: "user-alpha",
+          ownerId: "user-alpha",
+        });
+      }
+      return new Promise(resolve => {
+        pendingSessionResolvers.push(resolve);
+      });
+    });
+
+    const { unmount: unmountAuth } = render(
+      <AuthGate>
+        {studio => <div data-testid="r2-03-studio-owner">{studio.ownerId ?? "anon"}</div>}
+      </AuthGate>,
+    );
+    expect(await screen.findByTestId("r2-03-studio-owner")).toHaveTextContent("user-alpha");
+
+    // 第一次跨标签换号（user-beta）：AuthGate 将 sessionRef.current 置为 undefined 并发起请求 #2（慢请求挂起）
+    window.localStorage.setItem("vf:last-auth-user", "user-beta");
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "vf:last-auth-user",
+          oldValue: "user-alpha",
+          newValue: "user-beta",
+          storageArea: window.localStorage,
+        }),
+      );
+    });
+    expect(pendingSessionResolvers).toHaveLength(1);
+
+    // 请求 #2 仍在途、sessionRef.current 仍为 undefined 时，再次发生第二次跨标签换号（user-gamma）！
+    // R2-03: authEnabledRef 保持 true，绝不漏掉第二次事件，立即发起请求 #3
+    const genAfterBeta = getAuthGeneration();
+    window.localStorage.setItem("vf:last-auth-user", "user-gamma");
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "vf:last-auth-user",
+          oldValue: "user-beta",
+          newValue: "user-gamma",
+          storageArea: window.localStorage,
+        }),
+      );
+    });
+    expect(getAuthGeneration()).toBeGreaterThan(genAfterBeta);
+    expect(pendingSessionResolvers).toHaveLength(2);
+
+    // 请求 #3（user-gamma）先返回，随后旧请求 #2（user-beta）晚返回 -> loadSeqRef 必须只接受 #3 并丢弃 #2！
+    await act(async () => {
+      pendingSessionResolvers[1]!({
+        enabled: true,
+        authenticated: true,
+        username: "user-gamma",
+        ownerId: "user-gamma",
+      });
+    });
+    expect(await screen.findByTestId("r2-03-studio-owner")).toHaveTextContent("user-gamma");
+
+    await act(async () => {
+      pendingSessionResolvers[0]!({
+        enabled: true,
+        authenticated: true,
+        username: "user-beta",
+        ownerId: "user-beta",
+      });
+    });
+    expect(screen.getByTestId("r2-03-studio-owner")).toHaveTextContent("user-gamma");
+    unmountAuth();
+    cleanup();
+
+    // —— 2) R2-15: 双音频模态切换在途时禁用编辑/保存/重置，且 editVersionRef 发生变化时不调用 applyView 覆盖新输入 ——
+    let resolveInFlightSwitch: ((view: SocialPublishView) => void) | null = null;
+    vi.spyOn(agentApi, "getSocialPublishView").mockImplementation((_art, _rev, _sig, modality) => {
+      if (modality === "music_release") {
+        return new Promise<SocialPublishView>(resolve => {
+          resolveInFlightSwitch = resolve;
+        });
+      }
+      return Promise.resolve({
+        draft: {
+          artifactId: "art-r2-15",
+          revisionId: "rev-r2-15",
+          revisionNumber: 1,
+          videoTitle: "R2-15 音频切换保护",
+          blobId: "blob-r2-15",
+          mimeType: "audio/wav",
+          sizeBytes: 5_000_000,
+          durationMs: 90_000,
+          width: null,
+          height: null,
+          finalized: true,
+          modality: "podcast_episode",
+          mode: "prefill_review",
+          scheduledPublishAt: null,
+          platforms: [
+            {
+              platform: "xiaoyuzhou",
+              enabled: true,
+              title: "初始播客标题",
+              description: "初始播客简介",
+              tags: ["播客"],
+              declareOriginal: true,
+              bilibiliTid: null,
+              posterAtMs: null,
+            },
+          ],
+          updatedAt: "2026-12-30T11:30:00.000Z",
+        },
+        recentDispatches: [],
+      });
+    });
+    vi.spyOn(agentApi, "getPodcastShow").mockResolvedValue({
+      configured: true,
+      showId: "psh-r2-15",
+      title: "R2 电台",
+      subtitle: "",
+      description: "简介",
+      authorName: "Jinkun",
+      ownerEmail: "",
+      category: "Technology",
+      language: "zh-cn",
+      coverArtifactId: null,
+      coverRevisionId: null,
+      feedUrl: "https://video.wangjinkun333.me/api/agent/v1/podcasts/feeds/pfd_r2_15_token_12345678901234567890/rss.xml",
+      episodeCount: 1,
+      updatedAt: "2026-12-30T11:00:00.000Z",
+    });
+    vi.spyOn(agentApi, "listLibraryAssets").mockResolvedValue({ items: [], nextCursor: null });
+
+    render(
+      <SocialPublishDrawer
+        artifactId="art-r2-15"
+        revisionId="rev-r2-15"
+        revisionNumber={1}
+        onClose={() => {}}
+      />,
+    );
+
+    const titleInput = await screen.findByLabelText("小宇宙播客标题");
+    expect(titleInput).not.toBeDisabled();
+
+    // 发起切换至商业音乐发行（GET 挂起在途）
+    await userEvent.click(screen.getByRole("button", { name: /商业音乐发行（三大音乐人三件套）/ }));
+    expect(resolveInFlightSwitch).not.toBeNull();
+
+    // 切换在途期间：标题编辑框、保存草稿、恢复智能初稿、本期单集封面下拉框全部处于 disabled 态
+    expect(screen.getByLabelText("小宇宙播客标题")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存草稿" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "恢复智能初稿" })).toBeDisabled();
+    expect(screen.getByLabelText("本期单集封面")).toBeDisabled();
+
+    // 模拟在途期间输入合成收尾等事件递增了 editVersionRef：GET 返回后核对 editVersionRef 不一致，不得调用 applyView 覆盖最新编辑
+    fireEvent.change(screen.getByLabelText("小宇宙播客标题"), {
+      target: { value: "在途合成落地的新标题" },
+    });
+    await act(async () => {
+      resolveInFlightSwitch?.({
+        draft: {
+          artifactId: "art-r2-15",
+          revisionId: "rev-r2-15",
+          revisionNumber: 1,
+          videoTitle: "音乐草稿",
+          blobId: "blob-r2-15",
+          mimeType: "audio/wav",
+          sizeBytes: 5_000_000,
+          durationMs: 90_000,
+          width: null,
+          height: null,
+          finalized: true,
+          modality: "music_release",
+          mode: "prefill_review",
+          scheduledPublishAt: null,
+          platforms: [
+            {
+              platform: "tencent_musician",
+              enabled: true,
+              title: "不应覆盖的音乐标题",
+              description: "简介",
+              tags: [],
+              declareOriginal: true,
+              bilibiliTid: null,
+              posterAtMs: null,
+            },
+          ],
+          updatedAt: "2026-12-30T11:35:00.000Z",
+        },
+        recentDispatches: [],
+      });
+    });
+
+    expect(screen.getByLabelText("小宇宙播客标题")).toHaveValue("在途合成落地的新标题");
+    expect(screen.getByLabelText("小宇宙播客标题")).not.toBeDisabled();
   });
 });

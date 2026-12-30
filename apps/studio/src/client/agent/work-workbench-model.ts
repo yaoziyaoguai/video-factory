@@ -615,7 +615,7 @@ export function describeDeliveryFacts(
 
   if (proposal && media) {
     const finalOp = proposal.spec.operations.find(op => op.operationId === proposal.spec.finalOutput.operationId);
-    if (finalOp?.kind === "render" && finalOp.parameters.assembly !== "code_project") {
+    if (finalOp?.kind === "render" && finalOp.parameters.assembly !== "code_project" && finalOp.parameters.assembly !== "audio_podcast") {
       if (width === null && finalOp.parameters.width > 0) width = finalOp.parameters.width;
       if (height === null && finalOp.parameters.height > 0) height = finalOp.parameters.height;
     } else if (finalOp?.kind === "render" && finalOp.parameters.assembly === "code_project" && finalOp.parameters.expectedMediaKind !== "audio") {

@@ -224,7 +224,7 @@ async function timeline(
     at += length;
   }
   let finishingFallback: FinishingExportFallback | undefined;
-  if (!pars || pars.assembly === "code_project")
+  if (!pars || pars.assembly === "code_project" || pars.assembly === "audio_podcast")
     picture(await asset(base, run.title), 0, final.durationMs, 1);
   else {
     for (const [i, ref] of op.inputs.entries()) {
@@ -387,7 +387,7 @@ async function timeline(
     }
   }
   const rate =
-    pars && pars.assembly !== "code_project"
+    pars && pars.assembly !== "code_project" && pars.assembly !== "audio_podcast"
       ? pars.fps
       : (final.nominalFrameRate ?? final.frameRate);
   if (rate === null || rate <= 0)

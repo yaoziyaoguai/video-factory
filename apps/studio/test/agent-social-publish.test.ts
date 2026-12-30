@@ -7,12 +7,13 @@ import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { Writable } from "node:stream";
 import type { FastifyInstance } from "fastify";
+import Database from "better-sqlite3";
 import { buildFrameApp, redactSocialPublishTicketUrl } from "../src/server/agent/app.js";
 import { createAgentRuntime, type AgentRuntime } from "../src/server/agent/assembly.js";
 import { nextSeq } from "../src/server/agent/conversation-store.js";
 import { createWork } from "../src/server/agent/creative-work.js";
-import { rotateCredentialSecret } from "../src/server/agent/credential-cipher.js";
-import type { AgentDatabase } from "../src/server/agent/db.js";
+import { configureCredentialCipher, rotateCredentialSecret } from "../src/server/agent/credential-cipher.js";
+import { MIGRATIONS, openAgentDatabase, type AgentDatabase } from "../src/server/agent/db.js";
 import {
   clearExtractedFrameCache,
   clearProbeVideoCache,
@@ -26,7 +27,9 @@ import {
 } from "../src/server/agent/offline.js";
 import type { ProductionBlobs } from "../src/server/agent/production-blobs.js";
 import {
+  DOMESTIC_CREATOR_ORIGINS,
   hashSocialPublishTicket,
+  isAllowedSocialPublishTicketOrigin,
   redactSensitiveSecrets,
   resolveSocialPublishTicketTtlMs,
   SOCIAL_PUBLISH_LARGE_TICKET_TTL_MS,
@@ -47,6 +50,9 @@ import type {
 import {
   ALLOWED_BILIBILI_TIDS,
   DOMESTIC_PLATFORM_ORDER,
+  DOMESTIC_PLATFORM_SPECS,
+  EXTENDED_DOMESTIC_PLATFORMS,
+  PRIMARY_DOMESTIC_PLATFORMS,
   WEIXIN_CHANNELS_TITLE_PATTERN,
   countChars,
   isValidTopicTag,
@@ -511,14 +517,14 @@ test("2. 草稿保存、重置与五平台业务规则拒绝（视频号过短/�
   assert.equal(savedView.draft.mode, "auto_submit");
   assert.equal(savedView.draft.scheduledPublishAt, validScheduleIso);
   assert.equal(savedView.draft.platforms[0].title, "手冲咖啡探店自定义标题");
-  assert.equal(savedView.draft.platforms[1].enabled, false);
+  assert.equal(savedView.draft.platforms[1]!.enabled, false);
 
   // 再次 GET 返回已保存草稿
   const reread = h.runtime.service.getSocialPublishView(owner, seed.artifactId, seed.revisionId);
   assert.equal(reread.draft.mode, "auto_submit");
   assert.equal(reread.draft.platforms[0].title, "手冲咖啡探店自定义标题");
 
-  // 2) resetToGenerated: true 重新用本地智能提炼器生成五平台初稿并落库返回
+  // 2) resetToGenerated: true 重新用本地智能提炼器生成 12 平台初稿（主力 5 启用 + 扩展 7 默认不勾选）并落库返回
   const resetRes = await h.app.inject({
     method: "POST",
     url: `/api/agent/v1/artifacts/${seed.artifactId}/revisions/${seed.revisionId}/social-publish/draft`,
@@ -535,7 +541,13 @@ test("2. 草稿保存、重置与五平台业务规则拒绝（视频号过短/�
   const resetView = resetRes.json() as SocialPublishView;
   assert.equal(resetView.draft.mode, "prefill_review");
   assert.equal(resetView.draft.scheduledPublishAt, null);
-  assert.ok(resetView.draft.platforms.every(p => p.enabled === true));
+  assert.ok(
+    resetView.draft.platforms.every(p =>
+      (PRIMARY_DOMESTIC_PLATFORMS as readonly string[]).includes(p.platform)
+        ? p.enabled === true
+        : p.enabled === false,
+    ),
+  );
   assert.deepEqual(resetView.draft.platforms, initial.draft.platforms);
 
   // 3) 校验拒绝：微信视频号短标题过短（< 6 字）
@@ -751,7 +763,7 @@ test("3. 幂等重放与冲突 409、跨用户 404 隔离、票据免 Cookie 全
   );
   assert.equal(
     h.db.prepare("SELECT COUNT(*) FROM social_publish_tickets WHERE dispatch_id = ?").pluck().get(dispatch.dispatchId),
-    1 + 3, // 1 个视频票据 + 3 个启用平台封面票据
+    1 + 1 + 1 + 3, // 1 个权威 dispatch 票据 + 1 个视频票据 + 1 个通用 asset 票据 + 3 个启用平台封面票据
   );
 
   // —— 幂等冲突 409：同 commandId 但不同载荷 ——
@@ -1060,7 +1072,7 @@ test("4. 票据 CORS OPTIONS 预检：放行受信任创作者后台与浏览器
     nowIso: new Date(h.nowMs()).toISOString(),
   });
   const initial = h.runtime.service.getSocialPublishView(owner, seed.artifactId, seed.revisionId);
-  const dispatch = h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
+  const dispatch = await h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
     commandId: "cmd-cors-dispatch",
     confirmExternalPublish: true,
     mode: "prefill_review",
@@ -1192,7 +1204,7 @@ test("5. 审计回归：回执乱序状态单调防倒退、不同 dispatchId �
     assert.equal((badDraftRes.json() as { code: string }).code, "INVALID_INPUT");
 
     // 默认 posterAtMs: null 允许创建投递并成功抽取 0ms 首帧 JPEG 封面
-    const okDispatch = h.runtime.service.createSocialPublishDispatch(owner, artId, revId, {
+    const okDispatch = await h.runtime.service.createSocialPublishDispatch(owner, artId, revId, {
       commandId: `cmd-null-dur-ok-${String(zeroOrNullDuration)}`,
       confirmExternalPublish: true,
       mode: "prefill_review",
@@ -1234,14 +1246,14 @@ test("5. 审计回归：回执乱序状态单调防倒退、不同 dispatchId �
   });
   const basePlatforms = h.runtime.service.getSocialPublishView(owner, seed.artifactId, seed.revisionId).draft.platforms;
 
-  const d1 = h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
+  const d1 = await h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
     commandId: "cmd-d1",
     confirmExternalPublish: true,
     mode: "prefill_review",
     scheduledPublishAt: null,
     platforms: basePlatforms,
   });
-  const d2 = h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
+  const d2 = await h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
     commandId: "cmd-d2",
     confirmExternalPublish: true,
     mode: "prefill_review",
@@ -1321,7 +1333,7 @@ test("5. 审计回归：回执乱序状态单调防倒退、不同 dispatchId �
   assert.ok(ticketsBeforeAdvance >= 12);
 
   h.advanceClockMs(16 * 60 * 1000);
-  const d3 = h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
+  const d3 = await h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
     commandId: "cmd-d3-sweep",
     confirmExternalPublish: true,
     mode: "prefill_review",
@@ -1360,7 +1372,7 @@ test("6. 权威投递回源端点 GET/OPTIONS /tickets/:ticket/dispatch 与精�
 
   const view = h.runtime.service.getSocialPublishView(owner, seed.artifactId, seed.revisionId);
   const scheduleIso = new Date(h.nowMs() + 4 * 60 * 60 * 1000).toISOString();
-  const dispatch = h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
+  const dispatch = await h.runtime.service.createSocialPublishDispatch(owner, seed.artifactId, seed.revisionId, {
     commandId: "cmd-create-auth-dispatch",
     confirmExternalPublish: true,
     mode: "auto_submit",
@@ -1711,7 +1723,7 @@ test("8. P2 服务端加固：Fastify 日志票据脱敏、库内哈希/加密�
   const unifiedPlatforms = unifiedView.draft.platforms.map(p =>
     p.platform === "douyin" ? { ...p, posterAtMs: 1500 } : { ...p, enabled: false },
   ) as SocialPublishDraft["platforms"];
-  const dUnified = runtime.service.createSocialPublishDispatch(owner, artUnified, revUnified, {
+  const dUnified = await runtime.service.createSocialPublishDispatch(owner, artUnified, revUnified, {
     commandId: "cmd-h-unified-1",
     confirmExternalPublish: true,
     mode: "prefill_review",
@@ -2627,4 +2639,547 @@ test("Batch 3：迁移 48 索引、1080p 高清封面、customPoster 标志、�
   const remainingReceipts = Number(h.db.prepare("SELECT COUNT(*) FROM social_publish_command_receipts").pluck().get());
   assert.equal(remainingTickets, 0);
   assert.equal(remainingReceipts, 0);
+});
+
+test("Stage 1 (0.1.73)：12 平台矩阵与存量 5 平台兼容、v48->v49 表重建迁移与密钥轮换、/tickets/:ticket/asset、淘宝光合 1.5 GiB/15m 与百家号 8 字门槛、B站音乐叶子分区及多子域 CORS", async t => {
+  const secretA = "stage1-secret-alpha-0123456789abcdef012345";
+  const secretB = "stage1-secret-bravo-fedcba9876543210987654";
+  const previousSecret = process.env.FRAME_CREDENTIAL_SECRET;
+  process.env.FRAME_CREDENTIAL_SECRET = secretA;
+  t.after(() => {
+    if (previousSecret === undefined) delete process.env.FRAME_CREDENTIAL_SECRET;
+    else process.env.FRAME_CREDENTIAL_SECRET = previousSecret;
+  });
+
+  // —— 1) 真实 v48 -> v49 SQLite 父表重建迁移核验（存量票据行与双复合索引完整保留） ——
+  const migDir = await mkdtemp(path.join(tmpdir(), "frame-social-mig-v49-"));
+  t.after(async () => {
+    await rm(migDir, { recursive: true, force: true });
+  });
+  {
+    const preDb = new Database(path.join(migDir, "agent.db"));
+    preDb.pragma("journal_mode = WAL");
+    preDb.pragma("foreign_keys = ON");
+    preDb.exec(`CREATE TABLE agent_schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`);
+    for (const mig of MIGRATIONS) {
+      if (mig.version > 48) break;
+      if (mig.foreignKeys === "off") preDb.pragma("foreign_keys = OFF");
+      preDb.transaction(() => {
+        for (const sql of mig.statements) preDb.exec(sql);
+        mig.data?.(preDb);
+        preDb.prepare("INSERT INTO agent_schema_migrations(version, applied_at) VALUES (?, ?)").run(
+          mig.version,
+          "2026-12-28T00:00:00.000Z",
+        );
+      }).immediate();
+      if (mig.foreignKeys === "off") preDb.pragma("foreign_keys = ON");
+    }
+    configureCredentialCipher(preDb, secretA);
+    preDb.prepare(
+      `INSERT INTO conversations(id, owner_id, title, revision, created_seq, epoch, pi_session_id, created_at, updated_at)
+       VALUES ('conv-pre49', 'owner-pre49', '旧库会话', 1, 1, 0, 'pi-pre49', '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z')`,
+    ).run();
+    preDb.prepare(
+      `INSERT INTO artifacts(id, conversation_id, owner_id, title, kind, work_id, head_revision_id, head_revision_number, created_seq, created_at, updated_at)
+       VALUES ('art-pre49', 'conv-pre49', 'owner-pre49', '旧库成片', 'video', NULL, 'rev-pre49', 1, 1, '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z')`,
+    ).run();
+    preDb.prepare(
+      `INSERT INTO artifact_revisions(id, artifact_id, revision_number, base_revision_id, request_id, run_id, digest, content_json, created_at, origin_kind)
+       VALUES ('rev-pre49', 'art-pre49', 1, NULL, NULL, NULL, 'sha256:00', '{"format":"media","blobId":"blob-pre49","mimeType":"video/mp4"}', '2026-12-28T00:00:00.000Z', 'production_output')`,
+    ).run();
+    preDb.prepare(
+      `INSERT INTO production_blobs(id, owner_id, conversation_id, digest, mime_type, size_bytes, duration_ms, created_at)
+       VALUES ('blob-pre49', 'owner-pre49', 'conv-pre49', 'sha256:11', 'video/mp4', 1024, 3000, '2026-12-28T00:00:00.000Z')`,
+    ).run();
+    preDb.prepare(
+      `INSERT INTO social_publish_dispatches(
+         dispatch_id, owner_id, artifact_id, revision_id, mode, scheduled_publish_at,
+         video_file_name, mime_type, size_bytes, video_ticket, ticket_expires_at, targets_json, created_at
+       ) VALUES (
+         'spd-pre49', 'owner-pre49', 'art-pre49', 'rev-pre49', 'prefill_review', NULL,
+         'pre49.mp4', 'video/mp4', 1024, 'expired', '2026-12-28T00:15:00.000Z', '[]', '2026-12-28T00:00:00.000Z'
+       )`,
+    ).run();
+    preDb.prepare(
+      `INSERT INTO social_publish_tickets(
+         ticket, dispatch_id, owner_id, blob_id, kind, poster_at_ms, file_name, mime_type, expires_at, created_at
+       ) VALUES (
+         'hash-pre49-video', 'spd-pre49', 'owner-pre49', 'blob-pre49', 'video', NULL,
+         'pre49.mp4', 'video/mp4', '2026-12-28T00:15:00.000Z', '2026-12-28T00:00:00.000Z'
+       )`,
+    ).run();
+    preDb.close();
+
+    const upgraded = openAgentDatabase(migDir);
+    try {
+      assert.equal(
+        upgraded.prepare("SELECT COUNT(*) FROM agent_schema_migrations WHERE version = 49").pluck().get(),
+        1,
+      );
+      const survivedTicket = upgraded
+        .prepare("SELECT ticket, blob_id, kind, ordinal, asset_key FROM social_publish_tickets WHERE ticket = 'hash-pre49-video'")
+        .get() as { ticket: string; blob_id: string | null; kind: string; ordinal: number; asset_key: string } | undefined;
+      assert.deepEqual(survivedTicket, {
+        ticket: "hash-pre49-video",
+        blob_id: "blob-pre49",
+        kind: "video",
+        ordinal: 0,
+        asset_key: "video:0",
+      });
+      const indexes = upgraded
+        .prepare(
+          `SELECT name FROM sqlite_master
+           WHERE type = 'index'
+             AND name IN ('idx_social_publish_tickets_expires', 'idx_social_publish_tickets_owner_expires')`,
+        )
+        .all() as { name: string }[];
+      assert.equal(indexes.length, 2);
+    } finally {
+      upgraded.close();
+    }
+  }
+
+  // —— 2) 12 平台初稿合成（极短标题自动补足百家号 >=8 字、企鹅号 >=6 字、大鱼/生活号 >=5 字）与存量 5 平台草稿无缝合并 ——
+  const h = await createSocialPublishHarness(t);
+  const mp4Path = path.join(h.dataDir, "stage1-12plat.mp4");
+  const videoBytes = await makeMinimalMp4(mp4Path, 3);
+  const owner = "owner-stage1";
+  const conv = h.runtime.service.createConversation(owner, {
+    commandId: "cmd-stage1-conv",
+    title: "12 平台与资产票据测试",
+  }).conversation;
+  const nowIso = new Date(h.nowMs()).toISOString();
+
+  const shortSeed = seedVideoWithSubtitlesAndScript({
+    db: h.db,
+    blobs: h.blobs,
+    ownerId: owner,
+    conversationId: conv.id,
+    videoBytes,
+    artifactTitle: "缆车！",
+    durationMs: 3000,
+    nowIso,
+  });
+
+  const view12 = h.runtime.service.getSocialPublishView(owner, shortSeed.artifactId, shortSeed.revisionId);
+  assert.equal(view12.draft.modality, "video");
+  assert.equal(view12.draft.platforms.length, DOMESTIC_PLATFORM_ORDER.length);
+  assert.deepEqual(
+    view12.draft.platforms.map(p => p.platform),
+    [...DOMESTIC_PLATFORM_ORDER],
+  );
+  assert.deepEqual(
+    view12.draft.platforms.filter(p => p.enabled).map(p => p.platform),
+    [...PRIMARY_DOMESTIC_PLATFORMS],
+  );
+  assert.deepEqual(
+    view12.draft.platforms.filter(p => !p.enabled).map(p => p.platform),
+    [...EXTENDED_DOMESTIC_PLATFORMS],
+  );
+
+  // 将全部 12 平台全部设为 enabled: true，验证生成的默认文案在所有 12 平台零报错通过
+  const all12Enabled = view12.draft.platforms.map(p => ({ ...p, enabled: true }));
+  assert.deepEqual(
+    validateSocialPublishPlatforms(all12Enabled, {
+      requireAtLeastOneEnabled: true,
+      durationMs: view12.draft.durationMs,
+      sizeBytes: view12.draft.sizeBytes,
+    }),
+    [],
+  );
+  assert.ok(countChars(all12Enabled.find(p => p.platform === "baijiahao")!.title) >= 8);
+  assert.ok(countChars(all12Enabled.find(p => p.platform === "penguin")!.title) >= 6);
+  assert.ok(countChars(all12Enabled.find(p => p.platform === "dayu")!.title) >= 5);
+  assert.ok(countChars(all12Enabled.find(p => p.platform === "alipay_life")!.title) >= 5);
+
+  // 模拟数据库存量 0.1.72 仅含 5 平台的草稿行：GET 自动补齐为 12 平台且保留原 5 平台编辑，且旧 5 平台请求体可直接保存/投递
+  const legacy5Platforms = view12.draft.platforms
+    .filter(p => (PRIMARY_DOMESTIC_PLATFORMS as readonly string[]).includes(p.platform))
+    .map(p => (p.platform === "douyin" ? { ...p, title: "存量五平台抖音标题" } : p));
+  h.db
+    .prepare(
+      `INSERT INTO social_publish_drafts(owner_id, artifact_id, revision_id, mode, scheduled_publish_at, platforms_json, updated_at)
+       VALUES (?, ?, ?, 'prefill_review', NULL, ?, ?)`,
+    )
+    .run(owner, shortSeed.artifactId, shortSeed.revisionId, canonicalJson(legacy5Platforms), nowIso);
+
+  const hydratedFromLegacy5 = h.runtime.service.getSocialPublishView(owner, shortSeed.artifactId, shortSeed.revisionId);
+  assert.equal(hydratedFromLegacy5.draft.platforms.length, DOMESTIC_PLATFORM_ORDER.length);
+  assert.equal(hydratedFromLegacy5.draft.platforms[0].title, "存量五平台抖音标题");
+  assert.ok(
+    hydratedFromLegacy5.draft.platforms
+      .filter(p => (EXTENDED_DOMESTIC_PLATFORMS as readonly string[]).includes(p.platform))
+      .every(p => p.enabled === false && p.title.length > 0),
+  );
+
+  const saveLegacy5Res = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${shortSeed.artifactId}/revisions/${shortSeed.revisionId}/social-publish/draft`,
+    headers: studioMutationHeaders(owner),
+    payload: {
+      commandId: "cmd-save-legacy-5",
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: legacy5Platforms,
+    },
+  });
+  assert.equal(saveLegacy5Res.statusCode, 200);
+  assert.equal((saveLegacy5Res.json() as SocialPublishView).draft.platforms.length, DOMESTIC_PLATFORM_ORDER.length);
+
+  // —— 3) B站音乐叶子分区（28/31/59/193）推理与主分区 3 拦截 ——
+  assert.equal(ALLOWED_BILIBILI_TIDS.has(28), true);
+  assert.equal(ALLOWED_BILIBILI_TIDS.has(31), true);
+  assert.equal(ALLOWED_BILIBILI_TIDS.has(59), true);
+  assert.equal(ALLOWED_BILIBILI_TIDS.has(193), true);
+  assert.equal(ALLOWED_BILIBILI_TIDS.has(3), false);
+
+  for (const musicCase of [
+    { title: "深夜木吉他指弹演奏实录", expectedTid: 59 },
+    { title: "女声粤语翻唱 cover 现场版", expectedTid: 31 },
+    { title: "独立音乐人原创歌曲单曲首发", expectedTid: 28 },
+    { title: "年度单曲官方MV概念音乐视频", expectedTid: 193 },
+  ]) {
+    const mSeed = seedVideoWithSubtitlesAndScript({
+      db: h.db,
+      blobs: h.blobs,
+      ownerId: owner,
+      conversationId: conv.id,
+      videoBytes,
+      workTitle: musicCase.title,
+      artifactTitle: musicCase.title,
+      nowIso,
+    });
+    const mView = h.runtime.service.getSocialPublishView(owner, mSeed.artifactId, mSeed.revisionId);
+    assert.equal(
+      mView.draft.platforms.find(p => p.platform === "bilibili")!.bilibiliTid,
+      musicCase.expectedTid,
+      `expected tid ${musicCase.expectedTid} for "${musicCase.title}"`,
+    );
+  }
+
+  const badRootMusicTid = view12.draft.platforms.map(p =>
+    p.platform === "bilibili" ? { ...p, enabled: true, bilibiliTid: 3 } : p,
+  );
+  const badRootTidRes = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${shortSeed.artifactId}/revisions/${shortSeed.revisionId}/social-publish/draft`,
+    headers: studioMutationHeaders(owner),
+    payload: {
+      commandId: "cmd-bad-bili-tid-3",
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: badRootMusicTid,
+    },
+  });
+  assert.equal(badRootTidRes.statusCode, 400);
+  assert.equal((badRootTidRes.json() as { code: string }).code, "INVALID_INPUT");
+
+  // —— 4) 扩展平台专属规则：百家号 <8 字拦截、淘宝光合 >1.5 GiB 与 >15 分钟仅在启用时拦截 ——
+  const shortBaijiahao = view12.draft.platforms.map(p =>
+    p.platform === "baijiahao" ? { ...p, enabled: true, title: "只有七个字标题" } : p,
+  );
+  const shortBjhRes = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${shortSeed.artifactId}/revisions/${shortSeed.revisionId}/social-publish/draft`,
+    headers: studioMutationHeaders(owner),
+    payload: {
+      commandId: "cmd-bad-bjh-7chars",
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: shortBaijiahao,
+    },
+  });
+  assert.equal(shortBjhRes.statusCode, 400);
+  assert.match((shortBjhRes.json() as { message: string }).message, /8–30/);
+
+  // 构造一条时长 16 分钟（> 淘宝光合 15m）的修订，且验证 sizeBytes > 1.5 GiB 校验
+  const overGuangheSize = 1610612736 + 1024; // 1.5 GiB + 1 KiB
+  assert.equal(
+    validateSocialPublishPlatforms(
+      view12.draft.platforms.map(p =>
+        p.platform === "taobao_guanghe" ? { ...p, enabled: false } : p,
+      ),
+      { requireAtLeastOneEnabled: true, sizeBytes: overGuangheSize, durationMs: 16 * 60_000 },
+    ).length,
+    0,
+    "淘宝光合未勾选时不得阻断 1.5GiB+ / 16m 成片推送到其他平台",
+  );
+  const guangheEnabledIssues = validateSocialPublishPlatforms(
+    view12.draft.platforms.map(p =>
+      p.platform === "taobao_guanghe" ? { ...p, enabled: true } : { ...p, enabled: false },
+    ),
+    { requireAtLeastOneEnabled: true, sizeBytes: overGuangheSize, durationMs: 16 * 60_000 },
+  );
+  assert.ok(guangheEnabledIssues.some(i => i.platform === "taobao_guanghe" && i.field === "videoSize"));
+  assert.ok(guangheEnabledIssues.some(i => i.platform === "taobao_guanghe" && i.field === "videoDuration"));
+
+  const longSeed = seedVideoWithSubtitlesAndScript({
+    db: h.db,
+    blobs: h.blobs,
+    ownerId: owner,
+    conversationId: conv.id,
+    videoBytes,
+    artifactTitle: "十六分钟长视频压测",
+    durationMs: 16 * 60_000,
+    nowIso,
+  });
+  const longView = h.runtime.service.getSocialPublishView(owner, longSeed.artifactId, longSeed.revisionId);
+  const saveLongWithGuangheDisabled = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${longSeed.artifactId}/revisions/${longSeed.revisionId}/social-publish/draft`,
+    headers: studioMutationHeaders(owner),
+    payload: {
+      commandId: "cmd-long-guanghe-disabled",
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: longView.draft.platforms, // taobao_guanghe 默认为 false
+    },
+  });
+  assert.equal(saveLongWithGuangheDisabled.statusCode, 200);
+
+  const saveLongWithGuangheEnabled = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${longSeed.artifactId}/revisions/${longSeed.revisionId}/social-publish/draft`,
+    headers: studioMutationHeaders(owner),
+    payload: {
+      commandId: "cmd-long-guanghe-enabled",
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: longView.draft.platforms.map(p =>
+        p.platform === "taobao_guanghe" ? { ...p, enabled: true } : p,
+      ),
+    },
+  });
+  assert.equal(saveLongWithGuangheEnabled.statusCode, 400);
+  assert.match((saveLongWithGuangheEnabled.json() as { message: string }).message, /15 分钟/);
+
+  // —— 5) 12 平台全量投递、dispatchTicket + /tickets/:ticket/asset 流式端点、多子域 CORS、media-retention 与主密钥轮换 ——
+  const dispatch12Res = await h.app.inject({
+    method: "POST",
+    url: `/api/agent/v1/artifacts/${shortSeed.artifactId}/revisions/${shortSeed.revisionId}/social-publish/dispatches`,
+    headers: studioMutationHeaders(owner),
+    payload: {
+      commandId: "cmd-dispatch-all-12",
+      confirmExternalPublish: true,
+      mode: "prefill_review",
+      scheduledPublishAt: null,
+      platforms: all12Enabled,
+    },
+  });
+  assert.equal(dispatch12Res.statusCode, 200);
+  const dispatch12 = dispatch12Res.json() as SocialPublishDispatch;
+  assert.equal(dispatch12.targets.length, DOMESTIC_PLATFORM_ORDER.length);
+  assert.equal(dispatch12.modality, "video");
+  assert.equal(dispatch12.targets.find(t => t.platform === "weibo")?.doubleHashTag, true);
+  assert.ok(dispatch12.dispatchTicketUrl);
+  assert.ok(dispatch12.receiptsTicketUrl);
+  assert.equal(dispatch12.assets?.length, 1);
+  const videoAsset = dispatch12.assets![0]!;
+  assert.equal(videoAsset.role, "video");
+  assert.equal(videoAsset.ordinal, 0);
+  assert.equal(videoAsset.sizeBytes, videoBytes.length);
+  assert.match(videoAsset.url, /^\/api\/agent\/v1\/social-publish\/tickets\/tkt_[A-Za-z0-9_-]{32}\/asset$/);
+
+  const rawDispatchTicket = dispatch12.dispatchTicketUrl!.split("/").at(-2)!;
+  const rawVideoTicket = dispatch12.videoUrl.split("/").at(-2)!;
+  const rawAssetTicket = videoAsset.url.split("/").at(-2)!;
+  assert.notEqual(rawDispatchTicket, rawVideoTicket);
+  assert.notEqual(rawAssetTicket, rawVideoTicket);
+  assert.notEqual(rawDispatchTicket, rawAssetTicket);
+
+  // Fastify 日志脱敏覆盖 /asset
+  assert.equal(
+    redactSocialPublishTicketUrl(`${videoAsset.url}?token=1`),
+    "/api/agent/v1/social-publish/tickets/[REDACTED]/asset?token=1",
+  );
+
+  // dispatchTicket 仅授权访问 /dispatch 与 /receipts，严禁混用读取 /video、/poster 或 /asset
+  const authByDispatchTicket = await h.app.inject({
+    method: "GET",
+    url: dispatch12.dispatchTicketUrl!,
+    headers: { origin: "chrome-extension://abcdefghijklmnop" },
+  });
+  assert.equal(authByDispatchTicket.statusCode, 200);
+  const authBody = authByDispatchTicket.json() as SocialPublishTicketDispatchResponse;
+  assert.deepEqual(authBody, { dispatch: dispatch12 });
+  assert.equal(authBody.dispatch.videoUrl, dispatch12.videoUrl);
+
+  for (const forbiddenKindSuffix of ["video", "poster", "asset"] as const) {
+    const res = await h.app.inject({
+      method: "GET",
+      url: `/api/agent/v1/social-publish/tickets/${rawDispatchTicket}/${forbiddenKindSuffix}`,
+    });
+    assert.equal(res.statusCode, 404, `dispatch ticket must not resolve /${forbiddenKindSuffix}`);
+  }
+
+  // dispatchTicket 直写扩展平台（如百家号）回执成功
+  const bjhReceiptRes = await h.app.inject({
+    method: "POST",
+    url: dispatch12.receiptsTicketUrl!,
+    headers: {
+      origin: "chrome-extension://abcdefghijklmnop",
+      "content-type": "application/json",
+      "x-video-factory-request": "studio",
+    },
+    payload: {
+      commandId: "cmd-rcpt-bjh-1",
+      platform: "baijiahao",
+      status: "prefilled",
+      note: "百家号 videoV2 标题与视频已预填",
+    },
+  });
+  assert.equal(bjhReceiptRes.statusCode, 200);
+  assert.equal(
+    (bjhReceiptRes.json() as SocialPublishDispatch).targets.find(t => t.platform === "baijiahao")?.status,
+    "prefilled",
+  );
+
+  // /tickets/:ticket/asset 支持 200 全量流、206 Range、304 ETag、416 越界，以及全部 12 平台多子域创作者 Origin 白名单
+  const allExpectedOrigins = DOMESTIC_PLATFORM_ORDER.flatMap(p => DOMESTIC_PLATFORM_SPECS[p].creatorOrigins);
+  for (const expectedOrigin of allExpectedOrigins) {
+    assert.equal(DOMESTIC_CREATOR_ORIGINS.has(expectedOrigin), true, `missing origin ${expectedOrigin}`);
+    assert.equal(isAllowedSocialPublishTicketOrigin(expectedOrigin, UI_ORIGIN), true);
+  }
+  for (const multiSubOrigin of [
+    "https://mp.toutiao.com",
+    "https://studio.ixigua.com",
+    "https://baijiahao.baidu.com",
+    "https://om.qq.com",
+    "https://mp.dayu.com",
+    "https://mp.youku.com",
+    "https://guanghe.taobao.com",
+    "https://b.alipay.com",
+    "https://s.alipay.com",
+    "https://c.alipay.com",
+    "https://t.bilibili.com",
+  ]) {
+    const optRes = await h.app.inject({
+      method: "OPTIONS",
+      url: videoAsset.url,
+      headers: {
+        origin: multiSubOrigin,
+        "access-control-request-method": "GET",
+        "access-control-request-headers": "Range",
+      },
+    });
+    assert.equal(optRes.statusCode, 204, `OPTIONS failed for ${multiSubOrigin}`);
+    assert.equal(optRes.headers["access-control-allow-origin"], multiSubOrigin);
+  }
+
+  for (const untrustedOrigin of ["https://sub.s.alipay.com", "https://evil-alipay.com"]) {
+    assert.equal(isAllowedSocialPublishTicketOrigin(untrustedOrigin, UI_ORIGIN), false);
+    const blocked = await h.app.inject({
+      method: "GET",
+      url: videoAsset.url,
+      headers: { origin: untrustedOrigin },
+    });
+    assert.equal(blocked.statusCode, 403);
+  }
+
+  const assetFullRes = await h.app.inject({
+    method: "GET",
+    url: videoAsset.url,
+    headers: { origin: "https://s.alipay.com" },
+  });
+  assert.equal(assetFullRes.statusCode, 200);
+  assert.equal(assetFullRes.headers["content-type"], "video/mp4");
+  assert.equal(assetFullRes.headers["access-control-allow-origin"], "https://s.alipay.com");
+  assert.ok(assetFullRes.rawPayload.equals(videoBytes));
+
+  const asset304Res = await h.app.inject({
+    method: "GET",
+    url: videoAsset.url,
+    headers: { "if-none-match": String(assetFullRes.headers.etag) },
+  });
+  assert.equal(asset304Res.statusCode, 304);
+
+  const assetRangeRes = await h.app.inject({
+    method: "GET",
+    url: videoAsset.url,
+    headers: {
+      origin: "https://mp.youku.com",
+      range: "bytes=8-39",
+    },
+  });
+  assert.equal(assetRangeRes.statusCode, 206);
+  assert.equal(assetRangeRes.headers["content-range"], `bytes 8-39/${videoBytes.length}`);
+  assert.ok(assetRangeRes.rawPayload.equals(videoBytes.subarray(8, 40)));
+
+  const asset416Res = await h.app.inject({
+    method: "GET",
+    url: videoAsset.url,
+    headers: { range: `bytes=${videoBytes.length + 100}-${videoBytes.length + 200}` },
+  });
+  assert.equal(asset416Res.statusCode, 416);
+
+  // 主密钥轮换覆盖 dispatch_ticket 与 assets_json
+  const storedBeforeRotate = h.db
+    .prepare("SELECT dispatch_ticket, assets_json FROM social_publish_dispatches WHERE dispatch_id = ?")
+    .get(dispatch12.dispatchId) as { dispatch_ticket: string; assets_json: string };
+  assert.ok(storedBeforeRotate.dispatch_ticket.startsWith("enc:v1:"));
+  assert.ok(storedBeforeRotate.assets_json.startsWith("enc:v1:"));
+  assert.ok(!storedBeforeRotate.dispatch_ticket.includes(rawDispatchTicket));
+  assert.ok(!storedBeforeRotate.assets_json.includes(rawAssetTicket));
+
+  rotateCredentialSecret(h.db, secretA, secretB);
+
+  const storedAfterRotate = h.db
+    .prepare("SELECT dispatch_ticket, assets_json FROM social_publish_dispatches WHERE dispatch_id = ?")
+    .get(dispatch12.dispatchId) as { dispatch_ticket: string; assets_json: string };
+  assert.notEqual(storedAfterRotate.dispatch_ticket, storedBeforeRotate.dispatch_ticket);
+  assert.notEqual(storedAfterRotate.assets_json, storedBeforeRotate.assets_json);
+
+  const readAfterRotate = await h.app.inject({
+    method: "GET",
+    url: dispatch12.dispatchTicketUrl!,
+  });
+  assert.equal(readAfterRotate.statusCode, 200);
+  assert.equal(
+    (readAfterRotate.json() as SocialPublishTicketDispatchResponse).dispatch.assets?.[0]?.url,
+    videoAsset.url,
+  );
+
+  // media-retention：即使仅剩无 blob_id 的 dispatch 票据 + kind='asset' 票据，超龄非 head blob 依然受保护不可误删
+  const oldIso = new Date(h.nowMs() - 45 * 24 * 60 * 60 * 1000).toISOString();
+  const newerBlob = h.blobs.persist(owner, conv.id, Buffer.concat([videoBytes, Buffer.from("head2")]), "video/mp4", 3000);
+  const revHead2 = newAgentId("rev");
+  const head2Content: MediaContent = { format: "media", blobId: newerBlob.id, mimeType: "video/mp4", durationMs: 3000 };
+  h.db
+    .prepare(
+      `INSERT INTO artifact_revisions(id, artifact_id, revision_number, base_revision_id, request_id, run_id, digest, content_json, created_at, origin_kind)
+       VALUES (?, ?, 2, ?, NULL, NULL, ?, ?, ?, 'production_output')`,
+    )
+    .run(revHead2, shortSeed.artifactId, shortSeed.revisionId, digestOf(head2Content), canonicalJson(head2Content), nowIso);
+  h.db
+    .prepare("UPDATE artifacts SET head_revision_id = ?, head_revision_number = 2 WHERE id = ?")
+    .run(revHead2, shortSeed.artifactId);
+  h.db.prepare("UPDATE production_blobs SET created_at = ? WHERE id = ?").run(oldIso, shortSeed.blobId);
+  h.db.prepare("UPDATE artifact_revisions SET created_at = ? WHERE id = ?").run(oldIso, shortSeed.revisionId);
+  h.db
+    .prepare("DELETE FROM social_publish_tickets WHERE dispatch_id = ? AND kind IN ('video', 'poster')")
+    .run(dispatch12.dispatchId);
+
+  assert.equal(
+    h.runtime.service.storageUsage(owner).reclaimableBytes,
+    0,
+    "active asset ticket must protect aged non-head blob while dispatch ticket has NULL blob_id",
+  );
+
+  // 推进 16 分钟过期并执行 sweep：/asset 返回 410，且库内 dispatch_ticket 与 assets_json 均彻底脱敏为 expired
+  h.advanceClockMs(16 * 60 * 1000);
+  const expiredAssetRes = await h.app.inject({ method: "GET", url: videoAsset.url });
+  assert.equal(expiredAssetRes.statusCode, 410);
+
+  const sweepRes = h.runtime.service.sweepSocialPublish();
+  assert.ok(sweepRes.scrubbedDispatches >= 1);
+  const scrubbedRow = h.db
+    .prepare("SELECT video_ticket, dispatch_ticket, assets_json FROM social_publish_dispatches WHERE dispatch_id = ?")
+    .get(dispatch12.dispatchId) as { video_ticket: string; dispatch_ticket: string; assets_json: string };
+  assert.equal(scrubbedRow.video_ticket, "expired");
+  assert.equal(scrubbedRow.dispatch_ticket, "expired");
+  assert.ok(scrubbedRow.assets_json.startsWith("enc:v1:"));
+  assert.ok(!scrubbedRow.assets_json.includes(rawAssetTicket));
+  const openedScrubbedAssets = h.db.prepare("SELECT frame_open(?)").pluck().get(scrubbedRow.assets_json) as string;
+  assert.ok(!openedScrubbedAssets.includes(rawAssetTicket));
+  assert.ok(openedScrubbedAssets.includes("/api/agent/v1/social-publish/tickets/expired/asset"));
 });

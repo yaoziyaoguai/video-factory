@@ -30,6 +30,18 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string, now:
       if (!row) return;
       const content = JSON.parse(row.content_json) as ArtifactRevision["content"];
       if (content.format === "file" || content.format === "media") target.add(content.blobId);
+      if (content.format === "image_set") {
+        for (const card of content.items) {
+          target.add(card.blobId);
+          if (card.sourceRevision) revision(card.sourceRevision);
+        }
+      }
+      if (content.format === "markdown" && content.embeddedMedia) {
+        for (const embedded of content.embeddedMedia) {
+          target.add(embedded.blobId);
+          revision({ artifactId: embedded.artifactId, revisionId: embedded.revisionId });
+        }
+      }
       if (content.format === "media" && content.upload?.firstFrame) target.add(content.upload.firstFrame.blobId);
       if (content.format === "media" && content.upload?.previewBlobId) target.add(content.upload.previewBlobId);
       if (content.format === "subtitles") revision(content.source);
@@ -109,7 +121,8 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string, now:
       FROM artifacts a
       JOIN artifact_revisions r ON r.artifact_id=a.id
       JOIN conversations c ON c.id=a.conversation_id
-    WHERE a.owner_id=? AND c.archived_at IS NULL AND (r.created_at>=? OR (a.work_id IS NULL AND a.head_revision_id=r.id)) AND a.kind NOT IN ('script','analysis','prompt')`)
+    WHERE a.owner_id=? AND c.archived_at IS NULL AND (r.created_at>=? OR (a.work_id IS NULL AND a.head_revision_id=r.id))
+      AND (a.kind NOT IN ('script','analysis','prompt') OR json_extract(r.content_json, '$.embeddedMedia[0]') IS NOT NULL)`)
     .all(ownerId, cutoff) as RevisionRef[];
   for (const revision of recent) pinDraft(revision);
   // 只有在途运行的冻结输入与产出受保护：账单对账只读写 SQLite、不读这些文件，
@@ -273,7 +286,7 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string, now:
          OR (json_extract(r.content_json, '$.format') = 'media' AND json_extract(r.content_json, '$.dub') IS NOT NULL)
          OR json_extract(r.content_json, '$.format') = 'project'
          OR (
-           json_extract(r.content_json, '$.format') = 'media'
+           json_extract(r.content_json, '$.format') IN ('media', 'image_set')
            AND r.creation_binding_json IS NOT NULL
            AND json_extract(r.creation_binding_json, '$.projectRevision') IS NOT NULL
          )
@@ -295,15 +308,49 @@ function protectedBlobs(db: AgentDatabase, ownerId: string, cutoff: string, now:
       drafts.add(content.blobId);
       if (content.upload?.firstFrame) drafts.add(content.upload.firstFrame.blobId);
       if (content.upload?.previewBlobId) drafts.add(content.upload.previewBlobId);
+    } else if (content.format === "image_set") {
+      for (const card of content.items) drafts.add(card.blobId);
     } else if (content.format === "project") {
       for (const file of content.files) drafts.add(file.blobId);
     }
   }
-  // 正在分发中的未过期短效票据所指向的视频 blob 受保护，避免在途分发时被存储清理回收。
+  // 自托管 Podcast RSS 2.0 永久留存护栏：
+  // 已配置的播客专辑封面（podcast_shows.cover_blob_id）以及所有未归档单集（podcast_episodes.archived_at IS NULL）
+  // 的主音频（audio_blob_id）与单集封面（cover_blob_id）全部钉入 finals，
+  // 确保即使原始创作会话已归档或执行 30 天超期草稿清理，对外订阅源中的音频与封面也绝不会被 GC 回收。
+  const hasPodcastShows = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='podcast_shows'").get(),
+  );
+  if (hasPodcastShows) {
+    const showCovers = db.prepare(
+      `SELECT cover_blob_id AS id
+         FROM podcast_shows
+        WHERE owner_id = ? AND cover_blob_id IS NOT NULL`,
+    ).all(ownerId) as { id: string }[];
+    for (const row of showCovers) {
+      finals.add(row.id);
+    }
+  }
+  const hasPodcastEpisodes = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='podcast_episodes'").get(),
+  );
+  if (hasPodcastEpisodes) {
+    const activeEpisodes = db.prepare(
+      `SELECT audio_blob_id, cover_blob_id
+         FROM podcast_episodes
+        WHERE owner_id = ? AND archived_at IS NULL`,
+    ).all(ownerId) as Array<{ audio_blob_id: string; cover_blob_id: string | null }>;
+    for (const ep of activeEpisodes) {
+      finals.add(ep.audio_blob_id);
+      if (ep.cover_blob_id) finals.add(ep.cover_blob_id);
+    }
+  }
+
+  // 正在分发中的未过期短效票据所指向的所有媒体/通用资产 blob（video / poster / asset）受保护，避免在途分发时被存储清理回收。
   const activeSocialTickets = db.prepare(
     `SELECT DISTINCT blob_id AS id
        FROM social_publish_tickets
-      WHERE owner_id = ? AND expires_at >= ?`,
+      WHERE owner_id = ? AND expires_at >= ? AND blob_id IS NOT NULL`,
   ).all(ownerId, now) as { id: string }[];
   for (const row of activeSocialTickets) {
     drafts.add(row.id);

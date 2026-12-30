@@ -12,7 +12,7 @@
   "use strict";
 
   const CHANNEL = "frame-cn-publisher";
-  const VERSION = "1.0.0";
+  const VERSION = "1.4.0";
   const ATTACHED_FLAG = "__FRAME_CN_PUBLISHER_ATTACHED__";
   const ATTACHED_HANDLE_KEY = "__FRAME_CN_PUBLISHER_HANDLE__";
   const BRIDGE_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;

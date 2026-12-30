@@ -3,12 +3,13 @@ import type {
   SocialPublishDispatch,
   SocialPublishDispatchTarget,
   SocialPublishDispatchTargetStatus,
+  SocialPublishModality,
   SocialPublishMode,
   SocialPublishPlatformCopy,
 } from "../../shared/agent/generated/contracts.js";
 import {
+  ALL_DOMESTIC_PLATFORM_ORDER,
   countChars,
-  DOMESTIC_PLATFORM_ORDER,
   DOMESTIC_PLATFORM_SPECS,
   formatBeijingDateTime,
   FRAME_CN_PUBLISHER_CHANNEL,
@@ -98,7 +99,17 @@ export interface FrameExtensionDispatchHandle {
   flushReceipts(): Promise<void>;
 }
 
-const VALID_PLATFORMS = new Set<string>(DOMESTIC_PLATFORM_ORDER);
+const VALID_PLATFORMS = new Set<string>(ALL_DOMESTIC_PLATFORM_ORDER);
+
+/** 判断投递目标是否需要交由浏览器扩展打开标签页预填（排除服务端 API 与自托管 Podcast RSS 同步通道）。 */
+export function isBrowserExtensionTarget(
+  target: Pick<SocialPublishDispatchTarget, "platform" | "channel">,
+): boolean {
+  if (target.channel !== undefined) {
+    return target.channel === "browser_extension";
+  }
+  return DOMESTIC_PLATFORM_SPECS[target.platform].channel === "browser_extension";
+}
 const VALID_TARGET_STATUSES = new Set<SocialPublishDispatchTargetStatus>([
   "pending",
   "opened",
@@ -187,19 +198,22 @@ export function toAbsoluteBridgeUrl(relativeOrAbsoluteUrl: string, baseOrigin?: 
   return new URL(relativeOrAbsoluteUrl, origin).href;
 }
 
-/** 生成用于剪贴板手动一键复制的组合文案（标题 + 描述 + #话题）。 */
+/** 生成用于剪贴板手动一键复制的组合文案（标题 + 描述 + #话题，双井号平台自动按 #话题# 格式化）。 */
 export function formatPlatformCopyBundle(
-  copy: Pick<SocialPublishPlatformCopy | SocialPublishDispatchTarget, "title" | "description" | "tags">,
-  options: { includeTitle?: boolean } = {},
+  copy: Pick<SocialPublishPlatformCopy | SocialPublishDispatchTarget, "title" | "description" | "tags"> & {
+    doubleHashTag?: boolean;
+  },
+  options: { includeTitle?: boolean; doubleHashTag?: boolean } = {},
 ): string {
   const includeTitle = options.includeTitle ?? true;
+  const useDoubleHash = options.doubleHashTag ?? Boolean(copy.doubleHashTag);
   const parts: string[] = [];
   const title = copy.title.trim();
   const description = copy.description.trim();
   const tagLine = copy.tags
     .map(tag => sanitizeTopicTag(tag))
     .filter(Boolean)
-    .map(tag => `#${tag}`)
+    .map(tag => (useDoubleHash ? `#${tag}#` : `#${tag}`))
     .join(" ");
 
   if (includeTitle && title) parts.push(title);
@@ -439,16 +453,22 @@ function probeMultiPostExtension(timeoutMs: number): {
  * 2. 未命中时采用同一时间窗内的开源 `MultiPost-Extension` 响应；
  * 3. 均未命中在单个 `timeoutMs` 内返回 `kind: "none"` 进入手动极速辅助模式。
  */
-export async function detectPublishBridge(timeoutMs = 350): Promise<PublishBridgeDetection> {
+export async function detectPublishBridge(
+  timeoutMs = 350,
+  options: { modality?: SocialPublishModality } = {},
+): Promise<PublishBridgeDetection> {
+  const allowMultiPostFallback = (options.modality ?? "video") === "video";
   const framePromise = probeFrameExtension(timeoutMs);
-  const multiPostProbe = probeMultiPostExtension(timeoutMs);
+  const multiPostProbe = allowMultiPostFallback ? probeMultiPostExtension(timeoutMs) : null;
   const frameExt = await framePromise;
   if (frameExt) {
-    multiPostProbe.cancel();
+    multiPostProbe?.cancel();
     return frameExt;
   }
-  const multiPost = await multiPostProbe.promise;
-  if (multiPost) return multiPost;
+  if (multiPostProbe) {
+    const multiPost = await multiPostProbe.promise;
+    if (multiPost) return multiPost;
+  }
   return {
     kind: "none",
     version: null,
@@ -567,6 +587,15 @@ export function dispatchViaFrameExtension(
     return Promise.reject(new DOMException("投递握手已中止", "AbortError"));
   }
 
+  const browserTargets = dispatch.targets.filter(isBrowserExtensionTarget);
+  if (browserTargets.length === 0) {
+    return Promise.resolve({
+      detachView: () => {},
+      unsubscribe: () => {},
+      flushReceipts: () => Promise.resolve(),
+    });
+  }
+
   // 若同一 dispatchId 已有旧守护先清理，避免重复监听
   activeDispatchGuardians.get(dispatch.dispatchId)?.dispose();
 
@@ -578,23 +607,46 @@ export function dispatchViaFrameExtension(
     dispatchId: dispatch.dispatchId,
     mode: dispatch.mode,
     scheduledPublishAt: dispatch.scheduledPublishAt,
-    videoUrl: toAbsoluteBridgeUrl(dispatch.videoUrl),
+    videoUrl: dispatch.videoUrl ? toAbsoluteBridgeUrl(dispatch.videoUrl) : "",
     videoFileName: dispatch.videoFileName,
     mimeType: dispatch.mimeType,
     sizeBytes: dispatch.sizeBytes,
-    targets: dispatch.targets.map(target => ({
+    targets: browserTargets.map(target => ({
       platform: target.platform,
+      ...(target.channel ? { channel: target.channel } : {}),
       creatorUploadUrl: target.creatorUploadUrl,
       title: target.title,
+      ...(target.alternateTitles !== undefined ? { alternateTitles: [...target.alternateTitles] } : {}),
       description: target.description,
       tags: [...target.tags],
       declareOriginal: target.declareOriginal,
       bilibiliTid: target.bilibiliTid,
-      posterUrl: toAbsoluteBridgeUrl(target.posterUrl),
+      posterUrl: target.posterUrl ? toAbsoluteBridgeUrl(target.posterUrl) : "",
+      ...(target.customPoster !== undefined ? { customPoster: target.customPoster } : {}),
+      ...(target.articleMarkdown !== undefined ? { articleMarkdown: target.articleMarkdown } : {}),
+      ...(target.articleRich !== undefined ? { articleRich: target.articleRich } : {}),
+      ...(target.doubleHashTag !== undefined ? { doubleHashTag: target.doubleHashTag } : {}),
+      ...(target.targetAssetKeys !== undefined ? { targetAssetKeys: [...target.targetAssetKeys] } : {}),
+      ...(target.musicMetadata !== undefined ? { musicMetadata: target.musicMetadata } : {}),
     })),
+    ...(dispatch.modality ? { modality: dispatch.modality } : {}),
+    ...(dispatch.dispatchTicketUrl
+      ? { dispatchTicketUrl: toAbsoluteBridgeUrl(dispatch.dispatchTicketUrl) }
+      : {}),
+    ...(dispatch.receiptsTicketUrl
+      ? { receiptsTicketUrl: toAbsoluteBridgeUrl(dispatch.receiptsTicketUrl) }
+      : {}),
+    ...(dispatch.assets
+      ? {
+          assets: dispatch.assets.map(asset => ({
+            ...asset,
+            url: toAbsoluteBridgeUrl(asset.url),
+          })),
+        }
+      : {}),
   };
 
-  const expectedPlatforms = new Set<DomesticVideoPlatform>(dispatch.targets.map(t => t.platform));
+  const expectedPlatforms = new Set<DomesticVideoPlatform>(browserTargets.map(t => t.platform));
   const terminalPlatforms = new Set<DomesticVideoPlatform>();
   const latestStatusByPlatform = new Map<DomesticVideoPlatform, SocialPublishDispatchTargetStatus>();
   const subscribers = new Set<DispatchViewSubscriber>();
@@ -922,16 +974,21 @@ export async function dispatchViaMultiPost(
     onReceiptError?: (platform: DomesticVideoPlatform, error: unknown) => void;
   } = {},
 ): Promise<MultiPostDispatchResult> {
+  const effectiveModality: SocialPublishModality = dispatch.modality ?? "video";
+  if (effectiveModality !== "video") {
+    throw new Error("MultiPost 兼容桥接仅支持视频（video）体裁分发，请使用本仓库 Frame 国内分发扩展或手动辅助模式。");
+  }
   const perTargetTimeoutMs = options.perTargetTimeoutMs ?? 8_000;
   const receiptRetryDelayMs = options.receiptRetryDelayMs ?? RECEIPT_RETRY_DELAY_MS;
-  const videoUrl = toAbsoluteBridgeUrl(dispatch.videoUrl);
+  const videoUrl = dispatch.videoUrl ? toAbsoluteBridgeUrl(dispatch.videoUrl) : "";
   const timedOutPlatforms: DomesticVideoPlatform[] = [];
   const failedPlatforms: DomesticVideoPlatform[] = [];
+  const browserTargets = dispatch.targets.filter(isBrowserExtensionTarget);
 
-  for (const target of dispatch.targets) {
+  for (const target of browserTargets) {
     if (options.signal?.aborted) break;
     const spec = DOMESTIC_PLATFORM_SPECS[target.platform];
-    const posterUrl = toAbsoluteBridgeUrl(target.posterUrl);
+    const posterUrl = target.posterUrl ? toAbsoluteBridgeUrl(target.posterUrl) : "";
     const requestData: Record<string, unknown> = {
       platforms: [
         {

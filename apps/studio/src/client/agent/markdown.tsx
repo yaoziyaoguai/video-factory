@@ -1,13 +1,21 @@
 import { Fragment, isValidElement, memo, type ReactNode } from "react";
-import type { MarkdownContent } from "../../shared/agent/generated/contracts.js";
+import type { MarkdownContent, MarkdownEmbeddedMediaItem } from "../../shared/agent/generated/contracts.js";
 import { isDuplicatePlainNarration } from "../../shared/agent/markdown.js";
 
 // 极小 Markdown 渲染：只输出 React 文本节点，不经过 innerHTML，结构上排除脚本注入。
-// 支持：标题、无序/有序列表、围栏代码、粗体、行内代码、管道表格、安全链接与图片。
+// 支持：标题、无序/有序列表、围栏代码、粗体、行内代码、管道表格、安全链接与图片（含已绑定会话配图 frame-media://<slotKey>）。
 
 const SAFE_LINK = /^https?:\/\//i;
+const FRAME_MEDIA_SLOT = /^frame-media:\/\/([A-Za-z0-9_-]{1,64})$/;
 
-function renderInline(text: string, keyPrefix: string, links = true): ReactNode[] {
+export type EmbeddedMediaMap = ReadonlyMap<string, MarkdownEmbeddedMediaItem>;
+
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  links = true,
+  embeddedMedia?: EmbeddedMediaMap,
+): ReactNode[] {
   const nodes: ReactNode[] = [];
   const pattern = /(\*\*[^*]+\*\*|\*[^*\n]+\*|(?<!\w)_[^_\n]+_(?!\w)|`[^`]+`|!\[[^\]]*\]\([^)\s]+\)|\[[^\]]+\]\([^)\s]+\)|https?:\/\/[^\s）)】\]]+)/g;
   let lastIndex = 0;
@@ -19,18 +27,51 @@ function renderInline(text: string, keyPrefix: string, links = true): ReactNode[
     const key = `${keyPrefix}-i${index}`;
     index += 1;
     if (token.startsWith("**")) {
-      nodes.push(<strong key={key}>{renderInline(token.slice(2, -2), key, links)}</strong>);
+      nodes.push(<strong key={key}>{renderInline(token.slice(2, -2), key, links, embeddedMedia)}</strong>);
     } else if (token.startsWith("*") || token.startsWith("_")) {
-      nodes.push(<em key={key}>{renderInline(token.slice(1, -1), key, links)}</em>);
+      nodes.push(<em key={key}>{renderInline(token.slice(1, -1), key, links, embeddedMedia)}</em>);
     } else if (token.startsWith("`")) {
       nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
     } else if (token.startsWith("![")) {
       const imageMatch = /^!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(token);
-      // 图片只走白名单协议直链，不承载任何脚本能力。
-      if (imageMatch && SAFE_LINK.test(imageMatch[2]!)) {
-        nodes.push(<img key={key} src={imageMatch[2]} alt={imageMatch[1]!} loading="lazy" />);
-      } else if (imageMatch) {
-        nodes.push(imageMatch[1]!);
+      if (imageMatch) {
+        const alt = imageMatch[1]!;
+        const rawSrc = imageMatch[2]!;
+        const slotMatch = FRAME_MEDIA_SLOT.exec(rawSrc);
+        const embedded = slotMatch ? embeddedMedia?.get(slotMatch[1]!) : undefined;
+        // 图片仅允许命中已绑定会话配图同源 blob 流或 https?/http 直链，未知 frame-media:// 与 javascript: 等一律退化为纯文本 alt。
+        if (embedded) {
+          const caption = embedded.caption?.trim() || null;
+          const resolvedAlt = alt || caption || embedded.slotKey;
+          nodes.push(
+            <span
+              key={key}
+              className="agent-md-embedded-figure"
+              style={{ display: "block", margin: "12px 0", textAlign: "center" }}
+            >
+              <img
+                src={`/api/agent/v1/blobs/${encodeURIComponent(embedded.blobId)}/content`}
+                alt={resolvedAlt}
+                width={embedded.width}
+                height={embedded.height}
+                loading="lazy"
+                style={{ maxWidth: "100%", height: "auto", borderRadius: 8 }}
+              />
+              {caption ? (
+                <span
+                  className="agent-md-embedded-caption"
+                  style={{ display: "block", marginTop: 6, fontSize: 12, opacity: 0.72 }}
+                >
+                  {caption}
+                </span>
+              ) : null}
+            </span>,
+          );
+        } else if (SAFE_LINK.test(rawSrc)) {
+          nodes.push(<img key={key} src={rawSrc} alt={alt} loading="lazy" />);
+        } else {
+          nodes.push(alt);
+        }
       } else {
         nodes.push(token);
       }
@@ -39,7 +80,7 @@ function renderInline(text: string, keyPrefix: string, links = true): ReactNode[
       const label = linkMatch?.[1] ?? token;
       const href = linkMatch?.[2] ?? "";
       if (links && linkMatch && SAFE_LINK.test(href)) {
-        nodes.push(<a key={key} href={href} target="_blank" rel="noreferrer noopener">{renderInline(label, key, false)}</a>);
+        nodes.push(<a key={key} href={href} target="_blank" rel="noreferrer noopener">{renderInline(label, key, false, embeddedMedia)}</a>);
       } else {
         nodes.push(label);
       }
@@ -68,7 +109,7 @@ const splitRow = (line: string) => line.trim().replace(/^\|/, "").replace(/\|$/,
 
 function parseBlocks(text: string): Block[] {
   const blocks: Block[] = [];
-  const lines = text.split("\n");
+  const lines = text.replace(/\r\n?|\u2028|\u2029/g, "\n").split("\n");
   let index = 0;
   while (index < lines.length) {
     const line = lines[index]!;
@@ -134,8 +175,13 @@ function parseBlocks(text: string): Block[] {
       continue;
     }
     const paragraph: string[] = [];
+    const startIndex = index;
     while (index < lines.length && lines[index]!.trim() !== "" && !isRule(lines[index]!) && !/^(#{1,6}\s|>|```|\s*[-•]\s|\s*\d+[.、]\s)/.test(lines[index]!)
       && !(isTableRow(lines[index]!) && index + 1 < lines.length && isTableDivider(lines[index + 1]!))) {
+      paragraph.push(lines[index]!);
+      index += 1;
+    }
+    if (index === startIndex) {
       paragraph.push(lines[index]!);
       index += 1;
     }
@@ -165,7 +211,15 @@ function scriptLines(line: string): string[] {
   return line.split(/(?<!\\)\\n(?=【[^】]{1,16}】|\*\*[^*]{1,16}\*\*[：:])/u);
 }
 
-export const MarkdownText = memo(function MarkdownText({ text, sectioned = false }: { text: string; sectioned?: boolean }): ReactNode {
+export const MarkdownText = memo(function MarkdownText({
+  text,
+  sectioned = false,
+  embeddedMedia,
+}: {
+  text: string;
+  sectioned?: boolean;
+  embeddedMedia?: EmbeddedMediaMap | undefined;
+}): ReactNode {
   const blocks = parseBlocks(text);
   return (
     <>
@@ -175,28 +229,28 @@ export const MarkdownText = memo(function MarkdownText({ text, sectioned = false
           return <pre key={key}>{block.language && <span className="agent-code-language">{block.language}</span>}<code>{block.lines.join("\n")}</code></pre>;
         }
         if (block.kind === "rule") return <hr key={key} />;
-        if (block.kind === "quote") return <blockquote key={key}>{block.lines.map((line, index) => <p key={index}>{renderInline(line, `${key}-q${index}`)}</p>)}</blockquote>;
+        if (block.kind === "quote") return <blockquote key={key}>{block.lines.map((line, index) => <p key={index}>{renderInline(line, `${key}-q${index}`, true, embeddedMedia)}</p>)}</blockquote>;
         if (block.kind === "table") {
           const [header, ...body] = block.lines;
           return <div className="agent-md-table" key={key}><table>
-            <thead><tr>{splitRow(header!).map((cell, cellIndex) => <th key={`${key}-h${cellIndex}`}>{renderInline(cell, `${key}-h${cellIndex}`)}</th>)}</tr></thead>
-            <tbody>{body.map((row, rowIndex) => <tr key={`${key}-r${rowIndex}`}>{splitRow(row).map((cell, cellIndex) => <td key={`${key}-r${rowIndex}c${cellIndex}`}>{renderInline(cell, `${key}-r${rowIndex}c${cellIndex}`)}</td>)}</tr>)}</tbody>
+            <thead><tr>{splitRow(header!).map((cell, cellIndex) => <th key={`${key}-h${cellIndex}`}>{renderInline(cell, `${key}-h${cellIndex}`, true, embeddedMedia)}</th>)}</tr></thead>
+            <tbody>{body.map((row, rowIndex) => <tr key={`${key}-r${rowIndex}`}>{splitRow(row).map((cell, cellIndex) => <td key={`${key}-r${rowIndex}c${cellIndex}`}>{renderInline(cell, `${key}-r${rowIndex}c${cellIndex}`, true, embeddedMedia)}</td>)}</tr>)}</tbody>
           </table></div>;
         }
         if (block.kind === "h") {
           const Tag = (block.level === 1 || block.level === 4 ? "h4" : block.level === 2 || block.level === 5 ? "h5" : "h6") as "h4" | "h5" | "h6";
-          return <Tag key={key}>{renderInline(block.lines[0]!, key)}</Tag>;
+          return <Tag key={key}>{renderInline(block.lines[0]!, key, true, embeddedMedia)}</Tag>;
         }
         if (block.kind === "ul" || block.kind === "ol") {
           const Tag = block.kind === "ul" ? "ul" : "ol";
           return (
             <Tag key={key}>
-              {block.lines.map((item, itemIndex) => <li key={`${key}-${itemIndex}`}>{renderInline(item, `${key}-${itemIndex}`)}</li>)}
+              {block.lines.map((item, itemIndex) => <li key={`${key}-${itemIndex}`}>{renderInline(item, `${key}-${itemIndex}`, true, embeddedMedia)}</li>)}
             </Tag>
           );
         }
         const lines = sectioned ? block.lines.flatMap(scriptLines) : block.lines;
-        return <p key={key}>{lines.map((line, lineIndex) => <Fragment key={`${key}-${lineIndex}`}>{renderInline(line, `${key}-${lineIndex}`)}{lineIndex < lines.length - 1 ? <br /> : null}</Fragment>)}</p>;
+        return <p key={key}>{lines.map((line, lineIndex) => <Fragment key={`${key}-${lineIndex}`}>{renderInline(line, `${key}-${lineIndex}`, true, embeddedMedia)}{lineIndex < lines.length - 1 ? <br /> : null}</Fragment>)}</p>;
       })}
     </>
   );
@@ -206,11 +260,14 @@ export const MarkdownText = memo(function MarkdownText({ text, sectioned = false
 // 纯旁白未分段且正文与旁白逐字完全相同时，只保留逐字旁白区块，避免重复显示/复制与 Markdown 误读。
 export function MarkdownBody({ content }: { content: MarkdownContent }): ReactNode {
   const skipDuplicateText = isDuplicatePlainNarration(content);
+  const embeddedMap: EmbeddedMediaMap | undefined = content.embeddedMedia?.length
+    ? new Map(content.embeddedMedia.map(item => [item.slotKey, item]))
+    : undefined;
   return <>
-    {!skipDuplicateText && content.text.trim() ? <MarkdownText text={content.text} sectioned={Boolean(content.sections?.length)} /> : null}
+    {!skipDuplicateText && content.text.trim() ? <MarkdownText text={content.text} sectioned={Boolean(content.sections?.length)} embeddedMedia={embeddedMap} /> : null}
     {content.sections?.map(section => <section className="agent-md-section" key={section.id}>
       <h5>{section.title}</h5>
-      <MarkdownText text={section.text} sectioned />
+      <MarkdownText text={section.text} sectioned embeddedMedia={embeddedMap} />
     </section>)}
     {content.narrationText !== undefined ? <section className="agent-md-section agent-md-narration">
       <h5>旁白原文</h5>

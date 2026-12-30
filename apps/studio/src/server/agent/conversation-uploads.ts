@@ -55,6 +55,7 @@ const mimeByExt = new Map<string, UploadMime>([
   [".mov", "video/quicktime"],
   [".mp3", "audio/mpeg"],
   [".wav", "audio/wav"],
+  [".m4a", "audio/mp4"],
 ]);
 const MiB = 1024 * 1024;
 export const CHUNK_MIN_BYTES = 256 * 1024;
@@ -259,7 +260,9 @@ function sizeLimitForMime(mimeType: UploadMime): number {
 }
 
 function normalizeDeclaredMime(raw: string): string {
-  return raw === "audio/x-wav" || raw === "audio/wave" ? "audio/wav" : raw;
+  if (raw === "audio/x-wav" || raw === "audio/wave") return "audio/wav";
+  if (raw === "audio/x-m4a" || raw === "audio/m4a" || raw === "audio/mp4a-latm") return "audio/mp4";
+  return raw;
 }
 
 function validateUploadDescriptor(fileName: string, declaredMime: string): UploadMime {
@@ -274,7 +277,7 @@ function validateUploadDescriptor(fileName: string, declaredMime: string): Uploa
   ) {
     throw new AgentError(
       "INVALID_INPUT",
-      "请上传单个 JPG、PNG、WebP、MP4、MOV、WebM、MP3 或 WAV 文件，并保留对应扩展名。",
+      "请上传单个 JPG、PNG、WebP、MP4、MOV、WebM、MP3、WAV 或 M4A 文件，并保留对应扩展名。",
     );
   }
   return mimeType;
@@ -366,7 +369,7 @@ async function receiveFile(parts: AsyncIterableIterator<Multipart>, file: string
       if (media || part.fieldname !== "file") {
         throw new AgentError(
           "INVALID_INPUT",
-          "请上传单个 JPG、PNG、WebP、MP4、MOV、WebM、MP3 或 WAV 文件，并保留对应扩展名。",
+          "请上传单个 JPG、PNG、WebP、MP4、MOV、WebM、MP3、WAV 或 M4A 文件，并保留对应扩展名。",
         );
       }
       mimeType = validateUploadDescriptor(fileName, part.mimetype);
