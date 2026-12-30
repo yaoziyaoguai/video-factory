@@ -447,16 +447,27 @@ export class ProductionService extends EventEmitter<{ work: [] }> {
     for (const source of inputSources) {
       if (source.kind === "artifact_revision") assertSameWorkRevision(source.artifactId);
     }
+    // 工程修订若已存在则立即拦截跨会话/跨作品越权；若不存在则留给下方正式视频认可门禁与 normalizeOperationInputs 顺序校验（保持 DGR-03 门禁优先级）。
+    const assertSameWorkProjectIfExists = (artifactId: string) => {
+      const art = getArtifactRow(this.db, ownerId, artifactId);
+      if (!art) return;
+      if (art.conversation_id !== conversationId) {
+        throw new AgentError("NOT_FOUND", "渲染工程必须引用本会话真实的冻结工程修订。");
+      }
+      if (art.work_id !== null && art.work_id !== work.id) {
+        throw new AgentError("TARGET_SCOPE_MISMATCH", "不能把其他作品的专属工程混入当前作品渲染。");
+      }
+    };
     for (const op of intent.operations) {
       if (op.parameters.assembly === "code_project") {
-        assertSameWorkRevision(op.parameters.projectRevision.artifactId);
+        assertSameWorkProjectIfExists(op.parameters.projectRevision.artifactId);
       }
       if (op.parameters.assembly === "audio_podcast" && op.inputs.some(inp => inp.kind === "project_revision")) {
         throw new AgentError("INVALID_INPUT", "播客音频拼接槽位只接受真实音频输入，不支持 project_revision。");
       }
       for (const inp of op.inputs) {
         if (inp.kind === "artifact_revision") assertSameWorkRevision(inp.artifactId);
-        else if (inp.kind === "project_revision") assertSameWorkRevision(inp.projectRevision.artifactId);
+        else if (inp.kind === "project_revision") assertSameWorkProjectIfExists(inp.projectRevision.artifactId);
       }
     }
     const reviewInputs = intent.reviewInputs.map(input => verifyReviewInput(this.db, scope, input, { workId: work.id }));

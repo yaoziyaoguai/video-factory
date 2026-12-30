@@ -1177,7 +1177,7 @@ test("④ F-03 & F-19 & F-20 & F-21：跨会话库导入派生截帧/绑定链�
   });
   assert.equal(snapAllowedAfterConfirm.visualAllowed, true);
 
-  // 2) F-19：createSubtitle 下沉校验源媒体 work_id 归属（拒绝跨作品挂载，允许 work_id=null 会话共享素材）
+  // 2) F-19：HTTP/AgentService 入口 createSubtitles 校验源媒体 work_id 归属（拒绝跨作品挂载，允许 work_id=null 会话共享素材）
   const workB = newAgentId("work");
   db.prepare(
     "INSERT INTO works(id,owner_id,conversation_id,title,revision,creation_state_json,created_at,updated_at) VALUES(?,?,?,?,1,?,?,?)",
@@ -1185,7 +1185,7 @@ test("④ F-03 & F-19 & F-20 & F-21：跨会话库导入派生截帧/绑定链�
 
   await assert.rejects(
     () =>
-      createSubtitle(db, blobs, () => now, owner, workB, {
+      runtime.service.createSubtitles(owner, workB, {
         commandId: "cmd-sub-cross-work",
         expectedRevision: 1,
         source: { artifactId: derivedArtId, revisionId: derivedRev.id },

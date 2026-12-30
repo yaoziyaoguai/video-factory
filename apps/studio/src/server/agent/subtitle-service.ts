@@ -2213,9 +2213,6 @@ export async function createSubtitle(
   };
   current();
   const media = subtitleMedia(db, scope, input.source);
-  if (media.artifact.work_id !== null && media.artifact.work_id !== workId) {
-    throw new AgentError("TARGET_SCOPE_MISMATCH", "源媒体归属于其他作品，不能跨作品生成或挂载字幕。");
-  }
   const blob = blobs.get(ownerId, media.content.blobId);
   blobs.verify(blob);
   const inheritedTts =

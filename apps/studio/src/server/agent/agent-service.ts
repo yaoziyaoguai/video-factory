@@ -1687,6 +1687,13 @@ export class AgentService {
 
   async createSubtitles(ownerId:string,workId:string,input:CreateSubtitleTrack,signal?:AbortSignal){
     const {db,clock,hub}=this.options;
+    const work=getWorkRow(db,ownerId,workId);
+    if(work){
+      const sourceArtifact=getArtifactRow(db,ownerId,input.source.artifactId);
+      if(sourceArtifact && sourceArtifact.conversation_id===work.conversation_id && sourceArtifact.work_id!==null && sourceArtifact.work_id!==workId){
+        throw new AgentError("TARGET_SCOPE_MISMATCH","源媒体归属于其他作品，不能跨作品生成或挂载字幕。");
+      }
+    }
     const receipt=await createSubtitle(db,this.mediaService().blobs,clock,ownerId,workId,input,undefined,signal);
     hub.notifyCommitted(getWorkRow(db,ownerId,workId)!.conversation_id);
     return receipt;

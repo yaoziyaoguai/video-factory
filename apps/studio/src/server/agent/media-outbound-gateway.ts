@@ -48,6 +48,7 @@ interface TargetRevisionRow {
   conversation_id: string;
   work_id: string | null;
   origin_kind: string;
+  run_id: string | null;
   creation_binding_json: string | null;
   content_json: string;
 }
@@ -103,14 +104,14 @@ function resolveTargetRevision(
   if (params.revisionId) {
     row = stmt(
       db,
-      `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind, r.creation_binding_json, r.content_json
+      `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind, r.run_id, r.creation_binding_json, r.content_json
        FROM artifact_revisions r JOIN artifacts a ON a.id = r.artifact_id WHERE r.id = ?`,
     ).get(params.revisionId) as TargetRevisionRow | undefined;
     if (row && params.artifactId && row.artifact_id !== params.artifactId) row = undefined;
   } else if (params.artifactId) {
     row = stmt(
       db,
-      `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind, r.creation_binding_json, r.content_json
+      `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind, r.run_id, r.creation_binding_json, r.content_json
        FROM artifacts a JOIN artifact_revisions r ON r.id = a.head_revision_id AND r.artifact_id = a.id WHERE a.id = ?`,
     ).get(params.artifactId) as TargetRevisionRow | undefined;
   }
@@ -287,6 +288,12 @@ function collectLineageLibraryImportTargets(
 
   while (queue.length > 0) {
     const current = queue.shift()!;
+    // 本会话经真实 production_runs 产出的合成成品（origin_kind='production_output' 且 run_id 非空）
+    // 属于本作自有成片边界，不向其混剪输入素材穿透继承 library_import 外发限制；
+    // 仅 tool_auxiliary（如截帧）、agent_delivery（如 local_output 包装）等无真实运行记录的派生修订继续递归溯源。
+    if (current.row.origin_kind === "production_output" && current.row.run_id !== null) {
+      continue;
+    }
     if (current.row.origin_kind === "library_import") {
       unconfirmedCandidates.push({
         artifactId: current.row.artifact_id,
@@ -313,7 +320,7 @@ function collectLineageLibraryImportTargets(
       visited.add(key);
       const upstream = stmt(
         db,
-        `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind, r.creation_binding_json, r.content_json
+        `SELECT a.id AS artifact_id, r.id AS revision_id, a.owner_id, a.conversation_id, a.work_id, r.origin_kind, r.run_id, r.creation_binding_json, r.content_json
            FROM artifact_revisions r
            JOIN artifacts a ON a.id = r.artifact_id
           WHERE a.id = ? AND r.id = ? AND a.owner_id = ?`,

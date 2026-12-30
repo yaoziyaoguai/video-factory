@@ -2519,12 +2519,12 @@ export function normalizeOperationInputs(
   durationVerified: Map<string, boolean>;
   hasUnusedRevisions: boolean;
 } {
-  // 旁白/播客/音乐音频槽准入：支持 MP3、WAV 与纯音频 M4A（audio/mp4）。
-  const acceptsAudio = (mimeType: string, blobId: string, music: boolean) => {
+  // 旁白/播客/音乐音频槽准入：支持 MP3、WAV 与纯音频 M4A（audio/mp4）；非播客旁白槽的 WAV/M4A 必须经过真实探测核实。
+  const acceptsAudio = (mimeType: string, blobId: string, music: boolean, isPodcast: boolean) => {
     if (mimeType === "audio/mpeg") return true;
     if (mimeType !== "audio/wav" && mimeType !== "audio/mp4") return false;
-    if (music || !probes) return true;
-    const probe = probes.get(blobId);
+    if (music || isPodcast) return true;
+    const probe = probes?.get(blobId);
     return probe?.ok === true && probe.kind === "audio" && (probe.mimeType === "audio/wav" || probe.mimeType === "audio/mp4");
   };
   const revisions = new Map<string, string>();
@@ -2737,7 +2737,7 @@ export function normalizeOperationInputs(
         if (codeParameters && localWriteBlobs) checkLocalCodeInput(slot, blob);
         if (op.kind === "render" && !codeParameters) {
           // 上传的干声和配乐都可以是经过解码的 WAV。
-          const accepted = audio ? acceptsAudio(blob.mime_type, input.blobId, music)
+          const accepted = audio ? acceptsAudio(blob.mime_type, input.blobId, music, podcastParameters !== null)
             : image ? blob.mime_type.startsWith("image/") : blob.mime_type === "video/mp4" || blob.mime_type === "video/webm" || blob.mime_type === "video/quicktime";
           if (!accepted) {
             throw new AgentError("INVALID_INPUT", music ? "音乐槽只接受音频素材。" : audio ? "旁白槽只接受音频素材。" : image ? "图片片段只接受图片素材。" : narrated ? "视频画面槽只接受视频片段。" : "有序拼接只接受视频片段。");
@@ -2794,7 +2794,7 @@ export function normalizeOperationInputs(
         }
         if (op.kind === "render" && !codeParameters) {
           if (content.format !== "media") throw new AgentError("INVALID_INPUT", audio ? "旁白槽只接受音频修订。" : image ? "图片片段只接受图片修订。" : "视频片段只接受视频修订。");
-          const accepted = audio ? acceptsAudio(content.mimeType, content.blobId, music)
+          const accepted = audio ? acceptsAudio(content.mimeType, content.blobId, music, podcastParameters !== null)
             : image ? content.mimeType.startsWith("image/") : content.mimeType === "video/mp4" || content.mimeType === "video/webm" || content.mimeType === "video/quicktime";
           if (!accepted) throw new AgentError("INVALID_INPUT", music ? "音乐槽只接受音频修订。" : audio ? "旁白槽只接受音频修订。" : image ? "图片片段只接受图片修订。" : narrated ? "视频画面槽只接受视频修订。" : "有序拼接只接受视频片段。");
           sources.push(blobSources(db, content.blobId));

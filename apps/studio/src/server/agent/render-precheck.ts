@@ -109,18 +109,30 @@ export function verifyRenderScopeAndMediaRefs(
     );
   };
 
+  // 仅对实际存在的工程产物立即执行跨会话/跨作品边界拦截；不存在的工程修订交由后续正式视频认可门禁与 normalizeOperationInputs 顺序校验（保留 DGR-03 认可门禁优先级）。
+  const checkProjectScope = (artifactId: string): void => {
+    const row = getArtifactRow(db, scope.ownerId, artifactId);
+    if (!row) return;
+    if (row.conversation_id !== scope.conversationId) {
+      throw new AgentToolError("NOT_FOUND", "渲染工程必须引用本会话真实的冻结工程修订。");
+    }
+    if (row.work_id !== null && row.work_id !== targetWorkId) {
+      throw new AgentToolError("TARGET_SCOPE_MISMATCH", "不能把其他作品的专属工程混入当前作品渲染。");
+    }
+  };
+
   for (const src of project.inputSources as readonly ContentSourceInput[]) {
     if (src.kind === "artifact_revision") checkArtifactRef(src.artifactId, src.revisionId);
   }
   for (const op of project.operations) {
     if (op.parameters.assembly === "code_project") {
-      checkArtifactRef(op.parameters.projectRevision.artifactId, op.parameters.projectRevision.revisionId);
+      checkProjectScope(op.parameters.projectRevision.artifactId);
     }
     for (const inp of op.inputs) {
       if (inp.kind === "artifact_revision") {
         checkArtifactRef(inp.artifactId, inp.revisionId);
       } else if (inp.kind === "project_revision") {
-        checkArtifactRef(inp.projectRevision.artifactId, inp.projectRevision.revisionId);
+        checkProjectScope(inp.projectRevision.artifactId);
       } else if (inp.kind === "blob") {
         const key = blobKey(inp.blobId);
         if (!blobIdByRefKey.has(key)) blobIdByRefKey.set(key, inp.blobId);
